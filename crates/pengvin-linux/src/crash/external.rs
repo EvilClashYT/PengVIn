@@ -13,7 +13,7 @@ use crate::thread::collect::{self, Registers};
 use crate::{clock, fault};
 
 const MAGIC: u32 = 0x5243_5650;
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const PR_SET_PTRACER: c_int = 0x5961_6d61;
 const PAGE_FAULT: i64 = 14;
 const ASKED: u32 = 1;
@@ -25,6 +25,7 @@ pub const SLOTS: usize = 768;
 pub const IMAGES: usize = 96;
 pub const PANICS: usize = 4;
 pub const WAITS: usize = 32;
+pub const HOLDS: usize = 16 * 1024;
 pub const PATH: usize = 512;
 pub const PLACE: usize = 256;
 pub const NAME: usize = 16;
@@ -173,6 +174,14 @@ struct Wait {
 }
 
 #[repr(C)]
+struct Hold {
+    turn: AtomicU64,
+    start: AtomicU64,
+    len: AtomicU64,
+    at_ms: AtomicU64,
+}
+
+#[repr(C)]
 struct Shared {
     magic: AtomicU32,
     version: AtomicU32,
@@ -204,6 +213,8 @@ struct Shared {
     image: [Image; IMAGES],
     poll: Poll,
     waits: [Wait; WAITS],
+    held: AtomicU64,
+    holds: [Hold; HOLDS],
 }
 
 fn size() -> usize {
@@ -335,6 +346,30 @@ pub fn polled(address: u64, target: u64, value: u64, submitted: u64) {
         poll.submitted.store(submitted, Ordering::Relaxed);
         poll.tid.store(crate::wait::thread_id() as i32, Ordering::Release);
     }
+}
+
+const GIVEN_BACK: u64 = 1 << 63;
+
+fn hold(start: usize, len: usize, back: u64) {
+    if let Some(shared) = shared() {
+        let turn = shared.held.fetch_add(1, Ordering::Relaxed);
+        let hold = &shared.holds[turn as usize % HOLDS];
+        hold.turn.store(0, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        hold.start.store(start as u64, Ordering::Relaxed);
+        hold.len.store(len as u64 | back, Ordering::Relaxed);
+        hold.at_ms
+            .store(millis(clock::monotonic()), Ordering::Relaxed);
+        hold.turn.store(turn + 1, Ordering::Release);
+    }
+}
+
+pub fn handed_out(start: usize, len: usize) {
+    hold(start, len, 0);
+}
+
+pub fn given_back(start: usize, len: usize) {
+    hold(start, len, GIVEN_BACK);
 }
 
 pub(crate) struct Waiting(&'static Wait);
@@ -658,6 +693,13 @@ pub struct Polled {
     pub submitted: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub len: u64,
+    pub given_back: bool,
+    pub at: Duration,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Waited {
     pub tid: i32,
@@ -749,6 +791,30 @@ impl Host {
             })
         };
         self.shared().waits.iter().filter_map(waited).collect()
+    }
+
+    pub fn holds(&self, at: u64) -> Vec<Held> {
+        let shared = self.shared();
+        let last = shared.held.load(Ordering::Acquire);
+        let read = |turn: u64| {
+            let hold = &shared.holds[turn as usize % HOLDS];
+            let seen = hold.turn.load(Ordering::Acquire);
+            let start = hold.start.load(Ordering::Relaxed);
+            let len = hold.len.load(Ordering::Relaxed);
+            let at_ms = hold.at_ms.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let whole = seen == turn + 1 && hold.turn.load(Ordering::Relaxed) == seen;
+            let bytes = len & !GIVEN_BACK;
+            (whole && at.wrapping_sub(start) < bytes).then(|| Held {
+                len: bytes,
+                given_back: len & GIVEN_BACK != 0,
+                at: Duration::from_millis(at_ms),
+            })
+        };
+        (last.saturating_sub(HOLDS as u64)..last)
+            .rev()
+            .filter_map(read)
+            .collect()
     }
 
     pub fn title(&self) -> Option<i32> {

@@ -546,6 +546,7 @@ pub struct StageInputs {
     pub pixel_offsets: Option<PixelOffsets>,
     pub mesh_offset: Option<MeshOffset>,
     pub raw_reflections: bool,
+    pub mip_bias: i16,
 }
 
 impl StageInputs {

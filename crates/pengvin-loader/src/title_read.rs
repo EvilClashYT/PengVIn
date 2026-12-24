@@ -428,6 +428,10 @@ pub(crate) unsafe fn try_recover_guarded_seh(
     true
 }
 
+pub(crate) fn call_is_guarded() -> bool {
+    CURRENT_RECOVERY.try_with(Cell::get).is_ok_and(|rec| !rec.is_null() && unsafe { (*rec).armed } != 0)
+}
+
 /// The x86 trap number of a page fault (#PF), the one trap after which CR2 names the address.
 const PAGE_FAULT: i64 = 14;
 

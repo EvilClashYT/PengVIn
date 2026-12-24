@@ -88,6 +88,7 @@ fn recover(
         stage: recipe.stage,
         id: recipe.id,
         full_groups: recipe.full_groups,
+        mip_bias: recipe.mip_bias,
     };
     prior.options.target.nvk_texel_slots = false;
     let check_layout = options.target.nvk_texel_slots;

@@ -4599,6 +4599,7 @@ dependencies = [
  "image",
  "libc",
  "libdeflater",
+ "memchr",
  "object",
  "pengvin-core",
  "pengvin-experiments",

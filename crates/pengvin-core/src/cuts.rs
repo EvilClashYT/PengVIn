@@ -352,6 +352,10 @@ fn mask(index: u32) -> u128 {
     mask
 }
 
+pub fn leave_off(names: &[&str]) {
+    LATE.lock().unwrap().extend(names.iter().map(|&name| name.to_owned()));
+}
+
 pub fn arrange(plan: &str) -> Result<(), String> {
     let plan = plan.trim();
     let fronts = plan.strip_prefix("fronts:");

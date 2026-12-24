@@ -160,6 +160,10 @@ impl Memory {
 fn mips(memory: &mut Memory) -> Mips {
     let mut m = HOOKS.iter().find_map(|h| h.mips).unwrap();
     let globals = MipsGlobals {
+        imposter_level_offset: memory.alloc(4),
+        imposter_level_offsets: memory.alloc(16),
+        imposter_unseen_offset: memory.alloc(4),
+        imposter_unseen_offsets: memory.alloc(16),
         classes: memory.alloc(56 * 16),
         slots: memory.alloc(8),
         jobs_pending: memory.alloc(8),
@@ -231,6 +235,7 @@ pub(super) fn title() -> (Memory, At) {
         layer: &Fake,
         tls_block,
         launch_lod: || None,
+        world_mip_bias: || 0.0,
         render_room: |_| None,
         state: State::default(),
     };

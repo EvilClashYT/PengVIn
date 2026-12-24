@@ -23,7 +23,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::frame_rate::Patched;
@@ -132,7 +132,7 @@ const MOST_WORDS: u32 = 1 << 22;
 
 const UNIT: usize = 16;
 /// What the overflow asks for at a time.
-const CHUNK: usize = 4 << 20;
+pub(crate) const CHUNK: usize = 4 << 20;
 /// The title's memory pages, which it asks for and maps by the number.
 const PAGE: usize = 64 << 10;
 
@@ -286,8 +286,17 @@ fn tail_start(card_base: usize, last_arena: usize, sizes: [usize; 3]) -> Option<
     (card_base != 0 && card_base.checked_add(sizes.iter().sum())? == end && end.is_multiple_of(PAGE)).then_some(end)
 }
 
+static TAKEN: Mutex<usize> = Mutex::new(0);
+static PLACED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn tail() -> Option<(usize, usize)> {
+    PLACED.load(Ordering::Acquire).then(|| chunk(BASE.load(Ordering::Acquire)))?
+}
+
 /// The next chunk of the tail, asked for and mapped the way the title does its own arenas.
-fn chunk(base: usize, taken: usize) -> Option<(usize, usize)> {
+fn chunk(base: usize) -> Option<(usize, usize)> {
+    let mut held = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = *held;
     let word = |at: usize| {
         // SAFETY: a global of the title's image, written at its boot.
         unsafe { ((base + at) as *const usize).read_volatile() }
@@ -342,6 +351,7 @@ fn chunk(base: usize, taken: usize) -> Option<(usize, usize)> {
         tracing::error!(at = format_args!("{at:#x}"), "constant heap: the overflow's memory could not be mapped");
         return None;
     }
+    *held += CHUNK;
     Some((at, CHUNK))
 }
 
@@ -350,8 +360,7 @@ extern "win64" fn give(units: u64) -> u64 {
     let base = BASE.load(Ordering::Acquire);
     let mut overflow = overflow();
     let chunks = overflow.chunks.len();
-    let taken = overflow.held();
-    let Some(at) = overflow.give(units as usize, || chunk(base, taken)) else {
+    let Some(at) = overflow.give(units as usize, || chunk(base)) else {
         // No block is worse than no title: every caller writes through what it gets.
         tracing::error!(units, held_mb = overflow.held() >> 20, "constant heap: the title's heap is full and the overflow has no memory");
         panic!("the title's constant heap is full and its overflow got no memory for {units} units");
@@ -444,7 +453,10 @@ pub unsafe fn install(base: usize, size: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise.
     match unsafe { hook(base, size) } {
-        Ok(()) => println!("constant heap: a request the title's heap has no room for is given from an overflow"),
+        Ok(()) => {
+            PLACED.store(true, Ordering::Release);
+            println!("constant heap: a request the title's heap has no room for is given from an overflow");
+        }
         Err(why) => println!("constant heap: the title's own end when it is full stays: {why}"),
     }
 }

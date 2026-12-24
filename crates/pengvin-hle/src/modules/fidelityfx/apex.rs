@@ -1,4 +1,4 @@
-use super::win::{heap_alloc, heap_free, module_a, process_heap};
+use super::win::{heap_alloc, module_a, process_heap};
 use pengvin_gpu::vk::dlssg::apex;
 use pengvin_loader::{ImportResolver, Provenance, Resolution};
 use pengvin_pe::ImportSymbol;
@@ -118,6 +118,13 @@ unsafe extern "win64" fn free_environment(p: *mut c_void) -> i32 {
 }
 extern "win64" fn exit_thread(_: usize, code: u32) -> ! {
     win::thread::ExitThread(code)
+}
+unsafe extern "win64" fn heap_free(heap: usize, _: u32, p: *mut c_void) -> i32 {
+    if heap != process_heap() {
+        return 0;
+    }
+    unsafe { apex::free(p) };
+    1
 }
 unsafe extern "win64" fn heap_size(heap: usize, _: u32, p: *mut c_void) -> usize {
     if heap != process_heap() || p.is_null() {

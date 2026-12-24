@@ -4,7 +4,7 @@ use crate::d3d12x::compiler;
 pub(super) fn draw(
     vk: &'static backend::VkBackend,
     template: &GraphicsTemplate,
-    targets: Targets,
+    (targets, mip_bias): (Targets, i16),
     key: [u8; 32],
     plan: &[Planned],
     make: &mut MakeStage<'_>,
@@ -39,7 +39,7 @@ pub(super) fn draw(
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         let slot = compiler::offer_stage(move || {
-            let staging = Staging::new(&programs, &state, &targets);
+            let staging = Staging::new(&programs, &state, &targets, mip_bias);
             if staging.key() != key {
                 return None;
             }

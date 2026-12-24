@@ -16,6 +16,7 @@ mod sony_pad;
 mod vehicle_notch;
 pub mod archives;
 pub mod at_pool;
+pub mod ccd_pair_lookup;
 pub mod console_preset;
 pub mod constant_heap;
 pub mod cull_area;

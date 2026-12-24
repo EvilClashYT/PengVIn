@@ -1,5 +1,6 @@
 use super::*;
 use pengvin_win32::vk_thunk;
+use std::cell::RefCell;
 
 pub const DLL: &str = "nvngx_dlssg.dll";
 pub const PROVIDER: &str = "Apex Neural Rendering FG/dlssg";
@@ -40,6 +41,34 @@ pub fn available() -> bool {
 
 pub(super) fn failed(why: &str) {
     turn_off(&FAILED, "Apex NR", why);
+}
+
+thread_local! {
+    static HELD: RefCell<Option<Vec<*mut c_void>>> = const { RefCell::new(None) };
+}
+
+struct Held;
+
+impl Held {
+    fn new() -> Self {
+        HELD.set(Some(Vec::new()));
+        Self
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for memory in HELD.take().into_iter().flatten() {
+            unsafe { libc::free(memory) };
+        }
+    }
+}
+
+pub unsafe fn free(memory: *mut c_void) {
+    let held = HELD.with_borrow_mut(|held| held.as_mut().map(|held| held.push(memory)));
+    if held.is_none() {
+        unsafe { libc::free(memory) };
+    }
 }
 
 type Init = unsafe extern "win64" fn(
@@ -153,6 +182,7 @@ unsafe extern "C" fn create(
     p: *mut c_void,
     handle: *mut *mut c_void,
 ) -> u32 {
+    let _held = Held::new();
     unsafe { (API.get().unwrap().create)(device, cmd, kind, p, handle) }
 }
 unsafe extern "C" fn evaluate(
@@ -161,9 +191,11 @@ unsafe extern "C" fn evaluate(
     p: *mut c_void,
     callback: *const c_void,
 ) -> u32 {
+    let _held = Held::new();
     unsafe { (API.get().unwrap().evaluate)(cmd, handle, p, callback) }
 }
 unsafe extern "C" fn release(handle: *mut c_void) -> u32 {
+    let _held = Held::new();
     unsafe { (API.get().unwrap().release)(handle) }
 }
 

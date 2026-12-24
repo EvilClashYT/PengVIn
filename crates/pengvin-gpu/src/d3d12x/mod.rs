@@ -28,6 +28,7 @@ mod floating_ui;
 pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
+mod imposters;
 pub(crate) mod indirect;
 mod light_cache;
 pub(crate) mod list;

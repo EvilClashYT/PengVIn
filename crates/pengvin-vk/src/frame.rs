@@ -161,7 +161,7 @@ pub fn phase_name(id: u32) -> Option<&'static str> {
 }
 
 pub fn world_mip_bias() -> f32 {
-    SESSION.load().as_ref().map_or(0.0, |s| (s.world_mip_bias)())
+    SESSION.load().as_ref().map_or_else(|| crate::settings::settings().world_mip_bias, |s| (s.world_mip_bias)())
 }
 
 pub fn listed_wide() -> Option<(u32, u32)> {

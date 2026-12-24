@@ -326,9 +326,14 @@ pub fn dlssg_ready(dir: &Path) -> bool {
     dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG.sha256))
         && Mma::of(&gpus()).installed(&cache(dir))
         && binary(&dir.join(NVML))
-        && binary(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
+        && system_cxx(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
         && dir.join("nvxrt/nvxrt_layer.json").is_file()
         && receipt_matches(dir)
+}
+
+fn system_cxx(layer: &Path) -> bool {
+    binary(layer)
+        && fs::read(layer).is_ok_and(|code| memchr::memmem::find(&code, b"libstdc++.so.6\0").is_some())
 }
 
 const RECEIPT: &str = ".pengvin-sha256";
@@ -993,12 +998,23 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     }
     reporter.installing(en("Building the DLSS-G Vulkan layer…"));
     build_nvml(&work, &stage.join(NVML), reporter)?;
-    run(Command::new("make").arg("-j2").current_dir(src.join("nvxrt")), reporter)?;
+    run(
+        Command::new("make")
+            .args(["-j2", "LDFLAGS=-shared -Wl,-z,defs -pthread"])
+            .current_dir(src.join("nvxrt")),
+        reporter,
+    )?;
     for name in ["libVkLayer_nvxrt.so", "nvxrt_layer.json"] {
         fs::rename(src.join("nvxrt/build").join(name), layer.join(name)).at(name)?;
     }
-    reporter.installing(en("Compiling DLSS-G kernels…"));
     let cache = stage.join("cache");
+    let built = dir.join("cache");
+    let kept = built.is_dir() && receipt_matches(dir) && mma.installed(&built);
+    if kept {
+        run(Command::new("cp").args(["-a", "--reflink=auto"]).args([&built, &cache]), reporter)?;
+    } else {
+        reporter.installing(en("Compiling DLSS-G kernels…"));
+    }
     let translate = |target: &Path| {
         let mut cmd = Command::new("bash");
         cmd.arg(src.join("tools/dlssg-setup"))
@@ -1008,10 +1024,10 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             .env_remove("NVXRT_T1_DIR");
         cmd
     };
-    if mma.matrix {
+    if !kept && mma.matrix {
         run(&mut translate(&cache), reporter)?;
     }
-    if !mma.scalar.is_empty() {
+    if !kept && !mma.scalar.is_empty() {
         let scalar = cache.join("scalar");
         run(
             translate(&scalar).env("PTXC_SCALAR_MMA", "1").env("NVXRT_T1_DIR", work.join("no-t1")),

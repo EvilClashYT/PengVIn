@@ -28,6 +28,7 @@ pub struct Mips {
     /// `min(entries, code + 1)` levels are both requested and resident in the
     /// slot.
     pub mip_ready: Function,
+    pub imposter_quality: Function,
     /// The two calls inside `tex_colour_ramp_sample_cpu_q` that name texture
     /// memory, made to call ours (the function itself stands): of
     /// `tex_cpu_address_of_q(memory, resource)` and of
@@ -162,6 +163,10 @@ pub struct MipsCalls {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MipsGlobals {
+    pub imposter_level_offset: usize,
+    pub imposter_level_offsets: usize,
+    pub imposter_unseen_offset: usize,
+    pub imposter_unseen_offsets: usize,
     /// `g_tex_mip_class_table` (56-byte classes, the array itself) and
     /// `g_tex_mip_slots` (a pointer to the 16-byte slots).
     pub classes: usize,
@@ -217,6 +222,6 @@ pub struct MipsGlobals {
 checks! { Mips {
     residency_update, release_levels, release_ready, drop_ready, swap_in, slot_free_memory,
     gpu_address, write_view, rewrite_view, readback_once, init_loaded, release, fills, bc_level0,
-    wind_levels, rows_from_memory, top_detail, mip_ready, ramp_address, ramp_layout, append_change,
+    wind_levels, rows_from_memory, top_detail, mip_ready, imposter_quality, ramp_address, ramp_layout, append_change,
     group_tier, look,
 } ignoring { calls, globals } }

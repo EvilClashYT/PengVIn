@@ -92,11 +92,6 @@ impl Member {
         !self.records
     }
 
-    #[inline(always)]
-    pub(super) fn stays(&self, queue: *mut Queue) -> bool {
-        self.queue == queue
-    }
-
     unsafe fn worker(&self) -> &'static Worker {
         unsafe { &*((*self.queue).workers as *const Worker).add(self.lane as usize) }
     }
@@ -347,7 +342,8 @@ pub(super) unsafe fn invite(queue: *mut Queue, helpers: u32) {
 }
 
 pub(super) fn rescue() {
-    let queues = (SIGNALS.get().unwrap().base + QUEUES) as *mut Queue;
+    let signals = SIGNALS.get().unwrap();
+    let queues = (signals.base + QUEUES) as *mut Queue;
     let mut waiting = 0;
     unsafe {
         for queue in [queues, queues.cast::<u8>().add(64).cast::<Queue>()] {
@@ -358,7 +354,14 @@ pub(super) fn rescue() {
             }
             waiting += ready;
             for worker in crew {
-                SetEvent(worker.event);
+                if signals.split
+                    || worker
+                        .active
+                        .compare_exchange(IDLE, AWAKE, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    SetEvent(worker.event);
+                }
             }
         }
     }

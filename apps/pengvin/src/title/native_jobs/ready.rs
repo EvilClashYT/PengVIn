@@ -398,9 +398,12 @@ unsafe fn queues(first: u32, second: u32) -> [*mut Queue; 2] {
 
 unsafe extern "win64" fn lend(helper: u32, owner: u32) {
     unsafe {
-        pengvin_linux::wait::enable_driver_handoffs();
-        pengvin_linux::wait::set_handoff_windows(WORKER_TICKS, DRIVER_TICKS);
-        crew::seat_driver();
+        pengvin_linux::wait::watch_driver_stalls();
+        if SIGNALS.get().unwrap().split {
+            pengvin_linux::wait::enable_driver_handoffs();
+            pengvin_linux::wait::set_handoff_windows(WORKER_TICKS, DRIVER_TICKS);
+            crew::seat_driver();
+        }
         let [helper, owner] = queues(helper, owner);
         (*helper).source.store(owner, Ordering::Release);
         (*owner).helpers.store(helper, Ordering::Release);
@@ -434,10 +437,7 @@ unsafe fn extend(base: usize) -> Result<(), ReplaceError> {
     if !unsafe { super::identity::install(base) }? {
         return Ok(());
     }
-    unsafe { install_lending(base) }?;
-    unsafe { calls::install(base) }?;
-    pengvin_linux::wait::on_driver_stall(crew::rescue);
-    Ok(())
+    unsafe { calls::install(base) }
 }
 
 pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
@@ -505,8 +505,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
     match unsafe { replace_all(&entries[..3 + usize::from(split)], &[]) } {
         Ok(_) => {
             tracing::info!(split, "job queue: publishing ready jobs by priority");
-            if unsafe { worker::install(base) }? && split {
-                unsafe { extend(base) }?;
+            if unsafe { worker::install(base) }? {
+                unsafe { install_lending(base) }?;
+                pengvin_linux::wait::on_driver_stall(crew::rescue);
+                if split {
+                    unsafe { extend(base) }?;
+                }
             }
         }
         Err(error @ ReplaceError::NotPutBack { .. }) => return Err(error),

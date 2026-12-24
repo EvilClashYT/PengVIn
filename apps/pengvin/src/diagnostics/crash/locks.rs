@@ -8,7 +8,7 @@ use pengvin_profile::unwind::{RSP, Registers};
 
 use super::modules::{Code, Modules};
 use super::process::{self, Seen, Snapshot};
-use super::{MAIN_THREAD, placed, traced};
+use super::{MAIN_THREAD, placed, queues, traced};
 use crate::run::plan::GAME_EXE;
 
 const RBX: usize = 3;
@@ -717,12 +717,14 @@ pub fn find(host: &Host, snapshot: &Snapshot, modules: &Modules) -> Found {
     let (mut locks, waits) = gathered(modules, snapshot.pid, threads, &traces);
     sighted(threads, &traces, &mut locks);
     let mut found = Found::default();
+    let mut jobs = false;
     polls(host, modules, &traces, &mut found);
     for (number, index) in ordered(threads, &traces, &locks, &waits)
         .into_iter()
         .enumerate()
     {
         let lock = &locks[index];
+        jobs |= lock.kind == Kind::Jobs;
         let number = number + 1;
         let name = format!("{} {number}", lock.kind.label());
         let line = told(modules, threads, &traces, lock, number);
@@ -742,6 +744,9 @@ pub fn find(host: &Host, snapshot: &Snapshot, modules: &Modules) -> Found {
         if let Some(&first) = lock.waiters.first() {
             found.want(first);
         }
+    }
+    if jobs {
+        found.lines.extend(queues::told(snapshot.pid, modules).unwrap_or_default());
     }
     waited(host, threads, &mut found);
     found

@@ -2505,6 +2505,10 @@ fn gpu_settings(
         fsr_presenter,
         fsr_graphics_present: s.display.fsr_graphics_present,
         fsr_motion,
+        world_mip_bias: s.display.scaling(true).mip_bias(s.display.upscaler, match s.display.output {
+            Some(Output::Size(width, height)) => (width, height),
+            _ => (3840, 2160),
+        }),
         frame_generation_guard: s.display.frame_generation_guard,
         frame_warp: s.display.frame_warp && s.display.supports_frame_warp() && s.input.keyboard_mouse,
         hdr: pengvin_gpu::settings::Hdr {

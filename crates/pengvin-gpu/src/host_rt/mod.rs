@@ -26,6 +26,7 @@ use crate::d3d12x::{list, sync};
 use crate::object::This;
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
+use crate::vk::trail;
 
 use kernels::{
     CopyDwordsArgs, DecodeMeshletIbArgs, DecodeQuant24Args, EXTREMES_THREADS, HostRtPipelines, PrepKernel, VertexExtremesArgs,
@@ -2168,6 +2169,7 @@ impl HostRtEngine {
             return Err(why);
         }
         if decode.waiting() {
+            trail::within(cmd, *b"RTDC", || prepared.len() as u32);
             if let Err(why) = self.dispatch_decode(cmd, pinned, decode) {
                 self.drop_all_unbuilt(cmd, prepared);
                 return Err(why);
@@ -2188,6 +2190,7 @@ impl HostRtEngine {
             decode.dispatched = false;
         }
 
+        trail::within(cmd, *b"BLAS", || blas_kinds(prepared));
         unsafe { cmd_build(cmd, infos.len() as u32, infos.as_ptr(), range_ptrs.as_ptr()) };
         self.stats.vk_blas_calls.add(1);
         if pengvin_probe::ON && pengvin_probe::attached() {
@@ -2214,6 +2217,7 @@ impl HostRtEngine {
 
         let any_postbuild = prepared.iter().any(|p| !p.build.postbuild.is_empty());
         let mut compacted_slots = if any_postbuild {
+            trail::within(cmd, *b"RTPB", || prepared.len() as u32);
             let items: Vec<PostbuildItem<'_>> = prepared
                 .iter()
                 .map(|p| PostbuildItem {
@@ -2798,6 +2802,7 @@ impl HostRtEngine {
             ranges.push(&p.range as *const _);
         }
         let cmd_build = self.device.ctx.dev.cmd_build_acceleration_structures_khr.expect("checked before preparing TLAS");
+        trail::within(cmd, *b"TLAS", || pending.len() as u32);
         unsafe { cmd_build(cmd, infos.len() as u32, infos.as_ptr(), ranges.as_ptr()) };
         if pengvin_probe::ON {
             let updates = pending.iter().filter(|p| p.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR).count();
@@ -3135,6 +3140,13 @@ impl BatchMemory {
         self.writes.0.clear();
         self.reads.clear();
     }
+}
+
+fn blas_kinds(prepared: &[PreparedBlas<'_>]) -> u32 {
+    let count = |kind: fn(&PreparedBlas<'_>) -> bool| prepared.iter().filter(|p| kind(p)).count() as u32;
+    let fast = count(|p| p.vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR != 0);
+    let updates = count(|p| p.can_update);
+    prepared.len() as u32 | fast << 10 | updates << 20
 }
 
 struct PreparedBlas<'a> {

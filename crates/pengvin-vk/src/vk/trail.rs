@@ -156,6 +156,33 @@ const fn side(graphics: bool) -> u8 {
 #[derive(Default)]
 pub struct Pen(Option<Box<Strokes>>);
 
+thread_local! {
+    static LENT: Cell<*const Strokes> = const { Cell::new(std::ptr::null()) };
+}
+
+struct Lent(*const Strokes);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        LENT.set(self.0);
+    }
+}
+
+#[inline]
+pub fn within(cmd: VkCommandBuffer, name: [u8; 4], part: impl FnOnce() -> u32) {
+    if WANTED.load(Relaxed) {
+        within_marked(cmd, name, part());
+    }
+}
+
+#[cold]
+fn within_marked(cmd: VkCommandBuffer, name: [u8; 4], part: u32) {
+    if let Some(strokes) = unsafe { LENT.get().as_ref() } {
+        strokes.rest(cmd);
+        strokes.own(cmd, name, part);
+    }
+}
+
 impl Pen {
     pub fn list() -> Self {
         Self::new(false)
@@ -231,6 +258,15 @@ impl Pen {
         if let Some(strokes) = &self.0 {
             strokes.rest(cmd);
         }
+    }
+
+    #[inline]
+    pub fn lend<R>(&self, record: impl FnOnce() -> R) -> R {
+        let _lent = self
+            .0
+            .as_deref()
+            .map(|strokes| Lent(LENT.replace(std::ptr::from_ref(strokes))));
+        record()
     }
 
     #[inline]

@@ -1,8 +1,10 @@
 //! The signal handler only reads and writes memory: no lock, no allocation; the extended state (upper ymm halves, x87) is saved beside the context.
 //! A fault that is not the title's is left to `pengvin-linux`'s fault router.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_t};
@@ -33,6 +35,23 @@ const TRAP_SIMD: u64 = 19;
 
 const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 
+const PAGE_PRESENT_OR_FETCHED: u64 = 0x11;
+const PAGE_ARRIVES_WITHIN: Duration = Duration::from_millis(100);
+const PAGE_LOOKED_FOR_EVERY: Duration = Duration::from_micros(50);
+const SAME_ACCESS_WITHIN: Duration = Duration::from_millis(5);
+
+#[derive(Clone, Copy)]
+struct Resumed {
+    rip: u64,
+    address: usize,
+    since: Instant,
+    at: Instant,
+}
+
+thread_local! {
+    static RESUMED: Cell<Option<Resumed>> = const { Cell::new(None) };
+}
+
 #[repr(C, align(64))]
 pub(crate) struct Fault {
     context: Context,
@@ -58,12 +77,66 @@ pub(crate) fn signal_write(msg: &[u8]) {
 /// # Safety
 /// The router's arguments, the kernel's signal frame.
 unsafe fn on_fault(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
+    if unsafe { page_arrived(sig, info, uc) } {
+        return true;
+    }
     // SAFETY: the caller's contract.
     if unsafe { redirect(sig, (info as *const siginfo_t).cast_mut(), (uc as *mut ucontext_t).cast()) } {
         return true;
     }
     // SAFETY: runs in `Order::Title`, after `Dirty`, `Instructions`, and `Watches`.
     unsafe { crate::title_read::try_recover_guarded_signal(sig, uc) }
+}
+
+fn reserved(address: usize) -> bool {
+    let page = pengvin_linux::mem::PAGE;
+    let mut resident = 0u8;
+    unsafe {
+        libc::mincore(
+            (address & !(page - 1)) as *mut c_void,
+            page,
+            &raw mut resident,
+        ) == 0
+    }
+}
+
+unsafe fn page_arrived(sig: c_int, info: &siginfo_t, uc: &ucontext_t) -> bool {
+    let g = &uc.uc_mcontext.gregs;
+    if sig != SIGSEGV
+        || info.si_code <= 0
+        || g[libc::REG_TRAPNO as usize] as u64 != TRAP_PAGE_FAULT
+        || g[libc::REG_ERR as usize] as u64 & PAGE_PRESENT_OR_FETCHED != 0
+    {
+        return false;
+    }
+    let rip = g[libc::REG_RIP as usize] as u64;
+    let address = unsafe { info.si_addr() } as usize;
+    if !pengvin_linux::mem::SPACE.contains(&address)
+        || crate::title_read::call_is_guarded()
+        || !reserved(address)
+    {
+        return false;
+    }
+    let now = Instant::now();
+    let since = RESUMED
+        .get()
+        .filter(|r| {
+            (r.rip, r.address) == (rip, address) && now.duration_since(r.at) < SAME_ACCESS_WITHIN
+        })
+        .map_or(now, |r| r.since);
+    while since.elapsed() < PAGE_ARRIVES_WITHIN {
+        if pengvin_linux::mem::readable(address, 1) {
+            RESUMED.set(Some(Resumed {
+                rip,
+                address,
+                since,
+                at: Instant::now(),
+            }));
+            return true;
+        }
+        std::thread::sleep(PAGE_LOOKED_FOR_EVERY);
+    }
+    false
 }
 
 /// # Safety

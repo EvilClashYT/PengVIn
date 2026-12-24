@@ -43,6 +43,9 @@ pub mod job_contexts {
     /// Minimum entries for the job-context pool (retail data gives it 3; each entry is 38,496 bytes).
     pub const JOB_CONTEXTS_MIN: u32 = 16;
 
+    pub const INTERIORS_HASH: u32 = 0xDA79_3F18;
+    pub const INTERIORS_MIN: u32 = 256;
+
     /// `pool_size(table, buckets, hash, default) -> u32`: `test edx, edx; je +0x2A; mov r10d, edx`.
     pub const POOL_SIZE_RVA: usize = 0x50C_EF40;
     pub const POOL_SIZE_ENTRY: [u8; 7] = [0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2];
@@ -80,10 +83,10 @@ pub mod job_contexts {
                 }
             }
         }
-        if hash == JOB_CONTEXTS_HASH {
-            size.max(JOB_CONTEXTS_MIN)
-        } else {
-            size
+        match hash {
+            JOB_CONTEXTS_HASH => size.max(JOB_CONTEXTS_MIN),
+            INTERIORS_HASH => size.max(INTERIORS_MIN),
+            _ => size,
         }
     }
 

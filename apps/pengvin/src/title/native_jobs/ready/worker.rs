@@ -666,7 +666,7 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
                     ready(job);
                 }
                 push_at(owner, job, LOCAL, (*job).priority as usize);
-                if signals.split && !MEMBER.get().stays(owner) {
+                if own != owner {
                     fence(Ordering::SeqCst);
                     notify(owner, (*owner).weight.load(Ordering::Acquire), 0);
                 }
@@ -727,7 +727,7 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
             if !best.is_null() && !alone && higher(owner, score.0) {
                 push(owner, best, LOCAL);
                 best = ptr::null_mut();
-                forked |= !MEMBER.get().stays(owner);
+                forked |= own != owner;
             }
             if !best.is_null() && queue == 0 && fan::open(score.0 as usize) && MEMBER.get().near() {
                 push(owner, best, LOCAL);
@@ -745,7 +745,7 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
                 best = ptr::null_mut();
                 forked = true;
             }
-            let share = forked && signals.split;
+            let share = forked && (signals.split || own != owner);
             let hands = u32::from(best.is_null() && own == owner);
             if delta != 0 {
                 let old = (*owner).weight.fetch_add(delta as u32, Ordering::SeqCst);

@@ -117,6 +117,8 @@ const FRAMEHEAP_LEAS: [(usize, [u8; 7], usize); 5] = [
 ];
 const FRAMEHEAP_BUFFER_STRIDE: usize = 0x18;
 const FRAMEHEAP_TURN_AT: usize = 0x267_84B0;
+const FRAMEHEAP_MATRICES: usize = 3;
+const FRAMEHEAP_MATRIX_BYTES: usize = 0x77A_E2E4;
 const FRAMEHEAP_TURN: [u8; 7] = [0x0F, 0xB6, 0x05, 0x4D, 0x5E, 0x13, 0x05];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +212,7 @@ mod frameheap {
 
     type Alloc = extern "win64" fn(u64, u64, u64, u64, u64) -> u64;
 
+    static MATRIX_BYTES: AtomicUsize = AtomicUsize::new(0);
     static TURN: AtomicUsize = AtomicUsize::new(0);
     static EPOCH: AtomicU32 = AtomicU32::new(0);
 
@@ -407,6 +410,22 @@ mod frameheap {
 
     #[cold]
     #[inline(never)]
+    fn overflow(heap: usize, size: u32, bias: u64, buffer: u64, align: u64) -> Option<u64> {
+        let origin = buffer.wrapping_sub(bias);
+        let epoch = EPOCH.load(Ordering::Acquire);
+        let at = spare::take(epoch, size as usize, align, origin, heap)?;
+        if heap == FRAMEHEAP_MATRICES {
+            let end = (at + size as usize).wrapping_sub(buffer as usize);
+            let seen = MATRIX_BYTES.load(Ordering::Relaxed) as *mut u32;
+            if let Ok(end) = u32::try_from(end) {
+                unsafe { AtomicU32::from_ptr(seen) }.fetch_max(end, Ordering::AcqRel);
+            }
+        }
+        Some(at as u64)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn original(size: u64, reverse: u64, class: u64, align: u64, heap: u64) -> u64 {
         // SAFETY: `detour` published the relocated entry before the hook could be reached.
         let original = unsafe { std::mem::transmute::<usize, Alloc>(ORIGINAL.load(Ordering::Acquire)) };
@@ -423,12 +442,18 @@ mod frameheap {
         };
         let heap_at = heap as u32 as usize;
         // SAFETY: the title's per-heap arrays, indexed by the heap it passes, as its body reads them.
-        let (delta, heap_base, state) = unsafe {
+        let (delta, heap_base, state, bias, buffer) = unsafe {
             let bias = u64::from(*((bias + heap_at * 4) as *const u32));
             let heap_base = *((bases + heap_at * 8) as *const u64);
             let buffer = *((buffers + heap_at * FRAMEHEAP_BUFFER_STRIDE) as *const u64);
             let state = AtomicU64::from_ptr((states + heap_at * 8) as *mut u64);
-            (bias.wrapping_add(heap_base).wrapping_sub(buffer), heap_base, state)
+            (
+                bias.wrapping_add(heap_base).wrapping_sub(buffer),
+                heap_base,
+                state,
+                bias,
+                buffer,
+            )
         };
         let Some(size32) = u32::try_from(size).ok().filter(|&s| s <= i32::MAX as u32) else {
             return original(size, reverse, class, align, heap);
@@ -439,7 +464,8 @@ mod frameheap {
         }
         match bump(state, size32, reverse_end, delta, lcm) {
             Some(offset) => u64::from(offset).wrapping_add(heap_base),
-            None => original(size, reverse, class, align, heap),
+            None => overflow(heap_at, size32, bias, buffer, lcm)
+                .unwrap_or_else(|| original(size, reverse, class, align, heap)),
         }
     }
 
@@ -457,6 +483,7 @@ mod frameheap {
         for (table, &(_, _, rva)) in TABLES.iter().zip(&FRAMEHEAP_LEAS) {
             table.store(base + rva, Ordering::Relaxed);
         }
+        MATRIX_BYTES.store(base + FRAMEHEAP_MATRIX_BYTES, Ordering::Relaxed);
         // SAFETY: the compared prologue, whole instructions without RIP-relative operands; `alloc`
         // has the allocator's five-argument signature; nothing runs the title yet.
         match unsafe {
@@ -487,3 +514,5 @@ mod frameheap {
 
 #[cfg(test)]
 mod tests;
+
+mod spare;

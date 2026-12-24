@@ -2112,6 +2112,7 @@ pub(super) struct Recipe<'a> {
     pub stage: HwStage,
     pub id: u32,
     pub full_groups: bool,
+    pub mip_bias: i16,
 }
 
 impl<'a> Recipe<'a> {
@@ -2119,8 +2120,9 @@ impl<'a> Recipe<'a> {
         let code = code.into();
         let id = pengvin_shader::spirv::program_id(&code);
         let full_groups = pengvin_shader::spirv::full_compute_waves(input.threads);
+        let mip_bias = input.mip_bias;
         let options = options_for(id, &code, stage, input);
-        Self { code, id, options, stage, program: Program::Title, full_groups }
+        Self { code, id, options, stage, program: Program::Title, full_groups, mip_bias }
     }
 
     pub(super) fn resolve(code: impl Into<std::borrow::Cow<'a, [u8]>>, stage: HwStage, input: StageInputs) -> Self {
@@ -2139,6 +2141,7 @@ impl<'a> Recipe<'a> {
 
     pub(super) fn use_title(&mut self) {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
+            .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
             .map_or(Program::Title, Program::Corrected);
     }
 

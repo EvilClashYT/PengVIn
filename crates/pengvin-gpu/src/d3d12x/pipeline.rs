@@ -565,18 +565,20 @@ struct GraphicsTemplate {
     tables: Arc<super::crumbs::Tables>,
     programs: GraphicsPrograms,
     state: FixedStateRef,
+    imposters: bool,
     first: OnceLock<Box<Variant>>,
 }
 
 struct Variant {
     targets: Targets,
+    mip_bias: i16,
     cell: ObjectCell,
     next: OnceLock<Box<Variant>>,
 }
 
 impl Variant {
-    fn new(targets: Targets) -> Self {
-        Self { targets, cell: ObjectCell::empty(), next: OnceLock::new() }
+    fn new(targets: Targets, mip_bias: i16) -> Self {
+        Self { targets, mip_bias, cell: ObjectCell::empty(), next: OnceLock::new() }
     }
 }
 
@@ -986,13 +988,14 @@ impl PipelineState {
 
     pub(super) fn graphics_bound(&self, targets: &Targets) -> Option<Arc<Binding>> {
         let t = self.graphics_template()?;
-        let cell = &t.variant(*targets).cell;
+        let variant = t.variant(*targets);
+        let cell = &variant.cell;
         if let Some(ahead) = cell.ahead.get() && !cell.made() {
             ahead.priority.register_wait();
         }
         let binding = cell.get_or_make(
             || t.program_ids(),
-            || self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)),
+            || self.make_graphics(t, variant, |key| self.first_graphics(t, targets, key)),
         );
         if let Some(&key) = cell.ahead.get().and_then(|ahead| ahead.key.get())
             && !cell.noted.load(Ordering::Relaxed)
@@ -1002,20 +1005,21 @@ impl PipelineState {
         }
         let binding = binding?;
         if binding.promotion.due() {
-            binding.specialize_graphics(t, *targets);
+            binding.specialize_graphics(t, *targets, variant.mip_bias);
         }
         Some(binding)
     }
 
     pub(super) fn graphics_ahead(&self, targets: &Targets) {
         let Some(t) = self.graphics_template() else { return };
-        let cell = &t.variant(*targets).cell;
+        let variant = t.variant(*targets);
+        let cell = &variant.cell;
         let Some(ahead) = cell.ahead.get().filter(|_| !cell.made()) else { return };
         Arc::clone(&ahead.priority).make(|| {
             drop(cell.get_or_make(
                 || t.program_ids(),
                 || {
-                    self.make_graphics(t, targets, |key| {
+                    self.make_graphics(t, variant, |key| {
                         let _ = ahead.key.set(key);
                     })
                 },
@@ -1023,13 +1027,13 @@ impl PipelineState {
         });
     }
 
-    fn make_graphics(&self, t: &GraphicsTemplate, targets: &Targets, first: impl FnOnce([u8; 32])) -> Option<Arc<Binding>> {
-        let cell = &t.variant(*targets).cell;
-        if let Some((key, bound)) = cell.planned(|| t.program_ids()) {
+    fn make_graphics(&self, t: &GraphicsTemplate, of: &Variant, first: impl FnOnce([u8; 32])) -> Option<Arc<Binding>> {
+        let targets = &of.targets;
+        if let Some((key, bound)) = of.cell.planned(|| t.program_ids()) {
             first(key);
             return Some(t.binding(targets, bound, GraphicsVariant::default()));
         }
-        let staging = t.staging(targets);
+        let staging = t.staging_at(targets, of.mip_bias);
         if targets.mesh_table && !staging.takes_table() {
             return None;
         }
@@ -1050,7 +1054,7 @@ impl PipelineState {
         if temporary {
             binding.promotion.start();
         } else if !variant.is_empty() {
-            binding.specialize_graphics(t, *targets);
+            binding.specialize_graphics(t, *targets, of.mip_bias);
         }
         Some(binding)
     }
@@ -1103,17 +1107,28 @@ impl Drop for Held {
 
 impl GraphicsTemplate {
     fn new(draw_offsets: [u32; 2], tables: Arc<super::crumbs::Tables>, programs: GraphicsPrograms, state: FixedStateRef) -> Self {
+        let imposters = programs.iter()
+            .any(|(stage, code, _)| *stage == HwStage::Ps && super::imposters::drawn_by(code.program_id()));
         Self {
             draw_offsets,
             tables,
             programs,
             state,
+            imposters,
             first: OnceLock::new(),
         }
     }
 
+    fn mip_bias(&self) -> i16 {
+        if self.imposters { super::imposters::mip_bias() } else { 0 }
+    }
+
     fn staging(&self, targets: &Targets) -> Staging<'_> {
-        Staging::new(&self.programs, &self.state, targets)
+        self.staging_at(targets, self.mip_bias())
+    }
+
+    fn staging_at(&self, targets: &Targets, mip_bias: i16) -> Staging<'_> {
+        Staging::new(&self.programs, &self.state, targets, mip_bias)
     }
 
     fn program_ids(&self) -> [u32; 4] {
@@ -1127,10 +1142,11 @@ impl GraphicsTemplate {
     }
 
     fn variant(&self, targets: Targets) -> &Variant {
+        let mip_bias = self.mip_bias();
         let mut slot = &self.first;
         loop {
-            let variant = slot.get_or_init(|| Box::new(Variant::new(targets)));
-            if variant.targets == targets {
+            let variant = slot.get_or_init(|| Box::new(Variant::new(targets, mip_bias)));
+            if variant.targets == targets && variant.mip_bias == mip_bias {
                 return variant;
             }
             slot = &variant.next;
@@ -3140,6 +3156,7 @@ fn reuse_composite_noise(staged: &mut [(HwStage, Cow<'_, [u8]>, StageInputs)], t
 }
 
 struct Staging<'a> {
+    mip_bias: i16,
     programs: &'a [(HwStage, CodeBlob, StageInputs)],
     state: &'a FixedState,
     targets: Targets,
@@ -3202,6 +3219,7 @@ impl<'a> Staging<'a> {
         programs: &'a [(HwStage, CodeBlob, StageInputs)],
         state: &'a FixedState,
         targets: &Targets,
+        mip_bias: i16,
     ) -> Self {
         let kinds = output_kinds(targets, written_slots(programs));
         let row_param = rows::parameter(programs, targets);
@@ -3212,6 +3230,7 @@ impl<'a> Staging<'a> {
                 opts.mesh_draws = targets.mesh_rows && targets.count == 6 && !targets.mesh_statistics;
                 opts.row_param = row_param;
                 if *stage == HwStage::Ps {
+                    opts.mip_bias = mip_bias;
                     opts.ps_output_kinds = kinds;
                     opts.ps_dual_source = state.dual_source(targets);
                     if targets.masked && backend::shader_target().quad_mask_word {
@@ -3228,7 +3247,7 @@ impl<'a> Staging<'a> {
         reuse_composite_noise(&mut staged, targets);
         let mut staged = link(staged);
         pair_recodes(&mut staged, state, targets);
-        Self { programs, state, targets: *targets, staged }
+        Self { mip_bias, programs, state, targets: *targets, staged }
     }
 
     fn translated(&self) -> Option<Self> {
@@ -3236,7 +3255,7 @@ impl<'a> Staging<'a> {
             return None;
         }
         tracing::warn!(programs = programs_name(self.programs), "driver refused a recoded pipeline, translating it instead");
-        let mut again = Self::new(self.programs, self.state, &self.targets);
+        let mut again = Self::new(self.programs, self.state, &self.targets, self.mip_bias);
         again.staged.iter_mut().for_each(Linked::relink);
         again.staged.iter_mut().for_each(Linked::translate);
         Some(again)
@@ -3429,7 +3448,7 @@ impl<'a> Staging<'a> {
         let made = self.stages(vk, || key, |plan, make| {
             let mut variant = GraphicsVariant::default();
             let mut temporary = false;
-            let stages = demand::draw(vk, template, self.targets, key, plan, make, |planned| {
+            let stages = demand::draw(vk, template, (self.targets, self.mip_bias), key, plan, make, |planned| {
                 if vk.graphics_families_active(planned.input.stage)
                     && let Some(stage) = pixel::draw(vk, programs, staged, planned, &mut variant)
                 {

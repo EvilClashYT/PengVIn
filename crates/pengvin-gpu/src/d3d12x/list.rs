@@ -1789,7 +1789,8 @@ pub(crate) fn record_foreign<R>(this: This, name: [u8; 4], part: u32, f: impl Fn
     l.rest();
     crate::d3d12x::sync::memory_barrier(l.cmd);
     l.pen.own(l.cmd, name, part);
-    let out = f(l.cmd);
+    let cmd = l.cmd;
+    let out = l.pen.lend(|| f(cmd));
     l.rest();
     crate::d3d12x::sync::memory_barrier(l.cmd);
     l.reset_cmd_vulkan_state();

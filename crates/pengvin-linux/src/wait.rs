@@ -9,7 +9,7 @@ use crate::futex;
 mod handoff;
 pub use handoff::{
     changed, drives, enable_driver_handoffs, enable_worker_handoffs, on_driver_stall, set_handoff_windows, skip_handoff,
-    watch, worker_window,
+    watch, watch_driver_stalls, worker_window,
 };
 mod standing;
 pub use standing::{pass_wakes_before_suspend, standing};
@@ -561,7 +561,7 @@ fn wait_on<const N: usize>(
             probed.get_or_insert_with(|| waiting(objects, names));
         }
         if sleeping == 1 {
-            let rescue = handoff::stall().filter(|_| role == handoff::Role::Driver);
+            let rescue = handoff::stall().filter(|_| N == 1 && timeout.is_none());
             if let Some(rescue) = rescue {
                 let look = clock::Deadline::Monotonic(clock::monotonic() + handoff::STALL_AFTER);
                 if futex::wait(word(on[0]), seen[on[0]], look) == futex::Woke::TimedOut {

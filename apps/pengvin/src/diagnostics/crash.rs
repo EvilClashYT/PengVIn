@@ -2,6 +2,7 @@ mod locks;
 mod minidump;
 mod modules;
 mod process;
+mod queues;
 mod title;
 mod walk;
 
@@ -478,6 +479,13 @@ fn scripted(walk: &Walked) -> bool {
         || title.is_some_and(|at| walk.frames[at..].iter().any(foreign))
 }
 
+fn awaits_sender(walk: &Walked) -> bool {
+    walk.frames.iter().any(|placed| {
+        placed.frame.origin == Origin::Pengvin
+            && placed.frame.function.contains("sender::hand_and_wait")
+    })
+}
+
 fn selected(
     snapshot: &Snapshot,
     modules: &Modules,
@@ -508,9 +516,10 @@ fn selected(
                 let thread = &snapshot.threads[i];
                 (thread.registers.is_none(), activity(thread))
             });
+        let sending = ahead.iter().flatten().any(awaits_sender);
         let (service, compiling, working) = match hang {
             Some(Hang::Gpu) => (1, 2, 3),
-            Some(Hang::Cpu) if found.polls => (1, 2, 3),
+            Some(Hang::Cpu) if found.polls || sending => (1, 2, 3),
             Some(Hang::Cpu) => (6, 1, 2),
             None => (6, 5, 1),
         };
@@ -768,8 +777,12 @@ impl Collector {
         let notes = crashed
             .and_then(|thread| {
                 let frames = traced(&modules, thread)?.frames;
-                let title = title::Title::of(pid, &modules, &regions, &frames)?;
-                Some(title.notes(host.mod_archives()))
+                let title = title::Title::of(pid, &modules, &regions, &frames, host, when)?;
+                let reached = event
+                    .as_ref()
+                    .filter(|event| event.operation != external::Operation::None)
+                    .map(|event| event.address);
+                Some(title.notes(host.mod_archives(), reached))
             })
             .unwrap_or_default();
         if let Lead::Event(index, event) = lead {

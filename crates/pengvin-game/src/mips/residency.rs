@@ -169,6 +169,7 @@ pub(super) extern "win64" fn residency_update(job: u64) -> u64 {
 
 fn update(t: &At, job: usize) -> Done<u64> {
     super::lod_scale::apply(t);
+    super::imposters::apply(t);
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the title's lock.
     unsafe {

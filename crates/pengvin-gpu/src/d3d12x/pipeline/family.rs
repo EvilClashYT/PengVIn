@@ -369,11 +369,12 @@ impl Binding {
         self: &Arc<Self>,
         template: &GraphicsTemplate,
         targets: Targets,
+        mip_bias: i16,
     ) {
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         self.specialize(move |vk, shared| {
-            let staging = super::Staging::new(&programs, &state, &targets);
+            let staging = super::Staging::new(&programs, &state, &targets, mip_bias);
             let key = staging.key();
             let stages = staging
                 .stages(vk, || key, |plan, make| {

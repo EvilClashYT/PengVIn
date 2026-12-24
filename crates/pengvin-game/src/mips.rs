@@ -12,6 +12,7 @@ use pengvin_loader::replace::{Call, Entry as Replacement, ReplaceError};
 
 mod ahead;
 mod hold;
+mod imposters;
 mod loaded;
 mod lod_scale;
 mod pace;
@@ -62,6 +63,7 @@ pub(crate) struct At {
     layer: &'static dyn MipStream,
     tls_block: fn() -> Option<usize>,
     launch_lod: fn() -> Option<f32>,
+    world_mip_bias: fn() -> f32,
     render_room: fn(Duration) -> Option<Duration>,
     state: State,
 }
@@ -635,6 +637,7 @@ pub unsafe fn install(
     m: &'static Mips,
     start: fn() -> Result<&'static dyn MipStream, String>,
     launch_lod: fn() -> Option<f32>,
+    world_mip_bias: fn() -> f32,
     render_room: fn(Duration) -> Option<Duration>,
 ) -> Result<usize, NotPlaced> {
     if let Some(why) = refusal(pengvin_loader::title_tls_index()) {
@@ -659,6 +662,7 @@ pub unsafe fn install(
                     layer,
                     tls_block: pengvin_loader::title_tls_block,
                     launch_lod,
+                    world_mip_bias,
                     render_room,
                     state: State::default(),
                 });
@@ -689,6 +693,7 @@ fn group_of(base: usize, m: &Mips) -> Group {
         .chain(loaded::replaced(m))
         .chain(readback::replaced(m))
         .chain(readers::replaced(m))
+        .chain(imposters::replaced(m))
         .map(|(name, f, with)| Replacement {
             name,
             at: base + f.rva,

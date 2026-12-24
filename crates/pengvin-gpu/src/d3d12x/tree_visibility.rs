@@ -15,6 +15,7 @@ use pengvin_shader::spirv::{PACKED_PROBES, PACKED_SLOTS};
 struct Roots {
     frame: Option<u64>,
     cells: Vec<PackedEntry>,
+    keys: Vec<(u32, f32)>,
 }
 
 // The origin wait can occur anywhere in the selector job. In particular,
@@ -23,9 +24,39 @@ struct Roots {
 // next view. Keep the acquired data immutable for all remaining batches.
 #[derive(Default)]
 struct View {
-    selected: Vec<([u32; 4], f32)>,
+    selected: Vec<Selected>,
     packed: Roots,
     children: Children,
+}
+
+const HELD_FRAMES: u64 = 3;
+
+#[derive(Clone, Copy)]
+struct Selected {
+    key: u128,
+    end: f32,
+}
+
+const PACKED: u128 = 1 << 16;
+const AHEAD: usize = 12;
+
+impl Selected {
+    fn packed(&self) -> bool {
+        self.key & PACKED != 0
+    }
+
+    fn place(&self) -> [f32; 3] {
+        [96, 64, 32].map(|at| f32::from_bits((self.key >> at) as u32))
+    }
+
+    fn slot(&self) -> u16 {
+        self.key as u16
+    }
+
+    fn child(&self) -> [u32; 4] {
+        let [x, y, z] = self.place().map(f32::to_bits);
+        [x, y, z, u32::from(self.slot())]
+    }
 }
 
 #[derive(Default)]
@@ -35,6 +66,7 @@ struct Visibility {
     active: View,
     pending: View,
     following: Children,
+    last: Vec<Selected>,
 }
 
 impl Visibility {
@@ -42,8 +74,16 @@ impl Visibility {
         now.wrapping_add(u64::from(self.recorded == Some(now)))
     }
 
+    fn recent(&self, frame: u64) -> bool {
+        self.recorded
+            .is_some_and(|recorded| frame.wrapping_sub(recorded) <= HELD_FRAMES)
+    }
+
     fn acquire(&mut self, now: u64) -> &View {
         if self.recorded != Some(now) {
+            if !self.recent(now) {
+                self.last.clear();
+            }
             self.uploads = Default::default();
             self.recorded = Some(now);
             std::mem::swap(&mut self.active, &mut self.pending);
@@ -54,7 +94,7 @@ impl Visibility {
             ] {
                 *stamp = stamp.filter(|f| now.wrapping_sub(*f) <= 1).map(|_| now);
             }
-            self.active.resolve();
+            self.active.resolve(now, &mut self.last);
             // Child coverage produced alongside this selection is consumed
             // by the parent one view later. Recycle storage, never entries.
             std::mem::swap(&mut self.pending.children, &mut self.following);
@@ -122,38 +162,86 @@ fn make_room<T: Copy>(
 }
 
 impl View {
-    fn select(&mut self, frame: u64, xyz: [f32; 3], slot: u16, packed: bool, end: f32) {
+    fn open(&mut self, frame: u64, culled: bool) {
+        match self.children.frame {
+            Some(open) if open == frame => {}
+            Some(open) if culled && frame.wrapping_sub(open) == 1 => {
+                self.children.frame = Some(frame)
+            }
+            _ => {
+                self.selected.clear();
+                self.children.begin(frame);
+            }
+        }
+    }
+
+    fn select(&mut self, xyz: [f32; 3], slot: u16, packed: bool, end: f32) {
         if !xyz.iter().all(|x| x.is_finite()) {
             return;
         }
-        if self.children.frame != Some(frame) {
-            self.selected.clear();
-            self.children.begin(frame);
-        }
-        if packed {
-            let [x, y, z] = xyz.map(f32::to_bits);
-            self.selected.push(([x, y, z, u32::from(slot)], end));
-        } else {
-            self.children.insert(frame, xyz, slot, 0, end);
-        }
+        let place = xyz
+            .iter()
+            .fold(0, |key, v| key << 32 | u128::from(v.to_bits()));
+        let kind = if packed { PACKED } else { 0 };
+        self.selected.push(Selected {
+            key: place << 32 | kind | u128::from(slot),
+            end,
+        });
     }
 
     // Resolve once before either culler sees the view. A distance does not
     // identify an owner. Merge groups with the same exact root and slot
     // before distinct owners compete for the same packed shader key.
-    fn resolve(&mut self) {
-        if let Some(frame) = self.children.frame {
-            self.selected.sort_unstable_by_key(|&(key, _)| key);
-            for group in self.selected.chunk_by(|a, b| a.0 == b.0) {
-                let ([x, y, z, slot], _) = group[0];
-                let xyz = [x, y, z].map(f32::from_bits);
-                let end = group.iter().fold(0f32, |max, &(_, end)| max.max(end));
-                self.children.insert(frame, xyz, slot as u16, 0, end);
-                self.packed.insert(frame, xyz, end);
+    fn resolve(&mut self, frame: u64, last: &mut Vec<Selected>) {
+        if self.children.frame.is_none() {
+            if last.is_empty() {
+                return;
+            }
+            self.selected.clear();
+            self.children.begin(frame);
+        }
+        self.selected.sort_unstable_by_key(|root| root.key);
+        self.selected.dedup_by(|next, kept| {
+            let same = next.key == kept.key;
+            if same {
+                kept.end = if kept.packed() {
+                    kept.end.max(next.end)
+                } else {
+                    kept.end.min(next.end)
+                };
+            }
+            same
+        });
+        std::mem::swap(last, &mut self.selected);
+        for (at, root) in last.iter().enumerate() {
+            if let Some(next) = last.get(at + AHEAD) {
+                self.children.expect(next.child());
+            }
+            insert(&mut self.children, &mut self.packed, frame, root);
+        }
+        let mut newer = last.iter().map(|root| root.key).peekable();
+        for root in self.selected.drain(..) {
+            while newer.next_if(|&key| key < root.key).is_some() {}
+            if newer.peek() != Some(&root.key) && !self.children.selected(root.child()) {
+                insert(&mut self.children, &mut self.packed, frame, &root);
             }
         }
-        self.selected.clear();
+        self.packed.fill();
     }
+}
+
+fn insert(children: &mut Children, packed: &mut Roots, frame: u64, root: &Selected) {
+    let xyz = root.place();
+    children.insert(frame, xyz, root.slot(), 0, root.end);
+    if root.packed() {
+        packed.insert(frame, xyz, root.end);
+    }
+}
+
+fn expect<T>(cells: &[T], hash: u32) {
+    let first = probes(hash, cells.len() as u32, 1).next().unwrap();
+    let cell = &raw const cells[first];
+    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(cell.cast()) };
 }
 
 impl Roots {
@@ -179,10 +267,22 @@ impl Roots {
                     let key = a.wrapping_mul(0x9e37_79b9)
                         ^ b.wrapping_mul(0x85eb_ca6b)
                         ^ c.wrapping_mul(0xc2b2_ae35);
-                    self.insert_key(key, end);
+                    self.keys.push((key, end));
                 }
             }
         }
+    }
+
+    fn fill(&mut self) {
+        let mut keys = std::mem::take(&mut self.keys);
+        for (at, &(key, end)) in keys.iter().enumerate() {
+            if let Some(&(next, _)) = keys.get(at + AHEAD) {
+                expect(&self.cells, next);
+            }
+            self.insert_key(key, end);
+        }
+        keys.clear();
+        self.keys = keys;
     }
 
     fn insert_key(&mut self, key: u32, end: f32) {
@@ -219,12 +319,17 @@ pub(super) fn reset() {
 pub fn selected_tree_roots(packed: bool, roots: impl Iterator<Item = (f32, f32, f32, f32)>) {
     let mut tables = VISIBILITY.lock().unwrap_or_else(|e| e.into_inner());
     let frame = tables.publication(frame::current());
+    let culled = tables.recent(frame);
     let pending = &mut tables.pending;
+    let mut open = false;
     for (slot, (x, y, z, end)) in roots.enumerate() {
         if !(20.0..=500.).contains(&end) || slot > u16::MAX as usize {
             continue;
         }
-        pending.select(frame, [x, y, z], slot as u16, packed, end);
+        if !std::mem::replace(&mut open, true) {
+            pending.open(frame, culled);
+        }
+        pending.select([x, y, z], slot as u16, packed, end);
     }
 }
 
@@ -355,6 +460,23 @@ impl Children {
         self.cells.resize(CHILD_SLOTS as usize, [0; 5]);
         self.cells.fill([0; 5]);
         self.frame = Some(frame);
+    }
+
+    fn expect(&self, key: [u32; 4]) {
+        expect(&self.cells, child_hash(key));
+    }
+
+    fn selected(&self, key: [u32; 4]) -> bool {
+        for at in probes(child_hash(key), CHILD_SLOTS, CHILD_PROBES) {
+            let [x, y, z, tag, end] = self.cells[at];
+            if tag == 0 && end == 0 {
+                return false;
+            }
+            if [x, y, z, tag >> 8] == key {
+                return end != 0;
+            }
+        }
+        false
     }
 
     fn insert(&mut self, frame: u64, xyz: [f32; 3], slot: u16, alpha: u8, end: f32) {

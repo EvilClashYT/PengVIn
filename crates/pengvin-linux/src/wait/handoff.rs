@@ -18,6 +18,7 @@ static DRIVER_WINDOW: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     static ROLE: Cell<Role> = const { Cell::new(Role::None) };
     static SKIPS: Cell<bool> = const { Cell::new(false) };
+    static STALLS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn supported() -> bool {
@@ -73,8 +74,12 @@ pub fn on_driver_stall(rescue: fn()) {
     let _ = STALL.set(rescue);
 }
 
+pub fn watch_driver_stalls() {
+    STALLS.set(true);
+}
+
 pub(super) fn stall() -> Option<fn()> {
-    STALL.get().copied()
+    STALLS.get().then(|| STALL.get().copied()).flatten()
 }
 
 pub(super) fn role() -> Role {

@@ -23,6 +23,7 @@ use pengvin_game::{
     pager::{self, Chunk, Counters, Host, Kind, PAGE, Pager, SLOT},
 };
 use pengvin_hle::{PagerAllocation, PagerAllocations};
+use pengvin_linux::crash::external::{given_back, handed_out};
 
 fn preflight(
     verified: pengvin_game::hooks::VerifiedHooks,
@@ -532,6 +533,7 @@ impl<H: Host> StreamPagerOwner<H> {
             };
             self.counts.add(handout.cost());
             assert!(self.live.insert(at, handout).is_none());
+            handed_out(at, len);
             if self.fence.is_some() {
                 ledger::handed_out(at, chunk.size as usize, source != Source::Range && chunk.physical == Some(Kind::Gpu));
             }
@@ -673,6 +675,7 @@ impl<H: Host> StreamPagerOwner<H> {
         if self.fence.is_some() && handout.chunk.physical.is_some() {
             ledger::releasing(at, handout.len);
         }
+        given_back(at + keep, handout.len - keep);
         assert!(self.allocations.close_tail(handout.id, keep));
         self.pending.push(Return {
             at,
@@ -703,11 +706,13 @@ impl<H: Host> StreamPagerOwner<H> {
             // The whole hand-out named with another size: not a part.
             return Err(Refused::OtherSizeClass);
         }
-        self.reprice(start, |handout| {
+        let returned = self.reprice(start, |handout| {
             add_part(&mut handout.released, at, end)
                 .then(|| (handout.released == [whole]).then_some(start))
                 .ok_or(Refused::Twice)
-        })
+        })?;
+        given_back(at, end - at);
+        Ok(returned)
     }
 
     fn holding(&self, at: usize) -> Option<(usize, &Handout)> {

@@ -499,6 +499,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             if handoff.trail {
                 pengvin_gpu::vk::trail::want();
+                pengvin_core::cuts::leave_off(&["targets-dispatch-split", "groups-tiles"]);
             }
             if handoff.measurement && handoff.settings.run.performance_history {
                 pengvin_runtime::route::on_view(|mut view| {
