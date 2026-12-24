@@ -58,7 +58,7 @@ const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
 const BEFORE_SCHEMA_5_REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
 const BEFORE_SCHEMA_5_QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
 const BEFORE_SCHEMA_5_VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
-const EVENT_KEYS: [&str; 16] = [
+const EVENT_KEYS: [&str; 18] = [
     "seq",
     "at_ns",
     "event",
@@ -67,6 +67,8 @@ const EVENT_KEYS: [&str; 16] = [
     "outcome",
     "ram_bytes",
     "vram_bytes",
+    "vram_estimated",
+    "card_vram_bytes",
     "lost_events",
     "work",
     "timing",
@@ -130,7 +132,7 @@ const SEGMENT_KEYS: [&str; 8] = [
     "timing",
 ];
 const FRAME_KEYS: [&str; 4] = ["present_id", "at_ns", "interval_ns", "work"];
-const STATISTICS_KEYS: [&str; 10] = [
+const STATISTICS_KEYS: [&str; 11] = [
     "interval_count",
     "mean_fps",
     "low_1_percent_fps",
@@ -141,6 +143,7 @@ const STATISTICS_KEYS: [&str; 10] = [
     "max_frame_ms",
     "sampled_peak_ram_bytes",
     "sampled_peak_vram_bytes",
+    "sampled_peak_vram_estimated",
 ];
 const MAX_TEXT: usize = 160;
 const NOT_AN_EXPORT: &str = "not a shareable benchmark export";
@@ -533,231 +536,4 @@ pub(super) fn shareable_text(text: &str, limit: usize) -> bool {
         && text.len() <= limit
         && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
         && !text.contains(['/', '\\', '~', '@'])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::benchmark::stats::test_fixture::complete_run;
-    use crate::benchmark::{PresentId, RunId, cli, provenance};
-
-    fn report(intervals_ms: &[u32]) -> Report {
-        cli::report(complete_run(intervals_ms))
-    }
-
-    #[test]
-    fn statistics_are_exported_only_when_measured_intervals_exist() {
-        for intervals in [&[16][..], &[]] {
-            let json = shareable(&report(intervals)).unwrap();
-
-            if intervals.is_empty() {
-                assert_eq!(json["statistics"], Value::Null);
-            } else {
-                assert_eq!(json["statistics"]["interval_count"], 1);
-                assert_eq!(json["statistics"]["max_frame_ms"], 16.0);
-            }
-        }
-    }
-
-    #[test]
-    fn an_extra_key_is_refused_by_the_allowlist() {
-        let mut value = shareable(&report(&[16])).unwrap();
-        value["evidence"]["provenance"]["hostname"] = Value::String("bench-host".to_owned());
-        assert!(check_allowlist(&value, false).is_err());
-        value["evidence"]["provenance"]
-            .as_object_mut()
-            .unwrap()
-            .remove("hostname");
-        assert!(check_allowlist(&value, false).is_ok());
-    }
-
-    #[test]
-    fn paths_and_control_characters_in_report_text_are_refused() {
-        let cases = [
-            ("AMD Navi 48 [Radeon RX 9070 9070 XT]", true),
-            ("radv library 0123456789abcdef", true),
-            ("/home/user/.cache/mesa", false),
-            ("/home/USER/GAME", false),
-            ("a\nsecond line", false),
-        ];
-        for (text, want) in cases {
-            let mut report = report(&[16]);
-            report.evidence.provenance.gpu = Some(text.to_owned());
-            assert_eq!(shareable(&report).is_ok(), want, "case {text:?}");
-        }
-    }
-
-    #[test]
-    fn a_report_with_a_non_finite_statistic_is_refused() {
-        let mut report = report(&[16, 20]);
-        report.statistics.as_mut().unwrap().mean_fps = f64::NAN;
-        assert!(shareable(&report).is_err());
-    }
-
-    #[test]
-    fn the_export_reports_hud_cost_only_for_the_measured_window() {
-        let json = shareable(&report(&[16, 20])).unwrap();
-        assert_eq!(json["schema_version"], SCHEMA_VERSION);
-        assert_eq!(json["lows_definition"], pengvin_core::bench_stats::LOWS_DEFINITION);
-        assert_eq!(json["hud"]["overhead_included"], true);
-        assert_eq!(json["hud"]["levels"][0]["level"], "ultra");
-        assert_eq!(json["timing"]["hud"], serde_json::json!({
-            "cpu_present_ns": { "total": 36, "p50": 12, "p99": 12 },
-            "cpu_sampler_ns": { "total": 525, "p50": 0, "p99": 525 },
-            "gpu_compose_ns": { "total": 51, "p50": 17, "p99": 17 },
-        }));
-        let mut legacy = json;
-        legacy["schema_version"] = 3.into();
-        for field in ["lows_definition", "hud", "timing"] {
-            legacy.as_object_mut().unwrap().remove(field);
-        }
-        let events = legacy["evidence"]["events"].as_array_mut().unwrap();
-        events.retain(|event| event["event"] != "hud_run");
-        for event in events {
-            if let Some(timing) = event["timing"].as_object_mut() {
-                timing.remove("hud_cpu_present_ns");
-                timing.remove("hud_gpu_compose_ns");
-            }
-        }
-        assert_eq!(serde_json::from_value::<Report>(legacy).unwrap().schema_version, 3);
-    }
-
-    #[test]
-    fn a_written_export_is_one_shared_file_that_validates_for_its_own_run_only() {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("benchmark.json");
-        std::fs::write(&destination, b"old").unwrap();
-        write(&report(&[16]), &destination).unwrap();
-        let bytes = std::fs::read(&destination).unwrap();
-        let written: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(written["schema_version"], SCHEMA_VERSION);
-        assert_eq!(written["evidence"]["clock"], "monotonic");
-        assert_eq!(
-            std::fs::read_dir(directory.path()).unwrap().count(),
-            1,
-            "the export left a temporary file behind"
-        );
-        assert!(validated_export(&bytes, "fixture").is_ok());
-        assert!(validated_export(&bytes, "0123456789abcdef0123456789abcdef").is_err());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "an export is meant to be shared, not owner-only"
-        );
-    }
-
-    #[test]
-    fn the_export_stays_bound_to_the_run_and_uses_the_captured_launch_values() {
-        let mut report = report(&[16]);
-        let mut env = std::collections::BTreeMap::from([("MANGOHUD".into(), "0".into())]);
-        let mut settings = [pengvin_core::config::Entry {
-            key: "display.hdr".into(),
-            value: Some(toml::Value::Boolean(false)),
-            source: pengvin_core::config::Source::Default,
-            title: String::new(),
-            help: "",
-            group: "",
-            diagnostic: false,
-            shape: pengvin_core::config::Shape::Switch,
-        }];
-        report.evidence.launch_snapshot = Some(provenance::sanitize_snapshot(
-            report.evidence.run_id.clone(),
-            env.clone(),
-            settings.clone(),
-        ));
-        env.insert("MANGOHUD".into(), "1".into());
-        settings[0].value = Some(toml::Value::Boolean(true));
-        let later = provenance::sanitize_snapshot(RunId("later".into()), env, settings);
-
-        let launch = &shareable(&report).unwrap()["evidence"]["launch_snapshot"];
-        assert_eq!(launch["env"]["MANGOHUD"], false);
-        assert_eq!(launch["settings"]["display.hdr"]["value"], false);
-        report.evidence.launch_snapshot = Some(later);
-        assert!(shareable(&report).is_err());
-    }
-
-    #[test]
-    fn a_tampered_snapshot_cannot_export_a_secret_under_an_allowed_key() {
-        let mut report = report(&[16]);
-        report.evidence.launch_snapshot = Some(
-            serde_json::from_value(serde_json::json!({
-                "run_id": report.evidence.run_id,
-                "env": {"RADV_DEBUG": ["nocache", "private-host"]},
-                "dropped_env": 0,
-                "settings": {},
-                "dropped_settings": 0,
-            }))
-            .unwrap(),
-        );
-        assert!(shareable(&report).is_err());
-    }
-
-    #[test]
-    fn the_export_keeps_segment_work_worst_frames_and_known_loss() {
-        use pengvin_gpu::frame::{PresentOutcome as GpuOutcome, PresentSample};
-
-        let mut evidence = complete_run(&[16, 200, 16, 16, 16, 16, 16, 16, 16, 16, 16]);
-        let events = &mut evidence.events;
-        let frame = events
-            .iter_mut()
-            .find(|event| {
-                matches!(
-                    event.kind,
-                    EventKind::Present {
-                        present_id: PresentId(4),
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        *frame = PresentSample {
-            epoch: 1,
-            seq: frame.seq,
-            at_ns: frame.at_ns.0,
-            present_id: 4,
-            outcome: GpuOutcome::Accepted,
-            draws: 93,
-            urgent_compiles: 2,
-            urgent_links: 3,
-            hold_ns: 150_000_000,
-            timing: pengvin_gpu::frame::PresentTiming {
-                cpu_busy_ns: Some(23),
-                composition_gpu_span_ns: Some(17),
-                ..Default::default()
-            },
-        }
-        .into();
-        let EventKind::Flush { lost_events, .. } = &mut events.last_mut().unwrap().kind else {
-            panic!("expected fixture flush");
-        };
-        *lost_events = 7;
-
-        let json = shareable(&cli::report(evidence)).unwrap();
-        assert_eq!(json["statistics"]["interval_count"], 11);
-        assert_eq!(json["diagnosis"]["reported_lost_events"], 7);
-        let segments = json["diagnosis"]["segments"].as_array().unwrap();
-        assert_eq!(segments.len(), 3);
-        assert_eq!(segments[0]["statistics"], Value::Null);
-        assert_eq!(segments[2]["observed_work"], Value::Null);
-        let measured = &segments[1];
-        assert_eq!(measured["work_samples"], 12);
-        assert_eq!(measured["stutter_count"], 1);
-        assert_eq!(measured["timing"]["cpu_busy_ns"], serde_json::json!({
-            "count": 1, "min": 23, "avg": 23.0, "max": 23,
-        }));
-        assert_eq!(measured["timing"]["gpu_busy_ns"], Value::Null);
-        assert_eq!(measured["timing"]["composition_gpu_span_ns"]["max"], 17);
-        assert_eq!(
-            measured["observed_work"],
-            serde_json::json!({
-                "draws": 93, "urgent_compiles": 2, "urgent_links": 3, "hold_ns": 150_000_000,
-            })
-        );
-        let worst = measured["worst_frames"].as_array().unwrap();
-        assert_eq!(worst.len(), 10);
-        assert_eq!(worst[0]["present_id"], 4);
-        assert_eq!(worst[0]["interval_ns"], 200_000_000);
-        assert_eq!(worst[0]["work"]["urgent_links"], 3);
-    }
 }

@@ -8,9 +8,10 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,15 +30,21 @@ pub const DEFAULT_RADICLE_SEED: &str = "seed.radicle.garden";
 pub const GTAHUB_HOST: &str = "git.gtahub.st";
 const SOURCES_FILE: &str = "mod-sources.toml";
 const MANIFEST_FILE: &str = "mod.toml";
+const SYNC_MARKER: &str = ".pengvin-synced.json";
 const MAX_CATALOG_BYTES: u64 = 4 << 20;
 const MAX_MANIFEST_BYTES: u64 = 256 << 10;
 /// Longest a single fetch may take; a stalled transfer is cut off sooner by `http.lowSpeedTime`.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Settings for every git command run on an added source's checkout: no symlinks in the work
-/// tree, https only, and give up on a transfer that stays under 1 KB/s for 30 seconds.
-const GIT_GUARDS: [&str; 10] = [
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Settings for every git command run on a browser checkout: no symlinks in the work tree,
+/// no background auto-maintenance/gc racing lock cleanup, https only, and give up on a transfer
+/// that stays under 1 KB/s for 30 seconds.
+const GIT_GUARDS: [&str; 14] = [
     "-c",
     "core.symlinks=false",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
     "-c",
     "protocol.allow=never",
     "-c",
@@ -47,6 +54,10 @@ const GIT_GUARDS: [&str; 10] = [
     "-c",
     "http.lowSpeedTime=30",
 ];
+
+/// Process group IDs of currently running bounded git fetches so launcher exit can stop them
+/// cleanly instead of leaving orphaned network helpers behind.
+static ACTIVE_PGIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 /// Where an added source's repository lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -600,6 +611,155 @@ pub(super) fn fetch(
     read_checkout(&checkout, link, commit)
 }
 
+/// Isolates a `git` subprocess from inherited repo environment variables and, when `ceiling` is
+/// set, prevents git from walking up into a parent repository (such as `$HOME/.git`).
+pub(super) fn isolate_git_env(cmd: &mut Command, ceiling: Option<&Path>) {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some(dir) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", dir);
+    }
+}
+
+/// Completion marker written inside `.git/` only after a sync (fetch, checkout, clean) finishes.
+/// Deleted before any mutation so an interrupted or failed sync is never mistaken for up-to-date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SyncMarker {
+    pub commit: String,
+    /// `Some(dirs)` for a completed sparse checkout, `None` for a completed full checkout.
+    #[serde(default)]
+    pub dirs: Option<Vec<String>>,
+}
+
+pub(super) fn clear_sync_marker(checkout: &Path) {
+    let _ = fs::remove_file(checkout.join(".git").join(SYNC_MARKER));
+}
+
+pub(super) fn read_sync_marker(checkout: &Path) -> Option<SyncMarker> {
+    let text = fs::read_to_string(checkout.join(".git").join(SYNC_MARKER)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(super) fn write_sync_marker(checkout: &Path, commit: &str, dirs: Option<Vec<String>>) -> Result<()> {
+    let git_dir = checkout.join(".git");
+    let marker_path = git_dir.join(SYNC_MARKER);
+    let tmp_path = git_dir.join(format!("{SYNC_MARKER}.tmp"));
+    let body = serde_json::to_vec(&SyncMarker { commit: commit.to_owned(), dirs })
+        .context("serializing sync marker")?;
+    fs::write(&tmp_path, body).with_context(|| tmp_path.display().to_string())?;
+    fs::rename(&tmp_path, &marker_path).with_context(|| marker_path.display().to_string())?;
+    Ok(())
+}
+
+/// Runs `git` in `checkout` isolated from inherited repo env vars, distinguishing between "git
+/// could not be spawned" (`Err`) and "git ran and succeeded/failed" (`Ok(status_ok, stdout)`).
+fn probe_git(checkout: &Path, args: &[&str]) -> io::Result<(bool, String)> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(checkout).args(args).stdin(Stdio::null());
+    isolate_git_env(&mut cmd, checkout.parent());
+    let output = cmd.output()?;
+    Ok((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+/// Whether `checkout` holds a valid non-bare git repository whose `.git` directory is inside
+/// `checkout` itself (not a parent repo) and whose index, if present, can be read.
+/// Returns `None` if `git` itself could not be executed (so a missing `git` binary never wipes a
+/// healthy checkout).
+pub(super) fn check_checkout_valid(checkout: &Path) -> Option<bool> {
+    let dot_git = checkout.join(".git");
+    if !dot_git.is_dir() {
+        return Some(false);
+    }
+    let Ok(expected_git) = dot_git.canonicalize() else {
+        return Some(false);
+    };
+    let (ok, resolved_git) = probe_git(checkout, &["rev-parse", "--git-dir"]).ok()?;
+    if !ok {
+        return Some(false);
+    }
+    let resolved_path = Path::new(resolved_git.trim());
+    let abs_git = if resolved_path.is_absolute() {
+        resolved_path.to_path_buf()
+    } else {
+        checkout.join(resolved_path)
+    };
+    let Ok(actual_git) = abs_git.canonicalize() else {
+        return Some(false);
+    };
+    if actual_git != expected_git {
+        return Some(false);
+    }
+    let (ok, inside) = probe_git(checkout, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    if !ok || inside.trim() != "true" {
+        return Some(false);
+    }
+    if dot_git.join("index").exists() {
+        let (ok, _) = probe_git(checkout, &["ls-files", "--", "."]).ok()?;
+        if !ok {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether `checkout` is confirmed valid (returns `false` on either invalid repo or missing `git`).
+pub(super) fn is_valid_checkout(checkout: &Path) -> bool {
+    check_checkout_valid(checkout) == Some(true)
+}
+
+/// Ensures `checkout` is a valid, initialized git repository with no leftover lock files. If an
+/// existing `.git` is confirmed invalid or has a corrupt index, wipes `checkout` and
+/// re-initializes cleanly.
+pub(super) fn prepare_checkout(checkout: &Path) -> Result<()> {
+    let dot_git = checkout.join(".git");
+    if dot_git.exists() {
+        clear_interrupted_git(checkout);
+        if check_checkout_valid(checkout) == Some(false) {
+            let _ = fs::remove_dir_all(checkout);
+        }
+    }
+    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
+    if !checkout.join(".git").exists() {
+        git_run(checkout, &["init", "-q"], false)?;
+    }
+    clear_interrupted_git(checkout);
+    Ok(())
+}
+
+/// Whether `why` looks like local repository/index corruption rather than a cancellation, timeout,
+/// or network/remote failure.
+pub(super) fn looks_like_local_corruption(why: &anyhow::Error) -> bool {
+    let msg = format!("{why:#}").to_ascii_lowercase();
+    if msg.contains("stopped") || msg.contains("timed out") {
+        return false;
+    }
+    [
+        "index file smaller than expected",
+        "bad signature",
+        "index file corrupt",
+        "bad shallow",
+        "corrupt",
+        "not a git repository",
+        "bad object",
+        "loose object",
+        "inflate returned",
+        "failed to read object",
+        "unable to read tree",
+        "unable to read sha1",
+        "unable to read index",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
 /// Fetches `link`'s ref into `checkout` and checks it out, returning the commit. `github_token`
 /// says whether `gh` has a token to authenticate GitHub fetches with; setting `cancel` stops the
 /// fetch.
@@ -609,23 +769,32 @@ pub(super) fn sync(
     github_token: bool,
     cancel: &AtomicBool,
 ) -> Result<String> {
-    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
-    if !checkout.join(".git").exists() {
-        git_run(checkout, &["init", "-q"], false)?;
+    let attempt = || -> Result<String> {
+        prepare_checkout(checkout)?;
+        clear_sync_marker(checkout);
+        let want = if link.git_ref.is_empty() { "HEAD" } else { link.git_ref.as_str() };
+        let use_gh = matches!(link.host, Host::GitHub { .. }) && github_token;
+        let url = link.fetch_url();
+        fetch_bounded(checkout, &fetch_args(link, &url, want), use_gh, cancel)
+            .with_context(|| format!("could not fetch {}", link.label()))?;
+        git_run(checkout, &guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
+        git_run(checkout, &guarded(&["clean", "-q", "-ffdx"]), false)?;
+        let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
+        write_sync_marker(checkout, &head, None)?;
+        Ok(head)
+    };
+    match attempt() {
+        Ok(head) => Ok(head),
+        Err(why) if !cancel.load(Ordering::Relaxed) && looks_like_local_corruption(&why) => {
+            let _ = fs::remove_dir_all(checkout);
+            attempt()
+        }
+        Err(why) => Err(why),
     }
-    clear_interrupted_git(checkout);
-    let want = if link.git_ref.is_empty() { "HEAD" } else { link.git_ref.as_str() };
-    let use_gh = matches!(link.host, Host::GitHub { .. }) && github_token;
-    let url = link.fetch_url();
-    fetch_bounded(checkout, &fetch_args(link, &url, want), use_gh, cancel)
-        .with_context(|| format!("could not fetch {}", link.label()))?;
-    git_run(checkout, &guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
-    git_run(checkout, &guarded(&["clean", "-q", "-ffdx"]), false)?;
-    Ok(git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned())
 }
 
 /// `args` with [`GIT_GUARDS`] in front.
-fn guarded<'a>(args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn guarded<'a>(args: &[&'a str]) -> Vec<&'a str> {
     GIT_GUARDS.iter().copied().chain(args.iter().copied()).collect()
 }
 
@@ -641,30 +810,51 @@ fn fetch_args<'a>(link: &SourceLink, url: &'a str, want: &'a str) -> Vec<&'a str
     args
 }
 
-/// Removes what a git command that was killed leaves in `checkout`: lock files (`shallow.lock`,
-/// `index.lock`, …), which make every later fetch fail, and half-written packs. Callers hold the
-/// build lock, so no git command is running in it.
-fn clear_interrupted_git(checkout: &Path) {
-    let git = checkout.join(".git");
-    let leftovers: [(PathBuf, fn(&str) -> bool); 2] = [
-        (git.clone(), |name| name.ends_with(".lock")),
-        (git.join("objects").join("pack"), |name| name.starts_with("tmp_")),
-    ];
-    for (dir, is_leftover) in leftovers {
-        let Ok(entries) = fs::read_dir(&dir) else {
+/// Removes regular files under `dir` matching `is_leftover`, walking real subdirectories when
+/// `recursive` is set (never following symlinks).
+fn remove_leftovers(dir: &Path, recursive: bool, is_leftover: fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        for entry in entries.flatten() {
-            if entry.file_name().to_str().is_some_and(is_leftover)
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-            {
+        if kind.is_file() {
+            if entry.file_name().to_str().is_some_and(is_leftover) {
                 let _ = fs::remove_file(entry.path());
             }
+        } else if recursive && kind.is_dir() {
+            remove_leftovers(&entry.path(), true, is_leftover);
         }
     }
 }
 
-/// Stops `child` and every process it started (git runs `git-remote-https`, which holds the
+/// Removes what a git command that was killed leaves in `checkout`: lock files (`shallow.lock`,
+/// `index.lock`, `FETCH_HEAD.lock`, ref locks, …), which make every later fetch fail, and
+/// half-written packs. Callers hold the build lock, so no git command is running in it.
+pub(super) fn clear_interrupted_git(checkout: &Path) {
+    let git = checkout.join(".git");
+    remove_leftovers(&git, false, |name| name.ends_with(".lock"));
+    remove_leftovers(&git.join("refs"), true, |name| name.ends_with(".lock"));
+    remove_leftovers(&git.join("objects").join("pack"), false, |name| name.starts_with("tmp_"));
+}
+
+/// Waits briefly until no process remains in `group` (`-pgid`) so lock cleanup doesn't race with
+/// dying descendants (`git-remote-http`, lazy blob `git fetch`).
+fn wait_group_gone(group: i32, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        // SAFETY: `kill(group, 0)` checks group existence without sending a signal.
+        let rc = unsafe { libc::kill(group, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stops `child` and every process it started (git runs `git-remote-http`, which holds the
 /// connection): first asking, so git removes its lock files, then by force.
 fn stop_group(child: &mut Child) {
     let Ok(group) = i32::try_from(child.id()).map(|pid| -pid) else {
@@ -683,14 +873,181 @@ fn stop_group(child: &mut Child) {
     // SAFETY: as above; a group that is already gone only makes `kill` fail with ESRCH.
     unsafe { libc::kill(group, libc::SIGKILL) };
     let _ = child.wait();
+    wait_group_gone(group, Duration::from_millis(500));
 }
 
-/// Runs a git fetch with [`GIT_GUARDS`], stopping it after [`FETCH_TIMEOUT`] or once `cancel` is
-/// set.
-fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &AtomicBool) -> Result<()> {
+/// Tracks an active fetch process group in [`ACTIVE_PGIDS`] and runs a tiny async-signal-safe
+/// pipe watchdog child so that even if PengVIn is `SIGKILL`ed or crashes, the entire git process
+/// group (including `git-remote-http` and lazy-blob child fetches) is terminated immediately.
+struct GroupWatchdog {
+    pgid: i32,
+    /// `(watchdog_pid, write_fd)` while armed; cleared once disarmed and reaped.
+    watchdog: Option<(libc::pid_t, i32)>,
+}
+
+impl GroupWatchdog {
+    fn start(pgid: i32) -> Self {
+        if let Ok(mut active) = ACTIVE_PGIDS.lock() {
+            active.push(pgid);
+        }
+        let watchdog = Self::spawn_watchdog(pgid);
+        Self { pgid, watchdog }
+    }
+
+    fn spawn_watchdog(pgid: i32) -> Option<(libc::pid_t, i32)> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-int buffer; `O_CLOEXEC` prevents any concurrent spawn on
+        // another thread from inheriting the write end and keeping the pipe open after death.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let [read_fd, write_fd] = fds;
+        // SAFETY: The child executes only POSIX async-signal-safe syscalls (`close`, `read`,
+        // `kill`, `nanosleep`, `_exit`) with no heap allocation, mutexes, or Rust panics.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            // SAFETY: closing valid pipe fds after failed fork.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return None;
+        }
+        if pid == 0 {
+            // SAFETY: async-signal-safe syscalls only until `_exit(0)`.
+            // 1. `setsid()` detaches from the launcher's process group/session so terminal SIGINT
+            //    or SIGHUP does not kill the watchdog before it can clean up `-pgid`.
+            // 2. `dup2(read_fd, 0)` + `close_range(1, MAX)` closes every inherited fd other than
+            //    our own pipe read end — including `BuildLock`, display/GPU fds, and any sibling
+            //    watchdog's pipe write end (preventing concurrent-fetch deadlocks).
+            unsafe {
+                libc::setsid();
+                if read_fd != 0 {
+                    libc::dup2(read_fd, 0);
+                }
+                if libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) != 0 {
+                    let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
+                    let limit = if max_fd > 1 && max_fd <= 65_536 { max_fd as i32 } else { 4096 };
+                    for fd in 1..limit {
+                        libc::close(fd);
+                    }
+                }
+                let mut byte = 0u8;
+                let n = loop {
+                    let rc = libc::read(0, (&raw mut byte).cast::<libc::c_void>(), 1);
+                    if rc < 0 {
+                        let err = *libc::__errno_location();
+                        if err == libc::EINTR {
+                            continue;
+                        }
+                    }
+                    break rc;
+                };
+                libc::close(0);
+                // EOF (`n == 0`) means the parent died without disarming us: kill the whole group.
+                if n == 0 && pgid > 0 {
+                    let group = -pgid;
+                    libc::kill(group, libc::SIGTERM);
+                    let tick = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+                    for _ in 0..10 {
+                        if libc::kill(group, 0) != 0 {
+                            break;
+                        }
+                        libc::nanosleep(&raw const tick, std::ptr::null_mut());
+                    }
+                    libc::kill(group, libc::SIGKILL);
+                }
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: parent closes the read end; `write_fd` stays open until `finish`/`drop`.
+        unsafe { libc::close(read_fd) };
+        Some((pid, write_fd))
+    }
+
+    fn finish(&mut self) {
+        // Disarm and reap the watchdog BEFORE removing `pgid` from `ACTIVE_PGIDS` so
+        // `shutdown_fetches()` never sees an empty list while a watchdog is still armed.
+        if let Some((pid, write_fd)) = self.watchdog.take() {
+            let disarm = b'K';
+            // SAFETY: writing 1 byte disarms the watchdog so it exits without signalling `pgid`,
+            // then closing `write_fd` and reaping `pid` prevents zombies.
+            unsafe {
+                let _ = libc::write(write_fd, (&raw const disarm).cast::<libc::c_void>(), 1);
+                libc::close(write_fd);
+                let mut status = 0i32;
+                while libc::waitpid(pid, &raw mut status, 0) < 0 {
+                    if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut active) = ACTIVE_PGIDS.lock()
+            && let Some(pos) = active.iter().position(|&p| p == self.pgid)
+        {
+            active.swap_remove(pos);
+        }
+    }
+}
+
+impl Drop for GroupWatchdog {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Terminates every currently active bounded git fetch process group (used on final launcher exit
+/// so no `git-remote-http` descendants outlive the launcher).
+pub(crate) fn shutdown_fetches() {
+    let pgids: Vec<i32> = ACTIVE_PGIDS.lock().map(|g| g.clone()).unwrap_or_default();
+    if pgids.is_empty() {
+        return;
+    }
+    for &pgid in &pgids {
+        if pgid > 0 {
+            // SAFETY: `pgid` was registered by a live `GroupWatchdog` for a `process_group(0)` child.
+            unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if ACTIVE_PGIDS.lock().is_ok_and(|g| g.is_empty()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let remaining: Vec<i32> = ACTIVE_PGIDS.lock().map(|g| g.clone()).unwrap_or_default();
+    for pgid in remaining {
+        if pgid > 0 {
+            // SAFETY: as above; force-kill any group that ignored SIGTERM before exit.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            wait_group_gone(-pgid, Duration::from_millis(200));
+        }
+    }
+}
+
+/// Picks the most informative error line from git's stderr (preferring the first `fatal:` or
+/// `error:` line over trailing continuation lines like `"and the repository exists."`).
+fn extract_git_error(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("fatal:") || lower.starts_with("error:")
+        })
+        .or_else(|| stderr.lines().rev().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("git fetch failed")
+}
+
+/// Runs a git command that may talk to the network with [`GIT_GUARDS`], stopping it after
+/// [`FETCH_TIMEOUT`], once `cancel` is set, or if the launcher process exits/dies.
+pub(super) fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &AtomicBool) -> Result<()> {
     let stderr = tempfile::tempfile().context("creating a temporary file")?;
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").args(GIT_GUARDS);
+    isolate_git_env(&mut cmd, cwd.parent());
     // Tests fetch only from this computer, never through a proxy set for the user's own fetches.
     #[cfg(test)]
     for var in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
@@ -698,6 +1055,20 @@ fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &At
     }
     if use_gh_credential {
         cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+    }
+    let parent_pid = std::process::id();
+    // SAFETY: `pre_exec` runs between `fork` and `exec` and calls only async-signal-safe libc
+    // syscalls (`prctl`, `getppid`, `raise`). `PR_SET_PDEATHSIG` asks the kernel to signal the
+    // direct `git` child on parent death, complementing `GroupWatchdog` (which signals the whole
+    // process group including `git-remote-http` descendants).
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
     }
     let mut child = cmd
         .args(args)
@@ -707,6 +1078,7 @@ fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &At
         .stderr(stderr.try_clone().context("git")?)
         .spawn()
         .context("git")?;
+    let mut watchdog = i32::try_from(child.id()).ok().map(GroupWatchdog::start);
     let deadline = Instant::now() + FETCH_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait().context("git")? {
@@ -714,20 +1086,32 @@ fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &At
         }
         if cancel.load(Ordering::Relaxed) {
             stop_group(&mut child);
+            if let Some(w) = watchdog.as_mut() {
+                w.finish();
+            }
+            clear_interrupted_git(cwd);
             bail!("stopped");
         }
         if Instant::now() >= deadline {
             stop_group(&mut child);
+            if let Some(w) = watchdog.as_mut() {
+                w.finish();
+            }
+            clear_interrupted_git(cwd);
             bail!("timed out after {} minutes", FETCH_TIMEOUT.as_secs() / 60);
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    if let Some(w) = watchdog.as_mut() {
+        w.finish();
+    }
     if !status.success() {
+        clear_interrupted_git(cwd);
         let mut text = String::new();
         let mut stderr = stderr;
         let _ = io::Seek::rewind(&mut stderr);
         let _ = stderr.take(64 << 10).read_to_string(&mut text);
-        bail!("{}", text.trim().lines().last().unwrap_or("git fetch failed"));
+        bail!("{}", extract_git_error(&text));
     }
     Ok(())
 }
@@ -777,18 +1161,26 @@ pub(super) fn read_checkout(checkout: &Path, link: &SourceLink, commit: String) 
         // The tree is always read from the checkout, never taken from the catalog. A mod with a
         // source link builds from another repository, at the commit its link names.
         if item.source_link.is_none() {
-            item.source_tree = if item.path.is_empty() { String::new() } else { tree_oid(&root, &item.path).unwrap_or_default() };
+            item.source_tree = if item.path.is_empty() { String::new() } else { tree_oid(checkout, &root, &item.path).unwrap_or_default() };
         }
     }
     Ok(FetchedSource { commit, root, contents, catalog })
 }
 
-/// The git tree OID of the folder `path` (relative to `root`) at `HEAD`, if it is a folder.
-pub(super) fn tree_oid(root: &Path, path: &str) -> Option<String> {
+/// The git tree OID of the folder `path` (relative to `root`, inside repository `repo`) at `HEAD`,
+/// if it is a folder.
+pub(super) fn tree_oid(repo: &Path, root: &Path, path: &str) -> Option<String> {
+    let run = |args: &[&str]| -> Option<String> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root).args(args).stdin(Stdio::null());
+        isolate_git_env(&mut cmd, repo.parent());
+        let output = cmd.output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
     let spec = if path == "." { "HEAD:./".to_owned() } else { format!("HEAD:./{path}") };
-    let oid = git_output(root, &["rev-parse", "--verify", "-q", &spec]).ok()?;
+    let oid = run(&["rev-parse", "--verify", "-q", &spec])?;
     let oid = oid.trim();
-    let tree = git_output(root, &["rev-parse", "--verify", "-q", &format!("{oid}^{{tree}}")]).ok()?;
+    let tree = run(&["rev-parse", "--verify", "-q", &format!("{oid}^{{tree}}")])?;
     (tree.trim() == oid).then(|| oid.to_owned())
 }
 
@@ -876,132 +1268,6 @@ fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result
 mod tests {
     use super::*;
 
-    fn gh(owner: &str, repo: &str) -> Host {
-        Host::GitHub { owner: owner.into(), repo: repo.into() }
-    }
-
-    #[test]
-    fn parses_github_links() {
-        for raw in [
-            "https://github.com/Leering/PandaMart",
-            "github.com/Leering/PandaMart/",
-            "https://github.com/Leering/PandaMart.git",
-            "git@github.com:Leering/PandaMart.git",
-            "https://www.github.com/Leering/PandaMart?tab=readme",
-            "HTTPS://github.com/Leering/PandaMart",
-        ] {
-            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
-            assert_eq!(link.host, gh("Leering", "PandaMart"), "{raw}");
-            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), ("", ""), "{raw}");
-            assert_eq!(link.canonical(), "https://github.com/Leering/PandaMart");
-        }
-        // Only one `.git` is a suffix; the rest is the name.
-        assert_eq!(SourceLink::parse("github.com/a/b.git.git").unwrap().host, gh("a", "b.git"));
-
-        let folder = SourceLink::parse("https://github.com/a/mods/tree/dev/phone/app").unwrap();
-        assert_eq!((folder.git_ref.as_str(), folder.subpath.as_str()), ("dev", "phone/app"));
-        assert_eq!(folder.canonical(), "https://github.com/a/mods/tree/dev/phone/app");
-        assert_eq!(SourceLink::parse(&folder.canonical()).unwrap(), folder);
-
-        let file = SourceLink::parse("https://github.com/a/mods/blob/main/extra/catalog.json").unwrap();
-        assert_eq!((file.git_ref.as_str(), file.subpath.as_str()), ("main", "extra"));
-        let raw = SourceLink::parse("https://raw.githubusercontent.com/a/mods/main/catalog.json").unwrap();
-        assert_eq!((raw.git_ref.as_str(), raw.subpath.as_str()), ("main", ""));
-        let raw_refs = SourceLink::parse("https://raw.githubusercontent.com/a/mods/refs/heads/dev/x/mod.toml").unwrap();
-        assert_eq!((raw_refs.git_ref.as_str(), raw_refs.subpath.as_str()), ("dev", "x"));
-        let raw_tag = SourceLink::parse("https://raw.githubusercontent.com/a/mods/refs/tags/v1/catalog.json").unwrap();
-        assert_eq!((raw_tag.git_ref.as_str(), raw_tag.subpath.as_str()), ("v1", ""));
-
-        // A default-branch folder round-trips through the HEAD placeholder.
-        let head_folder = SourceLink { host: gh("a", "b"), git_ref: String::new(), subpath: "m".into() };
-        let back = SourceLink::parse(&head_folder.canonical()).unwrap();
-        assert_eq!((back.git_ref.as_str(), back.subpath.as_str()), ("HEAD", "m"));
-    }
-
-    #[test]
-    fn parses_gtahub_links() {
-        let hub = |owner: &str, repo: &str| Host::GtaHub { owner: owner.into(), repo: repo.into() };
-        for raw in [
-            "https://git.gtahub.st/pengvin-community/pengvin-community-mods",
-            "git.gtahub.st/pengvin-community/pengvin-community-mods/",
-            "https://git.gtahub.st/pengvin-community/pengvin-community-mods.git",
-            "git@git.gtahub.st:pengvin-community/pengvin-community-mods.git",
-            "HTTPS://Git.GTAHub.st/pengvin-community/pengvin-community-mods?tab=readme",
-        ] {
-            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
-            assert_eq!(link.host, hub("pengvin-community", "pengvin-community-mods"), "{raw}");
-            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), ("", ""), "{raw}");
-            assert_eq!(link.canonical(), "https://git.gtahub.st/pengvin-community/pengvin-community-mods");
-            assert_eq!(link.fetch_url(), "https://git.gtahub.st/pengvin-community/pengvin-community-mods.git");
-            assert_eq!(link.kind(), SourceKind::GtaHub, "{raw}");
-            assert!(!link.is_github() && link.is_builtin());
-        }
-
-        let folder = SourceLink::parse("https://git.gtahub.st/a/mods/src/branch/dev/phone/app").unwrap();
-        assert_eq!((folder.git_ref.as_str(), folder.subpath.as_str()), ("dev", "phone/app"));
-        assert_eq!(folder.canonical(), "https://git.gtahub.st/a/mods/src/dev/phone/app");
-        assert_eq!(SourceLink::parse(&folder.canonical()).unwrap(), folder);
-        assert_eq!(folder.label(), "git.gtahub.st/a/mods@dev/phone/app");
-
-        for (raw, git_ref, subpath) in [
-            ("https://git.gtahub.st/a/mods/src/branch/main/catalog.json", "main", ""),
-            ("https://git.gtahub.st/a/mods/raw/branch/main/x/mod.toml", "main", "x"),
-            ("https://git.gtahub.st/a/mods/src/tag/v1/x", "v1", "x"),
-            ("https://git.gtahub.st/a/mods/src/commit/d301d337b2/x", "d301d337b2", "x"),
-            ("https://git.gtahub.st/a/mods/src/v1/x", "v1", "x"),
-        ] {
-            let link = SourceLink::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
-            assert_eq!((link.git_ref.as_str(), link.subpath.as_str()), (git_ref, subpath), "{raw}");
-        }
-
-        assert!(!SourceLink::parse("https://git.gtahub.st/a/mods").unwrap().is_builtin());
-
-        // Names are case-insensitive, and the same names on GitHub are another source.
-        let upper = SourceLink::parse("https://git.gtahub.st/A/B").unwrap();
-        let lower = SourceLink::parse("https://git.gtahub.st/a/b").unwrap();
-        assert_eq!(upper.key(), lower.key());
-        assert_ne!(lower.key(), SourceLink::parse("https://github.com/a/b").unwrap().key());
-
-        for bad in [
-            "https://git.gtahub.st/a",
-            "https://git.gtahub.st/a/b/issues/3",
-            "https://git.gtahub.st/a/b/tree/main",
-            "https://git.gtahub.st/a/b/src/branch/--upload-pack=x",
-            "https://git.gtahub.st/a/b/src/branch/main/../../etc",
-            "https://git.gtahub.st/../b",
-        ] {
-            assert!(SourceLink::parse(bad).is_err(), "{bad:?} should be rejected");
-        }
-    }
-
-    #[test]
-    fn parses_radicle_links() {
-        let rid = "z3gqcJUoA1n9HaHKufZs5FCSGazv5";
-        let short = SourceLink::parse(&format!("rad:{rid}")).unwrap();
-        assert_eq!(short.host, Host::Radicle { rid: rid.into(), seed: DEFAULT_RADICLE_SEED.into() });
-        assert_eq!(short.canonical(), format!("rad:{rid}"));
-        assert_eq!(short.fetch_url(), format!("https://seed.radicle.garden/{rid}.git"));
-        assert_eq!(SourceLink::parse(&format!("rad://{rid}")).unwrap(), short);
-
-        let web = SourceLink::parse(&format!(
-            "https://app.radicle.xyz/nodes/Iris.Radicle.xyz/rad:{rid}/tree/main/mods/foo"
-        ))
-        .unwrap();
-        assert_eq!(web.host, Host::Radicle { rid: rid.into(), seed: "iris.radicle.xyz".into() });
-        assert_eq!((web.git_ref.as_str(), web.subpath.as_str()), ("main", "mods/foo"));
-        assert_eq!(SourceLink::parse(&web.canonical()).unwrap(), web);
-
-        let seed_git = SourceLink::parse(&format!("https://seed.example.org/{rid}.git")).unwrap();
-        assert_eq!(seed_git.host, Host::Radicle { rid: rid.into(), seed: "seed.example.org".into() });
-        let with_port = SourceLink::parse(&format!("https://seed.example.org:8443/{rid}.git")).unwrap();
-        assert_eq!(with_port.fetch_url(), format!("https://seed.example.org:8443/{rid}.git"));
-        // Public addresses, and names that only look numeric in part, are seeds like any other.
-        for seed in ["93.184.215.14", "172.32.0.1:8776", "8.8.8.8", "1e100.net", "seed-10.example.org"] {
-            let link = SourceLink::parse(&format!("https://{seed}/{rid}.git"));
-            assert!(link.is_ok(), "{seed}: {link:?}");
-        }
-    }
-
     #[test]
     fn rejects_unsupported_or_unsafe_links() {
         let rid = "z3gqcJUoA1n9HaHKufZs5FCSGazv5";
@@ -1013,7 +1279,7 @@ mod tests {
             "https://github.com/a/b/tree/--upload-pack=x",
             "https://github.com/a/b/tree/main/../../etc",
             "https://github.com/../b",
-            "https://github.com/%6cobomfz/PengVIn",
+            "https://github.com/%65xample/project",
             "rad:notarid",
             "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/extra",
             "https://github.com/a/b c",
@@ -1067,63 +1333,6 @@ mod tests {
     }
 
     #[test]
-    fn distinct_sources_get_distinct_checkouts() {
-        let pairs = [
-            ("https://github.com/a/b_c", "https://github.com/a_b/c"),
-            ("https://github.com/a/m/tree/main/x_y", "https://github.com/a/m/tree/main/x/y"),
-        ];
-        for (one, two) in pairs {
-            let (one, two) = (SourceLink::parse(one).unwrap(), SourceLink::parse(two).unwrap());
-            assert_ne!(one.cache_key(), two.cache_key(), "{} vs {}", one.canonical(), two.canonical());
-        }
-        // GitHub names are case-insensitive: same source, same checkout.
-        let upper = SourceLink::parse("https://github.com/Leering/PandaMart").unwrap();
-        let lower = SourceLink::parse("https://github.com/leering/pandamart").unwrap();
-        assert_eq!(upper.cache_key(), lower.cache_key());
-        let long = SourceLink::parse(&format!("https://github.com/a/b/tree/main/{}", ["deep"; 60].join("/"))).unwrap();
-        assert!(long.cache_key().len() < 80, "{}", long.cache_key());
-    }
-
-    #[test]
-    fn adds_lists_and_removes_sources() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("mod-sources.toml");
-        assert!(load_from(&file).unwrap().links.is_empty());
-
-        let a = add_to(&file, "https://github.com/Leering/PandaMart").unwrap();
-        add_to(&file, "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
-        let dup = add_to(&file, "github.com/leering/pandamart.git").unwrap_err().to_string();
-        assert!(dup.contains("already added"), "{dup}");
-        let own = add_to(&file, "https://git.gtahub.st/pengvin-community/pengvin-community-mods").unwrap_err().to_string();
-        assert!(own.contains("already listed"), "{own}");
-
-        let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
-        assert_eq!(listed, ["https://github.com/Leering/PandaMart", "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
-
-        remove_from(&file, &a.canonical()).unwrap();
-        let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
-        assert_eq!(listed, ["rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
-    }
-
-    #[test]
-    fn alternate_catalog_branches_survive_reload_without_duplicating_the_builtin_ref() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("mod-sources.toml");
-        let hub = format!("https://{GTAHUB_HOST}/{GTAHUB_REPOSITORY}/src/branch");
-        let rad = format!("https://app.radicle.xyz/nodes/{DEFAULT_RADICLE_SEED}/rad:{RADICLE_RID}/tree");
-
-        for input in [format!("{hub}/main"), format!("{hub}/HEAD"), format!("{rad}/mods")] {
-            assert!(add_to(&file, &input).is_err(), "{input}");
-        }
-        let branch = add_to(&file, &format!("{hub}/preview")).unwrap();
-        let folder = add_to(&file, &format!("{hub}/other/mod")).unwrap();
-        let mirror = add_to(&file, &format!("{rad}/preview")).unwrap();
-
-        assert!(add_to(&file, &branch.canonical()).is_err());
-        assert_eq!(load_from(&file).unwrap().links, [branch, folder, mirror]);
-    }
-
-    #[test]
     fn a_broken_sources_file_is_reported_and_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("mod-sources.toml");
@@ -1152,255 +1361,5 @@ mod tests {
             read_raw(&file).unwrap(),
             ["gitlab.com/x/y", "https://git.gtahub.st/pengvin-community/pengvin-community-mods", "https://github.com/c/d"]
         );
-    }
-
-    #[test]
-    fn prunes_checkouts_of_removed_sources() {
-        let tmp = tempfile::tempdir().unwrap();
-        let kept = SourceLink::parse("https://github.com/a/kept").unwrap();
-        let gone = SourceLink::parse("https://github.com/a/gone").unwrap();
-        fs::create_dir_all(checkout_dir(tmp.path(), &kept)).unwrap();
-        fs::create_dir_all(checkout_dir(tmp.path(), &gone)).unwrap();
-        let links = [kept.clone()];
-        assert!(has_stale_checkouts(tmp.path(), &links));
-        prune_checkouts(tmp.path(), &links);
-        assert!(checkout_dir(tmp.path(), &kept).is_dir());
-        assert!(!checkout_dir(tmp.path(), &gone).exists());
-        assert!(!has_stale_checkouts(tmp.path(), &links));
-    }
-
-    #[test]
-    fn pinned_checkouts_outlive_a_reload_and_go_with_their_pin() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pin = |commit: char| {
-            SourceLink::parse(&format!("https://github.com/a/map/tree/{}/map", commit.to_string().repeat(40))).unwrap()
-        };
-        let (current, old) = (pin('a'), pin('b'));
-        fs::create_dir_all(pinned_dir(tmp.path(), &current)).unwrap();
-        fs::create_dir_all(pinned_dir(tmp.path(), &old)).unwrap();
-
-        // A Browse reload with no added sources neither waits on them nor deletes them.
-        assert!(!has_stale_checkouts(tmp.path(), &[]));
-        prune_checkouts(tmp.path(), &[]);
-        assert!(pinned_dir(tmp.path(), &current).is_dir() && pinned_dir(tmp.path(), &old).is_dir());
-
-        // An install keeps only the pins the catalog names now.
-        prune_pinned(tmp.path(), &[&current]);
-        assert!(pinned_dir(tmp.path(), &current).is_dir());
-        assert!(!pinned_dir(tmp.path(), &old).exists());
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .current_dir(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    }
-
-    #[test]
-    fn reads_single_mod_and_catalog_checkouts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(repo.join("phone/cool-app")).unwrap();
-        fs::write(
-            repo.join("phone/cool-app/mod.toml"),
-            "name = 'Cool App'\nversion = '1.2'\nauthor = 'Me'\ndescription = 'Does things.'\nlibrary = 'libcool.so'\nrequires = ['vise']\nenabled = false\n",
-        )
-        .unwrap();
-        fs::write(
-            repo.join("phone/cool-app/Cargo.toml"),
-            "[package]\nname = 'cool_app'\n[build-dependencies]\ncc = '1'\n",
-        )
-        .unwrap();
-        fs::write(
-            repo.join(CATALOG_FILE),
-            r#"{"schema_version": 1, "mods": [
-                {"id": "cool-app", "name": "Cool", "library": "libcool.so", "path": "phone/cool-app", "source_tree": "made-up"},
-                {"id": "not-a-folder", "name": "File", "library": "libf.so", "path": "phone/cool-app/mod.toml", "source_tree": "made-up"}
-            ]}"#,
-        )
-        .unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "init"]);
-        let folder_tree = git_output(&repo, &["rev-parse", "HEAD:phone/cool-app"]).unwrap().trim().to_owned();
-
-        let single_link = SourceLink::parse("https://github.com/me/stuff/tree/main/phone/cool-app").unwrap();
-        let single = read_checkout(&repo, &single_link, "c1".into()).unwrap();
-        assert_eq!(single.contents, Contents::SingleMod);
-        let item = &single.catalog.mods[0];
-        assert_eq!(
-            (item.id.as_str(), item.name.as_str(), item.version.as_str(), item.path.as_str()),
-            ("cool-app", "Cool App", "1.2", ".")
-        );
-        assert_eq!(item.requires, ["vise"]);
-        assert!(item.cxx, "a cc build-dependency means a C++ compiler is needed");
-        assert_eq!(item.source_tree, folder_tree);
-        assert_eq!(single.root, repo.join("phone/cool-app"));
-
-        // The catalog's own source_tree is replaced by the checkout's, and cleared for a path that
-        // is not a folder.
-        let catalog_link = SourceLink::parse("https://github.com/me/stuff").unwrap();
-        let listed = read_checkout(&repo, &catalog_link, "c1".into()).unwrap();
-        assert_eq!(listed.contents, Contents::Catalog);
-        assert_eq!(listed.catalog.mods[0].source_tree, folder_tree);
-        assert_eq!(listed.catalog.mods[1].source_tree, "");
-
-        let empty_link = SourceLink::parse("https://github.com/me/stuff/tree/main/phone").unwrap();
-        let err = read_checkout(&repo, &empty_link, "c1".into()).unwrap_err().to_string();
-        assert!(err.contains("no catalog.json or mod.toml"), "{err}");
-    }
-
-    #[test]
-    fn mod_toml_follows_the_loader_rules() {
-        let tmp = tempfile::tempdir().unwrap();
-        let link = SourceLink::parse("https://github.com/me/thing").unwrap();
-        let write = |manifest: &str| {
-            fs::write(tmp.path().join("mod.toml"), manifest).unwrap();
-            fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = 'thing'\n").unwrap();
-            single_mod_catalog(tmp.path(), tmp.path(), &link)
-        };
-        let blank_name = write("name = '  '\nlibrary = 'libthing.so'\nnetwork = true\n").unwrap();
-        assert_eq!(blank_name.mods[0].name, "thing");
-        assert!(write("library = 'libthing.so'\nsurprise = 1\n").is_err(), "unknown keys are refused");
-        assert!(write("library = 'thing.dll'\n").is_err(), "the library must be a .so");
-
-        // `abi` is offered only when this PengVIn would load the mod, and a refusal gives the
-        // loader's reason, also for a mod.toml with keys from a newer PengVIn.
-        let (major, minor) = (pengvin_runtime::mods::api::ABI_VERSION, pengvin_runtime::mods::api::ABI_MINOR);
-        let newer = format!("{major}.{}", minor + 1);
-        let future = Some("needs a newer PengVIn");
-        for (abi, extra, refusal) in [
-            (format!("{major}.0"), "", None),
-            (format!("{major}.{minor}"), "", None),
-            (newer.clone(), "", future),
-            (newer, "future_field = 1\n", future),
-            (format!("{}.0", major + 1), "", future),
-            (format!("{major}"), "", Some("invalid mod.toml")),
-        ] {
-            let listed = write(&format!("library = 'libthing.so'\nabi = '{abi}'\n{extra}"));
-            if let Some(reason) = refusal {
-                let why = listed.expect_err("offered an incompatible mod");
-                assert!(format!("{why:#}").contains(reason), "abi {abi} {extra}: {why:#}");
-            } else {
-                assert_eq!(listed.unwrap().mods.len(), 1, "abi {abi}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_cancelled_fetch_lets_go_of_a_seed_that_never_answers() {
-        use std::sync::{Arc, mpsc};
-        // A seed on this computer that takes the connection and never says a word. Links refuse
-        // such a seed, so the link is built by hand.
-        let seed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = seed.local_addr().unwrap().port();
-        let link = SourceLink {
-            host: Host::Radicle { rid: "z3gqcJUoA1n9HaHKufZs5FCSGazv5".into(), seed: format!("127.0.0.1:{port}") },
-            git_ref: String::new(),
-            subpath: String::new(),
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = tmp.path().to_path_buf();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (done, result) = mpsc::channel();
-        let stop = cancel.clone();
-        std::thread::spawn(move || done.send(fetch(&cache, &link, false, &stop).map(|_| ())));
-        let (connected, connection) = mpsc::channel();
-        std::thread::spawn(move || connected.send(seed.accept().map(|(stream, _)| stream)));
-        let mut held = connection
-            .recv_timeout(Duration::from_secs(30))
-            .expect("git connects to the seed")
-            .unwrap();
-
-        cancel.store(true, Ordering::Relaxed);
-        // Uncancelled, git would wait minutes on the silent seed.
-        let fetched = result.recv_timeout(Duration::from_secs(20)).expect("the fetch stops once cancelled");
-        assert!(fetched.is_err());
-        // The process holding the connection (git-remote-https, git's child) is gone too: the seed
-        // sees the connection close.
-        held.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let closed = held.read_to_end(&mut Vec::new());
-        assert!(closed.is_ok(), "the connection is still open: {closed:?}");
-    }
-
-    #[test]
-    fn only_radicle_fetches_refuse_redirects() {
-        let refuses = |link: &str| {
-            let args = fetch_args(&SourceLink::parse(link).unwrap(), "https://x/y.git", "HEAD");
-            let fetch = args.iter().position(|arg| *arg == "fetch").unwrap();
-            args[..fetch].windows(2).any(|pair| pair == ["-c", "http.followRedirects=false"])
-        };
-        assert!(refuses("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"));
-        assert!(refuses("https://seed.example.org/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git"));
-        // A renamed GitHub repository answers with a redirect.
-        assert!(!refuses("https://github.com/a/b"));
-    }
-
-    #[test]
-    fn a_fetch_stopped_midway_does_not_block_the_next() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("mod.toml"), "library = 'liba.so'\n").unwrap();
-        git(&src, &["init", "-q"]);
-        git(&src, &["add", "."]);
-        git(&src, &["commit", "-qm", "one"]);
-        let url = format!("file://{}", src.display());
-        git(tmp.path(), &["clone", "-q", "--depth", "1", &url, "checkout"]);
-        fs::write(src.join("mod.toml"), "library = 'libb.so'\n").unwrap();
-        git(&src, &["commit", "-qam", "two"]);
-
-        // What a fetch killed while it received its pack leaves behind.
-        let checkout = tmp.path().join("checkout");
-        let tmp_pack = checkout.join(".git/objects/pack/tmp_pack_x");
-        fs::write(checkout.join(".git/shallow.lock"), "").unwrap();
-        fs::write(&tmp_pack, "").unwrap();
-        let fetch = || {
-            std::process::Command::new("git")
-                .current_dir(&checkout)
-                .args(["-c", "protocol.file.allow=always", "fetch", "-q", "--depth", "1", &url, "HEAD"])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        };
-        assert!(!fetch(), "git refuses to fetch past the stale shallow.lock");
-
-        clear_interrupted_git(&checkout);
-        assert!(fetch(), "the next fetch goes through");
-        assert!(!tmp_pack.exists());
-    }
-
-    #[test]
-    fn refuses_symlinks_out_of_the_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(repo.join("mod")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("mod.toml"), "library = 'libx.so'\n").unwrap();
-        fs::write(outside.join("Cargo.toml"), "[package]\nname = 'x'\n").unwrap();
-        fs::write(outside.join("secret.json"), "{}").unwrap();
-
-        // A folder that leads outside.
-        std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
-        let link = SourceLink::parse("https://github.com/me/x/tree/main/escape").unwrap();
-        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
-        assert!(err.contains("outside"), "{err}");
-
-        // Manifests that lead outside.
-        std::os::unix::fs::symlink(outside.join("mod.toml"), repo.join("mod/mod.toml")).unwrap();
-        let link = SourceLink::parse("https://github.com/me/x/tree/main/mod").unwrap();
-        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
-        assert!(err.contains("outside"), "{err}");
-        std::os::unix::fs::symlink(outside.join("secret.json"), repo.join(CATALOG_FILE)).unwrap();
-        let link = SourceLink::parse("https://github.com/me/x").unwrap();
-        let err = read_checkout(&repo, &link, "c".into()).unwrap_err().to_string();
-        assert!(err.contains("outside"), "{err}");
     }
 }

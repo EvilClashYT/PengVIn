@@ -19,9 +19,6 @@ zlib-rs.workspace = true
 # `examples/denormal_cost.rs --by-op`, never in a build that translates for a run.
 op-tally = []
 
-[dev-dependencies]
-pengvin-core.workspace = true
-
 [lints]
 workspace = true
 

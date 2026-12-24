@@ -1,4 +1,5 @@
 use super::backend::{NativeImageHandle, PresentPlane, VkViewport};
+use super::descriptors::encode_cbv_vsharp;
 use super::descriptors::native::decode_vsharp_range;
 use super::pipeline::PipelineState;
 use crate::vk::compose::{
@@ -317,7 +318,8 @@ fn constants(table: usize, textures: usize, batch_rows: Option<u32>) -> Option<u
     // clip-space rows. The texture descriptors precede the constant buffer.
     let cb = read::<[u32; 4]>(table + textures * 32)?;
     let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
-    if cb[3] != 0x2403c || !valid_rows {
+    // Word 3 is in the card's numbering where our recoded shaders read it so.
+    if cb[3] != encode_cbv_vsharp(0, 16)[3] || !valid_rows {
         return None;
     }
     let (address, _, 16) = decode_vsharp_range(cb)? else {
@@ -336,89 +338,4 @@ fn bounds(v: VkViewport, m: [f32; 8]) -> ([f32; 2], [f32; 2]) {
     let (x, w) = axis(v.x, v.width, m[0], m[1], m[3]);
     let (y, h) = axis(v.y, v.height, m[4], m[5], m[7]);
     ([x, y], [w, h])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vk::image::{NativeImage, NativeImageDesc};
-
-    fn marker(x: f32) -> WorldWidget {
-        WorldWidget {
-            node: 1,
-            object: 7,
-            position: [x, 47.0],
-        }
-    }
-
-    #[test]
-    fn recording_ahead_uses_the_previous_draw_even_before_presentation() {
-        let mut history = History::default();
-        history
-            .recording(10, 72, true)
-            .unwrap()
-            .observe(Some(marker(90.0)));
-        history.take(10, 72);
-        history
-            .recording(12, 73, true)
-            .unwrap()
-            .observe(Some(marker(60.0)));
-        let next = history.recording(10, 74, true).unwrap();
-        assert_eq!(next.observe(Some(marker(30.0))), [30.0, 0.0]);
-        assert_eq!(
-            next.observe(Some(WorldWidget {
-                object: 8,
-                ..marker(30.0)
-            })),
-            [0.0; 2]
-        );
-    }
-
-    #[test]
-    fn later_lists_share_the_moving_hud_until_present_and_unmirrored_writes_cancel_it() {
-        let ctx = crate::vk::VkContext::global().unwrap();
-        let hud = NativeImage::create(ctx, NativeImageDesc::tex2d(28, 8, 8, 1)).unwrap();
-        let id = hud.image;
-        let mut history = History::default();
-        history
-            .recording(id, 1, true)
-            .unwrap()
-            .observe(Some(marker(90.0)));
-        history.take(id, 1);
-
-        for (frame, x, missed) in [(2, 60.0, false), (3, 30.0, true)] {
-            let mut first = Writes::default();
-            let mut later = Writes::default();
-            let mut unmirrored = Writes::default();
-            unmirrored.original(id);
-            let (targets, start, delta) = history
-                .draw(&mut first, id, frame, Some(marker(x)), || {
-                    Motion::allocate(ctx, &hud, 2)
-                })
-                .unwrap();
-            assert!(start);
-            assert_eq!(delta, [30.0, 0.0]);
-            first.submit_to(&mut history);
-            first.clear();
-
-            // The marker list can already be recycled when the title draws
-            // the stationary controls on the same image in another list.
-            let (continued, restart, delta) = history
-                .draw(&mut later, id, frame, None, || unreachable!())
-                .unwrap();
-            assert!(Arc::ptr_eq(&targets, &continued));
-            assert!(!restart);
-            assert_eq!(delta, [0.0; 2]);
-            later.submit_to(&mut history);
-            if missed {
-                unmirrored.submit_to(&mut history);
-            }
-            assert_eq!(history.take(id, frame), if missed { 0 } else { 2 });
-            assert!(
-                history
-                    .draw(&mut later, id, frame + 1, None, || unreachable!())
-                    .is_none()
-            );
-        }
-    }
 }

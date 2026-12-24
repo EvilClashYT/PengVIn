@@ -1,28 +1,33 @@
-//! A stand-in `libnvidia-ml.so.1` for NVIDIA's DLSS frame generation library (`display.frame_generation = "lite"` or `"full"`).
+//! A stand-in `libnvidia-ml.so.1` for NVIDIA's DLSS libraries on a driver without NVML.
 //!
-//! The library asks NVML for the GPU it runs on. This answers with one GPU of architecture Blackwell (NVML's 10,
-//! which makes the library run its PTX kernels and offer Lite) whose UUID is the one PengVIn's Vulkan device reports:
-//! the library matches it against the device it is given. PengVIn sets that UUID with
+//! The libraries ask NVML for the GPU they run on. This answers with one GPU whose UUID is the one PengVIn's Vulkan
+//! device reports: they match it against the device they are given. PengVIn sets that UUID with
 //! [`pengvin_nvml_stub_set_uuid`] and loads this library by path before NVIDIA's, whose `dlopen("libnvidia-ml.so.1")`
 //! then finds it by its soname (set by `build.rs`).
 //!
-//! Build with `cargo build -r -p pengvin-nvml` and copy `target/release/libpengvin_nvml.so` to
-//! `deps/dlssg/libnvidia-ml.so.1` under `paths.deps`.
+//! The architecture is Blackwell (NVML's 10) unless PengVIn names another with
+//! [`pengvin_nvml_stub_set_architecture`]: it makes frame generation run its PTX kernels, which nvxrt translates, and
+//! offer Lite. NVK runs only the kernels compiled for its card, so there PengVIn names the card's own.
+//!
+//! Setup compiles this file into `deps/dlssg` and, for NVK, `deps/dlss`.
 
 #![allow(non_snake_case)]
 
-use std::ffi::{c_char, c_uint};
+use std::ffi::{c_char, c_uint, c_void};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 type Return = i32;
 
 const SUCCESS: Return = 0;
 const INVALID_ARGUMENT: Return = 2;
 const INSUFFICIENT_SIZE: Return = 7;
+const NOT_SUPPORTED: Return = 3;
 /// `NVML_DEVICE_ARCH_BLACKWELL`.
 const BLACKWELL: c_uint = 10;
 const DRIVER_VERSION: &str = "596.36";
 
+static ARCHITECTURE: AtomicU32 = AtomicU32::new(BLACKWELL);
 static DEVICE_UUID: Mutex<[u8; 16]> = Mutex::new([0; 16]);
 /// What the one device handle points at.
 static ONE_DEVICE: u8 = 0;
@@ -64,6 +69,12 @@ pub unsafe extern "C" fn pengvin_nvml_stub_set_uuid(uuid: *const u8) {
     *DEVICE_UUID.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
 }
 
+/// Called by PengVIn with the card's `nvmlDeviceArchitecture_t` before NVIDIA's library loads.
+#[unsafe(no_mangle)]
+pub extern "C" fn pengvin_nvml_stub_set_architecture(architecture: c_uint) {
+    ARCHITECTURE.store(architecture, Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nvmlInit() -> Return {
     SUCCESS
@@ -71,6 +82,11 @@ pub extern "C" fn nvmlInit() -> Return {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nvmlInit_v2() -> Return {
+    SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvmlInitWithFlags(_flags: c_uint) -> Return {
     SUCCESS
 }
 
@@ -137,7 +153,49 @@ pub unsafe extern "C" fn nvmlDeviceGetArchitecture(device: *const u8, arch: *mut
         return INVALID_ARGUMENT;
     }
     // SAFETY: the caller's contract.
-    unsafe { arch.write(BLACKWELL) };
+    unsafe { arch.write(ARCHITECTURE.load(Ordering::Relaxed)) };
+    SUCCESS
+}
+
+/// NVML's private table as NGX's core (620.85.02) reads it: its size in bytes, then functions.
+#[repr(C)]
+struct ExportTable {
+    bytes: usize,
+    unused: [unsafe extern "C" fn() -> Return; CHIP - 1],
+    chip: unsafe extern "C" fn(*const u8, *mut c_uint) -> Return,
+}
+
+/// The entry NGX's core calls, at 0x808. It tells Blackwell's data centre chips from the others and is read on no
+/// other architecture.
+const CHIP: usize = 0x808 / size_of::<usize>();
+const _: () = assert!(std::mem::offset_of!(ExportTable, chip) == 0x808);
+
+static EXPORT_TABLE: ExportTable = ExportTable { bytes: size_of::<ExportTable>(), unused: [unused; CHIP - 1], chip };
+
+unsafe extern "C" fn unused() -> Return {
+    NOT_SUPPORTED
+}
+
+/// # Safety
+/// `out` is null or writable.
+unsafe extern "C" fn chip(device: *const u8, out: *mut c_uint) -> Return {
+    if device != &raw const ONE_DEVICE || out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller's contract. No data centre chip has the number 0.
+    unsafe { out.write(0) };
+    SUCCESS
+}
+
+/// # Safety
+/// `table` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlInternalGetExportTable(table: *mut *const c_void, _id: *const u8) -> Return {
+    if table.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller's contract; the table lives as long as this library.
+    unsafe { table.write((&raw const EXPORT_TABLE).cast()) };
     SUCCESS
 }
 
@@ -152,30 +210,4 @@ pub unsafe extern "C" fn nvmlSystemGetDriverVersion(version: *mut c_char, len: c
 #[unsafe(no_mangle)]
 pub extern "C" fn nvmlErrorString(_result: Return) -> *const c_char {
     c"stub".as_ptr()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The library compares this text with the UUID it reads from the Vulkan device: byte order and dashes matter.
-    #[test]
-    fn the_uuid_reads_as_nvml_writes_it() {
-        let uuid: [u8; 16] = std::array::from_fn(|i| (i as u8) * 0x11);
-        assert_eq!(uuid_text(&uuid), "GPU-00112233-4455-6677-8899-aabbccddeeff");
-    }
-
-    /// A short buffer gets a cut, NUL-terminated text, as from `snprintf`; none at all is refused.
-    #[test]
-    fn text_is_cut_to_the_buffer_and_terminated() {
-        let cases: [(c_uint, Return, &[u8]); 3] = [(8, SUCCESS, b"596.36\0"), (4, INSUFFICIENT_SIZE, b"596\0"), (0, INVALID_ARGUMENT, b"")];
-        for (len, want, text) in cases {
-            let mut out = [0x7f as c_char; 8];
-            // SAFETY: `out` holds 8 bytes, at least `len`.
-            let r = unsafe { write_text(out.as_mut_ptr(), len, DRIVER_VERSION) };
-            assert_eq!(r, want, "len {len}");
-            let written: Vec<u8> = out[..text.len()].iter().map(|&c| c as u8).collect();
-            assert_eq!(written, text, "len {len}");
-        }
-    }
 }

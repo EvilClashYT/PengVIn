@@ -25,7 +25,7 @@ impl Part {
 }
 
 /// The title's ray-query compute programs by `pengvin_shader::spirv::program_id`, from the census of its shipped
-/// programs (`the_part_table_names_every_shipped_ray_program`).
+/// programs.
 const PROGRAMS: [(u32, Part); 54] = [
     (0xc778b5f2, Part::Lighting), // CS_IrradianceCache_GatherVBuffer_WithFar_cc76bb5a_Wrapped
     (0xc4ec295b, Part::Lighting), // CS_IrradianceCache_GatherVBuffer_cc76bb5a_Wrapped

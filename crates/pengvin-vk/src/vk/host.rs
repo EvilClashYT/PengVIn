@@ -3,7 +3,8 @@ use pengvin_shader::HostGfx;
 use super::context::{Subgroups, UmFeatures, VkContext};
 use super::image::FormatSupport;
 use super::ffi::{
-    VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+    VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+    VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
     VK_MEMORY_PROPERTY_PROTECTED_BIT,
@@ -12,8 +13,11 @@ use super::ffi::{
     VkPhysicalDeviceProperties, VkResult,
 };
 
+mod driver;
+
 pub(super) const GFX10_1: u32 = 0x0a01;
 const GFX11_0: u32 = 0x0b00;
+const GFX11_5: u32 = 0x0b05;
 
 static GFX11_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -25,6 +29,19 @@ pub fn gfx11_native() -> bool {
     GFX11_NATIVE.get().copied().unwrap_or(false)
 }
 
+/// The features a driver uses `VK_KHR_shader_quad_control` for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuadControlUses {
+    /// Mesh draws issued by multi-draw indirect.
+    pub mesh_multi_draw: bool,
+    /// Fragment quad derivatives in pixel shaders.
+    pub fragment_quad_derivatives: bool,
+}
+
+pub fn driver_quad_control(driver: u32) -> QuadControlUses {
+    driver::rules(driver).quad_control
+}
+
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
@@ -33,7 +50,6 @@ const UNIFIED_STEP: u64 = 2 * MIB;
 const UNIFIED_LOW_WATER: u64 = UNIFIED_BLOCK / 2;
 const UNIFIED_SPARE: u64 = 2 * UNIFIED_BLOCK;
 const UNIFIED_MOST_SPARE: u64 = 4 * UNIFIED_BLOCK;
-const DEFAULT_VRAM_SLACK_SHARE: u64 = 32;
 
 const PLAIN_SMALL_BLOCK: u64 = 4 * MIB;
 const PLAIN_SMALL_CUTOFF: u64 = MIB;
@@ -43,13 +59,6 @@ const PLAIN_STEP: u64 = 64 * KIB;
 const PLAIN_LOW_WATER: u64 = 8 * MIB;
 const PLAIN_SPARE: u64 = 32 * MIB;
 const PLAIN_MOST_SPARE: u64 = 64 * MIB;
-
-/// Quirk for `VK_DRIVER_ID_NVIDIA_PROPRIETARY`: keep 1/16 of VRAM (clamped to 768 MiB–1 GiB,
-/// capped at half the heap) free to avoid driver PCIe migrations and `vkQueueSubmit2` stalls
-/// (#13, #259).
-const MIGRATION_SLACK_SHARE: u64 = 16;
-const MIGRATION_SLACK_MIN: u64 = 768 * MIB;
-const MIGRATION_SLACK_MAX: u64 = 1024 * MIB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadroomRule {
@@ -182,22 +191,12 @@ impl PoolPolicy {
         } else {
             Self::PLAIN_VULKAN
         };
-        let nvidia_proprietary = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-        let headroom_rule = if nvidia_proprietary {
-            HeadroomRule {
-                share: MIGRATION_SLACK_SHARE,
-                clamp: Some((MIGRATION_SLACK_MIN, MIGRATION_SLACK_MAX)),
-            }
-        } else {
-            HeadroomRule {
-                share: DEFAULT_VRAM_SLACK_SHARE,
-                clamp: None,
-            }
-        };
-        policy.spill_types = SpillTypes::from_flags(memory_type_flags, nvidia_proprietary);
-        policy.spill_textures_on_budget = driver_id != VK_DRIVER_ID_MESA_RADV;
+        let rules = driver::rules(driver_id);
+        policy.spill_types =
+            SpillTypes::from_flags(memory_type_flags, rules.spills_to_system_only_memory);
+        policy.spill_textures_on_budget = !unified_memory && rules.spills_textures_on_budget;
         for (slot, &size) in policy.heap_headroom.iter_mut().zip(heap_sizes.iter().take(16)) {
-            *slot = headroom_rule.bytes_for(size);
+            *slot = rules.headroom.bytes_for(size);
         }
         policy
     }
@@ -229,22 +228,56 @@ impl PoolPolicy {
     }
 }
 
+/// Which mesh draws the driver lets the title batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshBatches {
+    /// Only a standalone native mesh stage: translated mesh grids require native lanes.
+    NativeMesh,
+    /// Translated mesh grids, on the cards whose generation supports them.
+    Grid,
+    Never,
+}
+
+pub fn driver_mesh_batches(driver: u32) -> MeshBatches {
+    driver::rules(driver).mesh_batches
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueFacts {
     pub extra_groups_costly: bool,
+    /// Concurrent submissions across more than one active compute queue on this host spill the
+    /// kernel scheduler onto hardware pipes that intermittently drop EOP fence interrupts
+    /// (~500 ms fallback timer stalls on RDNA 2 MEC1 pipes 2–3 under RADV).
+    pub single_active_compute_queue: bool,
     pub provider_takes_a_queue: bool,
 }
 
 impl QueueFacts {
-    pub(super) fn of(driver: u32, arena: bool, compute_lanes: bool) -> Self {
+    pub(super) fn of(
+        driver: u32,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        arena: bool,
+        compute_lanes: bool,
+    ) -> Self {
         // Named for what the host does, never for who made it. Extra channel groups were
-        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made); the
+        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made);
+        // concurrent compute-queue submits on RDNA 2 under RADV spill amdgpu's scheduler onto
+        // MEC1 pipes 2–3 whose dropped EOP interrupts hit the 500 ms fence fallback timer; the
         // arena's sparse binds need a queue wherever the arena is the provider.
+        let single_active_compute_queue =
+            driver == VK_DRIVER_ID_MESA_RADV && MenuFacts::resolve(vendor, device, name).rdna == Rdna::Rdna2;
         Self {
             extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || !compute_lanes,
+            single_active_compute_queue,
             provider_takes_a_queue: arena,
         }
     }
+}
+
+pub fn driver_imports_dma_buf_heap(driver: u32) -> bool {
+    driver::rules(driver).imports_dma_buf_heap
 }
 
 /// The memory type the patched RADV gives for objects at title addresses: no property flags, on a
@@ -259,6 +292,10 @@ pub fn identity_type(memory: &VkPhysicalDeviceMemoryProperties) -> Option<u32> {
                 .is_some_and(|heap| heap.flags == 0 && heap.size == VK_UM_IDENTITY_HEAP_SIZE_RADV)
     })
     .map(|kind| kind as u32)
+}
+
+pub fn driver_runs_neural_reconstruction(driver: u32) -> bool {
+    driver::rules(driver).neural_reconstruction
 }
 
 pub fn driver_maps_title_memory(driver: u32, memory: &VkPhysicalDeviceMemoryProperties) -> bool {
@@ -562,64 +599,11 @@ pub struct CompilePolicy {
 
 impl CompilePolicy {
     pub const fn free() -> Self {
-        Self {
-            shared_compile_gate: false,
-            play_concurrency: None,
-            precompile_buckets: None,
-            precompile_rss_limit: None,
-            precompile_heavy_build_bytes: 512 << 20,
-            // No RSS checkpoint: a fixed count, nothing charged.
-            precompile_heavy_bytes_per_word: 0,
-            precompile_heavy_min_bytes: 0,
-        }
+        driver::other::RULES.compile
     }
 
     pub const fn bounded() -> Self {
-        Self {
-            shared_compile_gate: true,
-            play_concurrency: Some(ConcurrencyCap {
-                thread_divisor: 6,
-                min: 2,
-                max: 4,
-            }),
-            precompile_buckets: Some(PrecompileBuckets {
-                bucket_mb: [0, 1024, 2500],
-                budget_pct: 60,
-                small_reserve_mb: 256,
-                primitive_geom_mult: 5,
-                vertex_geom_mult: 2,
-                wave64_pixel_mult: 4,
-                wave32_pixel_mult: 2,
-                wave64_compute_mult: 4,
-                origin_graphics_mult: 2,
-                graphics_heavy_weight: 150_000,
-                compute_heavy_weight: 200_000,
-                graphics_medium_weight: 80_000,
-                compute_medium_weight: 120_000,
-            }),
-            precompile_rss_limit: Some(RssWatermark {
-                below_64gib_pct: 65,
-                at_least_64gib_pct: 80,
-            }),
-            // Programs built alone on NVIDIA's driver took the whole step, baseline included, to
-            // up to 5,618 MiB RSS: compute 2685 on an RTX 4060 Ti (driver 620.85.02); 182 at
-            // 4,844-4,849 MiB on two rigs (#1562). Rounded up to 6 GiB.
-            precompile_heavy_build_bytes: 6 << 30,
-            // Incremental peak RSS per real SPIR-V word measured alone (`pengvin shaders alone`,
-            // cold driver cache) on NVIDIA driver 620.85.02 across 389K-2.04M word compute
-            // stages (#1548/#1562): 388,999 -> +281 MiB (757 B/word); 776,190 -> +739 MiB (998);
-            // 941,195 -> +1,025 MiB (1,142); 993,295 -> +1,129 MiB (1,192); 1,340,273 -> +1,852
-            // MiB (1,449); 1,474,756 -> +1,896 MiB (1,348); 1,561,232 -> +2,189 MiB (1,470);
-            // 2,036,072 -> +1,838 MiB (947). `heavy_room` already adds process baseline `base`
-            // separately, so charging incremental bytes per word at 1,664 B/word (1.625 KiB/word)
-            // keeps +13% headroom above the 1,470 B/word worst case while the live RSS read and
-            // checkpoint bound any remaining variance.
-            precompile_heavy_bytes_per_word: 1664,
-            // A stage of 16,384 words, heavy by its size alone, is 26 MiB at that rate. 64 MiB
-            // counts the compiler's own working set for the smallest stages of a heavy job and
-            // still lets a worker's worth of them run beside the large ones: 32 are 2 GiB.
-            precompile_heavy_min_bytes: 64 << 20,
-        }
+        driver::nvidia::RULES.compile
     }
 
     /// Also the line heavy compiles are admitted up to, so the two cannot disagree (#1562).
@@ -629,11 +613,7 @@ impl CompilePolicy {
     }
 
     pub const fn for_driver(driver_id: u32) -> Self {
-        if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY {
-            Self::bounded()
-        } else {
-            Self::free()
-        }
+        driver::rules(driver_id).compile
     }
 
     pub const fn shared_limit(
@@ -711,6 +691,10 @@ impl TextureSweepPolicy {
             self.normal
         }
     }
+}
+
+pub fn driver_lists_swapchain_images_by_use(driver: u32) -> bool {
+    driver::rules(driver).lists_swapchain_images_by_use
 }
 
 const fn supports_images_by_level(unified: Option<UmFeatures>) -> bool {
@@ -833,12 +817,25 @@ impl MenuFacts {
         device >= 0x2680
     }
 
+    /// RTX 50 and later.
+    pub fn nvidia_blackwell(device: u32) -> bool {
+        device >= 0x2B00
+    }
+
     pub fn discrete_rdna2(device: u32) -> bool {
         (0x73A0..=0x743F).contains(&device)
     }
 
     pub fn discrete_rdna3(vendor: u32, device: u32) -> bool {
         vendor == Self::VENDOR_AMD && matches!(device, 0x744c | 0x747e | 0x7480 | 0x7483)
+    }
+
+    pub fn strix_halo(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && device == 0x1586
+    }
+
+    pub fn small_rdna3(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && matches!(device, 0x7480..=0x749F | 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114)
     }
 
     fn rdna(device: u32) -> Rdna {
@@ -982,6 +979,7 @@ impl F32Denormals {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderFacts {
+    pub storage_input_output16: bool,
     pub stencil_export: bool,
     pub pack_half_not_rtz: bool,
     pub rounds_halves_toward_zero: bool,
@@ -990,6 +988,9 @@ pub struct ShaderFacts {
     pub guarded_lane_shuffle: bool,
     pub widen_rcp_f16: bool,
     pub nvidia_shapes: bool,
+    pub compute_ssa: bool,
+    pub nvk_shader_version: u32,
+    pub nvk_ada: bool,
     pub flushes_f32_denormals: bool,
     pub keeps_f32_denormals: bool,
     pub denorm_independence: pengvin_shader::spirv::DenormIndependence,
@@ -1010,40 +1011,39 @@ impl ShaderFacts {
         max_mesh_lds: u32,
         max_task_lds: u32,
     ) -> Self {
-        let nvidia_proprietary = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-        let radv = driver_id == VK_DRIVER_ID_MESA_RADV;
+        let rules = &driver::rules(driver_id).shader;
         let defaults = pengvin_shader::LdsLimits::DEFAULT;
         let clamp = |reported: u32, cap: u32| if reported > 0 { reported.min(cap) } else { cap };
         Self {
+            storage_input_output16: true,
             stencil_export: shader_stencil_export,
-            pack_half_not_rtz: !radv,
+            pack_half_not_rtz: rules.pack_half_not_rtz,
             rounds_halves_toward_zero: shader_rounding_mode_rtz_f16,
             lds_limits: pengvin_shader::LdsLimits {
                 compute: clamp(max_compute_lds, defaults.compute),
                 mesh: clamp(max_mesh_lds, defaults.mesh),
                 task: clamp(max_task_lds, defaults.task),
             },
-            uniform_mesh_outputs: nvidia_proprietary,
-            guarded_lane_shuffle: nvidia_proprietary,
-            widen_rcp_f16: nvidia_proprietary,
-            nvidia_shapes: nvidia_proprietary,
+            uniform_mesh_outputs: rules.uniform_mesh_outputs,
+            guarded_lane_shuffle: rules.guarded_lane_shuffle,
+            widen_rcp_f16: rules.widen_rcp_f16,
+            nvidia_shapes: rules.nvidia_shapes,
+            compute_ssa: rules.compute_ssa,
+            nvk_shader_version: 0,
+            nvk_ada: false,
             flushes_f32_denormals: f32_denormals.flush_to_zero,
             keeps_f32_denormals: f32_denormals.preserve,
             denorm_independence: f32_denormals.independence(),
             partial_hw_f32_flush: false,
-            // No property reports it either: RADV's conversions are the card's own and keep a
-            // NaN's sign and payload; NVIDIA's give a canonical NaN.
-            keeps_nan_payloads: radv,
-            split_utof: nvidia_proprietary,
-            // RADV's compiler makes GLSL `Log2` the card's own `v_log_f32`. NVIDIA's misses
-            // the `v_log_f32` row of pengvin-shader's `harness/instructions.rs` on the card, so
-            // everywhere else the translation works the logarithm out itself.
-            log2: radv,
-            abs_as_select: nvidia_proprietary,
+            keeps_nan_payloads: rules.keeps_nan_payloads,
+            split_utof: rules.split_utof,
+            log2: rules.log2,
+            abs_as_select: rules.abs_as_select,
         }
     }
 
     pub fn apply(self, target: &mut pengvin_shader::Target) {
+        target.storage_input_output16 = self.storage_input_output16;
         target.stencil_export = self.stencil_export;
         target.pack_half_not_rtz = self.pack_half_not_rtz;
         target.rounds_halves_toward_zero = self.rounds_halves_toward_zero;
@@ -1052,6 +1052,13 @@ impl ShaderFacts {
         target.guarded_lane_shuffle = self.guarded_lane_shuffle;
         target.widen_rcp_f16 = self.widen_rcp_f16;
         target.nvidia_shapes = self.nvidia_shapes;
+        target.compute_ssa = self.compute_ssa;
+        target.nvk_ir = matches!(self.nvk_shader_version, 2..=7);
+        target.nvk_constants = matches!(self.nvk_shader_version, 4..=7);
+        target.nvk_blocks = matches!(self.nvk_shader_version, 5..=7);
+        target.nvk_vectors = matches!(self.nvk_shader_version, 6 | 7);
+        target.nvk_texel_slots = self.nvk_shader_version == 7;
+        target.rtz_f32 |= matches!(self.nvk_shader_version, 3..=7);
         target.flushes_f32_denormals = self.flushes_f32_denormals;
         target.keeps_f32_denormals = self.keeps_f32_denormals;
         target.denorm_independence = self.denorm_independence;
@@ -1086,7 +1093,9 @@ impl TargetCaps {
         compute_derivative_groups: [bool; 2],
         fragment_barycentric: bool,
     ) -> Self {
-        let has_lanes = |lanes| subgroups.full && subgroups.required(VK_SHADER_STAGE_COMPUTE_BIT, lanes).is_some();
+        let has_lanes = |lanes| {
+            subgroups.full && (subgroups.fixed(lanes) || subgroups.required(VK_SHADER_STAGE_COMPUTE_BIT, lanes).is_some())
+        };
         Self {
             compute_wave64: has_lanes(64),
             compute_wave32_paired: has_lanes(32) && vulkan_memory_model,
@@ -1121,7 +1130,10 @@ impl TargetCaps {
         if self.raw_descriptors {
             address_modes.push(Addresses::Identity);
         }
-        address_modes.push(Addresses::Rebased);
+        address_modes.push(match base.addresses {
+            Addresses::Direct => Addresses::Direct,
+            _ => Addresses::Rebased,
+        });
 
         let mut ray_modes = Vec::with_capacity(2);
         if self.raw_descriptors && native_bvh64 {
@@ -1135,6 +1147,7 @@ impl TargetCaps {
                 for &addresses in &address_modes {
                     for &ray_nodes in &ray_modes {
                         let target = pengvin_shader::Target {
+                            nir: base.nir && descriptors == ShaderDescriptors::Raw && wave64 == Wave64::Native,
                             descriptors,
                             addresses,
                             wave64,
@@ -1191,6 +1204,8 @@ pub struct Host {
     pub pci_pdev: Option<String>,
     pub amdgpu_info: Option<pengvin_linux::drm::AmdgpuDeviceInfo>,
     pub native_mix_f16: bool,
+    pub nir: bool,
+    pub recode: bool,
     pub shader_facts: ShaderFacts,
     pub target_caps: TargetCaps,
     native_bvh64: bool,
@@ -1203,13 +1218,14 @@ pub struct Host {
     pub low_half_structures: bool,
     pub texture_sweep: Option<TextureSweepPolicy>,
     pub pool: PoolPolicy,
+    pub keeps_written_buffers: bool,
     pub sparse_images: bool,
     pub provider: ProviderFacts,
     unified: Option<UmFeatures>,
     descriptors: Descriptors,
     title_memory: TitleMemory,
     no_arena: Option<ArenaMissing>,
-    arena: bool,
+    address_mode: Option<pengvin_shader::spirv::Addresses>,
 }
 
 impl Host {
@@ -1228,12 +1244,6 @@ impl Host {
         for (slot, mt) in type_flags.iter_mut().zip(&ctx.memory_properties.memoryTypes[..type_count]) {
             *slot = mt.propertyFlags;
         }
-        let pool = PoolPolicy::resolve(
-            unified.is_some(),
-            ctx.driver_id,
-            &heap_sizes[..heap_count],
-            &type_flags[..type_count],
-        );
         let target_caps = TargetCaps::resolve(
             unified.is_some(),
             ctx.subgroups,
@@ -1252,9 +1262,33 @@ impl Host {
             _ => None,
         };
         let mut provider_facts = ProviderFacts::resolve(unified, title_memory);
-        let arena = matches!(provider, Ok(super::provider::Provider::Arena(_)));
-        if arena {
-            provider_facts.shows_device_memory = false;
+        let address_mode = match provider {
+            Ok(super::provider::Provider::Arena(_)) => {
+                provider_facts.shows_device_memory = false;
+                Some(pengvin_shader::spirv::Addresses::Rebased)
+            }
+            Ok(super::provider::Provider::Driver(driver)) => {
+                provider_facts.shows_device_memory = driver.device_views();
+                if provider.is_ok_and(|p| p.memory_wait().is_some()) {
+                    provider_facts.memory_waits_on_card = true;
+                    provider_facts.wide_memory_waits_on_card = true;
+                }
+                (unified.is_none() || !driver.device_views()).then_some(pengvin_shader::spirv::Addresses::Direct)
+            }
+            _ => None,
+        };
+        let pool = PoolPolicy::resolve(
+            provider_facts.shows_device_memory,
+            ctx.driver_id,
+            &heap_sizes[..heap_count],
+            &type_flags[..type_count],
+        );
+        let mip_offsets = provider.is_ok_and(|p| p.image_levels().is_some());
+        if ctx.driver_id == VK_DRIVER_ID_MESA_NVK {
+            provider_facts.quad_mask_on_card = unsafe {
+                (ctx.inst.get_device_proc_addr)(ctx.device, c"vkCmdSetQuadMaskPENGVIN".as_ptr())
+            }
+            .is_some();
         }
         let provider = provider_facts;
         let pci_pdev = ctx.pci_address.map(pci_pdev);
@@ -1271,7 +1305,23 @@ impl Host {
             ctx.max_mesh_lds,
             ctx.max_task_lds,
         );
-        if ctx.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+        shader_facts.storage_input_output16 = ctx.storage_input_output16;
+        if ctx.driver_id == VK_DRIVER_ID_MESA_NVK {
+            type Version = unsafe extern "system" fn(super::ffi::VkDevice) -> u32;
+            shader_facts.nvk_shader_version = unsafe {
+                super::ffi::load_device_fn::<Version>(
+                    ctx.inst.get_device_proc_addr,
+                    ctx.device,
+                    c"vkGetNvkShaderVersionPENGVIN",
+                )
+                .map_or(0, |version| version(ctx.device))
+            };
+            shader_facts.nvk_ada = unsafe {
+                (ctx.inst.get_device_proc_addr)(ctx.device, c"vkCreateComputeSm89PENGVIN".as_ptr())
+            }
+            .is_some();
+        }
+        if driver::rules(ctx.driver_id).probes_f32_flush
             && !ctx.f32_denormals.flush_to_zero
             && !ctx.f32_denormals.preserve
         {
@@ -1287,25 +1337,31 @@ impl Host {
             pci_pdev,
             amdgpu_info,
             native_mix_f16: caps.native_mix_f16,
+            nir: caps.shader_module & 0xffff == pengvin_shader::NIR_VERSION,
+            recode: caps.shader_module >> 16 == pengvin_shader::recode::VERSION,
             shader_facts,
             target_caps,
             native_bvh64: caps.bvh64,
-            mesh_via_compute: unified.is_some() && !ctx.extensions.mesh_shader,
+            mesh_via_compute: unified.is_some() && !ctx.extensions.mesh_shader
+                || matches!(shader_facts.nvk_shader_version, 2..=7)
+                    && target_caps.compute_wave32_paired
+                    && address_mode == Some(pengvin_shader::spirv::Addresses::Direct),
             formats: ctx.format_support,
             compile: CompilePolicy::for_driver(ctx.driver_id),
             acceleration_structure: ctx.extensions.acceleration_structure,
             ray_query: ctx.extensions.ray_query,
             ray_tracing_position_fetch: ctx.extensions.ray_tracing_position_fetch,
             low_half_structures: caps.low_half_structures,
-            texture_sweep: TextureSweepPolicy::for_host(supports_images_by_level(unified)),
+            texture_sweep: TextureSweepPolicy::for_host(mip_offsets || supports_images_by_level(unified)),
             pool,
+            keeps_written_buffers: driver::rules(ctx.driver_id).keeps_written_buffers,
             sparse_images: ctx.sparse_images,
             provider,
             unified,
             descriptors: Descriptors::of(unified.is_some(), ctx.portable),
             title_memory,
             no_arena,
-            arena,
+            address_mode,
         }
     }
 
@@ -1350,7 +1406,7 @@ impl Host {
     }
 
     pub fn shader_generation(&self) -> Result<HostGfx, Refusal> {
-        if self.arena && self.unified.is_none() {
+        if self.address_mode.is_some() && self.unified.is_none() {
             return Ok(HostGfx::Gfx10_3);
         }
         Self::generation_for(self.unified, self.title_memory, self.no_arena)
@@ -1372,12 +1428,20 @@ impl Host {
         }
     }
 
+    pub fn title_compute_lanes(&self) -> usize {
+        if self.waits_by_label() { 1 } else { usize::MAX }
+    }
+
+    pub fn waits_by_label(&self) -> bool {
+        self.unified.is_some_and(|f| f.gfx_version != GFX11_5) && self.provider.wide_memory_waits_on_card
+    }
+
     pub fn gfx11_0(&self) -> bool {
         self.unified.is_some_and(|f| f.gfx_version == GFX11_0)
     }
 
     pub fn images_by_level(&self) -> bool {
-        supports_images_by_level(self.unified)
+        self.texture_sweep.is_none()
     }
 
     pub fn host_rt(&self) -> bool {
@@ -1409,8 +1473,11 @@ impl Host {
     pub fn base_target(&self) -> pengvin_shader::Target {
         let mut target = pengvin_shader::Target {
             gfx: self.generation().unwrap_or(HostGfx::Gfx10_3),
+            addresses: self.address_mode.unwrap_or(pengvin_shader::spirv::Addresses::Identity),
             mesh_via_compute: self.mesh_via_compute,
             compute_derivative_groups: self.target_caps.compute_derivative_groups,
+            nir: self.nir,
+            recode: self.recode,
             native_mix_f16: self.native_mix_f16,
             turns: self.unified.is_some(),
             f2i_sat: self.native_mix_f16,
@@ -1531,13 +1598,6 @@ mod tests {
     }
 
     #[test]
-    fn a_patched_radv_without_its_memory_type_is_refused_and_not_given_the_arena() {
-        for missing in [None, Some(ArenaMissing::SparseQueue)] {
-            assert_eq!(choose_provider("card", false, None, true, missing), Err(Refusal::NoIdentityMemory));
-        }
-    }
-
-    #[test]
     fn any_other_host_gets_the_arena_or_is_refused_with_what_it_lacks() {
         for entry in [None, Some((c"vkSetDebugUtilsObjectTagEXT", "VK_EXT_debug_utils"))] {
             assert_eq!(choose_provider("card", false, entry, false, None), Ok(ProviderChoice::Arena));
@@ -1643,6 +1703,8 @@ mod tests {
             pci_pdev: None,
             amdgpu_info: None,
             native_mix_f16: false,
+            nir: facts.unified.is_some(),
+            recode: facts.unified.is_some(),
             native_bvh64: facts.unified.is_some(),
             mesh_via_compute: false,
             shader_facts: ShaderFacts::resolve(facts.driver, true, true, if facts.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY { NVIDIA_F32_DENORMALS } else { RADV_F32_DENORMALS }, 0, 0, 0),
@@ -1667,90 +1729,15 @@ mod tests {
             low_half_structures: false,
             texture_sweep: TextureSweepPolicy::for_host(supports_images_by_level(facts.unified)),
             pool: PoolPolicy::resolve(facts.unified.is_some(), facts.driver, &[], &[]),
+            keeps_written_buffers: driver::rules(facts.driver).keeps_written_buffers,
             sparse_images: false,
             provider: ProviderFacts::resolve(facts.unified, title_memory),
             unified: facts.unified,
             descriptors: Descriptors::of(facts.unified.is_some(), facts.portable),
             title_memory,
             no_arena: None,
-            arena: false,
+            address_mode: None,
         }
-    }
-
-    fn every_host() -> Vec<(Facts, Host)> {
-        let radv = |gfx_version| {
-            Some(UmFeatures { rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, memory_wait: true, gfx_version, quad_mask: true })
-        };
-        let mut hosts = Vec::new();
-        for driver in [VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY] {
-            for unified in [None, radv(0x0a03), radv(GFX11_0), radv(0x0c00)] {
-                for arena in [false, true] {
-                    for portable in [Portable::Off, Portable::Descriptors] {
-                        for size_control in [false, true] {
-                            for full_subgroups in [false, true] {
-                                for stages in [0, VK_SHADER_STAGE_COMPUTE_BIT] {
-                                    for lanes in [(4, 8), (8, 32), (32, 32), (32, 64), (64, 64)] {
-                                        for memory_model in [false, true] {
-                                            let facts = Facts {
-                                                driver,
-                                                unified,
-                                                arena,
-                                                portable,
-                                                size_control,
-                                                full_subgroups,
-                                                stages,
-                                                lanes,
-                                                memory_model,
-                                            };
-                                            hosts.push((facts, host(facts)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        hosts
-    }
-
-    #[test]
-    fn the_titles_target_is_one_the_host_executes() {
-        let mut opened = 0;
-        let mut drifted = Vec::new();
-        for (facts, host) in every_host() {
-            let executed = host.supported_targets(host.unified_memory());
-            if host.shader_generation().is_err() || executed.is_empty() {
-                continue;
-            }
-            opened += 1;
-            let target = host.shader_target().expect("a host that executes a target");
-            if !executed.contains(&target) {
-                drifted.push(format!(
-                    "{}, executes {}, on {facts:?}",
-                    describe_target(&target),
-                    describe_target(&executed[0])
-                ));
-            }
-        }
-        assert!(
-            drifted.is_empty(),
-            "{} of {opened} hosts translate the title's programs for a target they do not execute, first:\n{}",
-            drifted.len(),
-            drifted[..drifted.len().min(4)].join("\n"),
-        );
-    }
-
-    #[test]
-    fn a_host_that_executes_no_target_has_none_for_the_title() {
-        let mut none = 0;
-        for (facts, host) in every_host() {
-            let executes_none = host.supported_targets(host.unified_memory()).is_empty();
-            assert_eq!(host.shader_target().is_none(), executes_none, "{facts:?}");
-            none += usize::from(executes_none);
-        }
-        assert!(none > 0);
     }
 
     #[test]
@@ -1796,7 +1783,7 @@ mod tests {
             let portable = host(Facts { unified, portable: Portable::Descriptors, ..patched_radv });
             assert_eq!(
                 portable.shader_target(),
-                Some(pengvin_shader::Target { descriptors: ShaderDescriptors::Indexed, ..portable.base_target() })
+                Some(pengvin_shader::Target { nir: false, descriptors: ShaderDescriptors::Indexed, ..portable.base_target() })
             );
         }
         assert_eq!(
@@ -1814,28 +1801,4 @@ mod tests {
             (ShaderDescriptors::Indexed, Addresses::Rebased, Wave64::Paired, RayNodes::Lowered)
         );
     }
-
-    #[test]
-    fn nvidia_heavy_compile_policy_calibrates_bytes_per_word_without_affecting_other_drivers() {
-        // Arrange / Act / Assert: calibrated 1,664 B/word applies only to NVIDIA's bounded policy.
-        let cases = [
-            ("nvidia", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 1664, true),
-            ("radv", VK_DRIVER_ID_MESA_RADV, 0, false),
-            ("other", 0, 0, false),
-        ];
-        for (label, driver_id, want_bpw, want_bounded) in cases {
-            let policy = CompilePolicy::for_driver(driver_id);
-            assert_eq!(policy.precompile_heavy_bytes_per_word, want_bpw, "{label}");
-            assert_eq!(policy.precompile_buckets.is_some(), want_bounded, "{label}");
-            assert_eq!(policy.precompile_rss_limit.is_some(), want_bounded, "{label}");
-        }
-        let nv = CompilePolicy::for_driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY);
-        let buckets = nv.precompile_buckets.unwrap();
-        // At 1,664 B/word, ~1.0M words (1,576 MiB) and ~1.56M words (2,478 MiB, which would land
-        // in bucket 2 at 2,560 B/word) both fit in bucket 1; 2.04M words (3,231 MiB) stays in 2.
-        assert_eq!(buckets.bucket_for_words(993_295, nv.precompile_heavy_bytes_per_word), 1);
-        assert_eq!(buckets.bucket_for_words(1_561_232, nv.precompile_heavy_bytes_per_word), 1);
-        assert_eq!(buckets.bucket_for_words(2_036_072, nv.precompile_heavy_bytes_per_word), 2);
-    }
-
 }

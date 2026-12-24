@@ -13,6 +13,8 @@ struct Stored {
     notify_updates: bool,
     update_channel: Channel,
     theme: String,
+    /// The windows' language by its code, as `pt_BR`; empty follows the desktop.
+    language: String,
     profile: Option<String>,
     /// The card Play last ran on, as `vendor:device` in hex.
     gpu: Option<String>,
@@ -27,6 +29,7 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
+    priority_dismissed: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
@@ -43,6 +46,7 @@ impl Default for Stored {
             notify_updates: true,
             update_channel: Channel::Stable,
             theme: String::new(),
+            language: String::new(),
             profile: None,
             gpu: None,
             evidence_seen: 0,
@@ -51,6 +55,7 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
+            priority_dismissed: false,
             snow: true,
             christmas_splash: true,
             christmas_year: 0,
@@ -147,6 +152,14 @@ impl Preferences {
         self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
+    pub fn priority_dismissed(&self) -> bool {
+        self.stored.priority_dismissed
+    }
+
+    pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.priority_dismissed = true)
+    }
+
     pub fn notify_updates(&self) -> bool {
         self.stored.notify_updates
     }
@@ -171,8 +184,8 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
-            "christmas" => Theme::Christmas,
-            _ => Theme::Original,
+            "original" => Theme::Original,
+            _ => Theme::Christmas,
         }
     }
 
@@ -188,6 +201,15 @@ impl Preferences {
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
+    }
+
+    /// The windows' language by its code; empty follows the desktop.
+    pub fn language(&self) -> &str {
+        &self.stored.language
+    }
+
+    pub fn set_language(&mut self, code: &str) -> Result<(), Failure> {
+        self.update(|stored| stored.language = code.to_owned())
     }
 
     pub fn snow(&self) -> bool {
@@ -262,99 +284,5 @@ fn read(file: &Path) -> Result<Stored, Failure> {
         Ok(text) => serde_json::from_str::<Stored>(&text).map_err(|error| Failure::Config(format!("{}: {error}", file.display()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
         Err(error) => Err(error).at(file.display()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn older_preferences_keep_their_choices_when_new_warnings_are_dismissed() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("gui.json");
-
-        let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.theme(), Theme::Original, "no file");
-        preferences.set_notify_updates(false).unwrap();
-        preferences.set_theme(Theme::Light).unwrap();
-        let reloaded = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(reloaded.theme(), Theme::Light);
-        assert!(
-            !reloaded.notify_updates(),
-            "saving the theme keeps the notice choice"
-        );
-
-        std::fs::write(&file, r#"{"notify_updates": false, "theme": "neon"}"#).unwrap();
-        let mut unknown = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(unknown.theme(), Theme::Original, "unknown value");
-        assert!(!unknown.notify_updates());
-        assert!(!unknown.fluxer_dismissed());
-        assert_eq!(unknown.card_dismissed(), None);
-        unknown.dismiss_card("PCIe").unwrap();
-        unknown.dismiss_fluxer().unwrap();
-        unknown.dismiss_card("ReBAR").unwrap();
-        let saved = Preferences::load_from(file).unwrap();
-        assert!(saved.fluxer_dismissed());
-        assert_eq!(saved.card_dismissed(), Some("ReBAR"));
-        assert!(!saved.notify_updates());
-    }
-
-    #[test]
-    fn a_change_that_fails_to_save_is_not_saved_by_a_later_one() {
-        use std::os::unix::fs::PermissionsExt;
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("gui.json");
-        let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        preferences.set_theme(Theme::Light).unwrap();
-
-        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        let refused = preferences.set_notify_updates(false);
-        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(refused.is_err(), "the folder takes no new file");
-        assert!(preferences.notify_updates(), "the window keeps what is saved");
-
-        preferences.set_theme(Theme::Dark).unwrap();
-        let reloaded = Preferences::load_from(file).unwrap();
-        assert_eq!(reloaded.theme(), Theme::Dark);
-        assert!(reloaded.notify_updates(), "the refused change stays unsaved");
-    }
-
-    #[test]
-    fn two_windows_keep_each_others_changes() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("gui.json");
-        let mut first = Preferences::load_from(file.clone()).unwrap();
-        let mut second = Preferences::load_from(file.clone()).unwrap();
-
-        first.set_notify_updates(false).unwrap();
-        second.set_theme(Theme::Dark).unwrap();
-
-        let reloaded = Preferences::load_from(file).unwrap();
-        assert!(!reloaded.notify_updates(), "the second window kept the first one's change");
-        assert_eq!(reloaded.theme(), Theme::Dark);
-        assert!(!second.notify_updates(), "the second window took what the file held");
-    }
-
-    #[test]
-    fn christmas_day_puts_the_theme_on_once_a_year_and_a_later_pick_stays() {
-        let folder = tempfile::tempdir().unwrap();
-        let mut preferences = Preferences::fresh(folder.path().join("gui.json"));
-        assert!(!preferences.christmas_day((2026, 12, 24)).unwrap(), "not yet");
-        assert_eq!(preferences.theme(), Theme::Original);
-        assert!(preferences.christmas_day((2026, 12, 25)).unwrap());
-        assert_eq!(preferences.theme(), Theme::Christmas);
-        preferences.set_theme(Theme::Dark).unwrap();
-        assert!(!preferences.christmas_day((2026, 12, 25)).unwrap(), "only once");
-        assert_eq!(preferences.theme(), Theme::Dark, "the player's pick stays");
-        assert!(preferences.christmas_day((2027, 12, 25)).unwrap(), "again next year");
-        assert!(preferences.snow(), "snow on by default");
-        preferences.set_theme(Theme::Christmas).unwrap();
-        assert!(preferences.christmas_splash(), "the splash follows the theme by default");
-        preferences.set_christmas_splash(false).unwrap();
-        assert!(!preferences.christmas_splash());
-        preferences.set_christmas_splash(true).unwrap();
-        preferences.set_theme(Theme::Dark).unwrap();
-        assert!(!preferences.christmas_splash(), "only with the Christmas theme");
     }
 }

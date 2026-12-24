@@ -5,11 +5,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{Image, ModelRc};
 use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry};
 
 use super::icon;
-use super::super::{App, post, s, view};
+use super::super::{App, post, s, view, worded};
 use super::{byline, count, kept};
 use crate::mod_browser::{
     self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
@@ -29,6 +30,8 @@ pub(super) struct BrowserState {
     pub sources_file: Option<PathBuf>,
     /// Set to stop the running load's fetches once a newer load replaces it.
     pub cancel_load: Arc<AtomicBool>,
+    /// Set to stop an in-flight mod install/update fetch when the launcher closes.
+    pub cancel_install: Arc<AtomicBool>,
     /// Why the sources file could not be read, as last shown; cleared once it reads again.
     pub file_problem: String,
     /// The icons the catalog gives its mods, decoded once per catalog.
@@ -63,20 +66,18 @@ impl BrowserState {
 }
 
 fn to_browser_source(origin: &Origin) -> BrowserSource {
-    let detail = if !origin.commit.is_empty() {
-        let what = if origin.single_mod {
-            "Single mod".to_owned()
-        } else {
-            format!("Catalog · {} {}", origin.listed, if origin.listed == 1 { "mod" } else { "mods" })
-        };
-        format!("{what} · {}", short_commit(&origin.commit))
-    } else {
-        String::new()
+    let detail = match () {
+        _ if origin.commit.is_empty() => "",
+        _ if origin.single_mod => en("Single mod · {commit}"),
+        _ if origin.listed == 1 => en("Catalog · 1 mod · {commit}"),
+        _ => en("Catalog · {count} mods · {commit}"),
     };
     BrowserSource {
         key: s(origin.link.as_ref().map(sources::SourceLink::canonical).unwrap_or_default()),
         label: s(&origin.label),
         detail: s(detail),
+        listed: count(origin.listed),
+        commit: s(short_commit(&origin.commit)),
         problem: s(&origin.problem),
         link: s(origin.link.as_ref().map(sources::SourceLink::web_url).unwrap_or_default()),
         builtin: origin.link.is_none(),
@@ -164,17 +165,12 @@ fn to_browser_mod(
         has_source: item.has_source(),
         has_prebuilt: item.prebuilt.is_some(),
         prebuilt_info: s(match item.prebuilt.as_ref() {
-            Some(p) => {
-                let mut parts = vec![format!("Third-party prebuilt ({})", p.source_label())];
-                let sz = p.format_size();
-                if !sz.is_empty() {
-                    parts.push(sz);
-                }
-                parts.push("SHA-256 verified".to_owned());
-                parts.join("  ·  ")
-            }
-            None => String::new(),
+            Some(p) if p.format_size().is_empty() => en("Third-party prebuilt ({source})  ·  SHA-256 verified"),
+            Some(_) => en("Third-party prebuilt ({source})  ·  {size}  ·  SHA-256 verified"),
+            None => "",
         }),
+        prebuilt_source: s(item.prebuilt.as_ref().map(|p| p.source_label()).unwrap_or_default()),
+        prebuilt_size: s(item.prebuilt.as_ref().map(|p| p.format_size()).unwrap_or_default()),
         status,
         origin: s(snapshot
             .origin_of(item)
@@ -494,15 +490,34 @@ impl App {
         self.browser_run(key, mode.map_or(Action::Update, Action::Install));
     }
 
+    /// Signals any in-flight mod-browser catalog or install git fetches to stop.
+    pub(in super::super) fn close_browser(&self) {
+        let shelf = self.mods.borrow();
+        shelf.browser.cancel_load.store(true, Ordering::Relaxed);
+        shelf.browser.cancel_install.store(true, Ordering::Relaxed);
+        if let Some(queue) = &shelf.queue {
+            queue.stop();
+        }
+    }
+
+    /// Signals in-flight browser fetches to stop and waits briefly for their git process groups
+    /// to exit before force-killing any survivors on final launcher shutdown.
+    pub(in super::super) fn shutdown_browser(&self) {
+        self.close_browser();
+        sources::shutdown_fetches();
+    }
+
     fn browser_run(&self, key: &str, action: Action) {
         // While sources are fetched, an install would wait on the build lock behind them.
         let ui = self.mods_ui();
         if !self.app().get_free() || ui.get_browser_loading() {
             return;
         }
-        let (snapshot, root) = {
-            let shelf = self.mods.borrow();
-            (shelf.browser.snapshot.clone(), shelf.root.clone())
+        let (snapshot, root, cancel) = {
+            let mut shelf = self.mods.borrow_mut();
+            shelf.browser.cancel_install.store(true, Ordering::Relaxed);
+            shelf.browser.cancel_install = Arc::new(AtomicBool::new(false));
+            (shelf.browser.snapshot.clone(), shelf.root.clone(), shelf.browser.cancel_install.clone())
         };
         let (Some(snapshot), Some(root)) = (snapshot, root) else {
             return;
@@ -510,18 +525,19 @@ impl App {
         let target_key = key.to_owned();
         let shown = target_key.clone();
         let name = snapshot.catalog.entry(key).map_or(key, |item| item.name.as_str());
-        ui.set_working(s(format!("Installing {name}…")));
+        ui.set_working(s(en("Installing {mod}…")));
+        ui.set_working_mod(s(name));
         ui.set_build_busy(true);
-        ui.set_browser_status(s("Preparing installation…"));
+        ui.set_browser_status(s(en("Preparing installation…")));
         self.app().set_message(s(""));
         self.off_thread(
             false,
             move || {
                 let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
                 match action {
-                    Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, progress),
-                    Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, progress),
-                    Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, progress),
+                    Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, &cancel, progress),
+                    Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, &cancel, progress),
+                    Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, &cancel, progress),
                 }
                 .map_err(|why| format!("{why:#}"))
             },
@@ -532,8 +548,8 @@ impl App {
                 ui.set_browser_status(s(""));
                 match result {
                     Ok(names) => {
-                        let done = if matches!(action, Action::Install(_)) { "Installed" } else { "Updated" };
-                        app.app().set_success(s(format!("{done} {}.", names.join(", "))));
+                        let done = if matches!(action, Action::Install(_)) { en("Installed {mods}.") } else { en("Updated {mods}.") };
+                        app.app().set_success(s(worded(&app.ui, done, &[("mods", &names.join(", "))])));
                         app.fill_mods(None);
                     }
                     Err(why) => app.app().set_message(s(why)),
@@ -553,7 +569,8 @@ impl App {
         };
         match mod_browser::remove_mod(&root, id) {
             Ok(()) => {
-                self.app().set_success(s(format!("Removed {id}.")));
+                self.app().set_success(s(worded(&self.ui, en("Removed {mod}."), &[("mod", id)])));
+
                 self.fill_mods(None);
                 self.rescan_browser(None);
             }

@@ -1,3 +1,4 @@
+mod lists;
 mod transforms;
 mod updates;
 
@@ -101,6 +102,10 @@ unsafe extern "win64" fn launch(dispatch: *const Dispatch) -> u8 {
             group,
         })
     }
+}
+
+pub(super) fn ranges() -> usize {
+    drain as *const () as usize
 }
 
 unsafe extern "win64" fn drain(ranges: *const Ranges, job: *const u8) {
@@ -222,9 +227,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
             with: register as *const () as usize,
         });
     }
-    match unsafe { replace_all(&[], &calls) } {
+    let mut entries = Vec::new();
+    lists::paths(base, same, &mut calls, &mut entries);
+    match unsafe { replace_all(&entries, &calls) } {
         Ok(_) => tracing::info!(
-            paths = calls.len(),
+            paths = calls.len() + entries.len(),
             "simulation: installed native job paths"
         ),
         Err(error @ ReplaceError::NotPutBack { .. }) => return Err(error),

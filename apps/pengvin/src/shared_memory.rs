@@ -1,16 +1,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const LEAST_STREAM: u64 = 2 * GIB;
+const LEAST_PINCHED: u64 = 3 * GIB / 2;
+const CPU_CHUNKS_MOST: u64 = 2 * GIB;
 const SLACK: u64 = 128 * MIB;
 const REGROW: u64 = 32 * MIB;
 const CALM_ROOM: u64 = 512 * MIB;
 const CALM_FOR: Duration = Duration::from_secs(1);
+const NEED_FOR: Duration = Duration::from_secs(60);
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 const LOOK_EVERY_SHORT: Duration = Duration::from_millis(25);
+const LOOK_AT_LIMIT_EVERY: Duration = Duration::from_secs(1);
 const OUT_OF_MEMORY_EXIT: i32 = 4;
 const TELL_EVERY: Duration = Duration::from_secs(2);
 
@@ -37,6 +42,7 @@ impl Reading {
 pub(crate) struct Stream {
     pub backed: u64,
     pub title_budget: u64,
+    pub needed: u64,
 }
 
 impl Machine {
@@ -63,6 +69,12 @@ impl Machine {
         let gtt = self.gtt_margin().saturating_sub(self.gtt.saturating_sub(now.gtt_used));
         ram.max(gtt)
     }
+
+    fn pinched(self, now: Reading, before: bool) -> bool {
+        let part = if before { 2 } else { 4 };
+        now.available < self.stop_floor() + (self.shrink_floor() - self.stop_floor()) / part
+            || self.gtt.saturating_sub(now.gtt_used) < self.gtt_margin() / part
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +88,14 @@ pub(crate) struct Guard {
     machine: Machine,
     target: Option<u64>,
     low_before: bool,
+    pinched: bool,
     calm_since: Option<Instant>,
+    need: Option<(u64, Instant)>,
 }
 
 impl Guard {
     pub(crate) fn new(machine: Machine) -> Self {
-        Self { machine, target: None, low_before: false, calm_since: None }
+        Self { machine, target: None, low_before: false, pinched: false, calm_since: None, need: None }
     }
 
     pub(crate) fn step(&mut self, now: Reading, stream: Option<Stream>, at: Instant) -> Step {
@@ -93,8 +107,14 @@ impl Guard {
         let Some(stream) = stream else {
             return Step::Hold(None);
         };
-        let most = self.machine.stream_budget(stream.title_budget);
-        let least = LEAST_STREAM.min(most);
+        if stream.needed != 0 {
+            self.need = Some((stream.needed, at));
+        }
+        self.need = self.need.filter(|&(_, asked)| at.duration_since(asked) < NEED_FOR);
+        let needed = self.need.map_or(0, |(bytes, _)| bytes);
+        let most = self.machine.stream_budget(stream.title_budget).max(needed);
+        self.pinched = self.machine.pinched(now, self.pinched);
+        let least = if self.pinched { LEAST_PINCHED } else { LEAST_STREAM }.min(most).max(needed);
         let target = self.target.get_or_insert(most);
         let deficit = self.machine.deficit(now);
         if deficit > 0 {
@@ -109,6 +129,7 @@ impl Guard {
         } else {
             self.calm_since = None;
         }
+        *target = (*target).clamp(least, most);
         Step::Hold(Some(*target))
     }
 
@@ -123,12 +144,17 @@ struct Shared {
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
+static RAM_SHORT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn machine() -> Option<Machine> {
     SHARED.get().map(|shared| shared.machine)
 }
 
-fn meminfo_mib(field: &str) -> u64 {
+pub(crate) fn ram_short() -> bool {
+    RAM_SHORT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn meminfo_mib(field: &str) -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .unwrap_or_default()
         .lines()
@@ -149,7 +175,11 @@ fn shares_ram(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::setti
         })
 }
 
-pub(crate) fn title_room_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>, available_mib: u64) -> u64 {
+pub(crate) fn cpu_chunks_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>) -> u64 {
+    if shares_ram(gpus, wanted) { CPU_CHUNKS_MOST / MIB } else { 0 }
+}
+
+pub(crate) fn step_room_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>, available_mib: u64) -> u64 {
     if shares_ram(gpus, wanted) { meminfo_mib("MemTotal") } else { available_mib }
 }
 
@@ -210,6 +240,7 @@ fn guard() {
     let Some(shared) = SHARED.get() else { return };
     let mut guard = Guard::new(shared.machine);
     let mut told: Option<(bool, u64, Instant)> = None;
+    let mut limit: Option<(u64, Instant)> = None;
     loop {
         let Some(now) = read_now(&shared.card) else {
             std::thread::sleep(LOOK_EVERY);
@@ -218,6 +249,11 @@ fn guard() {
         let stream = crate::stream_pager::startup::stream();
         let short = guard.short(now);
         let at = Instant::now();
+        if limit.is_none_or(|(_, looked)| at.duration_since(looked) >= LOOK_AT_LIMIT_EVERY) {
+            limit = Some((pengvin_linux::mem::available() as u64, at));
+        }
+        let near_limit = limit.is_some_and(|(room, _)| room < shared.machine.stop_floor());
+        RAM_SHORT.store(near_limit || now.available < shared.machine.shrink_floor(), Ordering::Relaxed);
         match guard.step(now, stream, at) {
             Step::Stop => stop(shared.machine, now, stream),
             Step::Hold(Some(target)) => {

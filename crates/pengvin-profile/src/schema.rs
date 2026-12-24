@@ -222,6 +222,7 @@ pub const MODULE_THUNKS: u64 = 2;
 pub const MODULE_OTHER: u64 = 3;
 pub const MODULE_KERNEL: u64 = 4;
 
+pub const IN_TURNS: &str = "in turns";
 pub const NO_STACK: u64 = 0;
 pub const STACK_CUT: u64 = 1;
 pub const FIRST_STACK: u64 = 2;

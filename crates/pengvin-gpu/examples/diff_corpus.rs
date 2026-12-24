@@ -650,7 +650,7 @@ fn check(runner: &Runner, worker: &mut Worker, stage: &corpus::Stage, o: &Option
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let mut dump = PathBuf::from("/mnt/Games/pengvin-data/pso-dump");
+    let mut dump = PathBuf::from("pso-dump");
     let (mut limit, mut skip, mut threads) = (usize::MAX, 0usize, 8usize);
     let mut only: Option<String> = None;
     let mut label: Option<String> = None;

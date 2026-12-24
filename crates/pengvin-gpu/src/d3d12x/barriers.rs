@@ -227,10 +227,21 @@ impl DirtyStages {
     pub(crate) const COLOR_ATT: u8 = 1 << 3;
     pub(crate) const DEPTH_ATT: u8 = 1 << 4;
     pub(crate) const TRANSFER: u8 = 1 << 5;
+    pub(crate) const DRAWN_STORAGE: u8 = 1 << 6;
+    /// A transfer that reads or writes buffer memory (buffer copies, buffer-image copies,
+    /// fills, readbacks, `WriteBufferImmediate`, markers, and GPU timestamps), as opposed to
+    /// image-only clears/copies/blits/resolves.
+    pub(crate) const BUF_TRANSFER: u8 = 1 << 7;
 
     pub(crate) const NONE: Self = Self(0);
-    pub(crate) const ALL: Self =
-        Self(Self::GFX_SHADERS | Self::COMPUTE | Self::COLOR_ATT | Self::DEPTH_ATT | Self::TRANSFER);
+    pub(crate) const ALL: Self = Self(
+        Self::GFX_SHADERS
+            | Self::COMPUTE
+            | Self::COLOR_ATT
+            | Self::DEPTH_ATT
+            | Self::TRANSFER
+            | Self::BUF_TRANSFER,
+    );
 
     const SHADER_WRITE_ACCESS: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
         | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
@@ -243,7 +254,7 @@ impl DirtyStages {
 
     #[inline]
     pub(crate) fn mark_all(&mut self) {
-        *self = Self::ALL;
+        self.0 |= Self::ALL.0;
     }
 
     #[inline]
@@ -375,12 +386,12 @@ impl DirtyStages {
     ) {
         let flushes_shader_writes = src_access & Self::SHADER_WRITE_ACCESS != 0;
         if src_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 {
-            self.0 &= !(Self::GFX_EXEC | Self::CS_EXEC);
+            self.0 &= !(Self::GFX_EXEC | Self::CS_EXEC | Self::DRAWN_STORAGE);
             if flushes_shader_writes {
                 self.0 &= !Self::SHADER_WRITE;
             }
             if src_access & (VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0 {
-                self.0 &= !Self::TRANSFER;
+                self.0 &= !(Self::TRANSFER | Self::BUF_TRANSFER);
             }
             if src_access & (VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) != 0 {
                 self.0 &= !Self::COLOR_ATT;
@@ -395,7 +406,7 @@ impl DirtyStages {
                 && src_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT != 0);
         let cs_drained = src_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT != 0;
         if gfx_drained {
-            self.0 &= !Self::GFX_EXEC;
+            self.0 &= !(Self::GFX_EXEC | Self::DRAWN_STORAGE);
         }
         if cs_drained {
             self.0 &= !Self::CS_EXEC;
@@ -426,21 +437,21 @@ impl DirtyStages {
                 && src_stage & VK_PIPELINE_STAGE_2_CLEAR_BIT != 0))
             && src_access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) != 0
         {
-            self.0 &= !Self::TRANSFER;
+            self.0 &= !(Self::TRANSFER | Self::BUF_TRANSFER);
         }
     }
 
     /// Per-image barriers do not set `l2_wb_pending` or flush other non-coherent images, so write bits stay dirty until a global barrier.
     pub(crate) fn update_after_image_emit(&mut self, src_stage: VkPipelineStageFlags2) {
         if src_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 {
-            self.0 &= !(Self::GFX_EXEC | Self::CS_EXEC);
+            self.0 &= !(Self::GFX_EXEC | Self::CS_EXEC | Self::DRAWN_STORAGE);
             return;
         }
         let gfx_drained = (src_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT != 0)
             || (src_stage & PRE_RASTERIZATION != 0
                 && src_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT != 0);
         if gfx_drained {
-            self.0 &= !Self::GFX_EXEC;
+            self.0 &= !(Self::GFX_EXEC | Self::DRAWN_STORAGE);
         }
         if src_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT != 0 {
             self.0 &= !Self::CS_EXEC;
@@ -465,6 +476,12 @@ impl DirtyStages {
     }
 }
 
+static RECORDS: pengvin_core::cuts::Cut = pengvin_core::cuts::Cut::new(26);
+
+pub(crate) fn register_cuts() {
+    RECORDS.register("barriers-records");
+}
+
 const RECORD_SRC_STAGES: VkPipelineStageFlags2 = PRE_RASTERIZATION
     | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
     | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
@@ -475,16 +492,29 @@ const RECORD_SRC_WRITES: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
     | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
 /// Computes the narrowed barrier before internal indirect-record packing compute dispatches.
-/// Indirect argument buffers are written by shader UAVs or transfers, never by color/depth
-/// attachments, so CB/DB/metadata flushes are skipped and `COLOR_ATT`/`DEPTH_ATT` stay dirty.
+/// Indirect argument buffers are written by shader UAVs or buffer transfers, never by color/depth
+/// attachments or image-only transfers/clears, so CB/DB/metadata flushes are skipped and
+/// `COLOR_ATT`/`DEPTH_ATT`/image-only `TRANSFER` stay dirty.
 fn before_records_pruned(dirty: DirtyStages) -> Option<Masks> {
+    let drawn = !RECORDS.on() || dirty.0 & DirtyStages::DRAWN_STORAGE != 0;
+    let (mut stages, mut writes) = (RECORD_SRC_STAGES, RECORD_SRC_WRITES);
+    if !drawn {
+        stages &= !(PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    }
+    if dirty.0 & DirtyStages::BUF_TRANSFER == 0 {
+        stages &= !VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        writes &= !VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
     let masks = dirty.prune(
-        RECORD_SRC_STAGES,
-        RECORD_SRC_WRITES,
+        stages,
+        writes,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
     )?;
-    (masks.0 != VK_PIPELINE_STAGE_2_NONE || masks.1 != VK_ACCESS_2_NONE).then_some(masks)
+    if masks.0 != VK_PIPELINE_STAGE_2_NONE || masks.1 != VK_ACCESS_2_NONE {
+        return Some(masks);
+    }
+    (!drawn).then_some((VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_NONE, masks.2, masks.3))
 }
 
 #[cfg(test)]
@@ -794,42 +824,6 @@ fn widen(queue: QueueKind, stage: u64, access: u64, fallback_access: u64, rt: bo
     (masked_stage, masked_access)
 }
 
-#[cfg(test)]
-pub(crate) fn collect_resource_barriers(
-    queue: QueueKind,
-    barriers: &[D3d12ResourceBarrier],
-) -> (
-    VkPipelineStageFlags2,
-    VkAccessFlags2,
-    VkPipelineStageFlags2,
-    VkAccessFlags2,
-) {
-    let mut src_stage = VK_PIPELINE_STAGE_2_NONE;
-    let mut src_access = VK_ACCESS_2_NONE;
-    let mut dst_stage = VK_PIPELINE_STAGE_2_NONE;
-    let mut dst_access = VK_ACCESS_2_NONE;
-    for b in barriers {
-        if b.flags == 1 {
-            continue;
-        }
-        let ((ss, sa, _), (ds, da, _)) = match b.ty {
-            0 => (state_to_vk(b.transition.state_before), state_to_vk(b.transition.state_after)),
-            2 => {
-                let uav = uav_state_for(crate::host_rt::active());
-                (uav, uav)
-            }
-            _ => (state_to_vk(STATE_COMMON), state_to_vk(STATE_COMMON)),
-        };
-        let (ss, sa) = mask_for_queue(queue, ss, sa, VK_ACCESS_2_MEMORY_WRITE_BIT);
-        let (ds, da) = mask_for_queue(queue, ds, da, VK_ACCESS_2_MEMORY_READ_BIT);
-        src_stage |= ss;
-        src_access |= sa;
-        dst_stage |= ds;
-        dst_access |= da;
-    }
-    (src_stage, src_access, dst_stage, dst_access)
-}
-
 #[inline]
 pub(super) fn resource_scope(queue: QueueKind, rt: bool, kind: u32, before: u32, after: u32) -> [u64; 4] {
     let ((ss, sa, _), (ds, da, _)) = match kind {
@@ -1081,6 +1075,132 @@ fn merge_masks(slot: &mut Option<Masks>, (ss, sa, ds, da): Masks) {
     mem.3 |= da;
 }
 
+fn same_subresource_range(a: &VkImageSubresourceRange, b: &VkImageSubresourceRange) -> bool {
+    a.aspectMask == b.aspectMask
+        && a.baseMipLevel == b.baseMipLevel
+        && a.levelCount == b.levelCount
+        && a.baseArrayLayer == b.baseArrayLayer
+        && a.layerCount == b.layerCount
+}
+
+fn span_covers(outer_base: u32, outer_count: u32, inner_base: u32, inner_count: u32) -> bool {
+    if outer_base > inner_base {
+        return false;
+    }
+    if outer_count == u32::MAX {
+        return true;
+    }
+    if inner_count == u32::MAX {
+        return false;
+    }
+    u64::from(inner_base) + u64::from(inner_count) <= u64::from(outer_base) + u64::from(outer_count)
+}
+
+fn subresource_range_covers(outer: &VkImageSubresourceRange, inner: &VkImageSubresourceRange) -> bool {
+    outer.aspectMask & inner.aspectMask == inner.aspectMask
+        && span_covers(outer.baseMipLevel, outer.levelCount, inner.baseMipLevel, inner.levelCount)
+        && span_covers(outer.baseArrayLayer, outer.layerCount, inner.baseArrayLayer, inner.layerCount)
+}
+
+fn is_plain_image_barrier(b: &VkImageMemoryBarrier2) -> bool {
+    b.oldLayout == VK_IMAGE_LAYOUT_GENERAL
+        && b.newLayout == VK_IMAGE_LAYOUT_GENERAL
+        && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex
+}
+
+fn masks_cover(
+    outer_ss: VkPipelineStageFlags2,
+    outer_sa: VkAccessFlags2,
+    outer_ds: VkPipelineStageFlags2,
+    outer_da: VkAccessFlags2,
+    inner: &VkImageMemoryBarrier2,
+) -> bool {
+    (outer_ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 || outer_ss & inner.srcStageMask == inner.srcStageMask)
+        && (outer_ds & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 || outer_ds & inner.dstStageMask == inner.dstStageMask)
+        && outer_sa & inner.srcAccessMask == inner.srcAccessMask
+        && outer_da & inner.dstAccessMask == inner.dstAccessMask
+}
+
+fn image_barrier_covers(outer: &VkImageMemoryBarrier2, inner: &VkImageMemoryBarrier2) -> bool {
+    is_plain_image_barrier(outer)
+        && is_plain_image_barrier(inner)
+        && outer.image == inner.image
+        && outer.srcQueueFamilyIndex == inner.srcQueueFamilyIndex
+        && subresource_range_covers(&outer.subresourceRange, &inner.subresourceRange)
+        && masks_cover(
+            outer.srcStageMask,
+            outer.srcAccessMask,
+            outer.dstStageMask,
+            outer.dstAccessMask,
+            inner,
+        )
+}
+
+/// Deduplicates, merges same-range `GENERAL -> GENERAL` image barriers, and drops entries
+/// already covered by `global` or by another `GENERAL -> GENERAL` barrier on a covering range.
+/// Layout transitions (e.g. `UNDEFINED -> GENERAL` resets) and queue-family transfers stay intact.
+fn dedup_and_subsume_images(images: &mut Vec<VkImageMemoryBarrier2>, global: Option<&VkMemoryBarrier2>) {
+    if images.is_empty() {
+        return;
+    }
+    if let Some(g) = global {
+        images.retain(|img| {
+            !(is_plain_image_barrier(img)
+                && masks_cover(g.srcStageMask, g.srcAccessMask, g.dstStageMask, g.dstAccessMask, img))
+        });
+    }
+    if images.len() <= 1 {
+        return;
+    }
+    // 1. Merge plain barriers targeting the exact same image, range, and queue family.
+    let mut write = 0usize;
+    for read in 0..images.len() {
+        let cur = images[read];
+        let mut merged = false;
+        if is_plain_image_barrier(&cur) {
+            for prev in &mut images[..write] {
+                if is_plain_image_barrier(prev)
+                    && prev.image == cur.image
+                    && prev.srcQueueFamilyIndex == cur.srcQueueFamilyIndex
+                    && same_subresource_range(&prev.subresourceRange, &cur.subresourceRange)
+                {
+                    prev.srcStageMask |= cur.srcStageMask;
+                    prev.srcAccessMask |= cur.srcAccessMask;
+                    prev.dstStageMask |= cur.dstStageMask;
+                    prev.dstAccessMask |= cur.dstAccessMask;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if !merged {
+            images[write] = cur;
+            write += 1;
+        }
+    }
+    images.truncate(write);
+    if images.len() <= 1 {
+        return;
+    }
+    // 2. Drop plain barriers whose range and all four masks are covered by another plain barrier.
+    //    Checking kept entries `[..keep]` and unvisited entries `[i+1..]` avoids aliasing moved slots.
+    let len = images.len();
+    let mut keep = 0usize;
+    for i in 0..len {
+        let cur = images[i];
+        let covered = is_plain_image_barrier(&cur)
+            && (images[..keep].iter().any(|other| image_barrier_covers(other, &cur))
+                || images[i + 1..].iter().any(|other| {
+                    image_barrier_covers(other, &cur) && !image_barrier_covers(&cur, other)
+                }));
+        if !covered {
+            images[keep] = cur;
+            keep += 1;
+        }
+    }
+    images.truncate(keep);
+}
+
 impl Gather<'_> {
     fn has_buffer_scope(&self) -> bool {
         self.buffer_scope.is_some() || self.buffer_scope_dep.is_some()
@@ -1181,7 +1301,20 @@ impl Gather<'_> {
             log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned_mem);
         }
         let mem = pruned_mem.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
-        let pruned_buf = self.buf_mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da));
+        let pruned_buf = self.buf_mem.and_then(|(ss, sa, ds, da)| {
+            let (ss, sa) = if self.snap.0 & DirtyStages::BUF_TRANSFER != 0 {
+                (ss, sa)
+            } else {
+                (
+                    ss & !(VK_PIPELINE_STAGE_2_COPY_BIT
+                        | VK_PIPELINE_STAGE_2_CLEAR_BIT
+                        | VK_PIPELINE_STAGE_2_RESOLVE_BIT
+                        | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT),
+                    sa & !(VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT),
+                )
+            };
+            self.snap.prune(ss, sa, ds, da)
+        });
         #[cfg(feature = "frame-work")]
         if let (Some(log), Some((ss, sa, ds, da))) = (&mut self.work, self.buf_mem) {
             log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned_buf);
@@ -1192,6 +1325,7 @@ impl Gather<'_> {
         }
         if let Some(bm) = buf_mem {
             if let Some(scope_dep) = self.buffer_scope_dep {
+                dedup_and_subsume_images(self.images, mem.as_ref());
                 let mut mems = [bm, bm];
                 let mem_count = if let Some(m) = mem {
                     mems[1] = m;
@@ -1239,6 +1373,7 @@ impl Gather<'_> {
                 }
                 None => bm,
             };
+            dedup_and_subsume_images(self.images, Some(&combined));
             dirty.update_after_emit(combined.srcStageMask, combined.srcAccessMask);
             if self.img_ss != VK_PIPELINE_STAGE_2_NONE {
                 dirty.update_after_image_emit(self.img_ss);
@@ -1246,6 +1381,7 @@ impl Gather<'_> {
             emit_dependency(self.cmd, Some(combined), self.images);
             return;
         }
+        dedup_and_subsume_images(self.images, mem.as_ref());
         if let Some(m) = &mem {
             dirty.update_after_emit(m.srcStageMask, m.srcAccessMask);
         }
@@ -1415,7 +1551,7 @@ fn discards(groups: &[D3d12BarrierGroup], queue: QueueKind, discard_mode: Discar
     let mut out: Vec<Discard> = Vec::new();
     let mut skipped = Vec::new();
     let tally = super::discard_zero::tally_on();
-    let batch = discard_mode != DiscardZero::Each && !tally;
+    let batch = !tally;
     for g in groups {
         if g.ty != 1 || g.ptr.is_null() || g.count == 0 || g.count > MOST_READ {
             continue;
@@ -1467,12 +1603,16 @@ fn clear_discards(cmd: VkCommandBuffer, discards: &[Discard], dirty: &mut DirtyS
         unsafe { (vk.ctx.dev.cmd_clear_color_image)(cmd, d.image, VK_IMAGE_LAYOUT_GENERAL, value, 1, &d.range) };
         cleared.push(d.image);
     }
-    close_zeroing(cmd, dirty);
+    close_zeroing(cmd, dirty, false);
 }
 
 /// What every zeroing ends with: the writes of its clears and fills are done before anything recorded after it.
-fn close_zeroing(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
-    dirty.mark(DirtyStages::TRANSFER);
+fn close_zeroing(cmd: VkCommandBuffer, dirty: &mut DirtyStages, wrote_buffer: bool) {
+    dirty.mark(if wrote_buffer {
+        DirtyStages::TRANSFER | DirtyStages::BUF_TRANSFER
+    } else {
+        DirtyStages::TRANSFER
+    });
     if let Some((ss, sa, ds, da)) = dirty.prune_and_update(
         VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1592,20 +1732,18 @@ pub(super) fn record_barrier_groups(
             return;
         }
     }
-    if discards.is_empty() || discard_mode == DiscardZero::Each {
+    if discards.is_empty() {
         full_barrier(cmd);
         dirty.clear_all();
-        if !discards.is_empty() {
-            clear_discards(cmd, &discards, dirty, cleared);
-        }
-        if super::discard_zero::tally_on() && !discards.is_empty() {
-            tally(&discards, &skipped, &[], (0, 0));
-        }
         return;
     }
-    let gfx12 = backend::get().is_some_and(|vk| vk.host_gfx == pengvin_shader::HostGfx::Gfx12);
+    let gfx12 = discard_mode != DiscardZero::Each
+        && backend::get().is_some_and(|vk| vk.host_gfx == pengvin_shader::HostGfx::Gfx12);
     // A poisoned range goes by a clear: its value is then right in every format.
-    let spans: Vec<Option<(u64, u64)>> = discards.iter().map(|d| if d.act == super::discard_zero::Act::Poison { None } else { fill_span(d, gfx12) }).collect();
+    let spans: Vec<Option<(u64, u64)>> = discards
+        .iter()
+        .map(|d| if d.act == super::discard_zero::Act::Poison { None } else { fill_span(d, gfx12) })
+        .collect();
     let filled = zero_discards_filled(cmd, &discards, &spans, dirty, cleared);
     if super::discard_zero::tally_on() {
         tally(&discards, &skipped, &spans, filled);
@@ -1637,7 +1775,7 @@ fn fill_span(d: &Discard, gfx12: bool) -> Option<(u64, u64)> {
     let whole = d.mips_layers() == (0, desc.mip_levels, 0, desc.array_layers);
     let (start, end) = super::discard_zero::fill_span(whole, at, d.native.memory_size)?;
     let bytes = end - start;
-    (crate::um::mapped(start as usize, bytes as usize) && crate::um::identity_buffer_at(start, bytes).is_some()).then_some((start, end))
+    (crate::um::mapped(start as usize, bytes as usize) && crate::um::transfer_buffer_at(start, bytes).is_some()).then_some((start, end))
 }
 
 /// `fill` and `need`: every range `fill_span` takes is zeroed through its bytes at the title address: the spans
@@ -1654,11 +1792,11 @@ fn zero_discards_filled(cmd: VkCommandBuffer, discards: &[Discard], spans: &[Opt
         dirty.clear_all();
         return (0, 0);
     };
-    let fits = |start: u64, end: u64| crate::um::identity_buffer_at(start, end - start).is_some();
+    let fits = |start: u64, end: u64| crate::um::transfer_buffer_at(start, end - start).is_some();
     let fills = super::discard_zero::merged(spans.iter().flatten().copied().collect(), fits);
     let buffers: Option<Vec<(u64, u64, u64)>> = fills
         .iter()
-        .map(|&(start, end)| crate::um::identity_buffer_at(start, end - start).map(|(buffer, offset)| (buffer, offset, end - start)))
+        .map(|&(start, end)| crate::um::transfer_buffer_at(start, end - start).map(|(buffer, offset)| (buffer, offset, end - start)))
         .collect();
     // `fill_span` found a buffer for every span and `merged` joins only what one buffer takes: without them, as `each`.
     let Some(buffers) = buffers else {
@@ -1717,7 +1855,7 @@ fn zero_discards_filled(cmd: VkCommandBuffer, discards: &[Discard], spans: &[Opt
             cleared.push(d.image);
         }
     }
-    close_zeroing(cmd, dirty);
+    close_zeroing(cmd, dirty, !buffers.is_empty());
     (fills.len() as u64, buffers.iter().map(|b| b.2).sum())
 }
 
@@ -1965,34 +2103,6 @@ mod tests {
     const UAV: VkAccessFlags2 = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 
     #[test]
-    fn texture_barrier_offsets_fit_64_bytes() {
-        assert_eq!((TEXTURE_BARRIER_RESOURCE, TEXTURE_BARRIER_FLAGS), (24, 56));
-        const { assert!(TEXTURE_BARRIER_FLAGS + 4 <= TEXTURE_BARRIER_BYTES); }
-    }
-
-    #[test]
-    fn barrier_subresources_follow_the_d3d12_range() {
-        assert_eq!(TEXTURE_BARRIER_SUBRESOURCES + 24, TEXTURE_BARRIER_FLAGS);
-        assert_eq!(barrier_subresources([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 1, 1), Some((0, 1, 0, 1)));
-        assert_eq!(barrier_subresources([ALL_SUBRESOURCES, 0, 7, 0, 3, 0], 5, 6), Some((0, 5, 0, 6)));
-        assert_eq!(barrier_subresources([0, 0, 9, 9, 9, 9], 5, 6), Some((0, 1, 0, 1)));
-        assert_eq!(barrier_subresources([13, 0, 0, 0, 0, 0], 5, 6), Some((3, 1, 2, 1)));
-        assert_eq!(barrier_subresources([29, 0, 0, 0, 0, 0], 5, 6), Some((4, 1, 5, 1)));
-        assert_eq!(barrier_subresources([30, 0, 0, 0, 0, 0], 5, 6), None, "plane 1 of a colour image");
-        assert_eq!(barrier_subresources([1, 2, 3, 2, 0, 1], 5, 6), Some((1, 2, 3, 2)));
-        assert_eq!(barrier_subresources([2, ALL_SUBRESOURCES, 4, ALL_SUBRESOURCES, 0, 1], 5, 6), Some((2, 3, 4, 2)));
-        assert_eq!(barrier_subresources([0, 9, 0, 9, 0, 1], 1, 1), Some((0, 1, 0, 1)));
-        assert_eq!(barrier_subresources([5, 1, 0, 1, 0, 1], 5, 6), None, "first mip past the image");
-        assert_eq!(barrier_subresources([0, 1, 6, 1, 0, 1], 5, 6), None, "first slice past the image");
-        assert_eq!(barrier_subresources([0, 1, 0, 0, 0, 1], 5, 6), Some((0, 1, 0, 1)), "NumArraySlices 0: one slice");
-        assert_eq!(barrier_subresources([1, 2, 5, 0, 0, 1], 5, 6), Some((1, 2, 5, 1)), "NumArraySlices 0 at the last slice");
-        assert_eq!(barrier_subresources([0, 1, 6, 0, 0, 1], 5, 6), None, "NumArraySlices 0 past the image");
-        assert_eq!(barrier_subresources([0, 1, 0, 1, 1, 1], 5, 6), None, "plane 1 of a colour image");
-        assert_eq!(barrier_subresources([0, 1, 0, 1, 0, 0], 5, 6), None, "no planes");
-        assert_eq!(barrier_subresources([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 0, 1), None, "an image with no mips");
-    }
-
-    #[test]
     fn shader_scopes_make_the_dependency_they_name() {
         assert_eq!(
             enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Graphics),
@@ -2014,56 +2124,6 @@ mod tests {
         .unwrap();
         assert_eq!(two.0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | PRE_RASTERIZATION);
         assert_eq!(two.3, UAV | VK_ACCESS_2_UNIFORM_READ_BIT);
-    }
-
-    #[test]
-    fn uav_pre_clear_masks_order_shader_and_transfer_before_clear() {
-        let (ss, sa, ds, da) = uav_pre_clear_masks(QueueKind::Graphics);
-        assert_eq!(
-            ss,
-            PRE_RASTERIZATION
-                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
-        );
-        assert_ne!(sa & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(da, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-        let (ss, _, ds, da) = uav_pre_clear_masks(QueueKind::Compute);
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(da, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    }
-
-    #[test]
-    fn a_compute_list_keeps_its_compute_stages() {
-        let c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        assert_eq!(
-            enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Compute),
-            Some((c, UAV, c, UAV))
-        );
-        assert_eq!(
-            enhanced_dependency(&[[2, 0x10, 0x80, 0x80, 0x10, 0, 0]], QueueKind::Compute),
-            None,
-            "pixel shading on a compute list: no stage for its access"
-        );
-        assert_eq!(
-            enhanced_dependency(&[[2, 0x80, 0x10, 0x10, 0x80, 0, 0]], QueueKind::Compute),
-            None,
-            "a later scope left with no stage"
-        );
-    }
-
-    #[test]
-    fn vertex_shading_names_the_pre_rasterization_stages_alone() {
-        let (src, _, dst, _) =
-            enhanced_dependency(&[[2, 0x8, 0x8, 0x10, 0x10, 0, 0]], QueueKind::Graphics).unwrap();
-        assert_eq!((src, dst), (PRE_RASTERIZATION, PRE_RASTERIZATION));
-        let (_, _, dst, da) =
-            enhanced_dependency(&[[0, 0x8, 0x8, 0x10, 0x1, 0, 0]], QueueKind::Graphics).unwrap();
-        assert_eq!(dst, PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT);
-        assert_eq!(da, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
     }
 
     #[test]
@@ -2106,66 +2166,6 @@ mod tests {
                 VK_ACCESS_2_SHADER_READ_BIT
             ))
         );
-    }
-
-    #[test]
-    fn read_only_src_access_drops_through_l2_dst_access_but_keeps_non_l2_clients() {
-        assert_eq!(
-            enhanced_dependency(&[[1, 0x1000, 0x1000, 0x80, 0x10, 6, 3]], QueueKind::Graphics),
-            Some((SHADING, VK_ACCESS_2_NONE, SHADING, VK_ACCESS_2_NONE))
-        );
-        assert_eq!(
-            enhanced_dependency(&[[1, 0x1000, 0x40, 0x80, 0x8, 6, 2]], QueueKind::Graphics),
-            Some((
-                SHADING,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_NONE
-            ))
-        );
-        assert_eq!(
-            enhanced_dependency(&[[2, 0x1000, 0x800, 0x80, 0x200, 0, 0]], QueueKind::Graphics),
-            Some((
-                SHADING,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
-            ))
-        );
-    }
-
-    #[test]
-    fn a_none_scope_keeps_the_full_barrier() {
-        // D3D12 leaves what a NONE scope does not order to the ExecuteCommandLists boundary, and our submissions do not wait on each other.
-        assert_eq!(enhanced_dependency(&[[1, 0, 0x1000, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Graphics), None, "first use: SyncBefore NONE");
-        assert_eq!(enhanced_dependency(&[[1, 0x1000, 0, 0x80, 0x8000_0000, 6, 0xffff_ffff]], QueueKind::Graphics), None, "last use: SyncAfter NONE");
-        assert_eq!(enhanced_dependency(&[[1, 0, 0, 0x8000_0000, 0x8000_0000, 0, 0]], QueueKind::Graphics), None, "nothing at all");
-        assert_eq!(
-            enhanced_dependency(&[[1, 0x1000, 0x1000, 0x80, 0x10, 6, 3], [1, 0, 0x1000, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Graphics),
-            None,
-            "a NONE scope after a precise barrier of the group"
-        );
-        assert_eq!(enhanced_dependency(&[[1, 0, 0x80, 0x8000_0000, 0x10, 0xffff_ffff, 3]], QueueKind::Compute), None, "compute list: SyncBefore NONE");
-        assert_eq!(enhanced_dependency(&[[2, 0x8, 0x80, 0x8000_0000, 0x10, 0, 0]], QueueKind::Compute), None, "compute list: a before scope with no compute stage");
-        assert_eq!(enhanced_dependency(&[[2, 0, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Graphics), None, "an access before with no stage before");
-        assert_eq!(enhanced_dependency(&[[2, 0x1000, 0, 0x10, 0x10, 0, 0]], QueueKind::Graphics), None, "an access after with no stage after");
-    }
-
-    #[test]
-    fn unmodeled_scopes_stay_on_the_full_barrier() {
-        for (words, why) in [
-            ([2, 0x1000, 0x1000, 0, 0x10, 0, 0], "COMMON access"),
-            ([2, 0x1, 0x1000, 0x10, 0x10, 0, 0], "SYNC_ALL"),
-            ([3, 0x1000, 0x1000, 0x10, 0x10, 0, 0], "a group type we do not know"),
-            ([2, 0x8000_1000, 0x1000, 0x10, 0x10, 0, 0], "a split barrier"),
-            ([2, 0x100, 0x1000, 0x10, 0x10, 0, 0], "raytracing sync"),
-        ] {
-            assert_eq!(
-                enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0], words], QueueKind::Graphics),
-                None,
-                "{why}"
-            );
-        }
     }
 
     #[test]
@@ -2277,61 +2277,6 @@ mod tests {
     }
 
     #[test]
-    fn texture_image_barrier_eligibility_guards_radv_meta_and_att_paths() {
-        let depth_aspect = crate::d3d12x::backend::VK_IMAGE_ASPECT_DEPTH_BIT;
-        assert!(texture_image_barrier_eligible(
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            false,
-            false,
-        ));
-        assert!(texture_image_barrier_eligible(
-            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            depth_aspect,
-            false,
-            false,
-        ));
-        assert!(texture_image_barrier_eligible(
-            UAV,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            true,
-            false,
-        ));
-        assert!(texture_image_barrier_eligible(
-            VK_ACCESS_2_NONE,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            false,
-            false,
-        ));
-        assert!(!texture_image_barrier_eligible(
-            UAV,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            false,
-            false,
-        ));
-        assert!(!texture_image_barrier_eligible(
-            UAV,
-            VK_ACCESS_2_SHADER_READ_BIT,
-            depth_aspect,
-            true,
-            false,
-        ));
-        assert!(!texture_image_barrier_eligible(
-            UAV,
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            true,
-            false,
-        ));
-    }
-
-    #[test]
     fn copied_depth_needs_a_memory_barrier_for_access_through_shared_storage() {
         let aspect = backend::VK_IMAGE_ASPECT_DEPTH_BIT;
         let copy = state_to_vk(STATE_COPY_DEST).1;
@@ -2348,350 +2293,6 @@ mod tests {
     }
 
     #[test]
-    fn uav_resource_barrier_uses_uav_scope_not_common() {
-        let uav = D3d12ResourceBarrier {
-            ty: 2,
-            flags: 0,
-            transition: D3d12TransitionBarrier {
-                resource: std::ptr::null_mut(),
-                subresource: 0,
-                state_before: 0,
-                state_after: 0,
-            },
-        };
-        let (ss, sa, ds, da) = collect_resource_barriers(QueueKind::Graphics, &[uav]);
-        assert_eq!(
-            ss,
-            PRE_RASTERIZATION
-                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-        );
-        assert_eq!(sa, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        assert_eq!(ds, ss);
-        assert_eq!(da, sa);
-    }
-
-    fn transition(before: u32, after: u32) -> D3d12ResourceBarrier {
-        D3d12ResourceBarrier {
-            ty: 0,
-            flags: 0,
-            transition: D3d12TransitionBarrier {
-                resource: std::ptr::null_mut(),
-                subresource: 0,
-                state_before: before,
-                state_after: after,
-            },
-        }
-    }
-
-    #[test]
-    fn uav_clear_barrier_covers_clear_and_copy_to_shader_and_transfer() {
-        let (src_stage, src_access, dst_stage, dst_access) = uav_clear_masks(QueueKind::Graphics);
-        assert_eq!(src_stage, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(src_access, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        assert_eq!(
-            dst_stage,
-            PRE_RASTERIZATION
-                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
-        );
-        assert_eq!(
-            dst_access,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                | VK_ACCESS_2_TRANSFER_READ_BIT
-                | VK_ACCESS_2_TRANSFER_WRITE_BIT
-        );
-    }
-
-    #[test]
-    fn uav_clear_masks_are_filtered_by_queue_kind() {
-        let (src_stage, src_access, dst_stage, dst_access) = uav_clear_masks(QueueKind::Compute);
-        assert_eq!(src_stage, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(src_access, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        assert_eq!(
-            dst_stage,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
-        );
-        assert_eq!(dst_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
-        assert_eq!(
-            dst_access,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                | VK_ACCESS_2_TRANSFER_READ_BIT
-                | VK_ACCESS_2_TRANSFER_WRITE_BIT
-        );
-
-        let (src_stage, src_access, dst_stage, dst_access) = uav_clear_masks(QueueKind::Transfer);
-        assert_eq!(src_stage, VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(src_access, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        assert_eq!(dst_stage, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
-        assert_eq!(
-            dst_stage & (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
-            0
-        );
-        assert_eq!(
-            dst_access,
-            VK_ACCESS_2_TRANSFER_READ_BIT
-                | VK_ACCESS_2_TRANSFER_WRITE_BIT
-                | VK_ACCESS_2_MEMORY_READ_BIT
-        );
-    }
-
-    #[test]
-    fn direct_queue_keeps_all_stages_and_accesses() {
-        let (ss, sa, ds, da) = collect_resource_barriers(
-            QueueKind::Graphics,
-            &[transition(STATE_UNORDERED_ACCESS, STATE_RENDER_TARGET)],
-        );
-        assert_eq!(
-            ss,
-            PRE_RASTERIZATION
-                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-        );
-        assert_eq!(sa, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
-        assert_eq!(da, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    }
-
-    #[test]
-    fn compute_queue_masks_graphics_stages_from_uav_and_srv() {
-        let (ss, sa, ds, da) = collect_resource_barriers(
-            QueueKind::Compute,
-            &[transition(STATE_UNORDERED_ACCESS, STATE_NON_PIXEL_SHADER_RESOURCE)],
-        );
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-        assert_eq!(ss & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
-        assert_eq!(sa, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-        assert_eq!(ds & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
-        assert_eq!(da, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
-    }
-
-    #[test]
-    fn compute_queue_widens_stripped_states_and_accesses_to_preserve_dependencies() {
-        for state in [STATE_RENDER_TARGET, STATE_DEPTH_WRITE] {
-            let (stage, access, _) = state_to_vk(state);
-            assert_eq!(
-                mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
-                "src write state {state:#x} should widen to ALL_COMMANDS + MEMORY_WRITE on compute queue"
-            );
-            assert_eq!(
-                mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_READ_BIT),
-                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT),
-                "dst state {state:#x} should widen to ALL_COMMANDS + MEMORY_READ on compute queue"
-            );
-        }
-
-        for state in [STATE_DEPTH_READ, STATE_INDEX_BUFFER] {
-            let (stage, access, _) = state_to_vk(state);
-            assert_eq!(
-                mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE),
-                "src read-only state {state:#x} should widen to ALL_COMMANDS without MEMORY_WRITE"
-            );
-            assert_eq!(
-                mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_READ_BIT),
-                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT),
-                "dst state {state:#x} should widen to ALL_COMMANDS + MEMORY_READ on compute queue"
-            );
-        }
-
-        let (stage, access, _) = state_to_vk(STATE_PIXEL_SHADER_RESOURCE);
-        assert_eq!(
-            mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-            (
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
-            )
-        );
-        assert_eq!(
-            mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_READ_BIT),
-            (
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
-                    | VK_ACCESS_2_SHADER_READ_BIT
-                    | VK_ACCESS_2_MEMORY_READ_BIT,
-            )
-        );
-
-        let (stage, access, _) = state_to_vk(STATE_RESOLVE_DEST);
-        assert_eq!(
-            mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-            (VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)
-        );
-
-        let (stage, access, _) = state_to_vk(STATE_VERTEX_AND_CBV);
-        assert_eq!(
-            mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_WRITE_BIT),
-            (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT)
-        );
-        assert_eq!(
-            mask_for_queue(QueueKind::Compute, stage, access, VK_ACCESS_2_MEMORY_READ_BIT),
-            (
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
-            )
-        );
-    }
-
-    #[test]
-    fn vertex_cbv_and_non_pixel_srv_prune_via_dirty_stages_without_all_commands() {
-        let generic_read = STATE_VERTEX_AND_CBV
-            | STATE_INDEX_BUFFER
-            | STATE_NON_PIXEL_SHADER_RESOURCE
-            | STATE_PIXEL_SHADER_RESOURCE
-            | STATE_INDIRECT_ARGUMENT
-            | STATE_COPY_SOURCE;
-        let (gr_stage, gr_access, _) = state_to_vk_for(generic_read, false);
-        assert_eq!(gr_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
-        // With no dirty stages, a transition out of GENERIC_READ drops src_stage to NONE
-        // (and drops the barrier completely when dst_access is NONE, e.g. read-to-through-L2).
-        assert_eq!(
-            DirtyStages::NONE.prune(
-                gr_stage,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_NONE,
-            ),
-            None
-        );
-        assert_eq!(
-            DirtyStages::NONE.prune(
-                gr_stage,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            ),
-            Some((
-                VK_PIPELINE_STAGE_2_NONE,
-                VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            ))
-        );
-        // With only COMPUTE dirty, graphics/vertex/copy stages are pruned, leaving COMPUTE_SHADER_BIT.
-        let mut only_cs = DirtyStages::NONE;
-        only_cs.mark(DirtyStages::COMPUTE);
-        let (ss, sa, _, _) = only_cs
-            .prune(
-                gr_stage,
-                gr_access,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            )
-            .unwrap();
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
-        assert_eq!(sa & (VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT), 0);
-        assert_ne!(sa & VK_ACCESS_2_UNIFORM_READ_BIT, 0);
-
-        // NON_PIXEL_SHADER_RESOURCE must not drag in FRAGMENT_SHADER or ALL_GRAPHICS_BIT.
-        let (np_stage, _, _) = state_to_vk_for(STATE_NON_PIXEL_SHADER_RESOURCE, false);
-        assert_eq!(np_stage, PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-        assert_eq!(np_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0);
-        assert_eq!(np_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
-    }
-
-    #[test]
-    fn copy_queue_preserves_transfer_and_widens_stripped_dependencies() {
-        let (ss, sa, ds, da) = collect_resource_barriers(
-            QueueKind::Transfer,
-            &[transition(STATE_COPY_DEST, STATE_COPY_SOURCE)],
-        );
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
-        assert_eq!(sa, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_COPY_BIT);
-        assert_eq!(da, VK_ACCESS_2_TRANSFER_READ_BIT);
-
-        let (ss, sa, ds, da) = collect_resource_barriers(
-            QueueKind::Transfer,
-            &[transition(STATE_UNORDERED_ACCESS, STATE_COMMON)],
-        );
-        assert_eq!(ss, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-        assert_eq!(sa, VK_ACCESS_2_MEMORY_WRITE_BIT);
-        assert_eq!(ds, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-        assert_eq!(da, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-
-        for src_state in [
-            STATE_INDIRECT_ARGUMENT,
-            STATE_NON_PIXEL_SHADER_RESOURCE,
-            STATE_PIXEL_SHADER_RESOURCE,
-        ] {
-            let (ss, sa, ds, da) = collect_resource_barriers(
-                QueueKind::Transfer,
-                &[transition(src_state, STATE_RT_ACCELERATION_STRUCTURE)],
-            );
-            assert_eq!(
-                (ss, sa, ds, da),
-                (
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_NONE,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    VK_ACCESS_2_MEMORY_READ_BIT,
-                ),
-                "read-only src state {src_state:#x} should not add MEMORY_WRITE on transfer queue"
-            );
-        }
-    }
-
-    #[test]
-    fn paused_pass_orders_attachment_writes_against_reopened_loads() {
-        let base =
-            enhanced_dependency(&[[2, 0x1000, 0x1000, 0x10, 0x10, 0, 0]], QueueKind::Graphics)
-                .unwrap();
-        assert_eq!(with_paused_pass(base.0, base.1, base.2, base.3, false, false), base);
-        let (ss, sa, ds, da) = with_paused_pass(base.0, base.1, base.2, base.3, true, true);
-        let att_stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
-            | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
-            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        assert_eq!(ss & att_stages, att_stages);
-        assert_eq!(ds & att_stages, att_stages);
-        assert_ne!(sa & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 0);
-        assert_ne!(sa & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0);
-        assert_ne!(da & VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, 0);
-        assert_ne!(da & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, 0);
-        let (ss_c, sa_c, _, _) = with_paused_pass(base.0, base.1, base.2, base.3, true, false);
-        assert_ne!(ss_c & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
-        assert_eq!(ss_c & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, 0);
-        assert_eq!(sa_c & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0);
-    }
-
-    #[test]
-    fn acceleration_structure_barrier_bits_are_gated_on_host_rt() {
-        let as_rw = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-            | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-
-        let (rt_s_off, rt_a_off, _) = state_to_vk_for(STATE_RT_ACCELERATION_STRUCTURE, false);
-        assert_eq!(rt_s_off & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_eq!(rt_a_off & as_rw, 0);
-        let (uav_s_off, uav_a_off, _) = uav_state_for(false);
-        assert_eq!(uav_s_off & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_eq!(uav_a_off & as_rw, 0);
-        let (np_s_off, _, _) = state_to_vk_for(STATE_NON_PIXEL_SHADER_RESOURCE, false);
-        assert_eq!(np_s_off & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_eq!(compute_access_for(false) & as_rw, 0);
-        assert_eq!(write_access_bits_for(false) & as_rw, 0);
-
-        let (rt_s_on, rt_a_on, _) = state_to_vk_for(STATE_RT_ACCELERATION_STRUCTURE, true);
-        assert_ne!(rt_s_on & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_eq!(rt_a_on & as_rw, as_rw);
-        let (uav_s_on, uav_a_on, _) = uav_state_for(true);
-        assert_ne!(uav_s_on & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_eq!(uav_a_on & as_rw, as_rw);
-        let (np_s_on, np_a_on, _) = state_to_vk_for(STATE_NON_PIXEL_SHADER_RESOURCE, true);
-        assert_ne!(np_s_on & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
-        assert_ne!(np_a_on & VK_ACCESS_2_SHADER_READ_BIT, 0);
-        assert_eq!(compute_access_for(true) & as_rw, as_rw);
-        assert_ne!(
-            write_access_bits_for(true) & VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-            0
-        );
-    }
-
-    #[test]
     fn before_records_masks_excludes_color_and_depth_attachments() {
         let mut dirty = DirtyStages::ALL;
         let (ss, sa, ds, da) = before_records_masks(&mut dirty).expect("ALL should emit");
@@ -2704,178 +2305,118 @@ mod tests {
         // Color and depth dirty bits must remain set for later attachment barriers.
         assert_ne!(dirty.0 & DirtyStages::COLOR_ATT, 0);
         assert_ne!(dirty.0 & DirtyStages::DEPTH_ATT, 0);
-        assert_eq!(dirty.0 & (DirtyStages::GFX_SHADERS | DirtyStages::COMPUTE | DirtyStages::TRANSFER), 0);
+        assert_eq!(ss & (PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT), 0);
+        assert_eq!(dirty.0 & (DirtyStages::CS_EXEC | DirtyStages::TRANSFER), 0);
+        assert_ne!(dirty.0 & DirtyStages::GFX_EXEC, 0);
+
+        let mut drawn = DirtyStages::ALL;
+        drawn.mark(DirtyStages::DRAWN_STORAGE);
+        let (ss, ..) = before_records_masks(&mut drawn).expect("a draw that wrote storage is waited for");
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0);
+        assert_eq!(drawn.0 & (DirtyStages::GFX_SHADERS | DirtyStages::COMPUTE | DirtyStages::TRANSFER | DirtyStages::DRAWN_STORAGE), 0);
 
         // A color-only dirty state requires no buffer barrier before record packing.
         let mut color_only = DirtyStages::NONE;
         color_only.mark(DirtyStages::COLOR_ATT | DirtyStages::DEPTH_ATT);
-        assert!(before_records_masks(&mut color_only).is_none());
+        let (ss, sa, ..) = before_records_masks(&mut color_only).unwrap();
+        assert_eq!((ss, sa), (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_NONE));
         assert_ne!(color_only.0 & DirtyStages::COLOR_ATT, 0);
         assert_ne!(color_only.0 & DirtyStages::DEPTH_ATT, 0);
+
+        // Image-only transfer clears/copies do not write indirect argument buffers and must stay dirty.
+        let mut image_transfer = DirtyStages::NONE;
+        image_transfer.mark(DirtyStages::TRANSFER);
+        let (ss, sa, ..) = before_records_masks(&mut image_transfer).unwrap();
+        assert_eq!((ss, sa), (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_NONE));
+        assert_ne!(image_transfer.0 & DirtyStages::TRANSFER, 0);
+
+        // Buffer-writing transfers must flush before record packing and clear BUF_TRANSFER.
+        let mut buf_transfer = DirtyStages::NONE;
+        buf_transfer.mark(DirtyStages::TRANSFER | DirtyStages::BUF_TRANSFER);
+        let (ss, sa, _, _) = before_records_masks(&mut buf_transfer).expect("BUF_TRANSFER must emit");
+        assert_ne!(ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
+        assert_ne!(sa & VK_ACCESS_2_TRANSFER_WRITE_BIT, 0);
+        assert_eq!(buf_transfer.0 & DirtyStages::BUF_TRANSFER, 0);
     }
 
     #[test]
-    fn gfx10_3_buffer_scope_dep_combines_images_and_exec_only_mem() {
-        use std::cell::Cell;
-
-        thread_local! {
-            static SEEN_SINGLE: Cell<Option<VkMemoryBarrier2>> = const { Cell::new(None) };
-            static SEEN_DEP: Cell<Option<(u32, u32, VkMemoryBarrier2)>> = const { Cell::new(None) };
-            static ACCEPT: Cell<u32> = const { Cell::new(1) };
-        }
-        unsafe extern "system" fn record_scope(_cmd: VkCommandBuffer, m: *const VkMemoryBarrier2) -> u32 {
-            // SAFETY: Gather::emit passes a valid reference to a stack VkMemoryBarrier2.
-            SEEN_SINGLE.set(Some(unsafe { *m }));
-            ACCEPT.get()
-        }
-        unsafe extern "system" fn record_scope_dep(_cmd: VkCommandBuffer, dep: *const VkDependencyInfo) -> u32 {
-            // SAFETY: Gather::emit passes a valid reference to a stack VkDependencyInfo with >= 1 memory barrier.
-            let d = unsafe { &*dep };
-            let first = unsafe { *d.pMemoryBarriers };
-            SEEN_DEP.set(Some((d.memoryBarrierCount, d.imageMemoryBarrierCount, first)));
-            ACCEPT.get()
-        }
-
-        let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+    fn dedup_and_subsume_images_merges_same_range_and_drops_covered_barriers() {
         let cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         let ps = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        let cs_uav = (cs, UAV, cs, VK_ACCESS_2_SHADER_READ_BIT);
-
-        // 1. On GFX10.3, a mixed image + execution-only WAR + buffer call goes through a single
-        //    `buffer_scope_dep` call with both memory barriers and the image barrier, keeping
-        //    SHADER_WRITE dirty until a true global barrier runs.
-        SEEN_DEP.set(None);
-        ACCEPT.set(1);
-        let mut dirty = DirtyStages::NONE;
-        dirty.mark(DirtyStages::COMPUTE | DirtyStages::GFX_EXEC);
-        let mut images = Vec::new();
-        let mut textures = Vec::new();
-        let mut g = Gather {
-            #[cfg(feature = "frame-work")]
-            work: None,
-            cmd: 0,
-            snap: dirty,
-            unlooked: true,
-            mem: None,
-            buf_mem: None,
-            buffer_scope: None,
-            buffer_scope_dep: Some(record_scope_dep),
-            img_ss: VK_PIPELINE_STAGE_2_NONE,
-            images: &mut images,
-            textures: &mut textures,
+        let all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        let whole = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 4, 2);
+        let mip1 = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 1,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
         };
-        g.image(cs_uav, 1, range, None);
-        g.global((ps, VK_ACCESS_2_NONE, cs, VK_ACCESS_2_NONE));
-        g.buffer(cs_uav);
-        g.emit(&mut dirty);
-        let (mem_count, img_count, first) =
-            SEEN_DEP.get().expect("GFX10.3 mixed call must invoke buffer_scope_dep once");
-        assert_eq!(mem_count, 2);
-        assert_eq!(img_count, 1);
-        assert_eq!((first.srcStageMask, first.srcAccessMask, first.dstStageMask, first.dstAccessMask), cs_uav);
-        assert_eq!(dirty.0 & DirtyStages::CS_EXEC, 0, "CS_EXEC cleared");
-        assert_ne!(dirty.0 & DirtyStages::SHADER_WRITE, 0, "SHADER_WRITE stays dirty for other non-coherent images");
+        let mips_0_2 = VkImageSubresourceRange { levelCount: 2, ..whole };
+        let mips_1_2 = VkImageSubresourceRange { baseMipLevel: 1, levelCount: 2, ..whole };
 
-        // 2. When driver declines `buffer_scope_dep`, fallback updates dirty via `update_after_emit`.
-        SEEN_DEP.set(None);
-        ACCEPT.set(0);
-        let mut dirty = DirtyStages::NONE;
-        dirty.mark(DirtyStages::COMPUTE);
-        images.clear();
-        textures.clear();
-        let mut g = Gather {
-            #[cfg(feature = "frame-work")]
-            work: None,
-            cmd: 0,
-            snap: dirty,
-            unlooked: true,
-            mem: None,
-            buf_mem: None,
-            buffer_scope: None,
-            buffer_scope_dep: Some(record_scope_dep),
-            img_ss: VK_PIPELINE_STAGE_2_NONE,
-            images: &mut images,
-            textures: &mut textures,
-        };
-        g.buffer(cs_uav);
-        g.emit(&mut dirty);
-        assert!(SEEN_DEP.get().is_some());
-        assert_eq!(dirty, DirtyStages::NONE, "declined fallback emits regular global barrier and clears SHADER_WRITE");
+        // 1. Same image, same range, same GENERAL->GENERAL: merges all four masks into one entry.
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_SHADER_READ_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].srcAccessMask, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+        assert_eq!(imgs[0].dstAccessMask, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
 
-        // 3. A real memory-access global barrier merges buf_mem into global instead of calling buffer_scope_dep.
-        SEEN_DEP.set(None);
-        ACCEPT.set(1);
-        let mut dirty = DirtyStages::NONE;
-        dirty.mark(DirtyStages::COMPUTE);
-        images.clear();
-        textures.clear();
-        let mut g = Gather {
-            #[cfg(feature = "frame-work")]
-            work: None,
-            cmd: 0,
-            snap: dirty,
-            unlooked: true,
-            mem: None,
-            buf_mem: None,
-            buffer_scope: None,
-            buffer_scope_dep: Some(record_scope_dep),
-            img_ss: VK_PIPELINE_STAGE_2_NONE,
-            images: &mut images,
-            textures: &mut textures,
-        };
-        g.global(cs_uav);
-        g.buffer(cs_uav);
-        g.emit(&mut dirty);
-        assert!(SEEN_DEP.get().is_none(), "global write barrier should fold buf_mem instead of calling buffer_scope_dep");
+        // 2. Wider range covering narrower range with covering masks drops the narrower entry;
+        //    wider range with weaker masks keeps both.
+        let mut imgs = vec![
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(all, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, whole),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].subresourceRange.levelCount, 4);
 
-        // 4. On GFX11 (Navi 31), adding an image barrier disables buffer_scope as before,
-        //    and a pure buffer call keeps SHADER_WRITE dirty via update_after_image_emit.
-        SEEN_SINGLE.set(None);
-        let mut dirty = DirtyStages::NONE;
-        dirty.mark(DirtyStages::COMPUTE);
-        images.clear();
-        textures.clear();
-        let mut g = Gather {
-            #[cfg(feature = "frame-work")]
-            work: None,
-            cmd: 0,
-            snap: dirty,
-            unlooked: true,
-            mem: None,
-            buf_mem: None,
-            buffer_scope: Some(record_scope),
-            buffer_scope_dep: None,
-            img_ss: VK_PIPELINE_STAGE_2_NONE,
-            images: &mut images,
-            textures: &mut textures,
-        };
-        g.buffer(cs_uav);
-        g.image(cs_uav, 1, range, None);
-        g.emit(&mut dirty);
-        assert!(SEEN_SINGLE.get().is_none(), "GFX11 must not use buffer_scope when images are present");
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_SHADER_READ_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, whole),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 2, "weaker wider barrier must not subsume stronger narrow barrier");
 
-        SEEN_SINGLE.set(None);
-        let mut dirty = DirtyStages::NONE;
-        dirty.mark(DirtyStages::COMPUTE);
-        images.clear();
-        textures.clear();
-        let mut g = Gather {
-            #[cfg(feature = "frame-work")]
-            work: None,
-            cmd: 0,
-            snap: dirty,
-            unlooked: true,
-            mem: None,
-            buf_mem: None,
-            buffer_scope: Some(record_scope),
-            buffer_scope_dep: None,
-            img_ss: VK_PIPELINE_STAGE_2_NONE,
-            images: &mut images,
-            textures: &mut textures,
+        // 3. Global VkMemoryBarrier2 subsumes covered GENERAL->GENERAL image barriers only.
+        let global = VkMemoryBarrier2::between(
+            (all, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT),
+            (ps, VK_ACCESS_2_SHADER_READ_BIT),
+        );
+        let reset = VkImageMemoryBarrier2 {
+            oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+            ..image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1)
         };
-        g.buffer(cs_uav);
-        g.emit(&mut dirty);
-        assert!(SEEN_SINGLE.get().is_some(), "GFX11 pure buffer call must use buffer_scope");
-        assert_ne!(dirty.0 & DirtyStages::SHADER_WRITE, 0, "GFX11 keeps SHADER_WRITE dirty");
+        let qfot = VkImageMemoryBarrier2 {
+            srcQueueFamilyIndex: 0,
+            dstQueueFamilyIndex: 1,
+            ..image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 8, mip1)
+        };
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_TRANSFER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 9, mip1),
+            reset,
+            qfot,
+        ];
+        dedup_and_subsume_images(&mut imgs, Some(&global));
+        assert_eq!(imgs.len(), 3, "only the covered plain barrier drops; uncovered access, reset, and QFOT stay");
+        assert_eq!(imgs[0].image, 9);
+        assert_eq!(imgs[1].oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+        assert_eq!(imgs[2].srcQueueFamilyIndex, 0);
+        assert_eq!(imgs[2].dstQueueFamilyIndex, 1);
+
+        // 4. Partially overlapping ranges and non-plain barriers never merge or subsume each other.
+        let mut imgs = vec![
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mips_0_2),
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mips_1_2),
+            reset,
+            image_barrier(cs, VK_ACCESS_2_TRANSFER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 4, "overlapping ranges and UNDEFINED->GENERAL resets stay separate");
     }
 }

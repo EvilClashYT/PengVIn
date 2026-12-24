@@ -277,7 +277,7 @@ impl SubmitBatch {
     ) -> Self {
         let point = |&(s, v)| VkSemaphoreSubmitInfo::point(s, v);
         Self {
-            waits: waits.iter().chain(card_waits).map(point).collect(),
+            waits: waits.iter().map(super::labels::wait).chain(card_waits.iter().map(point)).collect(),
             cmds: cmds.iter().copied().map(VkCommandBufferSubmitInfo::command).collect(),
             signals: signals.iter().map(point).collect(),
         }

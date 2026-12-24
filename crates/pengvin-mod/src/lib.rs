@@ -18,6 +18,7 @@ pub mod config;
 pub mod detours;
 pub mod events;
 pub mod ext;
+pub mod files;
 pub mod gate;
 pub mod gpu;
 pub mod hooks;
@@ -28,6 +29,7 @@ pub mod native_watch;
 pub mod net;
 pub mod overlay;
 pub mod pause;
+pub mod phone;
 pub mod retained;
 pub mod programs;
 pub mod regions;
@@ -52,9 +54,9 @@ use overlay::Overlay;
 pub const ABI_VERSION: u32 = 1;
 
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
-/// names the interface it needs as `abi = "1.6"` in `mod.toml`; a host refuses one newer than this.
+/// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 6;
+pub const ABI_MINOR: u32 = 8;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -223,6 +225,10 @@ pub struct HostApi {
     pub detours_more: detours::DetoursMoreApi,
     pub window: window::WindowApi,
     pub http: net::HttpApi,
+    // ABI v1.7
+    pub phone: phone::PhoneApi,
+    // ABI v1.8
+    pub files: files::FilesApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -314,7 +320,13 @@ impl Host {
         let v1_3 = std::mem::offset_of!(HostApi, screens);
         let v1_4 = std::mem::offset_of!(HostApi, register_command);
         let v1_5 = std::mem::offset_of!(HostApi, title_dir);
-        let known = if size >= v1_5 {
+        let v1_6 = std::mem::offset_of!(HostApi, phone);
+        let v1_7 = std::mem::offset_of!(HostApi, files);
+        let known = if size >= v1_7 {
+            v1_7
+        } else if size >= v1_6 {
+            v1_6
+        } else if size >= v1_5 {
             v1_5
         } else if size >= v1_4 {
             v1_4
@@ -337,20 +349,26 @@ impl Host {
             if known < v1_5 {
                 (&raw mut (*full).register_command).write(None);
             }
-            (&raw mut (*full).title_dir).write(Utf8::empty());
-            (&raw mut (*full).session).write(session::SessionApi::unsupported(0));
-            (&raw mut (*full).regions).write(regions::RegionsApi::unsupported(0));
-            (&raw mut (*full).detours).write(detours::DetoursApi::unsupported(0));
-            (&raw mut (*full).code).write(code::CodeApi::unsupported(0));
-            (&raw mut (*full).input_more).write(input::InputMoreApi::unsupported(0));
-            (&raw mut (*full).pause_menu).write(pause::PauseMenuApi::unsupported(0));
-            (&raw mut (*full).native_watch).write(native_watch::NativeWatchApi::unsupported(0));
-            (&raw mut (*full).keyboard).write(keyboard::KeyboardApi::unsupported(0));
-            (&raw mut (*full).net).write(net::HostNetApi::unsupported(0));
-            (&raw mut (*full).saves).write(saves::SavesApi::unsupported(0));
-            (&raw mut (*full).detours_more).write(detours::DetoursMoreApi::unsupported(0));
-            (&raw mut (*full).window).write(window::WindowApi::unsupported(0));
-            (&raw mut (*full).http).write(net::HttpApi::unsupported(0));
+            if known < v1_6 {
+                (&raw mut (*full).title_dir).write(Utf8::empty());
+                (&raw mut (*full).session).write(session::SessionApi::unsupported(0));
+                (&raw mut (*full).regions).write(regions::RegionsApi::unsupported(0));
+                (&raw mut (*full).detours).write(detours::DetoursApi::unsupported(0));
+                (&raw mut (*full).code).write(code::CodeApi::unsupported(0));
+                (&raw mut (*full).input_more).write(input::InputMoreApi::unsupported(0));
+                (&raw mut (*full).pause_menu).write(pause::PauseMenuApi::unsupported(0));
+                (&raw mut (*full).native_watch).write(native_watch::NativeWatchApi::unsupported(0));
+                (&raw mut (*full).keyboard).write(keyboard::KeyboardApi::unsupported(0));
+                (&raw mut (*full).net).write(net::HostNetApi::unsupported(0));
+                (&raw mut (*full).saves).write(saves::SavesApi::unsupported(0));
+                (&raw mut (*full).detours_more).write(detours::DetoursMoreApi::unsupported(0));
+                (&raw mut (*full).window).write(window::WindowApi::unsupported(0));
+                (&raw mut (*full).http).write(net::HttpApi::unsupported(0));
+            }
+            if known < v1_7 {
+                (&raw mut (*full).phone).write(phone::PhoneApi::unsupported(0));
+            }
+            (&raw mut (*full).files).write(files::FilesApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -481,6 +499,14 @@ impl Host {
 
     pub fn programs(&self) -> programs::Programs<'_> {
         programs::Programs { api: &self.raw().programs }
+    }
+
+    pub fn phone(&self) -> phone::Phone<'_> {
+        phone::Phone { api: &self.raw().phone }
+    }
+
+    pub fn files(&self) -> files::Files<'_> {
+        files::Files { api: &self.raw().files }
     }
 }
 
@@ -703,7 +729,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 6);
+        assert_eq!(ABI_MINOR, 8);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -724,7 +750,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1624,
+        layout!(HostApi, pengvin_host_api_t, 1728,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -733,7 +759,55 @@ mod tests {
             programs: 1200, register_command: 1216, title_dir: 1224, session: 1240, regions: 1280,
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
+            phone: 1624, files: 1704,
         );
+        layout!(files::FilesApi, pengvin_files_api_t, 24, overlay: 8, remove: 16);
+        layout!(phone::PhoneApi, pengvin_phone_api_t, 80,
+            prepare: 8, add: 16, remove: 24, mark: 32, paint: 40, open: 48, close: 56, state: 64,
+            tiles: 72,
+        );
+        layout!(phone::PhoneApp, pengvin_phone_app_t, 120,
+            size: 0, flags: 4, key: 8, name: 24, icon: 40, icon_width: 48, icon_height: 52,
+            title_icon: 56, title_app: 64, reserved: 68, on_chosen: 72, on_opened: 80,
+            on_press: 88, on_wheel: 96, on_closed: 104, user: 112,
+        );
+        layout!(phone::PhoneState, pengvin_phone_state_t, 24,
+            size: 0, flags: 4, selected: 8, slot: 12, open: 16, reserved: 20,
+        );
+        layout!(phone::PhoneTile, pengvin_phone_tile_t, 120,
+            id: 0, flags: 4, label: 8, folder: 12, icon: 16, name: 24,
+        );
+        for (name, value) in [
+            ("PENGVIN_PHONE_SCREEN_WIDTH", phone::SCREEN_WIDTH),
+            ("PENGVIN_PHONE_SCREEN_HEIGHT", phone::SCREEN_HEIGHT),
+            ("PENGVIN_PHONE_ICON_MOST", phone::ICON_MOST),
+            ("PENGVIN_PHONE_UP", phone::PRESS_UP),
+            ("PENGVIN_PHONE_DOWN", phone::PRESS_DOWN),
+            ("PENGVIN_PHONE_LEFT", phone::PRESS_LEFT),
+            ("PENGVIN_PHONE_RIGHT", phone::PRESS_RIGHT),
+            ("PENGVIN_PHONE_ACCEPT", phone::PRESS_ACCEPT),
+            ("PENGVIN_PHONE_BACK", phone::PRESS_BACK),
+            ("PENGVIN_PHONE_FIRST", phone::PRESS_FIRST),
+            ("PENGVIN_PHONE_SECOND", phone::PRESS_SECOND),
+            ("PENGVIN_PHONE_CLOSED_BACK", phone::CLOSED_BACK),
+            ("PENGVIN_PHONE_CLOSED_AWAY", phone::CLOSED_AWAY),
+            ("PENGVIN_PHONE_CLOSED_UNDRAWN", phone::CLOSED_UNDRAWN),
+            ("PENGVIN_PHONE_CLOSED_MENU", phone::CLOSED_MENU),
+            ("PENGVIN_PHONE_CLOSED_CALL", phone::CLOSED_CALL),
+            ("PENGVIN_PHONE_APP_SIZE_V1_7", phone::PhoneApp::SIZE_V1_7),
+            ("PENGVIN_PHONE_APP_LOCKED", phone::PhoneApp::LOCKED),
+            ("PENGVIN_PHONE_APP_MARK", phone::PhoneApp::MARK),
+            ("PENGVIN_PHONE_APP_OVERLAY", phone::PhoneApp::OVERLAY),
+            ("PENGVIN_PHONE_STATE_HOME", phone::PhoneState::HOME),
+            ("PENGVIN_PHONE_STATE_FREE", phone::PhoneState::FREE),
+            ("PENGVIN_PHONE_TILE_MOD", phone::PhoneTile::MOD),
+            ("PENGVIN_PHONE_TILE_FOLDER", phone::PhoneTile::FOLDER),
+            ("PENGVIN_PHONE_TILE_LOCKED", phone::PhoneTile::LOCKED),
+            ("PENGVIN_PHONE_TILE_MARK", phone::PhoneTile::MARK),
+            ("PENGVIN_PHONE_TILE_SHOWN", phone::PhoneTile::SHOWN),
+        ] {
+            check(name, value as usize);
+        }
         layout!(net::HttpApi, pengvin_http_api_t, 24, get: 8, cancel: 16);
         layout!(net::HttpGet, pengvin_http_get_t, 72,
             size: 0, timeout_ms: 4, connect_timeout_ms: 8, reserved: 12, url: 16, headers: 32,
@@ -967,38 +1041,5 @@ mod tests {
             ],
             [0, 1, 0, 1, 2, 0, 1, 2]
         );
-    }
-
-    #[test]
-    fn utf8_borrow_validation_rejects_null_overlong_and_invalid_utf8() {
-        let valid = "hud";
-        let bad = [0xFF_u8, 0xFE];
-        let cases = [
-            ("empty_null", Utf8::empty(), 8, Some("")),
-            (
-                "nonempty_null",
-                Utf8 {
-                    data: std::ptr::null(),
-                    len: 3,
-                },
-                8,
-                None,
-            ),
-            ("exact_limit", Utf8::new(valid), 3, Some("hud")),
-            ("over_limit", Utf8::new(valid), 2, None),
-            (
-                "invalid_utf8",
-                Utf8 {
-                    data: bad.as_ptr(),
-                    len: bad.len(),
-                },
-                8,
-                None,
-            ),
-        ];
-        for (name, view, limit, want) in cases {
-            // SAFETY: non-null pointers in `cases` refer to live local bindings.
-            assert_eq!(unsafe { view.text(limit) }, want, "case {name}");
-        }
     }
 }

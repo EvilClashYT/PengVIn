@@ -2,6 +2,9 @@
 mod waterfall;
 mod family;
 mod gather;
+mod lane_path;
+mod uniform;
+mod lanes;
 
 use crate::spirv::cfg::Cond;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,7 +17,7 @@ pub(crate) fn inline_const(code: u8) -> Option<u32> {
     crate::gfx10::inline(code, 32).map(|n| n as u32)
 }
 
-use super::builder::{SpirvBuilder, StructKind};
+use super::builder::{Builder, StructKind};
 use super::cfg::{BasicBlock, Cfg, CfgPlan, Region, SmRegion, SmTail};
 use super::exact::Counts;
 use super::ops::*;
@@ -234,8 +237,15 @@ struct MeshGrid {
     join: u32,
 }
 
+#[derive(Clone, Copy)]
+struct DispatchGrid {
+    group: u32,
+    words: u32,
+    threads: u32,
+}
+
 pub(crate) struct LoweringCtx<'a> {
-    pub b: SpirvBuilder,
+    pub b: Builder,
     pub cfg: &'a Cfg,
     pub opts: &'a ShaderOptions,
     pub wave64: bool,
@@ -266,6 +276,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) fused_any: Option<u32>,
     pub(super) fused_grouping: bool,
     pub(crate) nvidia_shapes: bool,
+    pub(super) compact_lanes: bool,
     written_track: Vec<WrittenRegs>,
     pub(crate) sbuffer_vsharp_cache: HashMap<[u32; 3], CachedSBufferVSharp>,
     pub(super) inline_gather_format: bool,
@@ -279,12 +290,14 @@ pub(crate) struct LoweringCtx<'a> {
 
     subgroup_local_id_var: Option<u32>,
     workgroup_id_var: Option<u32>,
+    dispatch_grid: Option<DispatchGrid>,
     mesh_grid: Option<MeshGrid>,
     local_invocation_id_var: Option<u32>,
     local_invocation_index_var: Option<u32>,
     lds_var: Option<u32>,
     pub lds_dwords: u32,
     s45_material: bool,
+    material_table: Option<u32>,
     s46_raymarch: bool,
     s83_bloom: bool,
     s49_injection: bool,
@@ -295,6 +308,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) tree_key: Option<u32>,
     pub(super) child_secondary: Option<u32>,
     pub(super) child_root: Option<[u32; 5]>,
+    pub(super) raw_reflections: Option<&'static super::raw_reflections::Edits>,
+    pub(super) raw_pixel: Option<u32>,
     pub(super) tree_near: Option<u32>,
     scratch_var: Option<u32>,
     scratch_dwords: u32,
@@ -309,7 +324,7 @@ pub(crate) struct LoweringCtx<'a> {
     vs_clip_out: Option<u32>,
     vs_cull_out: Option<u32>,
     vs_param_outputs: BTreeMap<u8, u32>,
-    mesh_stream: Option<(super::MeshStream, u32)>,
+    mesh_stream: Option<(super::MeshStream, u32, u32, u32)>,
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
@@ -322,7 +337,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) barriers_left_out: HashSet<usize>,
     pub(crate) resource_barrier_memory: u32,
     pub(crate) ray_nodes_fn: Option<u32>,
-    pub(crate) formatted_load_x_fn: [Option<u32>; 2],
+    pub(crate) formatted_load_x_fn: [Option<u32>; 3],
     pub(crate) turns_fn: Option<u32>,
     num_workgroups_var: Option<u32>,
 
@@ -335,11 +350,13 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) exit_var: Option<u32>,
     pub(crate) lane_gate: Option<u32>,
     pub(crate) lane_regs: HashMap<u8, super::execflow::LaneReg>,
+    pub(super) saved_lane_reads: HashSet<usize>,
     lane_slots: HashMap<(u8, u8), u32>,
     pub(crate) reductions: HashMap<usize, super::reduce::Reduction>,
     pub(crate) lane_live: Option<(u32, u32)>,
     pub(super) selected_addend: Option<(usize, u32)>,
     pub(super) scalar_cache_only: bool,
+    pub(super) nvk_loads: super::nvk::Loads,
     pub(super) coherent: bool,
     pub(super) software_only: bool,
     pub(crate) at: u32,
@@ -348,6 +365,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) vgpr_live_in: Vec<effects::Vgprs>,
     vgpr_live_out: Vec<effects::Vgprs>,
     vgpr_obs_out: Vec<effects::Vgprs>,
+    sgpr_live_in: Vec<super::cfg::LiveScalars>,
+    lane_domains: Vec<lanes::Active>,
     sgpr_live_out: Vec<super::cfg::LiveScalars>,
     pub(super) scalar_triples: HashSet<(usize, usize)>,
     pub(super) checked_images: HashSet<usize>,
@@ -373,15 +392,16 @@ pub(crate) struct LoweringCtx<'a> {
     region_unmapped: Option<u8>,
     pub(super) literal_samplers: HashMap<usize, super::execflow::Sampler>,
     pub(crate) indexed_literal_samplers: Vec<([u32; 4], bool, u32)>,
-    pub(crate) indexed_img_load_fns: HashMap<(u8, bool, bool, bool), u32>,
+    pub(super) indexed_img_load_fns: HashMap<(u8, bool, bool, Option<bool>), u32>,
     pub(crate) indexed_img_store_fns: HashMap<(u32, bool, bool), u32>,
-    pub(crate) indexed_img_resinfo_fns: HashMap<(u8, bool), u32>,
+    pub(super) indexed_img_resinfo_fns: HashMap<(u8, bool, Option<bool>), u32>,
     pub(crate) fused_tiny_fn: Option<u32>,
     pub(crate) fma_odd_fn: Option<u32>,
     pub(crate) log2_fn: Option<u32>,
     pub(crate) quads: bool,
 
     pub fmt_table_var: Option<u32>,
+    pub texel_table_var: [Option<u32>; 2],
     pub norm_inv_var: Option<u32>,
     pub card_fmt_var: [Option<u32>; 2],
     pub typed_fmt_var: Option<u32>,
@@ -392,13 +412,14 @@ pub(crate) struct LoweringCtx<'a> {
     round_half_var: Option<u32>,
     pub(crate) harness: Option<super::harness::State>,
 
-    code: &'a CodeReads,
+    pub(super) code: &'a CodeReads,
     code_var: Option<u32>,
     pub(super) code_space: bool,
     pub(crate) plan: &'a super::task::Plan,
     pub(super) space: super::task::Space,
     task: super::task::Vars,
     pub(crate) table_cbv: super::table_cbv::TableCbvPlan,
+    pub(super) table_views: super::table_cbv::Views,
     pub(crate) table_cbv_slots: Vec<TableCbvSlot>,
     pub(crate) buffer_modes: HashMap<usize, super::buffer_modes::KnownModes>,
 
@@ -422,6 +443,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) rq_cb_orig_block: Option<usize>,
     pub(crate) rq_cb_commit_capture: Option<(u8, usize, bool, u32)>,
     pub(crate) rq_cb_cand_tri_var: Option<u32>,
+    pub(super) sun: Option<super::sun_alpha::SunTrace>,
     pub(crate) w64_local_scc64: HashSet<usize>,
     pub(crate) w64_guarded_waterfalls: HashSet<usize>,
     pub(crate) w64_local_vcc_branches: HashSet<usize>,
@@ -575,16 +597,24 @@ const S83_BLOOM: ComputeProgram = ComputeProgram {
     cbvs: &[(32, 20, 1)],
 };
 
-fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
-    use crate::native::{ResourceType, RootType, UsedResource};
+pub(super) fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
     use sha2::{Digest, Sha256};
 
     const SHA256: [u8; 32] = [
         0xaf, 0x5c, 0x80, 0x36, 0x6b, 0xdb, 0xfe, 0x97, 0x20, 0xe4, 0x34, 0x94, 0x25, 0xad, 0xad, 0x3b,
         0xcf, 0x33, 0x57, 0xdb, 0x68, 0x9a, 0x81, 0x98, 0x02, 0xaa, 0x93, 0x10, 0xb1, 0xab, 0x04, 0xe1,
     ];
-    opts.target.fast_shaders
+    !opts.target.automatic_shaders
+        && s45_material_options(opts)
         && program.len() == 14528
+        && Sha256::digest(program)[..] == SHA256
+}
+
+/// What the material translation asks of its options. Under Auto it stays out: it is not timed there.
+pub(super) fn s45_material_options(opts: &ShaderOptions) -> bool {
+    use crate::native::{ResourceType, RootType, UsedResource};
+
+    opts.target.fast_shaders
         && opts.stage == ShaderStage::Compute
         && opts.workgroup_size == [64, 1, 1]
         && opts.compute_rsrc2 == 0x194
@@ -603,8 +633,8 @@ fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
         && opts.probe.is_none()
         && opts.card_range.is_none()
         && opts.card_check.is_none()
-        && opts.target.native_lanes()
-        && matches!(opts.target.gfx, super::HostGfx::Gfx11 | super::HostGfx::Gfx12)
+        && (opts.target.nvk_ir && opts.compute_ssa()
+            || opts.target.native_lanes() && matches!(opts.target.gfx, super::HostGfx::Gfx11 | super::HostGfx::Gfx12))
         && opts.table_cbvs.as_slice()
             == [(1376, 15, 0), (1392, 6, 0), (1416, 11, 0), (1424, 5, 0), (64, 0, 1)].map(
                 |(table_offset_dwords, lower_bound, slot)| UsedResource {
@@ -618,7 +648,6 @@ fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
                     slot,
                 },
             )
-        && Sha256::digest(program)[..] == SHA256
 }
 
 // CS_ReconstructRaymarchClassifiedNoAlpha (5633f1ab), including both offset tables.
@@ -737,8 +766,11 @@ pub(crate) fn lower_program<'a>(
         ShaderStage::Domain => EXEC_MODEL_TESS_EVAL,
     };
 
-    let mut b = SpirvBuilder::new(exec_model, &opts.entry_point);
+    let mut b = Builder::new(exec_model, &opts.entry_point);
     b.tracing_registers = trace.is_some();
+    if opts.target.addresses == super::Addresses::Direct && opts.harness.is_none() {
+        b.address_bits = Some(Vec::new());
+    }
     if opts.target.wave64 == super::Wave64::Paired {
         b.enable_vulkan_memory_model();
     }
@@ -781,7 +813,16 @@ pub(crate) fn lower_program<'a>(
         && vgpr_count >= 32
         && harness.is_none()
         && opts.probe.is_none();
-    if opts.target.nvidia_shapes || promote_registers {
+    let pixel_ssa = opts.nvk_pixel() && !cfg.uses_dynamic_vgprs;
+    let register_ssa = (opts.compute_ssa() || opts.nvk_mesh() || pixel_ssa) && trace.is_none();
+    if register_ssa {
+        b.enable_register_ssa();
+        b.reuse_inputs = opts.nvk_resources();
+        b.project_masks = cfg.modifies_exec
+            && !rq.is_active()
+            && (pixel_ssa || opts.nvk_ir()
+                && (!opts.wave64 || wg.into_iter().product::<u32>().is_multiple_of(32)));
+    } else if opts.target.nvidia_shapes || promote_registers {
         b.enable_dominator_cse();
         b.preserve_loop_vars =
             !opts.target.nvidia_shapes && opts.stage == ShaderStage::Pixel && opts.wave64;
@@ -864,7 +905,7 @@ pub(crate) fn lower_program<'a>(
     let scc_var = {
         let bool_ty = b.ty_bool();
         let const_false = b.const_bool(false);
-        b.local_var_init(bool_ty, const_false)
+        b.register(bool_ty, Some(const_false))
     };
 
     let mut lane_regs: HashMap<u8, super::execflow::LaneReg> =
@@ -972,6 +1013,7 @@ pub(crate) fn lower_program<'a>(
         fused_any: None,
         fused_grouping: false,
         nvidia_shapes,
+        compact_lanes: nvidia_shapes || register_ssa,
         written_track: Vec::new(),
         sbuffer_vsharp_cache: HashMap::new(),
         tsharp_cache: HashMap::new(),
@@ -982,6 +1024,7 @@ pub(crate) fn lower_program<'a>(
         inline_gather_format: native_amd && multi_mimg_compute,
         subgroup_local_id_var: None,
         workgroup_id_var: None,
+        dispatch_grid: None,
         mesh_grid: None,
         local_invocation_id_var: None,
         local_invocation_index_var: None,
@@ -990,7 +1033,9 @@ pub(crate) fn lower_program<'a>(
         s28_exposure: None,
         gather_entry: None,
         gather: None,
-        s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
+        s45_material: (native_lanes && !nvidia_shapes && !wave_halves || wave_halves && opts.target.nvk_ir)
+            && is_s45_material(&plan.program, opts),
+        material_table: None,
         s46_raymarch: fast_lds_wave32 && lds_dwords == 512 && S46_RAYMARCH.is(&plan.program, opts),
         s83_bloom: fast_lds && fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
         s49_injection: fast_lds && fast_lds_wave32 && lds_dwords == 768 && S49_INJECTION.is(&plan.program, opts),
@@ -998,6 +1043,11 @@ pub(crate) fn lower_program<'a>(
         tree_key: None,
         child_secondary: None,
         child_root: None,
+        raw_reflections: opts
+            .raw_reflections
+            .then(|| super::raw_reflections::edits(super::program_id(&plan.program), &plan.program))
+            .flatten(),
+        raw_pixel: None,
         tree_near: None,
         scratch_var: None,
         scratch_dwords,
@@ -1024,7 +1074,7 @@ pub(crate) fn lower_program<'a>(
         barriers_left_out: if opts.stage == ShaderStage::Mesh { cfg.barriers_left_out() } else { HashSet::new() },
         resource_barrier_memory: resource_barrier_memory(cfg, opts, wg),
         ray_nodes_fn: None,
-        formatted_load_x_fn: [None; 2],
+        formatted_load_x_fn: [None; 3],
         turns_fn: None,
         num_workgroups_var: None,
         uses_raw_desc: false,
@@ -1034,11 +1084,21 @@ pub(crate) fn lower_program<'a>(
         loops: Vec::new(),
         exit_var: None,
         lane_gate: None,
+        saved_lane_reads: if opts.nvk_ir() && !opts.wave64 && !rq.is_active() {
+            super::execflow::saved_lane_reads(cfg, &lane_regs)
+        } else {
+            HashSet::new()
+        },
         lane_regs,
         lane_slots: HashMap::new(),
         reductions: HashMap::new(),
         lane_live: None,
         selected_addend: None,
+        nvk_loads: if opts.nvk_constants() && opts.nvk_pixel() && !rq.is_active() {
+            super::nvk::Loads::BoundedOnly
+        } else {
+            super::nvk::Loads::analyze(cfg, opts.nvk_ir() && !rq.is_active(), stream)
+        },
         scalar_cache_only: !cfg.blocks.iter().any(|b| {
             b.insts.iter().any(|i| {
                 i.name()
@@ -1053,6 +1113,8 @@ pub(crate) fn lower_program<'a>(
         vgpr_live_in: Vec::new(),
         vgpr_live_out: Vec::new(),
         vgpr_obs_out: Vec::new(),
+        sgpr_live_in: Vec::new(),
+        lane_domains: Vec::new(),
         sgpr_live_out: Vec::new(),
         scalar_triples: HashSet::new(),
         checked_images: HashSet::new(),
@@ -1108,6 +1170,7 @@ pub(crate) fn lower_program<'a>(
         entry_quads: false,
         exec_nonempty: false,
         fmt_table_var: None,
+        texel_table_var: [None; 2],
         norm_inv_var: None,
         card_fmt_var: [None; 2],
         typed_fmt_var: None,
@@ -1124,6 +1187,7 @@ pub(crate) fn lower_program<'a>(
         space: super::task::Space::Memory,
         task: super::task::Vars::new(opts),
         table_cbv,
+        table_views: super::table_cbv::views(cfg, opts, first_user_sgpr),
         table_cbv_slots,
         buffer_modes: if opts.stage == ShaderStage::Mesh
             && opts.compact_buffer_ops()
@@ -1167,6 +1231,10 @@ pub(crate) fn lower_program<'a>(
         rq_cb_orig_block: None,
         rq_cb_commit_capture: None,
         rq_cb_cand_tri_var: None,
+        sun: opts
+            .sun_alpha
+            .then(|| super::sun_alpha::SunTrace::of(cfg.blocks.iter().flat_map(|block| &block.insts), opts.wave64))
+            .flatten(),
         last_block: None,
     };
 
@@ -1202,6 +1270,10 @@ pub(crate) fn lower_program<'a>(
     let entry_label = ctx.b.alloc_id();
     ctx.b.enter_entry_block(entry_label);
 
+    let masked_plan = ctx.plan_masked_w64_compute();
+    if ctx.w64.plan.independent_pairs && masked_plan.is_none() {
+        ctx.w64.plan.coop_barrier = false;
+    }
     ctx.w64_init_entry();
 
     let native_lanes = plain_build
@@ -1210,7 +1282,7 @@ pub(crate) fn lower_program<'a>(
         && !ctx.w64.active()
         && !ctx.rq.is_active();
     let s36_pixel_direct_returns = is_s36_light_proxy_ps(&plan.program, opts, native_lanes);
-    let nvidia_compute_returns = ctx.nvidia_shapes
+    let nvidia_compute_returns = ctx.compact_lanes
         && plain_build
         && opts.stage == ShaderStage::Compute
         && !ctx.w64.active()
@@ -1219,11 +1291,15 @@ pub(crate) fn lower_program<'a>(
     let plan = (trace.is_none() && !ctx.w64.plan.coop_barrier).then(|| {
         if (native_lanes && opts.stage == ShaderStage::Compute)
             || nvidia_compute_returns
+            || ctx.w64.plan.independent_pairs
             || s36_pixel_direct_returns
         {
             cfg.plan_with_returns()
         } else {
-            cfg.plan()
+            match cfg.plan() {
+                CfgPlan::StateMachine if pixel_ssa => cfg.plan_with_returns(),
+                plan => plan,
+            }
         }
     });
     let mesh = match &plan {
@@ -1242,6 +1318,9 @@ pub(crate) fn lower_program<'a>(
     {
         return Err(SpirvError::Lowering("unsupported mesh multi-draw".into()));
     }
+    if opts.mesh_table || opts.row_param.is_some() {
+        return Err(SpirvError::Lowering("a table of meshes is for recoded programs".into()));
+    }
     if opts.mesh_rows && (mesh.as_ref().is_none_or(|plan| !opts.supports_mesh_grid(plan))
         || opts.target.uniform_mesh_outputs || opts.mesh_statistics || ctx.harness.is_some())
     {
@@ -1258,9 +1337,15 @@ pub(crate) fn lower_program<'a>(
             let id = ctx.load_workgroup_id();
             let group = ctx.b.composite_extract(word, id, 0);
             let base = super::mesh_stream::base(&mut ctx.b);
-            let group = ctx.b.emit_res(OP_I_ADD, word, &[base, group]);
-            let address = layout.group(&mut ctx.b, super::STREAM_ADDRESS, group);
-            ctx.mesh_stream = Some((layout, address));
+            let start = layout.group(&mut ctx.b, super::STREAM_ADDRESS, base);
+            let address = super::MeshStream::advance(&mut ctx.b, start, group, layout.vertex_bytes());
+            let indices = if layout.indexed() {
+                let dims = ctx.num_workgroups();
+                let count = ctx.b.composite_extract(word, dims, 0);
+                let at = super::MeshStream::advance(&mut ctx.b, start, count, layout.vertex_bytes());
+                super::MeshStream::advance(&mut ctx.b, at, group, layout.draw_vertices() * 4)
+            } else { 0 };
+            ctx.mesh_stream = Some((layout, address, indices, group));
         }
         ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
         if ctx.ngg() && !exact_mesh && paired_mesh.is_none() {
@@ -1278,7 +1363,7 @@ pub(crate) fn lower_program<'a>(
             (opts.dispatch_threads && opts.stage == ShaderStage::Compute)
                 || super::whole_waves(opts).is_some(),
             ctx.rq,
-            ctx.native_readfirstlane(),
+            ctx.native_readfirstlane() || opts.nvk_ir() && opts.compute_ssa(),
         );
         ctx.opaque_exports = native_lanes
             && opts.opaque_gbuffer()
@@ -1310,7 +1395,7 @@ pub(crate) fn lower_program<'a>(
         );
     }
     // `compute_block_unmasked_vgprs` asks which VGPRs are live out of a block.
-    if ctx.nvidia_shapes {
+    if ctx.compact_lanes {
         let vgpr_out = cfg.vgpr_live_out(
             opts.wave64,
             opts.stage == ShaderStage::Pixel,
@@ -1328,8 +1413,8 @@ pub(crate) fn lower_program<'a>(
         }
         ctx.vgpr_live_out = vgpr_out;
     }
-    if (nvidia_shapes || ctx.amd_lane_elision()) && !ctx.rq.is_active() {
-        ctx.sgpr_live_out = cfg.compute_sgpr_liveness(opts.wave64).1;
+    if (ctx.compact_lanes || ctx.amd_lane_elision() || ctx.b.project_masks) && !ctx.rq.is_active() {
+        (ctx.sgpr_live_in, ctx.sgpr_live_out) = cfg.compute_sgpr_liveness(opts.wave64);
     }
 
     if native_gfx12
@@ -1398,7 +1483,7 @@ pub(crate) fn lower_program<'a>(
         if let Some(uniform_plan) = uniform_plan {
             super::wave64::uniform_w64_census(|c| c.path = "uniform_w64");
             ctx.lower_uniform_w64_mesh(&uniform_plan, mesh)?;
-        } else if let Some(masked_plan) = ctx.plan_masked_w64_compute() {
+        } else if let Some(masked_plan) = masked_plan {
             super::wave64::uniform_w64_census(|c| {
                 c.path = "masked_w64_compute";
                 c.refused = "";
@@ -1433,11 +1518,11 @@ pub(crate) fn lower_program<'a>(
         let after = ctx.b.take_body();
         ctx.b.set_hoisting(true);
         ctx.b.put_body(body);
-        ctx.b.finish_called(entry_label, before, after)
+        finished(ctx.b.build(entry_label, Some((before, after))), opts)?
     } else if capturing {
         ctx.b.unoptimized(entry_label)
     } else {
-        ctx.b.finish(entry_label)
+        finished(ctx.b.build(entry_label, None), opts)?
     };
     // the value word of each spec constant, found in the finished module: the passes in `finish`
     // drop words ahead of the types, so no offset taken while emitting would still hold
@@ -1467,6 +1552,14 @@ pub(crate) fn lower_program<'a>(
         harness_points,
         literal_samplers,
     })
+}
+
+fn finished(module: crate::ir::Module, opts: &ShaderOptions) -> Result<Vec<u32>, SpirvError> {
+    if opts.target.nir && !opts.strip_custom_ext_for_validation {
+        crate::ir::nir::write(&module).map_err(|why| SpirvError::Lowering(format!("NIR: {why}")))
+    } else {
+        Ok(crate::ir::spirv::write(module))
+    }
 }
 
 const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
@@ -1642,7 +1735,7 @@ impl<'a> LoweringCtx<'a> {
 
     #[inline]
     pub(crate) fn lane_bool_elision_enabled(&self) -> bool {
-        (self.nvidia_shapes || self.amd_lane_elision())
+        (self.compact_lanes || self.amd_lane_elision())
             && self.harness.is_none()
             && self.opts.probe.is_none()
             && !self.rq.is_active()
@@ -1664,7 +1757,7 @@ impl<'a> LoweringCtx<'a> {
 
     #[inline]
     pub(crate) fn can_propagate_dom_cache(&self) -> bool {
-        self.nvidia_shapes && !self.w64_yield_splits_blocks()
+        self.compact_lanes && !self.w64_yield_splits_blocks()
     }
 
     #[inline]
@@ -1731,7 +1824,7 @@ impl<'a> LoweringCtx<'a> {
         } else {
             self.b.const_u32(0)
         };
-        let id = self.b.local_var_init(u32_ty, init);
+        let id = self.b.register(u32_ty, Some(init));
         self.sgpr_vars[idx] = Some(id);
         id
     }
@@ -1753,7 +1846,7 @@ impl<'a> LoweringCtx<'a> {
         }
         let var = self.sgpr_var(code);
         let u32_ty = self.b.ty_u32();
-        let val = self.b.reload(u32_ty, var);
+        let val = self.b.read_register(u32_ty, var);
         self.cache.insert(key, val);
         val
     }
@@ -1781,7 +1874,7 @@ impl<'a> LoweringCtx<'a> {
         self.forget_lane_bool(c);
         self.track_written(|w| w.set_sgpr(c));
         let var = self.sgpr_var(code);
-        self.b.assign(var, val);
+        self.b.write_register(var, val);
         self.cache.insert(RegKey::S(c), val);
         for plan in &mut self.guarded_formats {
             if plan.word == c {
@@ -1933,14 +2026,14 @@ impl<'a> LoweringCtx<'a> {
             return v;
         }
         let bool_ty = self.b.ty_bool();
-        let val = self.b.reload(bool_ty, self.scc_var);
+        let val = self.b.read_register(bool_ty, self.scc_var);
         self.cache.insert(RegKey::Scc, val);
         val
     }
 
     pub fn write_scc(&mut self, val_bool: u32) {
         self.track_written(WrittenRegs::set_scc);
-        self.b.assign(self.scc_var, val_bool);
+        self.b.write_register(self.scc_var, val_bool);
         self.cache.insert(RegKey::Scc, val_bool);
     }
 
@@ -2111,7 +2204,7 @@ impl<'a> LoweringCtx<'a> {
                 }
             });
             let var = self.vgpr_var(reg);
-            self.b.assign(var, value);
+            self.b.write_register(var, value);
         }
     }
 
@@ -2123,12 +2216,8 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let live_entry = !self.can_clobber_dead_vgprs()
             || self.vgpr_live_in.first().is_none_or(|s| s.contains(reg));
-        let id = if live_entry {
-            let zero = self.b.const_u32(0);
-            self.b.local_var_init(u32_ty, zero)
-        } else {
-            self.b.local_var(u32_ty)
-        };
+        let init = live_entry.then(|| self.b.const_u32(0));
+        let id = self.b.register(u32_ty, init);
         self.vgpr_vars[idx] = Some(id);
         id
     }
@@ -2148,7 +2237,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.load(u32_ty, ptr)
         } else {
             let var = self.vgpr_var(reg);
-            self.b.reload(u32_ty, var)
+            self.b.read_register(u32_ty, var)
         };
         self.cache.insert(key, val);
         val
@@ -2169,7 +2258,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.store(ptr, val);
         } else {
             let var = self.vgpr_var(reg);
-            self.b.assign(var, val);
+            self.b.write_register(var, val);
         }
         self.cache.insert(RegKey::V(reg), val);
     }
@@ -2602,7 +2691,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn region_ballot(&mut self, pred: u32, is_local: bool, remask: bool) -> (u32, u32) {
         if !self.w64.active() {
-            return self.ballot_lane_bool(pred, !(self.nvidia_shapes || self.amd_lane_elision()) && remask);
+            return self.ballot_lane_bool(pred, !(self.compact_lanes || self.amd_lane_elision()) && remask);
         }
         if is_local {
             return self.ballot_w64_local(pred, true);
@@ -2611,13 +2700,14 @@ impl<'a> LoweringCtx<'a> {
         self.w64_ballot(eff)
     }
 
-    fn w64_upper_half(&mut self, zero: u32) -> u32 {
+    pub(super) fn w64_upper_half(&mut self, zero: u32) -> u32 {
         let bool_ty = self.b.ty_bool();
-        let u32_ty = self.b.ty_u32();
-        let lid = self.load_local_invocation_index();
-        let c32 = self.b.const_u32(32);
-        let hi_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lid, c32]);
-        self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[hi_bit, zero])
+        let hi_bit = self.w64_half_index();
+        let upper = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[hi_bit, zero]);
+        if self.b.project_masks {
+            self.b.upper_half.insert(upper);
+        }
+        upper
     }
 
     fn w64_local_word(&mut self, lo: u32, hi: u32, zero: u32) -> u32 {
@@ -2674,7 +2764,7 @@ impl<'a> LoweringCtx<'a> {
             let eff = self.exec_masked(pred_bool, mask_exec, false);
             return self.w64_ballot(eff);
         }
-        if (self.nvidia_shapes || self.amd_lane_elision()) && self.in_region && mask_exec {
+        if (self.compact_lanes || self.amd_lane_elision()) && self.in_region && mask_exec {
             return self.deferred_ballot(pred_bool, self.wave64, false);
         }
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
@@ -2724,7 +2814,7 @@ impl<'a> LoweringCtx<'a> {
                 ctx.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred_bool, act])
             }
         };
-        if self.nvidia_shapes || self.amd_lane_elision() {
+        if self.compact_lanes || self.amd_lane_elision() {
             match self.cur_lane_bool_mode {
                 LaneBoolMode::LocalOnly => {
                     let eff = eff_for_cache(self);
@@ -2779,15 +2869,21 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub fn lane_bit_from_mask(&mut self, lo: u32, hi: u32) -> u32 {
-        if self.w64.active() {
-            return self.w64_lane_bit_from_mask(lo, hi);
-        }
+        let (lo, hi) = if self.w64.active() {
+            if !self.b.project_masks {
+                return self.w64_lane_bit_from_mask(lo, hi);
+            }
+            let zero = self.b.const_u32(0);
+            (self.w64_local_word(lo, hi, zero), zero)
+        } else {
+            (lo, hi)
+        };
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
         let uvec4_ty = self.b.ty_uvec4();
         let bool_ty = self.b.ty_bool();
         let zero = self.b.const_u32(0);
-        let hi = if self.wave64 { hi } else { zero };
+        let hi = if self.wave64 && !(self.opts.nvk_pixel() || self.wave_halves && self.b.project_masks) { hi } else { zero };
         let mask = self.b.composite_construct(uvec4_ty, &[lo, hi, zero, zero]);
         let scope = self.b.const_u32(SCOPE_SUBGROUP);
         self.b
@@ -2966,7 +3062,7 @@ impl<'a> LoweringCtx<'a> {
             return self.is_reg_mask_zero_local(126);
         }
         let mut v = self.read_sgpr(base_sgpr);
-        if self.wave64 {
+        if self.wave64 && !(self.wave_halves && self.opts.nvk_ir()) {
             let hi = self.read_sgpr(base_sgpr.saturating_add(1));
             v = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[v, hi]);
         }
@@ -3144,7 +3240,10 @@ impl<'a> LoweringCtx<'a> {
             if size <= 1 {
                 continue;
             }
-            let at = self.b.const_u32(super::DISPATCH_THREADS + c);
+            let at = match self.dispatch_grid {
+                Some(grid) if c == 0 => grid.threads,
+                _ => self.b.const_u32(super::DISPATCH_THREADS + c),
+            };
             let ptr = self.b.access_chain(ptr_ty, pc_var, &[c0, at]);
             let count = self.b.load(u32_ty, ptr);
             let g = self.b.composite_extract(u32_ty, group, c);
@@ -3186,13 +3285,131 @@ impl<'a> LoweringCtx<'a> {
         self.card_ptr(addr_u64, elem_ty, tag)
     }
 
-    fn word_address(&mut self, addr_u64: u32, k: usize) -> u32 {
+    pub(super) fn word_address(&mut self, addr_u64: u32, k: usize) -> u32 {
         if k == 0 {
             addr_u64
         } else {
             let u64_ty = self.b.ty_u64();
             let off = self.b.const_u64(4 * k as u64);
             self.b.emit_res(OP_I_ADD, u64_ty, &[addr_u64, off])
+        }
+    }
+
+    pub(super) fn byte_addressed_data(&self) -> bool {
+        self.opts.target.addresses == super::Addresses::Direct && self.reads_cannot_fault()
+    }
+
+    pub(super) fn load_data_scalar(&mut self, at: u32, ty: u32, bytes: u32) -> u32 {
+        if !self.byte_addressed_data() || bytes == 1 {
+            let ptr = self.card_ptr(at, ty, bytes);
+            return self.memory_load(ty, ptr, bytes);
+        }
+        if bytes == 4 && self.nvk_loads() {
+            return self.nvk_words(at, 1, false)[0];
+        }
+        let align = self.b.alignment(at);
+        if align >= bytes {
+            let ptr = self.card_ptr(at, ty, bytes);
+            return self.memory_load(ty, ptr, align);
+        }
+        if bytes == 4 && align == 1 && !self.coherent {
+            return self.window_words(at, 1)[0];
+        }
+        self.split_data(at, ty, bytes, align)
+    }
+
+    fn split_data(&mut self, at: u32, ty: u32, bytes: u32, align: u32) -> u32 {
+        let elem = if align == 2 { self.b.ty_u16() } else { self.b.ty_u8() };
+        let packed = self.b.ty_vec(elem, bytes / align);
+        let ptr = self.card_ptr(at, packed, align);
+        let value = self.memory_load(packed, ptr, align);
+        self.b.bitcast(ty, value)
+    }
+
+    fn window_words(&mut self, at: u32, count: usize) -> Vec<u32> {
+        let word = self.b.ty_u32();
+        let wide = self.b.ty_u64();
+        let mask = self.b.const_u64(!3);
+        let base = self.b.emit_res(OP_BITWISE_AND, wide, &[at, mask]);
+        let end = self.b.const_u64((4 * count - 1) as u64);
+        let last = self.b.emit_res(OP_I_ADD, wide, &[at, end]);
+        let tail = self.b.emit_res(OP_BITWISE_AND, wide, &[last, mask]);
+        let low = self.b.emit_res(OP_U_CONVERT, word, &[at]);
+        let three = self.b.const_u32(3);
+        let byte = self.b.emit_res(OP_BITWISE_AND, word, &[low, three]);
+        let shift = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[byte, three]);
+        let ptr = self.card_ptr(base, word, 4);
+        let mut lo = self.memory_load(word, ptr, 4);
+        let mut result = Vec::with_capacity(count);
+        for k in 1..=count {
+            let next = if k == count { tail } else { self.word_address(base, k) };
+            let ptr = self.card_ptr(next, word, 4);
+            let hi = self.memory_load(word, ptr, 4);
+            let pair = self.pack_u64(lo, hi);
+            let value = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, wide, &[pair, shift]);
+            result.push(self.b.emit_res(OP_U_CONVERT, word, &[value]));
+            lo = hi;
+        }
+        result
+    }
+
+    pub(super) fn load_data_half(&mut self, addr: u32) -> u32 {
+        if !self.byte_addressed_data() {
+            return self.phys_load_u16(addr);
+        }
+        let at = self.title_va(addr, 2);
+        let ty = self.b.ty_u16();
+        self.load_data_scalar(at, ty, 2)
+    }
+
+    pub(super) fn load_data_word(&mut self, addr: u32) -> u32 {
+        if !self.byte_addressed_data() {
+            return self.phys_load_u32(addr);
+        }
+        let at = self.title_va(addr, 4);
+        let ty = self.b.ty_u32();
+        self.load_data_scalar(at, ty, 4)
+    }
+
+    pub(super) fn load_data_words(&mut self, addr: u32, count: usize) -> Vec<u32> {
+        if !self.byte_addressed_data() {
+            return self.load_words(addr, count, false);
+        }
+        let base = self.span_base(addr, count);
+        if self.nvk_loads() {
+            return self.nvk_words(base, count, false);
+        }
+        let align = self.b.alignment(base);
+        let word = self.b.ty_u32();
+        if align < 4 {
+            if !self.coherent && (align == 1 || count > 1) {
+                return self.window_words(base, count);
+            }
+            return (0..count).map(|k| {
+                let at = self.word_address(base, k);
+                self.split_data(at, word, 4, align)
+            }).collect();
+        }
+        let mut words = Vec::with_capacity(count);
+        for (k, n) in Self::word_chunks(count) {
+            let (ptr, ty) = self.words_ptr(base, k, n, 4);
+            let value = self.memory_load(ty, ptr, if n == 3 { align.min(8) } else { align });
+            for i in 0..n {
+                words.push(if n == 1 { value } else { self.b.composite_extract(word, value, i as u32) });
+            }
+        }
+        words
+    }
+
+    pub(super) fn store_data_bytes(&mut self, addr: u32, vals: &[u32], bytes: u32) {
+        let base = self.title_va(addr, u64::from(bytes) * vals.len() as u64);
+        let byte = self.b.ty_u8();
+        let packed = self.b.ty_vec(byte, bytes);
+        for (k, &val) in vals.iter().enumerate() {
+            let at = self.word_address(base, k);
+            let ptr = self.card_ptr(at, packed, 1);
+            let value = self.b.bitcast(packed, val);
+            self.memory_store(ptr, value, 1);
         }
     }
 
@@ -3216,6 +3433,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn load_word_chunks(&mut self, base: u32, count: usize, tag: u32, read_only: bool) -> Vec<u32> {
+        if read_only && self.nvk_loads() {
+            return self.nvk_words(base, count, true);
+        }
         let u32_ty = self.b.ty_u32();
         let mut words = Vec::with_capacity(count);
         for (k, n) in Self::word_chunks(count) {
@@ -3258,7 +3478,7 @@ impl<'a> LoweringCtx<'a> {
                 let most = self.b.const_u64(0xFFFF_FFFC);
                 let base_va = self.pack_u64(vsharp.base_lo, vsharp.hi16);
                 let (stored_base, in_arena) = if self.reads_cannot_fault() {
-                    let (arena, arena_size) = self.b.arena_and_size();
+                    let (arena, arena_size) = self.arena_and_size();
                     let zero64 = self.b.const_u64(0);
                     let in_arena = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[base_va, arena_size]);
                     let room = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, base_va]);
@@ -3341,6 +3561,11 @@ impl<'a> LoweringCtx<'a> {
                 let zero = self.b.const_u32(0);
                 let base = self.b.load(u64_ty, base_var);
                 let valid_bytes = self.b.load(u32_ty, limit_var);
+                if read_only && self.nvk_bounded_loads() {
+                    let offset = self.b.const_u64(u64::from(imm_aligned));
+                    let limit = self.b.emit_res(OP_U_CONVERT, u64_ty, &[valid_bytes]);
+                    return Some(self.nvk_bounded_words(base, offset, limit, usize::from(dwords)));
+                }
                 let tag = word_tag(read_only);
                 let first = if imm_aligned == 0 {
                     base
@@ -3350,7 +3575,7 @@ impl<'a> LoweringCtx<'a> {
                 };
 
                 if no_fault {
-                    let (arena, _) = self.b.arena_and_size();
+                    let (arena, _) = self.arena_and_size();
                     let mut out = Vec::with_capacity(usize::from(dwords));
                     for k in 0..u32::from(dwords) {
                         let addr = self.word_address(first, k as usize);
@@ -3661,13 +3886,17 @@ impl<'a> LoweringCtx<'a> {
             return self.phys_load_u32(addr_u64);
         }
         let u32_ty = self.b.ty_u32();
+        if self.nvk_loads() {
+            let at = self.title_va(addr_u64, 4);
+            return self.nvk_words(at, 1, true)[0];
+        }
         let ptr = self.phys_ptr(addr_u64, u32_ty, 4 | READ_ONLY_BLOCK);
         self.b.load_aligned(u32_ty, ptr, 4)
     }
 
     /// Whether a load of title memory can be made whatever its address: the arena takes any.
     pub(super) fn reads_cannot_fault(&self) -> bool {
-        self.opts.target.addresses == super::Addresses::Rebased
+        self.opts.target.addresses != super::Addresses::Identity
             && self.harness.is_none()
             && self.title_space()
     }
@@ -3753,20 +3982,17 @@ impl<'a> LoweringCtx<'a> {
         self.b.branch(merge);
         self.b.label(checked);
         let guarded = addresses.map(|addr| self.lds_load(addr));
+        let checked_end = self.b.current_label();
         self.b.branch(merge);
         self.b.label(merge);
-        let values = [0, 1, 2, 3, 4].map(|i| self.b.phi(u, &[(direct[i], fast), (guarded[i], checked)]));
+        let values = [0, 1, 2, 3, 4]
+            .map(|i| self.b.phi(u, &[(direct[i], fast), (guarded[i], checked_end)]));
         for (reg, value) in [16, 17, 14, 20, 21].into_iter().zip(values) {
             self.write_vgpr(reg, value);
         }
     }
 
-    fn lds_slot(&mut self, byte_addr: u32) -> (u32, u32) {
-        let lds = self.lds_var();
-        let u32_ty = self.b.ty_u32();
-        let bool_ty = self.b.ty_bool();
-        let c2 = self.b.const_u32(2);
-        let dword_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte_addr, c2]);
+    fn lds_unchecked(&self) -> bool {
         // S83 forms i = (LocalInvocationIndex & 0xc0) + mbcnt(-1).
         // Each wave64 lane therefore has i <= 255 regardless of its XY.
         // All addresses are aligned. Maximum starting byte by PC range:
@@ -3776,23 +4002,35 @@ impl<'a> LoweringCtx<'a> {
         //   0254..028c weights          1092 +  4*i <= 2112
         // Keep 01e4 and 0224..024c checked. Those would need a tighter
         // bound from the active XY mask and a specific subgroup mapping.
-        if self.s83_bloom
+        self.s83_bloom
             && matches!(self.at, 0x18c..=0x1a4 | 0x1c4..=0x1dc | 0x1f4..=0x21c | 0x254..=0x28c)
-        {
+    }
+
+    fn lds_slot(&mut self, byte_addr: u32) -> (u32, u32) {
+        debug_assert!(self.lds_sink);
+        let lds = self.lds_var();
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let c2 = self.b.const_u32(2);
+        let dword_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte_addr, c2]);
+        if self.lds_unchecked() {
             let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
             return (self.b.access_chain(ptr_ty, lds, &[dword_idx]), self.b.const_bool(true));
         }
         let total = self.b.const_u32(self.lds_dwords);
         let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[dword_idx, total]);
-        let outside_idx = self.b.const_u32(if self.lds_sink { self.lds_dwords } else { self.lds_dwords - 1 });
+        let outside_idx = self.b.const_u32(self.lds_dwords);
         let idx = self.b.select(u32_ty, inside, dword_idx, outside_idx);
         let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
         (self.b.access_chain(ptr_ty, lds, &[idx]), inside)
     }
 
     pub fn lds_load(&mut self, byte_addr: u32) -> u32 {
-        let (ptr, inside) = self.lds_slot(byte_addr);
         let u32_ty = self.b.ty_u32();
+        if !self.lds_sink {
+            return self.lds_access(byte_addr, |ctx, ptr| ctx.b.load(u32_ty, ptr));
+        }
+        let (ptr, inside) = self.lds_slot(byte_addr);
         let v = self.b.load(u32_ty, ptr);
         let zero = self.b.const_u32(0);
         self.b.select(u32_ty, inside, v, zero)
@@ -3802,13 +4040,24 @@ impl<'a> LoweringCtx<'a> {
     where
         F: FnOnce(&mut Self, u32) -> u32,
     {
-        let (ptr, inside) = self.lds_slot(byte_addr);
         let u32_ty = self.b.ty_u32();
         let zero = self.b.const_u32(0);
         if self.lds_sink {
+            let (ptr, inside) = self.lds_slot(byte_addr);
             let old = body(self, ptr);
             return self.b.select(u32_ty, inside, old, zero);
         }
+        let lds = self.lds_var();
+        let c2 = self.b.const_u32(2);
+        let dword_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte_addr, c2]);
+        let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
+        if self.lds_unchecked() {
+            let ptr = self.b.access_chain(ptr_ty, lds, &[dword_idx]);
+            return body(self, ptr);
+        }
+        let bool_ty = self.b.ty_bool();
+        let total = self.b.const_u32(self.lds_dwords);
+        let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[dword_idx, total]);
         let before_lbl = self.b.current_label();
         let then_lbl = self.b.alloc_id();
         let merge_lbl = self.b.alloc_id();
@@ -3816,6 +4065,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.branch_cond(inside, then_lbl, merge_lbl);
         self.b.label(then_lbl);
         self.invalidate_cache();
+        let ptr = self.b.access_chain(ptr_ty, lds, &[dword_idx]);
         let old = body(self, ptr);
         let then_end = self.b.current_label();
         self.b.branch(merge_lbl);
@@ -3850,6 +4100,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn init_stage_inputs(&mut self, exact_mesh: bool, pixel_row: Option<u32>) -> Result<(), SpirvError> {
+        if self.opts.dispatch_grid {
+            self.dispatch_grid = Some(self.begin_dispatch_grid());
+        }
         self.init_exec();
         let pc_var = self.b.push_constants_var();
         self.b.add_interface_var(pc_var);
@@ -3910,7 +4163,10 @@ impl<'a> LoweringCtx<'a> {
             };
             let val = match dword {
                 Some(d) => {
-                    let idx_c = if let Some(row) = mesh_row && varying.contains(&(d as usize)) {
+                    let idx_c = if let Some(grid) = self.dispatch_grid && d >= super::DispatchRows::COMMON as u32 {
+                        let field = self.b.const_u32(d - super::DispatchRows::COMMON as u32);
+                        self.b.emit_res(OP_I_ADD, u32_ty, &[field, grid.words])
+                    } else if let Some(row) = mesh_row && varying.contains(&(d as usize)) {
                         let field = self.b.const_u32(d - varying.start as u32);
                         self.b.emit_res(OP_I_ADD, u32_ty, &[field, row])
                     } else {
@@ -4024,10 +4280,8 @@ impl<'a> LoweringCtx<'a> {
 
     fn write_wave_info(&mut self, s: u8) {
         let u32_ty = self.b.ty_u32();
-        let lid_idx = self.load_local_invocation_index();
         let lanes = if self.wave64 { 64 } else { 32 };
-        let shift = self.b.const_u32(if self.wave64 { 6 } else { 5 });
-        let wave_idx = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[lid_idx, shift]);
+        let wave_idx = if self.wave64 { self.w64_wave_id() } else { self.warp_index() };
         let threads = self.group_lanes();
         let waves = self.b.const_u32(threads.div_ceil(lanes) & 0x3f);
         let c6 = self.b.const_u32(6);
@@ -4092,7 +4346,7 @@ impl<'a> LoweringCtx<'a> {
         self.b.selection_merge_lanes(body);
         self.b.branch_cond(selected, body, step);
         self.b.label(step);
-        self.b.emit(OP_I_ADD, &[ty, next, attempt, one]);
+        self.b.define(OP_I_ADD, ty, next, &[attempt, one]);
         self.b.branch(header);
         self.b.label(body);
         (row, end)
@@ -4218,7 +4472,39 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
+    fn begin_dispatch_grid(&mut self) -> DispatchGrid {
+        let word = self.b.ty_u32();
+        let boolean = self.b.ty_bool();
+        let triple = self.b.ty_uvec3();
+        let id = self.load_workgroup_id();
+        let x = self.b.composite_extract(word, id, 0);
+        let y = self.b.composite_extract(word, id, 1);
+        let z = self.b.composite_extract(word, id, 2);
+        let mut base = self.b.const_u32(0);
+        let layout = super::DispatchRows::new(self.opts.user_sgpr_count);
+        let mut words = self.b.const_u32(super::DispatchRows::COMMON as u32);
+        let mut threads = self.b.const_u32(layout.threads(0) as u32);
+        for (i, slot) in layout.starts().enumerate() {
+            let encoded = self.push_word(slot as u32);
+            let start = self.b.emit_res(OP_NOT, word, &[encoded]);
+            let past = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, boolean, &[x, start]);
+            let first = self.b.const_u32(layout.words(i + 1).start as u32);
+            words = self.b.select(word, past, first, words);
+            base = self.b.select(word, past, start, base);
+            if self.opts.dispatch_threads {
+                let count = self.b.const_u32(layout.threads(i + 1) as u32);
+                threads = self.b.select(word, past, count, threads);
+            }
+        }
+        let local = self.b.emit_res(OP_I_SUB, word, &[x, base]);
+        let group = self.b.composite_construct(triple, &[local, y, z]);
+        DispatchGrid { group, words, threads }
+    }
+
     fn load_workgroup_id(&mut self) -> u32 {
+        if let Some(grid) = self.dispatch_grid {
+            return grid.group;
+        }
         let uvec3_ty = self.b.ty_uvec3();
         let var = self.builtin_once(self.workgroup_id_var, uvec3_ty, BUILTIN_WORKGROUP_ID);
         self.workgroup_id_var = Some(var);
@@ -4289,6 +4575,10 @@ impl<'a> LoweringCtx<'a> {
         if self.w64.active() {
             return self.w64_wave_id();
         }
+        self.physical_subgroup()
+    }
+
+    pub(super) fn physical_subgroup(&mut self) -> u32 {
         let u32_ty = self.b.ty_u32();
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         let var = self.builtin_once(self.subgroup_id_var, u32_ty, BUILTIN_SUBGROUP_ID);
@@ -4702,7 +4992,7 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let prims = self.max_primitives();
-        if let Some((layout, group)) = self.mesh_stream {
+        if let Some((layout, group, indices, id)) = self.mesh_stream {
             self.mesh_outputs_set = true;
             let lane = self.load_local_invocation_index();
             let lanes = self.group_lanes();
@@ -4711,6 +5001,10 @@ impl<'a> LoweringCtx<'a> {
                 let offset = self.b.const_u32(start);
                 let index = self.b.emit_res(OP_I_ADD, u32_ty, &[lane, offset]);
                 self.stream_lane(index, prims, |ctx| {
+                    if layout.indexed() {
+                        layout.emit_triangle(&mut ctx.b, indices, id, index, None);
+                        return;
+                    }
                     let ptr = layout.pointer(&mut ctx.b, group, index, 20).unwrap();
                     ctx.b.store_aligned(ptr, culled, 4);
                 });
@@ -4982,13 +5276,19 @@ impl<'a> LoweringCtx<'a> {
                     self.selected_addend = None;
                     return result;
                 }
+                if let Some((arm, active)) = self.lane_domain(*header, then_body, else_body.as_deref()) {
+                    return self.emit_lanes(arm, active);
+                }
+                if let Some(path) = self.lane_path(*header, then_body, else_body.as_deref()) {
+                    return self.lower_lane_path(&path);
+                }
                 let lane_arm = match (*cond_op, then_body.as_ref(), else_body.as_deref()) {
                     (Cond::Op("s_cbranch_execz"), Region::Seq(skip), Some(Region::Block(b))) if skip.is_empty() => Some(*b),
                     (Cond::Op("s_cbranch_execnz"), Region::Block(b), None) => Some(*b),
                     _ => None,
                 };
                 if let Some(b) = lane_arm
-                    && (self.opts.target.native_lanes() || self.nvidia_shapes)
+                    && (self.opts.target.native_lanes() || self.compact_lanes)
                     && self.opts.stage == ShaderStage::Compute
                     && self.can_clobber_dead_vgprs()
                     && !self.w64.active()
@@ -5470,7 +5770,7 @@ impl<'a> LoweringCtx<'a> {
         exec_state_in: Option<&super::execflow::ExecState>,
         reductions: &HashMap<usize, super::reduce::Act>,
     ) -> Option<Vec<[u64; 4]>> {
-        if !self.nvidia_shapes
+        if !self.compact_lanes
             || !self.cfg.modifies_exec
             || self.cfg.uses_dynamic_vgprs
             || self.harness.is_some()
@@ -5516,7 +5816,7 @@ impl<'a> LoweringCtx<'a> {
         plan: &super::execflow::RegionPlan,
         unmasked: Option<&[[u64; 4]]>,
     ) -> Option<Vec<u8>> {
-        if !self.nvidia_shapes
+        if !self.compact_lanes
             || self.harness.is_some()
             || self.opts.probe.is_some()
             || self.vgpr_array_var.is_some()
@@ -6019,6 +6319,10 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(crate) fn lower_block_body(&mut self, blk: &BasicBlock) -> Result<(), SpirvError> {
+        self.lower_block_with_active_lanes(blk, false)
+    }
+
+    fn lower_block_with_active_lanes(&mut self, blk: &BasicBlock, active: bool) -> Result<(), SpirvError> {
         let _tally = super::op_tally::op(super::op_tally::OUTSIDE);
         self.last_block = Some(blk.id);
         if let Some(&qidx) = self.rq.by_header.get(&blk.id) {
@@ -6076,13 +6380,18 @@ impl<'a> LoweringCtx<'a> {
                 && self.harness.is_none() && self.opts.stage == ShaderStage::Compute => Some(p),
             _ => None,
         };
+        let uniform = self.opts.nvk_ir() && self.opts.compute_ssa() && !self.in_region
+            && self.lane_gate.is_none() && !self.rq.is_active() && !self.coherent && !self.w64_local_half
+            && !self.cfg.uses_dynamic_vgprs && !fine && each_probe.is_none() && self.opts.variants.is_none();
         let headers = blk.id == 0 && self.opts.share_wave_headers()
             && !self.wave_halves && !self.w64.active() && !self.in_region && self.lane_gate.is_none()
             && !self.rq.is_active() && !self.coherent
             && !self.software_only && !self.cfg.uses_dynamic_vgprs
             && self.resource_barrier_memory & MEM_SEM_UNIFORM_MEMORY == 0;
         self.reductions.clear();
-        let entry = self.w64.lds_in.get(blk.id).copied().filter(|_| self.opts.target.native_lanes());
+        let pair_fences = self.wave_halves && self.opts.nvk_ir() && self.w64.split_fences;
+        let entry = self.w64.lds_in.get(blk.id).copied()
+            .filter(|_| self.opts.target.native_lanes() || pair_fences);
         let mut fences = super::wave64::lds_transitions(insts, wave64, entry);
         let mut fence = fences.next().unwrap_or(insts.len());
         let mut i = 0;
@@ -6090,15 +6399,48 @@ impl<'a> LoweringCtx<'a> {
             if i == fence {
                 self.close_fused_group();
                 self.flush_pending_rfl();
-                let sub = self.b.const_u32(SCOPE_SUBGROUP);
-                let sem = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
-                self.b.emit(OP_CONTROL_BARRIER, &[sub, sub, sem]);
+                if pair_fences {
+                    if self.opts.workgroup_size.iter().map(|&x| x.max(1)).product::<u32>() == 64 {
+                        self.workgroup_barrier();
+                    } else {
+                        self.nvk_pair_fence();
+                    }
+                    self.invalidate_cache();
+                } else {
+                    let sub = self.b.const_u32(SCOPE_SUBGROUP);
+                    let sem = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
+                    self.b.emit(OP_CONTROL_BARRIER, &[sub, sub, sem]);
+                }
                 fence = fences.next().unwrap_or(insts.len());
             }
             self.exec_nonempty = state.as_ref().is_some_and(|s| s.exec_nonempty());
-            let all = state
-                .as_ref()
-                .is_some_and(|s| s.exec == super::execflow::ALL);
+            let all = active || state.as_ref().is_some_and(|s| s.exec == super::execflow::ALL)
+                || self.lane_domains.iter().rev().any(|set| set.contains(&(blk.id, insts[i].offset)));
+            if self.opts.target.nvk_blocks && uniform && insts[i].encoding == Encoding::Mubuf
+                && !(i..fence.min(i + 16)).any(|k| reductions.contains_key(&k))
+            {
+                self.exec_all = all;
+                let mut done = self.texel_stream(&insts[i..fence.min(i + 16)])?;
+                if done == 0 {
+                    done = self.nvk_buffer_rows(&insts[i..fence], None);
+                }
+                self.exec_all = false;
+                if done != 0 {
+                    step(&mut state, &insts[i..i + done]);
+                    i += done;
+                    continue;
+                }
+            }
+            if uniform && (self.exec_nonempty || all || !self.cfg.modifies_exec && !self.opts.dispatch_threads
+                && super::whole_waves(self.opts).is_none()) && insts[i].name() == Some("v_mov_b32")
+            {
+                let done = self.uniform_run(&insts[i..fence], all || !self.cfg.modifies_exec)?;
+                if done != 0 {
+                    step(&mut state, &insts[i..i + done]);
+                    i += done;
+                    continue;
+                }
+            }
             if headers && (!self.cfg.modifies_exec || all)
                 && let Some(end) = self.read_wave_headers(&insts[..fence], i, &reductions)?
             {
@@ -6115,7 +6457,7 @@ impl<'a> LoweringCtx<'a> {
                     self.quads,
                     self.w64.plan.needs_lds_sync,
                     self.w64.active(),
-                    self.w64.active() || self.nvidia_shapes || self.amd_lane_elision(),
+                    self.w64.active() || self.compact_lanes || self.amd_lane_elision(),
                 )
                 && !(i..plan.end).any(|k| reductions.contains_key(&k))
                 && !each_probe.is_some_and(|p| insts[i..plan.end].iter().any(|inst| inst.offset == p.after as usize))
@@ -6250,7 +6592,47 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         let mut result = Ok(());
-        for &r in &plan.region {
+        let mut streams = Vec::new();
+        let mut next = 0;
+        for (slot, &r) in plan.region.iter().enumerate() {
+            if r < next {
+                continue;
+            }
+            if self.opts.target.nvk_blocks && insts[r].encoding == Encoding::Mubuf {
+                if self.opts.nvk_resources() && self.opts.target.texel_windows && self.lane_gate.is_none()
+                    && !self.cfg.uses_dynamic_vgprs && self.opts.variants.is_none() && !self.rq.is_active()
+                    && !self.coherent && !self.w64_local_half
+                    && insts[r].name().is_some_and(|n| n.contains("_format_"))
+                {
+                    let mut take = plan.region[slot..].iter().copied().peekable();
+                    let end = (r..plan.end.min(r + 16)).find(|&k| {
+                        if take.next_if_eq(&k).is_some() {
+                            return false;
+                        }
+                        !matches!(insts[k].name(), Some("s_clause" | "s_waitcnt" | "s_nop" | "v_nop"))
+                    }).unwrap_or(plan.end.min(r + 16));
+                    self.nvk_drain_rows(&mut streams, &[]);
+                    match self.texel_stream(&insts[r..end]) {
+                        Ok(0) => {}
+                        Ok(done) => {
+                            next = r + done;
+                            continue;
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                let count = plan.region[slot..].iter().take(16).enumerate()
+                    .take_while(|(i, k)| r + i == **k).count();
+                let done = self.nvk_buffer_rows(&insts[r..r + count], Some(&mut streams));
+                if done != 0 {
+                    next = r + done;
+                    continue;
+                }
+            }
+            self.nvk_drain_rows(&mut streams, &insts[r..=r]);
             self.fused_grouping = true;
             if let Some(steps) = masks {
                 let step = steps[r];
@@ -6266,6 +6648,7 @@ impl<'a> LoweringCtx<'a> {
                 break;
             }
         }
+        self.nvk_drain_rows(&mut streams, &[]);
         self.close_fused_group();
         self.in_region = false;
         self.exec_all = false;
@@ -6403,6 +6786,8 @@ impl<'a> LoweringCtx<'a> {
         } else {
             self.plan.space(inst.offset)
         };
+        self.raw_reflections();
+        self.sun_cone();
         if self.opts.child_fade && self.opts.stage == super::ShaderStage::Compute {
             super::tree_child::fade(self);
         }
@@ -6611,6 +6996,25 @@ impl<'a> LoweringCtx<'a> {
         self.write_sgpr(if y { 17 } else { 18 }, value);
     }
 
+    fn classify_material(&mut self, dst: u8) {
+        let table = match self.material_table {
+            Some(table) => table,
+            None => {
+                let ty = self.b.ty_u32();
+                let entries = [
+                    0, 1, 4, 2, 64, 16, 128, 8, 0x1000, 0x200, 0x4000, 0x8000, 0x18000, 5, 0x8001, 0x18001,
+                    3, 0x1001, 12, 44, 10, 0x422, 0x622, 0x240, 0x8040, 0x8200, 0x21000, 0x21010, 0x40000, 0x2020, 0, 0,
+                ].map(|value| self.b.const_u32(value));
+                let table = self.const_table(ty, &entries);
+                self.material_table = Some(table);
+                table
+            }
+        };
+        let index = self.read_vgpr(11);
+        let flags = self.table_entry(table, index);
+        self.write_vgpr_raw(dst, flags);
+    }
+
     fn reduce_material_quad(&mut self) {
         let u = self.b.ty_u32();
         let mask = self.read_vgpr(8);
@@ -6663,6 +7067,10 @@ impl<'a> LoweringCtx<'a> {
                 0x1a8 => {
                     let empty = self.is_reg_mask_zero(106);
                     self.write_scc(empty);
+                    return Ok(());
+                }
+                0x520 | 0xb50 if self.wave_halves => {
+                    self.classify_material(if inst.offset == 0x520 { 4 } else { 25 });
                     return Ok(());
                 }
                 0x2fb8 => {
@@ -7120,7 +7528,7 @@ impl<'a> LoweringCtx<'a> {
         compr: bool,
         done: bool,
     ) -> Result<(), SpirvError> {
-        if let Some((layout, group)) = self.mesh_stream {
+        if let Some((layout, group, indices, id)) = self.mesh_stream {
             if target >= 32 && layout.slot(target).is_none() {
                 return Ok(());
             }
@@ -7136,6 +7544,10 @@ impl<'a> LoweringCtx<'a> {
             };
             self.emit_guarded(|ctx| {
                 ctx.stream_lane(lane, limit, |ctx| {
+                    if target == 20 && layout.indexed() {
+                        layout.emit_triangle(&mut ctx.b, indices, id, lane, Some(value));
+                        return;
+                    }
                     let Some(ptr) = layout.pointer(&mut ctx.b, group, lane, target) else { return };
                     if matches!(target, 13 | 14) && src.iter().any(Option::is_none) {
                         let float = ctx.b.ty_f32();
@@ -7314,19 +7726,21 @@ impl<'a> LoweringCtx<'a> {
                 let places = param_places(self.opts, target - 32);
                 if places.iter().any(|p| p.read) {
                     let val = self.extract_exp_vec4(src, compr);
+                    let narrow = self.opts.target.storage_input_output16;
                     let mut halves = None;
                     for place in places.into_iter().filter(|p| p.read) {
                         let stored = match place.half {
                             None => val,
                             Some(high) => {
-                                let (lows, highs) = *halves.get_or_insert_with(|| unpack_halves(&mut self.b, val));
+                                let (lows, highs) = *halves.get_or_insert_with(|| unpack_halves(&mut self.b, val, narrow));
                                 if high { highs } else { lows }
                             }
                         };
+                        let half = narrow && place.half.is_some();
                         if self.opts.stage == ShaderStage::Mesh {
-                            self.mesh_store_output(place.location, place.per_primitive, place.half.is_some(), stored);
+                            self.mesh_store_output(place.location, place.per_primitive, half, stored);
                         } else {
-                            self.vs_store_output(place.location, place.half.is_some(), stored);
+                            self.vs_store_output(place.location, half, stored);
                         }
                     }
                 }
@@ -7493,8 +7907,10 @@ pub(crate) fn written_locations(code: &[u8], opts: &ShaderOptions) -> Option<[u6
     Some([mask; 4])
 }
 
-pub(super) fn unpack_halves(b: &mut SpirvBuilder, val: u32) -> (u32, u32) {
-    b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
+pub(super) fn unpack_halves(b: &mut Builder, val: u32, narrow: bool) -> (u32, u32) {
+    if narrow {
+        b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
+    }
     let f32_ty = b.ty_f32();
     let u32_ty = b.ty_u32();
     let f16_ty = b.ty_f16();
@@ -7509,8 +7925,11 @@ pub(super) fn unpack_halves(b: &mut SpirvBuilder, val: u32) -> (u32, u32) {
         lows[c] = b.composite_extract(f16_ty, pair, 0);
         highs[c] = b.composite_extract(f16_ty, pair, 1);
     }
-    (
-        b.composite_construct(vec4_ty, &lows),
-        b.composite_construct(vec4_ty, &highs),
-    )
+    let lo = b.composite_construct(vec4_ty, &lows);
+    let hi = b.composite_construct(vec4_ty, &highs);
+    if narrow {
+        return (lo, hi);
+    }
+    let wide = b.ty_vec(f32_ty, 4);
+    (b.emit_res(OP_F_CONVERT, wide, &[lo]), b.emit_res(OP_F_CONVERT, wide, &[hi]))
 }

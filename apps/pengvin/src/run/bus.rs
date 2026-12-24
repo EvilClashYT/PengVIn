@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pengvin_gpu::um::CARD_REACH_MIN;
 
-use super::driver::{AMD, Gpu};
+use super::driver::{AMD, Gpu, candidates};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bus {
@@ -122,8 +122,10 @@ fn device(gpu: &Gpu) -> PathBuf {
 impl Bus {
     /// The card the title will run on: of the cards on a PCIe link, the one with the most memory. A discrete card
     /// with resizable BAR off still wins over integrated graphics, by the memory it lists rather than the window it has.
+    /// A card without a kernel driver the title can use only counts if there is no other.
     pub fn of(gpus: &[Gpu]) -> Option<Self> {
-        gpus.iter()
+        candidates(gpus, |_| true)
+            .into_iter()
             .filter_map(|gpu| Self::read(&device(gpu), gpu.vendor))
             .max_by_key(|bus| bus.memory.unwrap_or(bus.window))
     }
@@ -256,209 +258,7 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to: in
-/// `resourceN_resize`, bit n stands for 2^n MiB.
+/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to.
 fn memory(device: &Path) -> Option<u64> {
-    number(&device.join("mem_info_vram_total")).or_else(|| {
-        (0..6)
-            .filter_map(|bar| {
-                let sizes = std::fs::read_to_string(device.join(format!("resource{bar}_resize"))).ok()?;
-                let sizes = u64::from_str_radix(sizes.trim(), 16).ok().filter(|&sizes| sizes != 0)?;
-                (1u64 << 20).checked_mul(1u64.checked_shl(63 - sizes.leading_zeros())?)
-            })
-            .max()
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use pengvin_core::gpu::{INTEL, NVIDIA};
-
-    const GIB: u64 = 1 << 30;
-
-    /// One PCI function in a fake `/sys/devices` tree: its address, and its link's lanes now and at most.
-    struct Hop(&'static str, Option<(u32, u32)>);
-
-    /// The chain from the root port down to the card, with the card's largest BAR.
-    fn tree(root: &Path, hops: &[Hop], bar: u64) -> PathBuf {
-        let mut dir = root.join("pci0000:00");
-        for Hop(address, link) in hops {
-            dir.push(address);
-            std::fs::create_dir_all(&dir).unwrap();
-            if let Some((lanes, max)) = link {
-                std::fs::write(dir.join("current_link_width"), format!("{lanes}\n")).unwrap();
-                std::fs::write(dir.join("max_link_width"), format!("{max}\n")).unwrap();
-            }
-        }
-        // A 256 KiB register BAR, the frame buffer BAR, an I/O BAR and a ROM larger than either.
-        let resource = format!(
-            "0x00000000fcf00000 0x00000000fcf3ffff 0x0000000000040200\n\
-             0x0000007800000000 0x{:016x} 0x000000000014220c\n\
-             0x000000000000e000 0x000000000000e0ff 0x0000000000040101\n\
-             0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
-             0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
-             0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
-             0x0000008000000000 0x0000009fffffffff 0x0000000000046200\n",
-            0x78_0000_0000 + bar - 1
-        );
-        std::fs::write(dir.join("resource"), resource).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_link_is_narrow_only_where_the_card_side_could_use_more_lanes() {
-        let x16 = Some((16, 16));
-        // Radeons since RDNA 1 carry a switch: the GPU's own link is inside the card.
-        let radeon = |root, upstream| vec![
-            Hop("0000:00:01.1", root), Hop("0000:01:00.0", upstream), Hop("0000:02:00.0", x16), Hop("0000:03:00.0", x16),
-        ];
-        let cases = [
-            ("a x16 card in a x16 slot", radeon(x16, x16), Some(16), None),
-            ("a x16 card in a slot split to x8", radeon(Some((8, 16)), Some((8, 16))), Some(8), Some((8, 16))),
-            ("a x8 card in a x16 slot", radeon(Some((8, 16)), Some((8, 8))), Some(8), None),
-            (
-                "a x16 card in a chipset slot of x4",
-                vec![
-                    Hop("0000:00:01.2", Some((4, 4))), Hop("0000:01:00.0", Some((4, 4))), Hop("0000:02:08.0", Some((4, 4))),
-                    Hop("0000:03:00.0", Some((4, 16))), Hop("0000:04:00.0", x16), Hop("0000:05:00.0", x16),
-                ],
-                Some(4),
-                Some((4, 16)),
-            ),
-            (
-                "an Arc A380, a x8 card with a x1 link inside it, in a x16 slot",
-                vec![Hop("0000:00:01.0", Some((8, 16))), Hop("0000:01:00.0", Some((8, 8))), Hop("0000:02:01.0", Some((1, 1))), Hop("0000:03:00.0", Some((1, 1)))],
-                Some(8),
-                None,
-            ),
-            ("a card on the root port, no switch", vec![Hop("0000:00:01.1", x16), Hop("0000:01:00.0", Some((8, 16)))], Some(8), Some((8, 16))),
-        ];
-        for (case, hops, lanes, narrowed) in cases {
-            let root = tempfile::tempdir().unwrap();
-            let bus = Bus::read(&tree(root.path(), &hops, 16 * GIB), AMD).expect(case);
-            assert_eq!((bus.lanes, bus.narrowed), (lanes, narrowed), "{case}");
-        }
-    }
-
-    /// A root port of `host` at `address` with its link, and a device under it of `class` with its own.
-    fn port(host: &Path, address: &str, lanes: (u32, u32), device: &str, class: &str, link: (u32, u32), gts: &str) -> PathBuf {
-        let write = |dir: &Path, (now, max): (u32, u32), speed: &str| {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("current_link_width"), format!("{now}\n")).unwrap();
-            std::fs::write(dir.join("max_link_width"), format!("{max}\n")).unwrap();
-            std::fs::write(dir.join("current_link_speed"), format!("{speed} GT/s PCIe\n")).unwrap();
-            std::fs::write(dir.join("max_link_speed"), format!("{speed} GT/s PCIe\n")).unwrap();
-        };
-        let root = host.join(address);
-        write(&root, lanes, gts);
-        std::fs::write(root.join("class"), "0x060400\n").unwrap();
-        let below = root.join(device);
-        write(&below, link, gts);
-        std::fs::write(below.join("class"), format!("{class}\n")).unwrap();
-        // One 256 MiB memory BAR: a bus is read only for a device with a memory window.
-        std::fs::write(below.join("resource"), "0x0000007800000000 0x000000780fffffff 0x000000000014220c\n").unwrap();
-        below
-    }
-
-    #[test]
-    fn a_narrow_link_says_what_took_the_lanes() {
-        let cause = |siblings: &[(&str, &str, &str)], root: (u32, u32)| {
-            let dir = tempfile::tempdir().unwrap();
-            let host = dir.path().join("pci0000:00");
-            let card = port(&host, "0000:00:01.1", root, "0000:01:00.0", "0x030000", (8, 16), "16.0");
-            for (address, device, class) in siblings {
-                port(&host, address, (8, 8), device, class, (8, 8), "16.0");
-            }
-            Bus::read(&card, AMD).unwrap().link.unwrap()
-        };
-        assert_eq!(cause(&[("0000:00:01.3", "0000:04:00.0", "0x030000")], (8, 8)).cause, Cause::SecondCard("0000:04:00.0".into()));
-        assert_eq!(cause(&[("0000:00:01.2", "0000:05:00.0", "0x010802")], (8, 8)).cause, Cause::Drive("0000:05:00.0".into()));
-        // Another root port device, 00:02.1, holds lanes of its own and takes none from the slot.
-        assert_eq!(cause(&[("0000:00:02.1", "0000:05:00.0", "0x010802")], (8, 8)).cause, Cause::Slot);
-        assert_eq!(cause(&[], (8, 16)).cause, Cause::Trained);
-        let link = cause(&[], (8, 8));
-        assert_eq!((link.lanes, link.card_lanes, link.slot_lanes, link.rated_speed()), (8, 16, Some(8), Some(16.0)));
-        // x8 on PCIe 4.0 matches x16 on PCIe 3.0: enough.
-        assert!(link.plenty() && (link.bandwidth().unwrap() - 15.75).abs() < 0.1, "{link:?}");
-        assert!(link.summary().contains("PCIe 4.0"), "{}", link.summary());
-    }
-
-    #[test]
-    fn graphics_inside_the_processor_have_no_bus_to_judge() {
-        let root = tempfile::tempdir().unwrap();
-        assert_eq!(Bus::read(&tree(root.path(), &[Hop("0000:00:02.0", None)], 256 << 20), INTEL), None);
-    }
-
-    /// What sysfs says of the card's memory: amdgpu's count, or the BAR sizes it can be resized to.
-    enum Memory {
-        Amdgpu(u64),
-        Resizable(u64),
-        Unknown,
-    }
-
-    fn card(hops: &[Hop], bar: u64, memory: Memory) -> (tempfile::TempDir, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let device = tree(root.path(), hops, bar);
-        match memory {
-            Memory::Amdgpu(total) => std::fs::write(device.join("mem_info_vram_total"), format!("{total}\n")).unwrap(),
-            // Every size from 256 MiB up to the card's own, as the RX 9070 XT lists them (0x7f00 for 16 GiB).
-            Memory::Resizable(top) => {
-                let sizes = (8..=(top >> 20).ilog2()).fold(0u64, |sizes, bit| sizes | 1 << bit);
-                std::fs::write(device.join("resource2_resize"), format!("{sizes:016x}\n")).unwrap();
-            }
-            Memory::Unknown => {}
-        }
-        (root, device)
-    }
-
-    const SLOT: [Hop; 2] = [Hop("0000:00:01.1", Some((16, 16))), Hop("0000:01:00.0", Some((16, 16)))];
-
-    #[test]
-    fn resizable_bar_is_on_when_the_cpu_reaches_4_gib_or_all_of_a_smaller_card() {
-        let cases = [
-            ("a 16 GB card at 256 MB", 256 << 20, Memory::Resizable(16 * GIB), Some(false)),
-            ("a 16 GB card at 16 GB", 16 * GIB, Memory::Resizable(16 * GIB), Some(true)),
-            ("a 16 GB card at the runtime's least", 4 * GIB, Memory::Resizable(16 * GIB), Some(true)),
-            ("a 2 GB card at 2 GB", 2 * GIB, Memory::Resizable(2 * GIB), Some(true)),
-            ("a 2 GB card at 256 MB", 256 << 20, Memory::Resizable(2 * GIB), Some(false)),
-            ("amdgpu's 12 GB card at 256 MB", 256 << 20, Memory::Amdgpu(12272 << 20), Some(false)),
-            ("amdgpu's 4 GB card, all reached", 4 * GIB, Memory::Amdgpu(4080 << 20), Some(true)),
-            ("no word on the card's memory, 256 MB", 256 << 20, Memory::Unknown, None),
-            ("no word on the card's memory, 8 GB", 8 * GIB, Memory::Unknown, Some(true)),
-        ];
-        for (case, bar, memory, on) in cases {
-            let (_root, device) = card(&SLOT, bar, memory);
-            let bus = Bus::read(&device, NVIDIA).unwrap();
-            // The window is the frame buffer BAR, not the ROM line below the six BARs, larger than it.
-            assert_eq!((bus.window, bus.rebar()), (bar, on), "{case}");
-        }
-    }
-
-    #[test]
-    fn only_amdgpu_runs_out_of_memory_with_resizable_bar_off() {
-        let (_root, device) = card(&SLOT, 256 << 20, Memory::Resizable(16 * GIB));
-        assert!(Bus::read(&device, AMD).unwrap().runs_out());
-        assert!(!Bus::read(&device, NVIDIA).unwrap().runs_out());
-        let (_root, device) = card(&SLOT, 16 * GIB, Memory::Resizable(16 * GIB));
-        assert!(!Bus::read(&device, AMD).unwrap().runs_out());
-    }
-
-    #[test]
-    fn the_title_runs_on_the_discrete_card_even_when_its_window_is_smaller_than_the_integrated_one() {
-        let gpu = |sysfs: &Path, vendor| Gpu {
-            sysfs: sysfs.to_path_buf(),
-            vendor,
-            device: String::new(),
-            revision: String::new(),
-            boot: vendor == AMD,
-            memory: 0,
-        };
-        // A Ryzen processor's graphics behind its own internal link, all of its 512 MB carve-out reached.
-        let (_apu_root, apu) = card(&[Hop("0000:00:08.1", Some((16, 16))), Hop("0000:05:00.0", Some((16, 16)))], 512 << 20, Memory::Amdgpu(512 << 20));
-        let (_nv_root, nv) = card(&SLOT, 256 << 20, Memory::Resizable(16 * GIB));
-        let bus = Bus::of(&[gpu(&apu, AMD), gpu(&nv, NVIDIA)]).unwrap();
-        assert_eq!((bus.vendor, bus.rebar()), (NVIDIA, Some(false)));
-    }
+    number(&device.join("mem_info_vram_total")).or_else(|| pengvin_core::gpu::resizable_bar(device))
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+use pengvin_gui::locale::en;
 
 use super::{post, view::Loaded};
 use crate::run::{driver, spec};
@@ -119,8 +120,8 @@ impl Check {
         }
         let check = cache.get_or_insert_with(|| Self::start(request));
         let issue = match check.supported.get() {
-            None => Some("Checking Vulkan support for neural rendering."),
-            Some(false) => Some("Neural rendering is unavailable with this Vulkan driver."),
+            None => Some(en("Checking Vulkan support for neural rendering.")),
+            Some(false) => Some(en("Neural rendering is unavailable with this Vulkan driver.")),
             Some(true) => super::view::neural_rendering_issue(loaded, true),
         };
         (true, issue)

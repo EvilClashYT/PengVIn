@@ -84,6 +84,8 @@ fn slow(tsc: Option<u64>, word: u64, args: &[u64]) {
     header.write.store(end, Release);
 }
 
+const SILENT: u32 = u32::MAX;
+
 #[must_use = "the span ends when this is dropped"]
 pub struct Span(u32);
 
@@ -95,12 +97,17 @@ impl Span {
 impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
-        emit(None, word(END, self.0, 0), []);
+        if self.0 != SILENT {
+            emit(None, word(END, self.0, 0), []);
+        }
     }
 }
 
 #[inline(always)]
 pub fn begin(site: &'static Site) -> Span {
+    if !thread::attached() {
+        return Span(SILENT);
+    }
     let id = site_id(site);
     emit(None, word(BEGIN, id, 0), []);
     Span(id)
@@ -108,21 +115,29 @@ pub fn begin(site: &'static Site) -> Span {
 
 #[inline(always)]
 pub fn begin_with(site: &'static Site, arg: u64) -> Span {
+    if !thread::attached() {
+        return Span(SILENT);
+    }
     let id = site_id(site);
     emit(None, word(BEGIN, id, 1), [arg]);
     Span(id)
 }
 
 #[inline(always)]
+pub fn heard(code: u16) -> bool {
+    if crate::facts::kept(code) { thread::wired() } else { thread::attached() }
+}
+
+#[inline(always)]
 pub(crate) fn fact<const N: usize>(code: u16, args: [u64; N]) {
-    if !thread::attached() {
+    if !heard(code) {
         return;
     }
     emit(None, word(FACT, u32::from(code), N), args);
 }
 
 pub(crate) fn fact_list(code: u16, fixed: &[u64], list: &[u64]) {
-    if !thread::attached() || fixed.is_empty() {
+    if !heard(code) || fixed.is_empty() {
         return;
     }
     let room = ARGS_MOST - fixed.len();
@@ -143,7 +158,7 @@ pub(crate) fn fact_list(code: u16, fixed: &[u64], list: &[u64]) {
 }
 
 pub fn driver_fact(code: u32, fields: &[u64]) {
-    if !thread::attached() || fields.len() > ARGS_MOST {
+    if !heard(code as u16) || fields.len() > ARGS_MOST {
         return;
     }
     slow(None, word(FACT, code, fields.len()), fields);
@@ -151,9 +166,7 @@ pub fn driver_fact(code: u32, fields: &[u64]) {
 
 #[inline(always)]
 pub fn counter(site: &'static Site, value: u64) {
-    if thread::attached() {
-        emit(None, word(FACT, u32::from(crate::facts::Counter::CODE), 2), [u64::from(site_id(site)), value]);
-    }
+    emit(None, word(FACT, u32::from(crate::facts::Counter::CODE), 2), [u64::from(site_id(site)), value]);
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -201,6 +214,9 @@ pub fn waiting(kind: Wait, holder: u32, object: usize) -> Waiting {
 
 #[inline(always)]
 pub(crate) fn wait_at(kind: Wait, at: &'static Location<'static>, began: u64, holder: u32, object: u64) {
+    if !thread::attached() {
+        return;
+    }
     let place = (at as *const Location<'static> as usize).wrapping_sub(super::site::anchor()) as u32;
     let ticks = now().wrapping_sub(began);
     emit(Some(began), word(WAIT, place, 3), [ticks, u64::from(holder) | (kind as u64) << 32, object]);
@@ -240,11 +256,13 @@ pub struct Timer {
 impl Drop for Timer {
     #[inline(always)]
     fn drop(&mut self) {
-        tally(self.site, now().wrapping_sub(self.began));
+        if self.began != 0 {
+            tally(self.site, now().wrapping_sub(self.began));
+        }
     }
 }
 
 #[inline(always)]
 pub fn tally_time(site: &'static Site) -> Timer {
-    Timer { site, began: now() }
+    Timer { site, began: if thread::attached() { now() } else { 0 } }
 }

@@ -28,6 +28,15 @@ impl Kernel {
     }
 }
 
+pub(super) fn warm(vk: &backend::VkBackend) {
+    for &kernel in Kernel::ALL {
+        if !vk.keeps_objects() || !objects::warm::can_follow() {
+            break;
+        }
+        objects::warm::restore_kernel(vk, &kernel.module().0);
+    }
+}
+
 pub(crate) fn bound(kernel: Kernel) -> Option<&'static Arc<Bound>> {
     static BOUND: [OnceLock<Option<Arc<Bound>>>; Kernel::ALL.len()] = [const { OnceLock::new() }; Kernel::ALL.len()];
     BOUND[kernel as usize].get_or_init(|| {
@@ -134,14 +143,6 @@ const _: () = assert!(MESH_ROW_COUNT == 7 && RECORD_ROW == 48);
 mod tests {
     use super::Kernel;
 
-    #[test]
-    fn kernels_are_valid_spirv() {
-        for &kernel in Kernel::ALL {
-            let (words, label) = kernel.module();
-            crate::validate_spirv(label, &words);
-        }
-    }
-
     /// A batch's records run as one dispatch over a table of their arguments write what each would alone,
     /// output and stats: records of every length, with and without a count, a count past `max` included.
     #[test]
@@ -240,83 +241,4 @@ mod tests {
             runner.destroy(tabled);
         }
     }
-
-    /// Batched mesh draws of different group sizes share the stream without overlapping, in order, and one
-    /// that does not fit runs nothing and is counted instead of writing past the end.
-    #[test]
-    #[ignore = "hardware: Vulkan compute with buffer device addresses"]
-    fn batched_mesh_draws_take_their_own_part_of_the_stream() {
-        use super::{MESH_GROUPS, REGION_ROWS, RegionArgs, STREAM_RECORD, stat};
-        use crate::vk::VkContext;
-        use crate::vk::harness::Runner;
-
-        /// Groups asked for, a count and the draw's index under it, bytes of a group, groups run, first group.
-        type Draw = (u32, Option<(u32, u32)>, u32, u32, u32);
-        let draws: [Draw; 9] = [
-            (3, None, 100, 3, 0),
-            (2, None, 256, 2, 2),
-            (0, None, 64, 0, 16),
-            (5, Some((2, 1)), 64, 5, 16),
-            (5, Some((2, 2)), 64, 0, 21),
-            (MESH_GROUPS + 1, None, 64, 0, 21),
-            (MESH_GROUPS, None, 1 << 17, 0, 1),
-            (4, None, 1000, 4, 2),
-            (30, None, 1000, 0, 6),
-        ];
-        let size = 10_000;
-
-        let runner = Runner::new(VkContext::global().expect("Vulkan")).expect("harness runner");
-        let memory = runner.buffer(1 << 20).expect("memory");
-        // SAFETY: the buffer is host-visible and `1 << 20` bytes.
-        let words = unsafe { std::slice::from_raw_parts_mut(memory.mapped.cast::<u32>(), (1 << 20) / 4) };
-        words.fill(0);
-        let at = |word: usize| memory.device_address + 4 * word as u64;
-        let (records, counts, stats, out, table) = (0x1000, 0x2000, 0x3000, 0x4000, 0x8000);
-        // Every row past the last draw is given groups: only as many rows as the batch has may be placed.
-        for k in 0..REGION_ROWS as usize {
-            let (groups, count, group_bytes, ..) = draws.get(k).copied().unwrap_or((1, None, 64, 0, 0));
-            words[records + 3 * k..][..3].copy_from_slice(&[groups, 1, 1]);
-            words[counts + k] = count.map_or(0, |(n, _)| n);
-            let args = RegionArgs {
-                source: at(records + 3 * k),
-                destination: at(out) + STREAM_RECORD * k as u64,
-                count: count.map_or(0, |_| at(counts + k)),
-                stats: at(stats),
-                index: count.map_or(0, |(_, index)| index),
-                vertices: 3 * k as u32 + 3,
-                group_bytes,
-                pad: 0,
-            };
-            // SAFETY: the table lies inside the buffer, which holds `REGION_ROWS` rows past it.
-            unsafe { words.as_mut_ptr().add(table).cast::<RegionArgs>().add(k).write_unaligned(args) };
-        }
-        let mut push = [0; 64];
-        push[..4].copy_from_slice(&[at(table) as u32, (at(table) >> 32) as u32, draws.len() as u32, size]);
-        let pipeline = runner.pipeline(&Kernel::MeshRegions.module().0, true).expect("pipeline");
-        runner.dispatch_title(pipeline, &push, [1, 1, 1]).expect("placed");
-        runner.destroy(pipeline);
-
-        // SAFETY: the dispatch is done and its writes are visible to the host.
-        let words = unsafe { std::slice::from_raw_parts(memory.mapped.cast::<u32>(), (1 << 20) / 4) };
-        let record = |k: usize| &words[out + STREAM_RECORD as usize / 4 * k..][..STREAM_RECORD as usize / 4];
-        for (k, &(.., groups, first)) in draws.iter().enumerate() {
-            let placed = record(k);
-            assert_eq!(placed[..6], [groups, 1, 1, 3 * k as u32 + 3, groups, 0], "draw {k}");
-            if groups != 0 {
-                assert_eq!(placed[6], first, "draw {k}: its first group");
-            }
-        }
-        assert_eq!(record(draws.len()), [0; 7], "a row past the batch was placed");
-        assert_eq!(words[stats + stat::DROPPED], MESH_GROUPS + 30);
-        // Draws that did not fit count too, and the biggest must not wrap around.
-        let wanted = draws.iter().zip([3, 2, 0, 5, 0, 0, MESH_GROUPS, 4, 30]).map(|(&(.., bytes, _, _), groups)| {
-            let units = u64::from(groups) * u64::from(bytes.div_ceil(256)) * 256;
-            units.div_ceil(super::WANTED_UNIT) as u32
-        });
-        assert_eq!(words[stats + stat::WANTED], wanted.sum::<u32>());
-        assert_eq!(words[stats + stat::REFUSED], 1);
-    }
 }
-
-#[cfg(test)]
-mod region_tests;

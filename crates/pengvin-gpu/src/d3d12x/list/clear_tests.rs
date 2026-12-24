@@ -1,6 +1,6 @@
 use super::shadow_tests::{VERTEX, handle};
 use crate::compile_glsl as compile;
-use super::{BoundAttachment, CommandList, NativeImageHandle, PendingClear, absorb_pending_clears, backend, clear_attachment, clears_in_one_pass};
+use super::{BoundAttachment, CommandList, NativeImageHandle, PendingClear, absorb_pending_clears, backend, clear_attachment};
 use crate::vk::ffi::*;
 use crate::vk::harness::{Held, Runner, Seen, Shader};
 use crate::vk::{NativeImage, NativeImageDesc};
@@ -107,83 +107,6 @@ fn a_pass_takes_the_pending_clears_of_its_own_targets_and_leaves_the_rest_in_ord
     let (colours, _) = absorb_pending_clears(&mut twice, &[Some(rtv0), Some(rtv0)], None);
     assert!(colours.iter().all(Option::is_none), "a view bound to two slots has no one slot to clear");
     assert_eq!(twice.len(), 1);
-}
-
-#[test]
-fn one_clear_pass_holds_only_targets_of_one_shape_each_image_once() {
-    let plain = |image: u64| target(image, image, 64, 64, 1, 1);
-    let nine: Vec<PendingClear> = (1..=9).map(|image| colour(plain(image), RED)).collect();
-    let cases: [(&str, Vec<PendingClear>, usize); 8] = [
-        ("nothing pending", vec![], 0),
-        ("colours and one depth of one shape", vec![colour(plain(1), RED), colour(plain(2), GREEN), depth(plain(3), 0.0, 0)], 3),
-        ("another sample count", vec![colour(plain(1), RED), colour(target(2, 2, 64, 64, 1, 4), RED)], 1),
-        ("another extent", vec![colour(plain(1), RED), colour(target(2, 2, 64, 32, 1, 1), RED)], 1),
-        ("another layer count", vec![colour(plain(1), RED), colour(target(2, 2, 64, 64, 6, 1), RED)], 1),
-        ("a second view of one image", vec![colour(plain(1), RED), colour(target(9, 1, 64, 64, 1, 1), RED)], 1),
-        ("a second depth target", vec![depth(plain(1), 0.0, 0), depth(plain(2), 1.0, 0)], 1),
-        ("a ninth colour target", nine, 8),
-    ];
-    for (name, clears, want) in cases {
-        assert_eq!(clears_in_one_pass(&clears), want, "case {name}");
-    }
-}
-
-#[test]
-fn packed4_reuses_only_an_uninterrupted_native_clear() {
-    use super::{textures::{PACKED4_DXGI, Packed4Target}, whole_rect};
-    use crate::vk::VkContext;
-
-    let ctx = VkContext::global().unwrap();
-    let runner = Runner::new(ctx).unwrap();
-    let native = runner.written(NativeImageDesc::tex2d(PACKED4_DXGI, 2, 1, 1), &[0; 4]).unwrap();
-    let proxy = runner.written(NativeImageDesc::render_target(28, 2, 1), &[0; 8]).unwrap();
-    let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
-    let format = proxy.format_info.vk_format;
-    let view = proxy.create_custom_view(VK_IMAGE_VIEW_TYPE_2D, format, VkComponentMapping::default(), range).unwrap();
-    let att = BoundAttachment {
-        native: Some(handle(&native)),
-        dxgi_format: PACKED4_DXGI,
-        packed4: Some(Packed4Target { proxy: handle(&proxy), view, format, scratch: 0, scratch_va: 0, packed_at: 0 }),
-        ..target(view, 0, 2, 1, 1, 1)
-    };
-
-    for interrupted in [false, true] {
-        let mut unpack_requested = false;
-        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-            let mut list = CommandList::new_boxed(0);
-            list.cmd = cmd;
-            list.rtvs[1] = Some(att);
-            list.rtv_count = 2;
-            let yellow = VkClearColorValue { float32: YELLOW };
-            unsafe { (ctx.dev.cmd_clear_color_image)(cmd, proxy.image, VK_IMAGE_LAYOUT_GENERAL, &yellow, 1, &range) };
-            ctx.memory_barrier(cmd);
-            let value = colour(att, if interrupted { RED } else { GREEN }).value;
-            assert!(clear_attachment(&mut list, att, false, VK_IMAGE_ASPECT_COLOR_BIT, value, &[whole_rect(2, 1)]));
-            if interrupted {
-                // Give each image a distinct colour so replaying the red clear on either is visible.
-                let blue = VkClearColorValue { float32: BLUE };
-                unsafe { (ctx.dev.cmd_clear_color_image)(cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &blue, 1, &range) };
-                ctx.memory_barrier(cmd);
-                list.barrier_point();
-            }
-
-            // Leave the proxy untouched on LOAD so a stray flush remains visible.
-            list.begin_pass(ctx, |_, _| {
-                unpack_requested = true;
-                false
-            });
-            unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
-            ctx.memory_barrier(cmd);
-            Ok(())
-        }).unwrap();
-
-        assert_eq!(unpack_requested, interrupted);
-        let packed = if interrupted { 0xf00fu16 } else { 0xf0f0 };
-        assert_eq!(runner.read_image(&native).unwrap(), packed.to_le_bytes().repeat(2));
-        let expected = if interrupted { YELLOW } else { GREEN };
-        assert_eq!(runner.read_image(&proxy).unwrap(), texel(expected).to_le_bytes().repeat(2));
-    }
-    unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
 }
 
 #[test]

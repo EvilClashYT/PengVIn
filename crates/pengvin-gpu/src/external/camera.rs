@@ -1,10 +1,13 @@
 use super::{constants, upscaler_dispatches, words};
 use crate::vk::ffi::VkImage;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 type Pose = [[f32; 3]; 4];
 
+#[derive(Clone, Copy)]
 struct View {
+    /// Upscalings recorded before it was seen.
     sequence: u64,
     depth: [VkImage; 2],
     motion: VkImage,
@@ -14,7 +17,48 @@ struct View {
     look: Option<pengvin_win32::look::Origin>,
 }
 
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+/// The title can draw a frame before the one ahead of it is upscaled, so a few frames' cameras are kept, oldest first.
+struct Views(VecDeque<View>);
+
+const KEPT: usize = 4;
+
+static VIEWS: Mutex<Views> = Mutex::new(Views(VecDeque::new()));
+
+impl View {
+    fn is(&self, depth: VkImage, motion: VkImage, render: [u32; 2], jitter: [f32; 2], fov: f32) -> bool {
+        depth != 0
+            && self.depth.contains(&depth)
+            && motion != 0
+            && self.motion == motion
+            && (0..2).all(|i| (self.jitter_ndc[i] * render[i] as f32 * 0.5 - jitter[i]).abs() < 0.001)
+            && (self.vertical_scale * (0.5 * fov).tan() - 1.0).abs() < 0.001
+    }
+}
+
+impl Views {
+    /// A frame's first camera stays: its later passes draw with the same one.
+    fn see(&mut self, view: View) {
+        self.0.retain(|v| v.sequence + KEPT as u64 > view.sequence);
+        if self.0.iter().any(|v| {
+            v.depth == view.depth
+                && v.motion == view.motion
+                && v.jitter_ndc == view.jitter_ndc
+                && v.vertical_scale == view.vertical_scale
+        }) {
+            return;
+        }
+        if self.0.len() == KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back(view);
+    }
+
+    /// The camera of the frame being upscaled, letting go of it and of those before it.
+    fn take(&mut self, sequence: u64, matches: impl Fn(&View) -> bool) -> Option<View> {
+        let at = self.0.iter().position(|v| v.sequence + KEPT as u64 > sequence && matches(v))?;
+        self.0.drain(..=at).next_back()
+    }
+}
 
 fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
     let data = words::<52>(constants(table, 9)?)?.map(f32::from_bits);
@@ -56,25 +100,19 @@ fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
 }
 
 pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
-    let sequence = upscaler_dispatches();
-    let mut view = VIEW.lock().unwrap_or_else(|e| e.into_inner());
-    if view
-        .as_ref()
-        .is_some_and(|v| v.sequence == sequence && v.depth == depth && v.motion == motion)
-    {
+    let Some((pose, vertical_scale, jitter_ndc)) = read(table) else {
         return;
-    }
-    if let Some((pose, vertical_scale, jitter_ndc)) = read(table) {
-        *view = Some(View {
-            sequence,
-            depth,
-            motion,
-            vertical_scale,
-            jitter_ndc,
-            pose,
-            look: pengvin_win32::look::origin(),
-        });
-    }
+    };
+    let view = View {
+        sequence: upscaler_dispatches(),
+        depth,
+        motion,
+        vertical_scale,
+        jitter_ndc,
+        pose,
+        look: pengvin_win32::look::origin(),
+    };
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).see(view);
 }
 
 pub fn take(
@@ -84,13 +122,7 @@ pub fn take(
     jitter: [f32; 2],
     fov: f32,
 ) -> Option<(Pose, Option<pengvin_win32::look::Origin>)> {
-    let v = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    (v.sequence == upscaler_dispatches()
-        && depth != 0
-        && v.depth.contains(&depth)
-        && motion != 0
-        && v.motion == motion
-        && (0..2).all(|i| (v.jitter_ndc[i] * render[i] as f32 * 0.5 - jitter[i]).abs() < 0.001)
-        && (v.vertical_scale * (0.5 * fov).tan() - 1.0).abs() < 0.001)
-        .then_some((v.pose, v.look))
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let view = views.take(upscaler_dispatches(), |v| v.is(depth, motion, render, jitter, fov))?;
+    Some((view.pose, view.look))
 }

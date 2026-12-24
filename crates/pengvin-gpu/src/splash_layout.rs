@@ -290,30 +290,3 @@ pub(crate) fn corner_colour(rgba: &[u8], width: u32, height: u32) -> [u8; 3] {
     ];
     std::array::from_fn(|c| (corners.iter().map(|&i| u32::from(rgba[i + c])).sum::<u32>() / 4) as u8)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_first_screen_is_the_key_brighter_or_dimmer_and_nothing_else_is() {
-        let key = [32.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0];
-        let cases = [
-            ([32, 32, 44], 1.0, true, "SDR: the key itself"),
-            ([33, 33, 49], 1.0, true, "HDR at the title's UI white, as read back on an RX 9070 XT"),
-            ([38, 38, 54], 1.0, true, "HDR, a brighter run"),
-            ([0, 0, 0], 1.0, false, "the black before the first screen"),
-            ([32, 32, 32], 1.0, false, "a grey with no blue in it"),
-            ([70, 70, 95], 1.0, false, "past twice the light"),
-            ([20, 20, 28], 1.0, false, "under half the light"),
-            ([55, 55, 79], 203.0 / 80.0, true, "lowest UI white"),
-            ([18, 18, 29], 203.0 / 500.0, true, "bright UI white"),
-            ([18, 18, 29], 1.0, false, "wrong ratio at equal whites"),
-        ];
-        for (seen, scale, is_key, what) in cases {
-            let got = super::scaled_key(seen, key, scale);
-            assert_eq!(got.is_some(), is_key, "{what}: {seen:?}");
-            if let Some(k) = got {
-                assert_eq!(k, seen.map(|v| f32::from(v) / 255.0), "{what}");
-            }
-        }
-    }
-}

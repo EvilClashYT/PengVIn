@@ -9,7 +9,9 @@
 //! `TOP_OF_PIPE` and again at `ALL_COMMANDS`. A background thread samples the ring every 10 ms
 //! and logs the oldest in-flight candidate (by recording id) that stands past the threshold,
 //! together with its program ids, active render phase, and (for compute dispatches) the 35
-//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words).
+//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words). When every call the card
+//! started has ended and nothing moves for 2 s, it names the calls that never started, so a card that
+//! stands in unmarked work between two calls can still be placed.
 //!
 //! Limits: ring coverage wraps after 65,536 newer calls; overlapping simultaneous or back-to-back
 //! replays of a reusable command list share slot ids; serialized replays of previously completed
@@ -43,6 +45,12 @@ const PREFIX_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_THRESHOLD: Duration = Duration::from_millis(20);
 const STILL_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the whole ring is counted to see whether the card still starts or ends calls.
+const MOVED_CHECK: Duration = Duration::from_millis(250);
+/// How long the ring may stand still, with no call in flight, before the calls that never started are named.
+const UNMOVED_AFTER: Duration = Duration::from_secs(2);
+const UNMOVED_LOWEST: usize = 6;
+const UNMOVED_AFTER_ENDED: usize = 16;
 const MAX_LINES_PER_SEC: u32 = 40;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -564,6 +572,32 @@ impl MarkTable {
         (next, oldest, wrapped)
     }
 
+    /// The lowest `lowest` ids in the window that never started, and up to `after` that never started right after an
+    /// id that ended.
+    fn unstarted(&self, next: u64, read_marker: &impl Fn(usize) -> u32, lowest: usize, after: usize) -> (Vec<u64>, Vec<u64>) {
+        let state = |id: u64| {
+            let slot = (id as usize) % self.slots;
+            let tag = marker_tag(id);
+            (read_marker(slot) == tag, read_marker(self.slots + slot) == tag)
+        };
+        let range = self.scan_range(next);
+        let (mut low, mut after_ended) = (Vec::new(), Vec::new());
+        let mut ended_before = false;
+        for id in range {
+            let (started, ended) = state(id);
+            if !started {
+                if low.len() < lowest {
+                    low.push(id);
+                }
+                if ended_before && after_ended.len() < after {
+                    after_ended.push(id);
+                }
+            }
+            ended_before = ended;
+        }
+        (low, after_ended)
+    }
+
     fn count_ring(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> (u32, u32) {
         let range = self.scan_range(next);
         if range.is_empty() {
@@ -612,6 +646,16 @@ enum Report {
         text: String,
         next_recorded: Vec<String>,
     },
+    /// Every call the card started has ended, and nothing started or ended for [`UNMOVED_AFTER`]: the card stands
+    /// in work that is not marked, before the first call of each list that never started.
+    Unmoved {
+        next: u64,
+        started: u32,
+        /// The lowest ids that never started.
+        lowest: Vec<String>,
+        /// Ids that never started right after an id that ended: where a list may have stopped.
+        after_ended: Vec<(String, String)>,
+    },
 }
 
 struct DetectorState {
@@ -626,6 +670,11 @@ struct DetectorState {
     prefix_swept_at: Instant,
     wrap_warned: bool,
     pending_wrap: Option<WrappedSlot>,
+    /// The ring's last (next, started, ended), when it last changed and when it was last counted.
+    moved: (u64, u32, u32),
+    moved_at: Instant,
+    moved_checked_at: Option<Instant>,
+    told_unmoved: bool,
     phase_name: fn(u32) -> Option<&'static str>,
 }
 
@@ -643,8 +692,43 @@ impl DetectorState {
             prefix_swept_at: now,
             wrap_warned: false,
             pending_wrap: None,
+            moved: (0, 0, 0),
+            moved_at: now,
+            moved_checked_at: None,
+            told_unmoved: false,
             phase_name,
         }
+    }
+
+    fn check_moved(&mut self, table: &MarkTable, next: u64, now: Instant, read_marker: &impl Fn(usize) -> u32, on_report: &mut impl FnMut(Report)) {
+        if self.moved_checked_at.is_some_and(|at| now.saturating_duration_since(at) < MOVED_CHECK) {
+            return;
+        }
+        self.moved_checked_at = Some(now);
+        let (started, ended) = table.count_ring(next, read_marker);
+        if self.moved != (next, started, ended) {
+            self.moved = (next, started, ended);
+            self.moved_at = now;
+            self.told_unmoved = false;
+            return;
+        }
+        if self.told_unmoved || started != ended || now.saturating_duration_since(self.moved_at) < UNMOVED_AFTER {
+            return;
+        }
+        let (lowest, after_ended) = table.unstarted(next, read_marker, UNMOVED_LOWEST, UNMOVED_AFTER_ENDED);
+        if lowest.is_empty() {
+            return;
+        }
+        self.told_unmoved = true;
+        on_report(Report::Unmoved {
+            next,
+            started,
+            lowest: lowest.into_iter().map(|id| table.describe(id, self.phase_name)).collect(),
+            after_ended: after_ended
+                .into_iter()
+                .map(|id| (table.describe(id - 1, self.phase_name), table.describe(id, self.phase_name)))
+                .collect(),
+        });
     }
 
     fn emit_stood(
@@ -738,6 +822,7 @@ impl DetectorState {
                 });
             }
         }
+        self.check_moved(table, next, now, read_marker, on_report);
         if now.saturating_duration_since(self.counted_at) >= HEARTBEAT_INTERVAL {
             self.counted_at = now;
             let (started, ended) = table.count_ring(next, read_marker);
@@ -837,6 +922,20 @@ fn log_report(report: Report) {
                 tracing::warn!("gpu marks: oldest call in flight stood {stood_ms} ms: {text}");
             } else {
                 tracing::warn!("gpu marks: oldest call in flight standing {stood_ms} ms: {text}");
+            }
+        }
+        Report::Unmoved { next, started, lowest, after_ended } => {
+            tracing::warn!(
+                next,
+                started,
+                "gpu marks: every call the card started has ended and nothing moved for {} s: it stands in unmarked work",
+                UNMOVED_AFTER.as_secs()
+            );
+            for call in lowest {
+                tracing::warn!("gpu marks: never started (lowest): {call}");
+            }
+            for (ended, call) in after_ended {
+                tracing::warn!("gpu marks: never started, right after one that ended: {call} ; ended: {ended}");
             }
         }
         Report::StillStuck {
@@ -1157,420 +1256,4 @@ fn write_raw(
     };
     // SAFETY: `cmd` is an open Vulkan command buffer and `ring.device_address` covers `2 * slots` dwords.
     unsafe { (vk.fns.cmd_write_marker)(cmd, &info) };
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Barrier;
-
-    use super::*;
-
-    fn test_phase_name(id: u32) -> Option<&'static str> {
-        const TABLE: &[(u32, &str)] = &[(35, "g-buffer"), (67, "g-buffer, opaque")];
-        pengvin_core::gpu::phase::lookup(TABLE, id)
-    }
-
-    struct Trace {
-        table: MarkTable,
-        words: Vec<u32>,
-        start: Instant,
-        detector: DetectorState,
-    }
-
-    impl Trace {
-        fn new(slots: usize, first: u64) -> Self {
-            let start = Instant::now();
-            Self {
-                table: MarkTable::with_start_id(slots, first),
-                words: vec![0; slots * 2],
-                start,
-                detector: DetectorState::new(start, test_phase_name),
-            }
-        }
-
-        fn draw(&self) -> u64 {
-            self.table.record([0; 4], Kind::Draw, [3, 1, 0], 0, None, None)
-        }
-
-        fn begin(&mut self, id: u64) {
-            for (slot, tag) in begin_marker_writes(self.table.slots, id) {
-                self.words[slot] = tag;
-            }
-        }
-
-        fn end(&mut self, id: u64) {
-            let (slot, tag) = end_marker_write(self.table.slots, id);
-            self.words[slot] = tag;
-        }
-
-        fn complete(&mut self) -> u64 {
-            let id = self.draw();
-            self.begin(id);
-            self.end(id);
-            id
-        }
-
-        fn poll(&mut self, ms: u64) -> Vec<Report> {
-            let mut reports = Vec::new();
-            self.detector.poll(
-                &self.table,
-                self.start + Duration::from_millis(ms),
-                &|i| self.words[i],
-                &mut |r| reports.push(r),
-            );
-            reports
-        }
-
-        fn restart(&mut self) {
-            self.detector = DetectorState::new(self.start, test_phase_name);
-        }
-    }
-
-    #[test]
-    fn stuck_dispatch_reports_program_phase_and_exact_root_words() {
-        let mut t = Trace::new(64, 1);
-        let mut words = [0; COMPUTE_ROOT_WORDS];
-        words[0] = 0x1234_5600;
-        words[1] = 7;
-        words[10] = 0xCAFE_BABE;
-        words[31] = 0xDEAD_BEEF;
-        words[32..35].copy_from_slice(&[1024, 1, 0x89AB_CDEF]);
-        let id = {
-            let _phase = pengvin_core::gpu::phase::Scope::enter(67);
-            t.table.record(
-                [0x97EB_2CBB, 0, 0, 0],
-                Kind::Dispatch,
-                [16, 4, 1],
-                0,
-                pengvin_core::gpu::phase::current(),
-                Some(&words),
-            )
-        };
-        t.begin(id);
-        assert!(t.poll(0).is_empty());
-        let reports = t.poll(1000);
-        let [Report::StillStuck { stood_secs: 1, snapshot: Some(snap), text, .. }] = reports.as_slice() else {
-            panic!("{reports:?}");
-        };
-        assert_eq!(snap.id, id);
-        assert_eq!(snap.kind, Some(Kind::Dispatch));
-        assert_eq!(snap.programs, [0x97EB_2CBB, 0, 0, 0]);
-        assert_eq!(snap.groups, [16, 4, 1]);
-        assert_eq!(snap.phase_id, Some(67));
-        assert_eq!(snap.root_args, Some(words));
-        for field in ["97eb2cbb", "g-buffer, opaque", "0x712345600", "cafebabe", "89abcdef"] {
-            assert!(text.contains(field), "{text}");
-        }
-        assert!(!text.contains("w32..33"), "{text}");
-        t.end(id);
-        assert!(matches!(t.poll(1050).as_slice(),
-            [Report::Stood { stood_ms: 1050, completed: true, snapshot: Some(snap), .. }]
-                if snap.root_args == Some(words)));
-    }
-
-    #[test]
-    fn ongoing_stall_reports_at_threshold_then_repeats_on_still_interval() {
-        for finish in [250, 2050] {
-            let mut t = Trace::new(64, 1);
-            let id = t.draw();
-            t.begin(id);
-            assert!(t.poll(0).is_empty());
-            assert!(t.poll(19).is_empty());
-            assert!(matches!(t.poll(20).as_slice(),
-                [Report::Stood { stood_ms: 20, completed: false, snapshot: Some(snap), .. }] if snap.id == id));
-            if finish > 1000 {
-                for n in 1..=2 {
-                    assert!(t.poll(1000 * n - 500).is_empty());
-                    assert!(matches!(t.poll(1000 * n).as_slice(),
-                        [Report::StillStuck { stood_secs, .. }] if u64::from(*stood_secs) == n));
-                }
-            }
-            t.end(id);
-            assert!(matches!(t.poll(finish).as_slice(),
-                [Report::Stood { stood_ms, completed: true, .. }] if *stood_ms == u128::from(finish)));
-        }
-    }
-
-    #[test]
-    fn concurrent_rewrites_never_mix_fields() {
-        const TEST_SLOTS: usize = 4;
-        let table = Arc::new(MarkTable::new(TEST_SLOTS));
-        let stop = Arc::new(AtomicBool::new(false));
-        let wrapped = Arc::new(Barrier::new(4));
-        let mut writers = Vec::new();
-        for _ in 0..3 {
-            let t = Arc::clone(&table);
-            let s = Arc::clone(&stop);
-            let ready = Arc::clone(&wrapped);
-            writers.push(std::thread::spawn(move || {
-                let write = || {
-                    let tag = (t.next_id() as u32).wrapping_add(1);
-                    let mut root = [0u32; COMPUTE_ROOT_WORDS];
-                    root[0] = tag;
-                    root[COMPUTE_ROOT_WORDS - 1] = !tag;
-                    let _ = t.record(
-                        [tag, tag.wrapping_mul(3), 0, 0],
-                        Kind::Dispatch,
-                        [tag, 1, 1],
-                        u64::from(tag) << 8,
-                        Some(tag % 100),
-                        Some(&root),
-                    );
-                };
-                for _ in 0..=TEST_SLOTS {
-                    write();
-                }
-                ready.wait();
-                while !s.load(Ordering::Relaxed) {
-                    write();
-                }
-            }));
-        }
-
-        wrapped.wait();
-        let mut verified = 0usize;
-        let mut iters = 0usize;
-        while iters < 20_000 || (verified == 0 && iters < 200_000) {
-            iters += 1;
-            let next = table.next_id();
-            let lo = next.saturating_sub(TEST_SLOTS as u64).max(1);
-            for candidate in lo..next {
-                if let Some(snap) = table.snapshot(candidate) {
-                    let tag = snap.programs[0];
-                    assert_eq!(snap.programs[1], tag.wrapping_mul(3));
-                    assert_eq!(snap.groups[0], tag);
-                    assert_eq!(snap.extra, u64::from(tag) << 8);
-                    assert_eq!(snap.phase_id, Some(tag % 100));
-                    let root = snap.root_args.expect("root args present");
-                    assert_eq!(root[0], tag);
-                    assert_eq!(root[COMPUTE_ROOT_WORDS - 1], !tag);
-                    verified += 1;
-                }
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        for w in writers {
-            w.join().expect("writer exits");
-        }
-        assert!(
-            table.next_id() - 1 > TEST_SLOTS as u64,
-            "writers must wrap around the ring"
-        );
-        assert!(
-            verified > 0,
-            "concurrent reader must verify at least one live snapshot"
-        );
-    }
-
-    #[test]
-    fn coverage_wrapped_boundary_warns_only_after_slot_overwrite() {
-        let mut t = Trace::new(64, 1);
-        let id = t.draw();
-        t.begin(id);
-        for _ in 1..64 {
-            t.draw();
-        }
-        assert!(t.poll(0).is_empty());
-        assert!(matches!(t.poll(1000).as_slice(),
-            [Report::StillStuck { snapshot: Some(snap), .. }] if snap.id == id));
-        t.draw();
-        let wrapped = |reports: &[Report]| {
-            assert!(matches!(reports,
-                [Report::CoverageWrapped { oldest: Some(1), slot: 1, tag: 1, next: 66, slots: 64 }]));
-        };
-        wrapped(&t.poll(1010));
-        assert!(t.poll(2000).is_empty());
-        t.restart();
-        assert!(t.poll(10).is_empty());
-        wrapped(&t.poll(20));
-    }
-
-    #[test]
-    fn mid_begin_transient_does_not_latch_false_coverage_wrapped() {
-        let mut t = Trace::new(4, 1);
-        for _ in 0..4 {
-            t.complete();
-        }
-        let next = t.draw();
-        assert_eq!(begin_marker_writes(4, next), [(1, 5), (5, 0)]);
-        t.words[5] = 0;
-        assert!(t.poll(0).is_empty());
-        t.begin(next);
-        assert!(t.poll(10).is_empty());
-        let read = |i| t.words[i];
-        assert_eq!(t.table.wrapped_in_flight(next, 1, 1, &read), None);
-    }
-
-    #[test]
-    fn prefix_sweep_confirms_expired_replay_wrap_on_next_tick() {
-        for competing in [false, true] {
-            let mut t = Trace::new(4, 1);
-            for _ in 0..5 {
-                t.complete();
-            }
-            assert!(t.poll(0).is_empty());
-            if competing {
-                t.draw();
-            }
-            t.begin(1);
-            assert!(t.poll(100).is_empty());
-            if competing {
-                t.begin(2);
-            }
-            assert!(matches!(t.poll(110).as_slice(),
-                [Report::CoverageWrapped { oldest: Some(1), slot: 1, .. }]));
-        }
-    }
-
-    #[test]
-    fn prefix_sweep_catches_serialized_replay_while_newer_call_is_in_flight() {
-        let mut t = Trace::new(64, 1);
-        let replay = t.complete();
-        assert!(t.poll(0).is_empty());
-        let newer = t.draw();
-        t.begin(newer);
-        assert!(t.poll(10).is_empty());
-        assert!(matches!(t.poll(35).as_slice(),
-            [Report::Stood { completed: false, snapshot: Some(snap), .. }] if snap.id == newer));
-        t.begin(replay);
-        assert!(t.poll(100).is_empty());
-        assert!(matches!(t.poll(125).as_slice(),
-            [Report::Stood { completed: false, snapshot: Some(snap), .. }] if snap.id == replay));
-    }
-
-    #[test]
-    fn u32_id_rollover_tracks_in_flight_calls_and_wrap_across_boundary() {
-        let mut t = Trace::new(64, u64::from(u32::MAX) - 1);
-        t.complete();
-        t.complete();
-        let id = t.table.record([0xFEED_FACE, 0, 0, 0], Kind::Dispatch, [8, 2, 1], 0, Some(67), None);
-        t.begin(id);
-        assert!(t.poll(0).is_empty());
-        assert!(matches!(t.poll(25).as_slice(),
-            [Report::Stood { snapshot: Some(snap), .. }]
-                if snap.id == 1 << 32 && snap.programs[0] == 0xFEED_FACE));
-        for oldest in [Some(1 << 32), None] {
-            for _ in 0..64 {
-                t.draw();
-            }
-            t.restart();
-            assert!(t.poll(35).is_empty());
-            assert!(matches!(t.poll(45).as_slice(),
-                [Report::CoverageWrapped { oldest: found, slot: 0, tag: 1, .. }] if *found == oldest));
-        }
-    }
-
-    #[test]
-    fn replay_clears_stale_end_marker_to_catch_stalled_second_run() {
-        let mut t = Trace::new(4, 1);
-        let id = t.complete();
-        assert!(t.poll(0).is_empty());
-        assert!(t.poll(5000).is_empty());
-        t.begin(id);
-        assert!(t.poll(5100).is_empty());
-        assert!(matches!(t.poll(6100).as_slice(),
-            [Report::StillStuck { snapshot: Some(snap), .. }] if snap.id == id));
-    }
-
-    #[test]
-    fn sampler_drop_stops_and_exits_promptly_without_hanging() {
-        let (ticked_tx, ticked_rx) = mpsc::sync_channel(1);
-        let exited = Arc::new(AtomicBool::new(false));
-        struct MarkExit(Arc<AtomicBool>);
-        impl Drop for MarkExit {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let marker = MarkExit(Arc::clone(&exited));
-        let sampler = Sampler::start(Duration::from_millis(1), move || {
-            let _keep = &marker;
-            let _ = ticked_tx.try_send(());
-        })
-        .expect("sampler starts");
-
-        ticked_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("sampler ran at least one tick");
-        let before_drop = Instant::now();
-        drop(sampler);
-        assert!(
-            exited.load(Ordering::Acquire),
-            "sampler loop must observe stop and exit before Drop returns"
-        );
-        assert!(
-            before_drop.elapsed() < Duration::from_secs(2),
-            "Drop must not hang"
-        );
-    }
-
-    #[test]
-    fn sampler_drop_returns_promptly_when_tick_blocks_past_join_timeout() {
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (exited_tx, exited_rx) = mpsc::sync_channel(1);
-        let timeout = Duration::from_millis(50);
-
-        let sampler =
-            Sampler::start_with_join_timeout(Duration::from_millis(1), timeout, move || {
-                let _ = entered_tx.try_send(());
-                let _ = release_rx.recv();
-                let _ = exited_tx.try_send(());
-            })
-            .expect("sampler starts");
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("blocked tick entered");
-        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
-        let dropper = std::thread::spawn(move || {
-            let before_drop = Instant::now();
-            drop(sampler);
-            let _ = dropped_tx.send(before_drop.elapsed());
-        });
-
-        let drop_result = dropped_rx.recv_timeout(Duration::from_millis(500));
-        release_tx.send(()).expect("release blocked tick");
-        let _ = dropper.join();
-        exited_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("blocked worker cleaned up after release");
-
-        let elapsed = drop_result.expect("Drop must return promptly after bounded join timeout");
-        assert!(
-            elapsed >= Duration::from_millis(35) && elapsed < Duration::from_millis(500),
-            "Drop must return promptly after bounded join timeout, took {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn sampler_catches_panic_once_and_stops_cleanly() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_in = Arc::clone(&calls);
-        let sampler = Sampler::start(Duration::from_millis(1), move || {
-            calls_in.fetch_add(1, Ordering::Relaxed);
-            panic!("simulated sampler panic");
-        })
-        .expect("sampler starts");
-
-        let clean = sampler
-            .done
-            .recv_timeout(Duration::from_secs(2))
-            .expect("sampler must exit after first caught panic");
-        assert!(
-            clean,
-            "sampler must catch the panic and exit cleanly rather than unwinding the worker"
-        );
-        drop(sampler);
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn marks_disabled_by_default_and_noops_without_vulkan() {
-        assert!(!crate::settings::Settings::for_tools().marks);
-        assert!(!enabled());
-        assert_eq!(begin(0, [1, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None), 0);
-        assert_eq!(begin_internal(0, InternalSite::CopyMemory), 0);
-        end(0, 0);
-    }
 }

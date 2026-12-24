@@ -1,5 +1,5 @@
 use super::{Ranges, TITLE};
-use crate::title::native_jobs::ready;
+use crate::title::native_jobs::{prepare, ready};
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _rdtsc};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -100,14 +100,16 @@ pub(super) unsafe extern "win64" fn drain(group: *const Ranges) {
         let began = _rdtsc();
         let mut total = 0;
         let mut batch = Batch::default();
-        loop {
-            batch.run(items.add(first as usize), n, frame);
-            total += n;
-            (first, n) = claim(group, width);
-            if n == 0 {
-                break;
+        prepare::lights::gather(|| {
+            loop {
+                batch.run(items.add(first as usize), n, frame);
+                total += n;
+                (first, n) = claim(group, width);
+                if n == 0 {
+                    break;
+                }
             }
-        }
+        });
         let ticks = _rdtsc().wrapping_sub(began) / u64::from(total);
         let class = if batch.changes == 1 {
             32 + (((batch.target >> 4) ^ (batch.target >> 10)) & 31)

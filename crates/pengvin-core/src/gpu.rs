@@ -36,8 +36,19 @@ fn vram(dir: &Path) -> Option<u64> {
     read(dir.join("mem_info_vram_total"))?.parse().ok()
 }
 
+/// Largest size any of the card's BARs can be resized to: in `resourceN_resize`, bit `n` stands for `2^n` MiB.
+pub fn resizable_bar(dir: &Path) -> Option<u64> {
+    (0..6)
+        .filter_map(|bar| {
+            let sizes = read(dir.join(format!("resource{bar}_resize")))?;
+            let sizes = u64::from_str_radix(&sizes, 16).ok().filter(|&sizes| sizes != 0)?;
+            (1u64 << 20).checked_mul(1u64.checked_shl(63 - sizes.leading_zeros())?)
+        })
+        .max()
+}
+
 fn memory(dir: &Path) -> u64 {
-    vram(dir).max(memory_bar(dir)).unwrap_or(0)
+    vram(dir).max(resizable_bar(dir)).max(memory_bar(dir)).unwrap_or(0)
 }
 
 fn memory_bar(dir: &Path) -> Option<u64> {
@@ -52,13 +63,23 @@ fn memory_bar(dir: &Path) -> Option<u64> {
         .max()
 }
 
+/// Whether sysfs shows an AMD APU carve-out (all VRAM CPU-visible and larger than its PCIe BAR).
+pub fn shares_ram(dir: &Path) -> bool {
+    let (Some(bar), Some(total), Some(visible)) = (
+        memory_bar(dir),
+        vram(dir),
+        read(dir.join("mem_info_vis_vram_total")).and_then(|text| text.parse::<u64>().ok()),
+    ) else {
+        return false;
+    };
+    visible == total && visible > bar
+}
+
 pub fn pci_window(dir: &Path) -> Option<u64> {
-    let bar = memory_bar(dir)?;
-    let visible = read(dir.join("mem_info_vis_vram_total")).and_then(|text| text.parse::<u64>().ok());
-    if visible.is_some_and(|bytes| bytes > bar && Some(bytes) == vram(dir)) {
+    if shares_ram(dir) {
         return None;
     }
-    Some(bar)
+    memory_bar(dir)
 }
 
 pub fn gpus() -> Vec<Gpu> {

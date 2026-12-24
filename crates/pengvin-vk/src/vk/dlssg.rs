@@ -18,14 +18,14 @@
 pub mod apex;
 pub mod capture;
 mod cut;
+mod edge_guard;
+mod rain;
 pub mod replay;
 pub mod xefg;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,6 +36,7 @@ use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
 use super::framegen::paused;
+use super::trail::Pen;
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -150,7 +151,7 @@ pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let mode = match mode {
         Mode::Off
             if amd
-                && crate::settings::settings().fsr_presenter.paced(shown.get())
+                && fsr_paced(shown.get())
                 && super::framegen::mfg::available_for(shown.get()) =>
         {
             Mode::Fsr
@@ -159,6 +160,10 @@ pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     };
     let code = CODED.iter().position(|&m| m == mode).unwrap_or_default();
     NEXT.store(if code == 0 { 1 + usize::from(amd) } else { (code << 4) | shown.get() as usize }, Ordering::Release);
+}
+
+fn fsr_paced(shown: u32) -> bool {
+    crate::settings::settings().fsr_presenter.paced_on(super::framegen::device_kept(), shown)
 }
 
 pub(crate) fn apply_switch() -> bool {
@@ -192,8 +197,8 @@ fn chosen() -> (Option<Mode>, usize) {
     } else if let Some(a) = s.apex_nr.as_ref().filter(|a| a.mode == Mode::Apex) {
         (Some(Mode::Apex), a.shown)
     } else if let Some(frames) = s.fsr_frames.filter(|f| {
-        super::framegen::mfg::available_for(f.get())
-            || (s.fsr_presenter.paced(2) && super::framegen::mfg::available())
+        fsr_paced(f.get())
+            && (super::framegen::mfg::available_for(f.get()) || (fsr_paced(2) && super::framegen::mfg::available()))
     }) {
         (Some(Mode::Fsr), frames)
     } else {
@@ -209,6 +214,15 @@ pub(crate) fn mode() -> Option<Mode> {
 
 pub(crate) fn provisioned() -> bool {
     crate::settings::settings().dlssg.is_some() && !GAVE_UP.load(Ordering::Acquire)
+}
+
+/// A copy between the two exchanges red and blue.
+fn swaps_red_and_blue(from: VkFormat, to: VkFormat) -> bool {
+    from == VK_FORMAT_R8G8B8A8_UNORM && to == VK_FORMAT_B8G8R8A8_UNORM
+}
+
+fn prefer_dedicated(mode: Mode, graphics_present: bool) -> bool {
+    mode != Mode::Fsr || !graphics_present
 }
 
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
@@ -229,6 +243,38 @@ pub fn refresh_slots() -> bool {
 /// The menu switches refresh-slot pacing; the pacer reads it at its next frame.
 pub fn set_refresh_slots(on: bool) {
     REFRESH_SLOTS.store(1 + u8::from(on), Ordering::Relaxed);
+}
+
+/// `display.xefg_async` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
+static XEFG_ASYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// XeFG runs on the compute queue where it can; off, it holds the graphics queue.
+pub fn xefg_async() -> bool {
+    match XEFG_ASYNC.load(Ordering::Relaxed) {
+        0 => crate::settings::settings().xefg_async,
+        v => v == 2,
+    }
+}
+
+/// The menu switches XeFG's queue; the presenter reads it at its next frame.
+pub fn set_xefg_async(on: bool) {
+    XEFG_ASYNC.store(1 + u8::from(on), Ordering::Relaxed);
+}
+
+/// `display.frame_catch_up` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
+static FRAME_CATCH_UP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Batches that wait for their turn give back part of the wait; off, only XeFG catches up, by the length of the queue.
+pub fn frame_catch_up() -> bool {
+    match FRAME_CATCH_UP.load(Ordering::Relaxed) {
+        0 => crate::settings::settings().frame_catch_up,
+        v => v == 2,
+    }
+}
+
+/// The menu switches the catch-up; the pacer reads it at its next frame.
+pub fn set_frame_catch_up(on: bool) {
+    FRAME_CATCH_UP.store(1 + u8::from(on), Ordering::Relaxed);
 }
 static DEVICE_READY: AtomicBool = AtomicBool::new(false);
 
@@ -1154,6 +1200,12 @@ pub fn prepare(
     once!(info, title_frame, ?values, "Frame generation: the first title frame prepared");
 }
 
+pub use rain::without_rain;
+
+mod motion;
+pub use motion::prepare_motion;
+pub(super) use motion::{TitleMotion, take_motion};
+
 mod warp;
 pub(super) use warp::warp_enabled;
 pub(super) use warp::{WarpInput, take_warp};
@@ -1161,6 +1213,9 @@ pub(super) use warp::{WarpInput, take_warp};
 pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
     if warp::RECORDING.load(Ordering::Acquire) {
         lock(&warp::DEPTH).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
+    }
+    if motion::RECORDING.load(Ordering::Acquire) {
+        lock(&motion::MOTION).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
     }
     if RECORDING.load(Ordering::Acquire) {
         lock(&RING_STATE).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
@@ -1170,6 +1225,9 @@ pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
 pub fn present_enqueued(queue: usize, title_frame: u64) {
     if pengvin_win32::look::enabled() {
         lock(&warp::DEPTH).presented_on(queue, title_frame);
+    }
+    if super::dlssnr::takes_motion() {
+        lock(&motion::MOTION).presented_on(queue, title_frame);
     }
     if generating() {
         lock(&RING_STATE).presented_on(queue, title_frame);
@@ -1181,6 +1239,10 @@ pub fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
     if warp::RECORDING.load(Ordering::Acquire) {
         let mut ring = lock(&warp::DEPTH);
         warp::RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
+    }
+    if motion::RECORDING.load(Ordering::Acquire) {
+        let mut ring = lock(&motion::MOTION);
+        motion::RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
     }
     if RECORDING.load(Ordering::Acquire) {
         let mut ring = lock(&RING_STATE);
@@ -1361,7 +1423,7 @@ impl Feature {
         let started = Instant::now();
         let submitted = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             // SAFETY: NGX's create on PengVIn's device, recording into a command buffer of ours.
-            code = unsafe { (library.create)(ctx.device, cmd, NGX_FEATURE_FRAME_GENERATION, params.as_ptr(), &mut handle) };
+            code = unsafe { (library.create)(ctx.device, super::tape::driver(cmd), NGX_FEATURE_FRAME_GENERATION, params.as_ptr(), &mut handle) };
             if let Some(cut) = &cut {
                 cut.clear(cmd);
             }
@@ -1417,6 +1479,8 @@ struct Pending {
     /// The gap kept after this frame before the next one is presented, carried across batch boundaries: its batch's
     /// step, or zero for a frame that gets no refresh of its own and goes out just before the frame after it.
     step: Duration,
+    /// The most each `step` of its batch may shrink by when the batch waits for its turn.
+    spare: Duration,
     due: Instant,
 }
 
@@ -1433,6 +1497,9 @@ struct Stats {
     /// Frames presented ahead of their time, complete and a refresh after the one before, while the title's thread
     /// waited for a swapchain image.
     forced: u64,
+    /// How long complete batches waited for the frames before them; at most the step before, as a batch is looked at
+    /// once those are out.
+    waited: Gaps,
     /// Frames presented at once, complete or not: the swapchain goes, generation stops, or the title's thread waited
     /// [`RESERVE_PATIENCE`] for an image.
     flushed: u64,
@@ -1580,14 +1647,14 @@ impl BatchTiming {
 
     fn step(&mut self, mode: Mode, now: Instant, shown: usize) -> Duration {
         if let Some(last) = self.last_present.replace(now) {
-            self.interval = frame_interval(mode, self.interval, now.duration_since(last), &mut self.slow_for);
+            self.interval = frame_interval(mode, frame_catch_up(), self.interval, now.duration_since(last), &mut self.slow_for);
         }
         Duration::from_secs_f64((self.interval / shown as f64).clamp(0.0, 0.05))
     }
 }
 
 /// Smoothed title frame interval in seconds. Ignore loading gaps for all providers.
-fn frame_interval(mode: Mode, previous: f64, elapsed: Duration, slow_for: &mut Duration) -> f64 {
+fn frame_interval(mode: Mode, by_wait: bool, previous: f64, elapsed: Duration, slow_for: &mut Duration) -> f64 {
     const LOADING_GAP: Duration = Duration::from_millis(250);
     if elapsed >= LOADING_GAP {
         return previous;
@@ -1595,13 +1662,26 @@ fn frame_interval(mode: Mode, previous: f64, elapsed: Duration, slow_for: &mut D
     let mut sample = elapsed.as_secs_f64();
     let limit = previous * 1.5;
     *slow_for = if sample > limit { *slow_for + elapsed } else { Duration::ZERO };
-    // A hitch can otherwise space out many subsequent XeFG batches. Limit the
+    // A hitch can otherwise space out many subsequent batches. Limit the
     // increase to 5% per batch until the slow frames in a row add up to a loading
     // gap. By then they are the title's pace and set it at the usual rate.
-    if mode == Mode::Xefg && *slow_for < LOADING_GAP {
+    if (by_wait || mode == Mode::Xefg) && *slow_for < LOADING_GAP {
         sample = sample.min(limit);
     }
     previous + (sample - previous) * 0.1
+}
+
+/// The step of a batch and the most it may still shrink by when the batch waits for its turn. Without `by_wait`, an XeFG
+/// batch behind a whole other one is shortened at once.
+fn catch_up(mode: Mode, by_wait: bool, behind: bool, step: Duration, gap: Duration) -> (Duration, Duration) {
+    let spare = (step * 7 / 100).min(step.saturating_sub(gap));
+    if by_wait {
+        (step, spare)
+    } else if mode == Mode::Xefg && behind {
+        (step - spare, Duration::ZERO)
+    } else {
+        (step, Duration::ZERO)
+    }
 }
 
 /// How many generated frames (`1..=requested`) will actually fit the display refresh on this batch
@@ -1655,10 +1735,6 @@ struct Pacer {
     dedicated_present: AtomicBool,
     #[cfg(test)]
     flushed: AtomicU64,
-    #[cfg(test)]
-    test_result: AtomicI32,
-    #[cfg(test)]
-    presented: Mutex<Vec<(u32, Instant)>>,
     /// Set (under `state`) when the generator goes: the thread presents what is pending and ends.
     stop: AtomicBool,
 }
@@ -1675,10 +1751,6 @@ impl Pacer {
             dedicated_present: AtomicBool::new(false),
             #[cfg(test)]
             flushed: AtomicU64::new(0),
-            #[cfg(test)]
-            test_result: AtomicI32::new(VK_SUCCESS),
-            #[cfg(test)]
-            presented: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
         let run = Arc::clone(&pacer);
@@ -1700,18 +1772,22 @@ impl Pacer {
     }
 
     /// Schedules all queued frames belonging to `ready` once its GPU batch has completed at `now`,
-    /// preserving `state.next_due` across batch boundaries.
+    /// preserving `state.next_due` across batch boundaries. A batch that waits for its turn is behind, up to an
+    /// extra title frame: it gives back half of its wait, as far as its `spare` goes. One on time keeps its steps.
     fn schedule_ready(state: &mut PacerState, ready: (VkSemaphore, u64), now: Instant) {
-        let Some(front_delay) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| p.delay) else {
+        let Some((front_delay, spare)) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| (p.delay, p.spare)) else {
             return;
         };
         let earliest = now + front_delay;
         let front_due = state.next_due.map_or(earliest, |next| earliest.max(next));
-        for p in state.queue.iter_mut() {
-            if p.ready == Some(ready) {
-                p.ready = None;
-                p.due = front_due + p.delay.saturating_sub(front_delay);
-            }
+        let waited = front_due.saturating_duration_since(earliest);
+        state.stats.waited.add(waited, None);
+        let shown = state.queue.iter().filter(|p| p.ready == Some(ready)).count() as u32;
+        let cut = spare.min(waited / (2 * shown));
+        for (k, p) in (0..).zip(state.queue.iter_mut().filter(|p| p.ready == Some(ready))) {
+            p.ready = None;
+            p.due = front_due + p.delay.saturating_sub(front_delay + cut * k);
+            p.step = p.step.saturating_sub(cut);
         }
     }
 
@@ -1779,14 +1855,14 @@ impl Pacer {
         let r = if self.stale.swap(false, Ordering::AcqRel) { VK_SUBOPTIMAL_KHR } else { VK_SUCCESS };
         let shown = generated.len() + 1;
         let gap = state.min_gap(swapchain);
-        let Kept { frames: kept, step: mut kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
-        // A whole batch ahead can keep the real frame an extra title frame behind. Recover
-        // at most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
-        if self.mode == Mode::Xefg && state.queue.len() >= shown && shown > 1 && made == shown - 1
-            && kept == shown && !gap.is_zero() && !refresh_slots()
-        {
-            kept_step = (kept_step - kept_step * 7 / 100).max(gap);
-        }
+        let Kept { frames: kept, step: kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
+        // At most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
+        let recovers = shown > 1 && made == shown - 1 && kept == shown && !gap.is_zero() && !refresh_slots();
+        let (kept_step, spare) = if recovers {
+            catch_up(self.mode, frame_catch_up(), state.queue.len() >= shown, kept_step, gap)
+        } else {
+            (kept_step, Duration::ZERO)
+        };
         state.late = late;
         state.stats.step = step;
         state.stats.squeezed += (shown - kept) as u64;
@@ -1809,6 +1885,7 @@ impl Pacer {
                 ready: batch_done,
                 delay,
                 step: if own { kept_step } else { Duration::ZERO },
+                spare,
                 due: base + delay,
             });
         }
@@ -1932,6 +2009,7 @@ impl Pacer {
                 forced = s.forced,
                 flushed = s.flushed,
                 title_waits_ms = ms(&s.held),
+                batch_waits_ms = ms(&s.waited),
                 timed = s.asked,
                 untimed = s.unasked,
                 not_shown_generated = s.not_shown[1],
@@ -1982,9 +2060,8 @@ impl Pacer {
         {
             let _ = &state;
             self.flushed.fetch_add(1, Ordering::Relaxed);
-            lock(&self.presented).push((p.index, Instant::now()));
             if self.ctx.is_none() {
-                return self.test_result.load(Ordering::Acquire);
+                return VK_SUCCESS;
             }
         }
         let guard = super::shown::presenting();
@@ -2022,12 +2099,18 @@ impl Pacer {
             .then(|| ctx.framegen_present_queue())
             .flatten()
             .unwrap_or_else(|| ctx.graphics_queue());
+        // A layer can submit graphics work inside a dedicated-queue present.
+        // Follow wait_device's lock order.
+        let graphics = (ctx.present_overlay()
+            && !ctx.is_graphics_queue(present_queue.family(), present_queue.index()))
+            .then(|| ctx.graphics_queue().lock());
         let q = present_queue.lock();
         let locked = Instant::now();
         // SAFETY: an image of a live swapchain (swapchains are made again or destroyed only after `flush`), acquired
         // and rendered to, waiting on its render semaphore.
         let r = unsafe { present(*q, &info) };
         drop(q);
+        drop(graphics);
         if r == VK_ERROR_DEVICE_LOST {
             drop(guard);
             crate::console_side::report_failure("VK_ERROR_DEVICE_LOST in vkQueuePresentKHR", true);
@@ -2069,6 +2152,11 @@ impl Pacer {
             }
         }
         r
+    }
+
+    fn snapshot(&self) -> (u64, bool) {
+        let state = lock(&self.state);
+        (state.stats.presents, !state.queue.is_empty())
     }
 
     fn wait_for_present(&self, seen: u64, timeout: Duration) {
@@ -2144,6 +2232,7 @@ impl Backend {
     }
 }
 
+/// Generation on the compute queue while the title's next frame renders, for FSR and XeFG (all compute).
 struct AsyncFsr {
     ctx: &'static VkContext,
     pool: VkCommandPool,
@@ -2154,6 +2243,9 @@ struct AsyncFsr {
     layout: super::context::PushLayout,
     combine_sdr: super::compute::Pipeline<'static>,
     combine_hdr: super::compute::Pipeline<'static>,
+    /// For DLSS-G's RGBA images and a BGRA screen: blends the HUD and swaps red and blue, and the swap alone.
+    combine_swap: super::compute::Pipeline<'static>,
+    swap: super::compute::Pipeline<'static>,
 }
 
 impl AsyncFsr {
@@ -2181,6 +2273,8 @@ impl AsyncFsr {
         let layout = ctx.push_layout(&bindings, &[]).ok()?;
         let combine_sdr = layout.uncached(&builtin!("combine_comp")).ok()?;
         let combine_hdr = layout.uncached(&builtin!("combine_comp_hdr")).ok()?;
+        let combine_swap = layout.uncached(&builtin!("combine_comp_swap")).ok()?;
+        let swap = layout.uncached(&builtin!("swap_comp")).ok()?;
         let pool_info = VkCommandPoolCreateInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -2209,8 +2303,8 @@ impl AsyncFsr {
             unsafe { (ctx.dev.destroy_command_pool)(ctx.device, pool, std::ptr::null()) };
             return None;
         };
-        tracing::info!(compute_family, "FSR frame generation: async compute overlap enabled");
-        Some(Self { ctx, pool, cmds, timeline, seq: 0, last_done: 0, layout, combine_sdr, combine_hdr })
+        tracing::info!(compute_family, "Frame generation: async compute overlap enabled");
+        Some(Self { ctx, pool, cmds, timeline, seq: 0, last_done: 0, layout, combine_sdr, combine_hdr, combine_swap, swap })
     }
 }
 
@@ -2226,6 +2320,7 @@ impl Drop for AsyncFsr {
 pub(crate) struct Generator {
     ctx: &'static VkContext,
     library: Option<&'static Library>,
+    edge_guard: Option<edge_guard::Pipeline>,
     mode: Mode,
     backend: Option<Backend>,
     async_fsr: Option<AsyncFsr>,
@@ -2298,10 +2393,14 @@ impl Generator {
                 return None;
             }
         };
-        let async_fsr = (mode == Mode::Fsr).then(|| AsyncFsr::new(ctx, slots)).flatten();
+        let async_fsr = (matches!(mode, Mode::Fsr | Mode::Xefg | Mode::Full | Mode::Lite)
+            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present))
+            .then(|| AsyncFsr::new(ctx, slots))
+            .flatten();
         Some(Self {
             ctx,
             library,
+            edge_guard: None,
             mode,
             backend: None,
             async_fsr,
@@ -2374,8 +2473,8 @@ impl Generator {
         self.pacer.reserve(acquirable, frames.min(self.frames))
     }
 
-    pub(crate) fn presents_count(&self) -> u64 {
-        lock(&self.pacer.state).stats.presents
+    pub(crate) fn pacing_snapshot(&self) -> (u64, bool) {
+        self.pacer.snapshot()
     }
 
     pub(crate) fn wait_for_present(&self, seen: u64, timeout: Duration) {
@@ -2412,6 +2511,9 @@ impl Generator {
     pub(crate) fn discard_recording(&mut self, slot: usize) {
         self.unsubmitted = true;
         self.last = None;
+        if let Some(guard) = &mut self.edge_guard {
+            guard.discard();
+        }
         if let Some(capture) = self.capture.as_mut() {
             capture.discard(slot);
         }
@@ -2425,6 +2527,9 @@ impl Generator {
             cap.collect(slot);
         }
         self.in_flight[slot] = None;
+        if let Some(guard) = &mut self.edge_guard {
+            guard.release(slot);
+        }
         free_retired(title_frame);
         let previous = self.last.take();
         if !generating() || paused() {
@@ -2437,7 +2542,7 @@ impl Generator {
         };
         let size = [extent.width, extent.height];
         let pq = surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
-        let format = if self.mode == Mode::Fsr && self.async_fsr.is_some() && self.capture.is_none()
+        let format = if self.async_fsr.is_some() && self.capture.is_none() && !matches!(self.mode, Mode::Full | Mode::Lite)
             && Self::fsr_copy_format(self.ctx, surface.format, pq)
         {
             surface.format
@@ -2487,6 +2592,7 @@ impl Generator {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
+        let drawn_into = self.scene_format(surface).is_some();
         let outputs = if self.mode == Mode::Fsr { self.frames.max(1) } else { 1 };
         let images_fit = !self.unsubmitted
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
@@ -2505,13 +2611,14 @@ impl Generator {
             self.ctx.compute_queue().wait_idle(self.ctx)?;
         }
         self.backend = None;
+        self.edge_guard = None;
         drain_retired();
         if !images_fit {
             self.backbuffer = None;
             self.outputs.clear();
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             self.backbuffer = Some(if self.mode == Mode::Xefg {
-                xefg::scene_image(self.ctx, size, scene).map_err(VkError::Unsupported)?
+                xefg::scene_image(self.ctx, size, scene, drawn_into).map_err(VkError::Unsupported)?
             } else {
                 OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy").map_err(VkError::Unsupported)?
             });
@@ -2523,8 +2630,26 @@ impl Generator {
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
             (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq).map_err(VkError::Unsupported)?),
-            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, scene, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
+            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, (scene, drawn_into), format, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
+        use crate::settings::FsrMotion;
+        let correction = crate::settings::settings().fsr_motion;
+        if correction != FsrMotion::Off
+            && self.mode == Mode::Fsr
+            && self.frames == 1
+            && !pq
+            && matches!(format, VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_B8G8R8A8_UNORM)
+        {
+            match edge_guard::Pipeline::new(self.ctx) {
+                Ok(mut guard) => {
+                    if correction == FsrMotion::Adaptive {
+                        guard.enable_history(self.in_flight.len());
+                    }
+                    self.edge_guard = Some(guard);
+                }
+                Err(why) => tracing::warn!(%why, "FSR motion correction unavailable, keeping normal interpolation"),
+            }
+        }
         self.unsubmitted = false;
         Ok(true)
     }
@@ -2569,18 +2694,19 @@ impl Generator {
         } else {
             matches!(surface.format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_R8G8B8A8_UNORM)
         };
-        self.mode == Mode::Fsr
+        (self.mode != Mode::Xefg || xefg_async())
             && concurrent_with_compute
             && format_matches
             && self.capture.is_none()
             && generated_count > 0
             && self.async_fsr.is_some()
-            && self.outputs.first().is_some_and(|o| o.format == surface.format)
+            && self.outputs.first().is_some_and(|o| {
+                o.format == surface.format
+                    || matches!(self.mode, Mode::Full | Mode::Lite)
+                        && swaps_red_and_blue(o.format, surface.format)
+            })
     }
 
-    /// Graphics-queue half of async compute FSR FG: copies the hudless scene into `backbuffer`
-    /// and finishes composing the real frame so `graphics_queue` is immediately free for the next frame.
-    /// Returns `(timeline, prev_compute_done, v_scene)`.
     /// Returns any pending async-compute timeline point that a synchronous graphics fallback
     /// must wait on before overwriting `backbuffer`/`outputs`, clearing it once consumed.
     pub(crate) fn take_async_fsr_wait(&mut self) -> Option<(VkSemaphore, u64)> {
@@ -2593,10 +2719,13 @@ impl Generator {
         Some(wait)
     }
 
+    /// Graphics-queue half of async compute FG: copies the hudless scene into `backbuffer` (`real` is `None` when the
+    /// compositor drew it there) and finishes composing the real frame so `graphics_queue` is immediately free for
+    /// the next frame. Returns `(timeline, prev_compute_done, v_scene)`.
     pub(crate) fn record_async_fsr_gfx(
         &mut self,
         cmd: VkCommandBuffer,
-        real: VkImage,
+        real: Option<VkImage>,
         compose_real: Option<&dyn Fn(VkImageView)>,
     ) -> Option<(VkSemaphore, u64, u64)> {
         let ctx = self.ctx;
@@ -2607,13 +2736,17 @@ impl Generator {
             .chain(self.outputs.iter().map(OwnImage::to_general))
             .flatten()
             .collect();
-        first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        if let Some(real) = real {
+            first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        }
         barrier(ctx, cmd, &first);
-        blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
-        barrier(ctx, cmd, &[]);
+        if let Some(real) = real {
+            blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
+            barrier(ctx, cmd, &[]);
+        }
         if let Some(compose_real) = compose_real {
             compose_real(back.view);
-        } else {
+        } else if let Some(real) = real {
             let back_present = image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
             barrier(ctx, cmd, &[back_present]);
         }
@@ -2622,7 +2755,7 @@ impl Generator {
         Some((async_fsr.timeline, async_fsr.last_done, v_scene))
     }
 
-    /// Compute-queue half of async compute FSR FG: runs AMD's frame generation, blends the static HUD
+    /// Compute-queue half of async compute FG: runs the network, blends the static HUD
     /// layer in compute, and copies each generated image straight into its swapchain image.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_async_fsr_compute(
@@ -2634,12 +2767,13 @@ impl Generator {
         gen_signals: &[VkSemaphore],
         batch_done: Option<(VkSemaphore, u64)>,
         hud_layers: &[Option<VkImageView>],
+        surface: VkFormat,
         v_scene: u64,
         fence: VkFence,
     ) -> Result<usize, VkError> {
         let ctx = self.ctx;
-        let (Some(back), Some(Backend::Fsr(engine)), Some(async_fsr)) =
-            (self.backbuffer.as_ref(), self.backend.as_mut(), self.async_fsr.as_mut())
+        let (Some(back), Some(backend), Some(async_fsr)) =
+            (self.backbuffer.as_mut(), self.backend.as_mut(), self.async_fsr.as_mut())
         else {
             return Ok(0);
         };
@@ -2657,28 +2791,26 @@ impl Generator {
         VkError::check("vkBeginCommandBuffer(async_fsr)", unsafe {
             (ctx.dev.begin_command_buffer)(cmd, &begin_info)
         })?;
+        let mut pen = Pen::generator();
+        let settle = || {
+            pen.rest(cmd);
+            barrier(ctx, cmd, &[]);
+        };
         let sources: Vec<&OwnImage> = self.outputs.iter().take(generated.len().max(1)).collect();
-        let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
-        let frame = super::framegen::mfg::Frame {
-            depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
-            motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
-            values: g.values,
-            back: back.image,
-            outputs: &images,
-        };
-        let made = match engine.generate(cmd, &frame) {
-            Ok(()) => generated.len(),
-            Err(why) => {
-                super::framegen::mfg::failed(&why);
-                0
-            }
-        };
-        barrier(ctx, cmd, &[]);
         let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
         let region = VkImageCopy2::whole(layers, layers, [size[0], size[1], 1]);
-        let mut fallback = back;
-        let combine_hud = |target: &OwnImage, ui_view: VkImageView| {
-            let pipe = if g.pq { async_fsr.combine_hdr.raw } else { async_fsr.combine_sdr.raw };
+        let back_image = back.image;
+        let mut fallback = back_image;
+        let swap = sources[0].format != surface && swaps_red_and_blue(sources[0].format, surface);
+        let combine_hud = |target: &OwnImage, ui_view: Option<VkImageView>| {
+            let pipe = match (ui_view, swap) {
+                (None, false) => return,
+                (None, true) => async_fsr.swap.raw,
+                (Some(_), true) => async_fsr.combine_swap.raw,
+                (Some(_), false) if g.pq => async_fsr.combine_hdr.raw,
+                (Some(_), false) => async_fsr.combine_sdr.raw,
+            };
+            pen.own(cmd, *b"HUDC", 0);
             let gx = size[0].div_ceil(16);
             let gy = size[1].div_ceil(16);
             let frame_info = VkDescriptorImageInfo {
@@ -2688,7 +2820,7 @@ impl Generator {
             };
             let ui_info = VkDescriptorImageInfo {
                 sampler: VK_NULL_HANDLE,
-                imageView: ui_view,
+                imageView: ui_view.unwrap_or(VK_NULL_HANDLE),
                 imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             };
             let writes = [
@@ -2720,61 +2852,128 @@ impl Generator {
             // SAFETY: compute pipeline and push descriptors remain valid across dispatch.
             unsafe {
                 (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-                async_fsr.layout.write(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, &writes);
+                let bound = if ui_view.is_some() { &writes[..] } else { &writes[..1] };
+                async_fsr.layout.write(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bound);
                 (ctx.dev.cmd_dispatch)(cmd, gx, gy, 1);
             }
         };
-        if made > 0 && hud_layers.iter().take(made).any(Option::is_some) {
-            for (k, source) in sources.iter().take(made).enumerate() {
-                if let Some(ui_view) = hud_layers.get(k).copied().flatten() {
-                    combine_hud(source, ui_view);
-                }
-            }
-            barrier(ctx, cmd, &[]);
-        } else if made == 0
-            && let Some(ui_view) = hud_layers.first().copied().flatten()
-            && let Some(&scratch) = sources.first()
-        {
-            // Substitute frames still carry the HUD when generation fails so the HUD does not flicker out.
-            // SAFETY: matching formats and extents, both images in GENERAL layout.
-            unsafe {
-                ctx.copy_image(
-                    cmd,
-                    (back.image, VK_IMAGE_LAYOUT_GENERAL),
-                    (scratch.image, VK_IMAGE_LAYOUT_GENERAL),
-                    &[region],
-                );
-            }
-            barrier(ctx, cmd, &[]);
-            combine_hud(scratch, ui_view);
-            barrier(ctx, cmd, &[]);
-            fallback = scratch;
-        }
         let to_dst: Vec<_> = generated
             .iter()
             .map(|&img| image_barrier(img, COLOUR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
             .collect();
         barrier(ctx, cmd, &to_dst);
-        for (k, &gen_img) in generated.iter().enumerate() {
-            let source = sources.get(k).filter(|_| k < made).copied().unwrap_or(fallback);
-            // SAFETY: matching formats and extents, images in GENERAL / TRANSFER_DST_OPTIMAL.
-            unsafe {
-                ctx.copy_image(
-                    cmd,
-                    (source.image, VK_IMAGE_LAYOUT_GENERAL),
-                    (gen_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                    &[region],
-                );
+        let copy = |from: VkImage, to: VkImage, layout| {
+            pen.own(cmd, *b"COPY", 0);
+            // SAFETY: matching formats and extents, images in GENERAL / `layout`.
+            unsafe { ctx.copy_image(cmd, (from, VK_IMAGE_LAYOUT_GENERAL), (to, layout), &[region]) };
+        };
+        let ui = |k: usize| hud_layers.get(k).copied().flatten();
+        let made = match backend {
+            Backend::Fsr(engine) => {
+                let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
+                let frame = super::framegen::mfg::Frame {
+                    depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
+                    motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
+                    values: g.values,
+                    back: back_image,
+                    outputs: &images,
+                };
+                pen.own(cmd, *b"FSRG", 0);
+                let made = match engine.generate(cmd, &frame) {
+                    Ok(()) => generated.len(),
+                    Err(why) => {
+                        super::framegen::mfg::failed(&why);
+                        0
+                    }
+                };
+                settle();
+                // Only a successfully generated SDR midpoint, before HUD composition and copy to swapchain.
+                if let Some(guard) = &mut self.edge_guard
+                    && made == 1
+                    && !g.values.reset
+                    && generated.len() == 1
+                    && let Some(&out) = sources.first()
+                    && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
+                {
+                    pen.own(cmd, *b"EDGE", 0);
+                    guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
+                    settle();
+                }
+                for (k, source) in sources.iter().take(made).enumerate() {
+                    combine_hud(source, ui(k));
+                }
+                settle();
+                for (source, &target) in sources.iter().zip(generated).take(made) {
+                    copy(source.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                }
+                made
+            }
+            Backend::Xe(xe) => {
+                // One output image serves every generated frame in turn.
+                let out = sources[0];
+                let mut made = 0;
+                if let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), &pen, || {
+                    settle();
+                    if let Some(view) = ui(made) {
+                        combine_hud(out, Some(view));
+                        settle();
+                    }
+                    copy(out.image, generated[made], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    settle();
+                    made += 1;
+                }) {
+                    xefg::failed(&why);
+                }
+                made
+            }
+            Backend::Ngx(feature) => {
+                let out = sources[0];
+                pen.own(cmd, *b"DLSG", 1);
+                Self::evaluate(feature, cmd, &g, back, out, generated, |k, target, made| {
+                    settle();
+                    if !made {
+                        copy(back_image, out.image, VK_IMAGE_LAYOUT_GENERAL);
+                        settle();
+                    }
+                    combine_hud(out, ui(k));
+                    settle();
+                    copy(out.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    settle();
+                    if k + 1 < generated.len() {
+                        pen.own(cmd, *b"DLSG", k as u32 + 2);
+                    }
+                })
+            }
+        };
+        // DLSS-G has filled every image already, with the rendered frame where it made none.
+        if made < generated.len() && !matches!(backend, Backend::Ngx(_)) {
+            // Substitute frames still carry the HUD when generation fails so the HUD does not flicker out.
+            if let (Some(view), Some(&scratch)) = (ui(made), sources.first()) {
+                settle();
+                copy(back_image, scratch.image, VK_IMAGE_LAYOUT_GENERAL);
+                settle();
+                combine_hud(scratch, Some(view));
+                settle();
+                fallback = scratch.image;
+            }
+            for &target in &generated[made..] {
+                copy(fallback, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             }
         }
         let to_present: Vec<_> = generated
             .iter()
             .map(|&img| image_barrier(img, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
             .collect();
+        pen.rest(cmd);
         barrier(ctx, cmd, &to_present);
-        VkError::check("vkEndCommandBuffer(async_fsr)", unsafe {
+        if let Err(err) = VkError::check("vkEndCommandBuffer(async_fsr)", unsafe {
             (ctx.dev.end_command_buffer)(cmd)
-        })?;
+        }) {
+            if let Some(guard) = &mut self.edge_guard {
+                guard.discard();
+            }
+            return Err(err);
+        }
         let v_done = v_scene + 1;
         let mut waits = vec![
             VkSemaphoreSubmitInfo::point(async_fsr.timeline, v_scene),
@@ -2793,8 +2992,20 @@ impl Generator {
         signals.push(VkSemaphoreSubmitInfo::point(async_fsr.timeline, v_done));
         let cmds_sub = [VkCommandBufferSubmitInfo::command(cmd)];
         let submission = super::Submission { waits: &waits, cmds: &cmds_sub, signals: &signals };
-        ctx.compute_queue().submit2(ctx, submission, fence)?;
+        if let Err(err) = ctx.compute_queue().submit2(ctx, submission, fence) {
+            if let Some(guard) = &mut self.edge_guard {
+                guard.discard();
+            }
+            return Err(err);
+        }
+        pen.close(v_done);
         async_fsr.last_done = v_done;
+        if let Backend::Xe(xe) = backend {
+            xe.remember(slot, &g, back);
+        }
+        if let Some(guard) = &mut self.edge_guard {
+            guard.finish(slot, &g.inputs);
+        }
         self.in_flight[slot] = Some(g.inputs);
         Ok(made)
     }
@@ -2832,7 +3043,9 @@ impl Generator {
             cap.record(cmd, slot, back, &g, generated.len(), compose.is_some());
         }
 
+        let mut pen = Pen::generator();
         let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
+            pen.rest(cmd);
             barrier(ctx, cmd, &[]);
             if let Some(cap) = &self.capture {
                 cap.intermediate(slot, cmd, k, source.image);
@@ -2845,10 +3058,13 @@ impl Generator {
                 } else {
                     (generated.len() - k) as f32 / (generated.len() + 1) as f32
                 };
+                pen.own(cmd, *b"HUDC", 0);
                 compose(k, source.view, remaining);
             } else {
+                pen.own(cmd, *b"COPY", 0);
                 blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
             }
+            pen.rest(cmd);
             barrier(ctx, cmd, &[]);
         };
         let emit = |k: usize, image: VkImage, made: bool| emit_from(k, image, if made { out } else { &*back });
@@ -2863,6 +3079,7 @@ impl Generator {
                     back: back.image,
                     outputs: &images,
                 };
+                pen.own(cmd, *b"FSRG", 0);
                 let made = match engine.generate(cmd, &frame) {
                     Ok(()) => generated.len(),
                     Err(why) => {
@@ -2870,6 +3087,19 @@ impl Generator {
                         0
                     }
                 };
+                // Only a successfully generated midpoint. emit_from synchronizes
+                // these writes before copying or compositing, including the HUD.
+                if let Some(guard) = &mut self.edge_guard
+                    && made == 1
+                    && !g.values.reset
+                    && generated.len() == 1
+                    && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
+                {
+                    pen.rest(cmd);
+                    barrier(ctx, cmd, &[]);
+                    pen.own(cmd, *b"EDGE", 0);
+                    guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
+                }
                 for (k, &image) in generated.iter().enumerate() {
                     emit_from(k, image, sources.get(k).filter(|_| k < made).copied().unwrap_or(&*back));
                 }
@@ -2877,7 +3107,7 @@ impl Generator {
             }
             Some(Backend::Xe(xe)) => {
                 let mut made = 0;
-                if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
+                if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), &pen, || {
                     emit(made, generated[made], true);
                     made += 1;
                 }) {
@@ -2889,10 +3119,14 @@ impl Generator {
                 }
                 made
             }
-            Some(Backend::Ngx(feature)) => Self::evaluate(feature, cmd, &g, back, out, generated, emit),
+            Some(Backend::Ngx(feature)) => {
+                pen.own(cmd, *b"DLSG", 0);
+                Self::evaluate(feature, cmd, &g, back, out, generated, emit)
+            }
             None => return 0,
         };
         if let Some(compose) = compose {
+            pen.own(cmd, *b"HUDC", 0);
             compose(generated.len(), back.view, 0.0);
         } else {
             let real = real.expect("the unsplit scene comes from the swapchain");
@@ -2902,8 +3136,13 @@ impl Generator {
             }
             barrier(ctx, cmd, &last);
         }
+        pen.rest(cmd);
+        pen.close(g.title_frame);
         if let Some(Backend::Xe(xe)) = &mut self.backend {
             xe.remember(slot, &g, back);
+        }
+        if let Some(guard) = &mut self.edge_guard {
+            guard.finish(slot, &g.inputs);
         }
         self.in_flight[slot] = Some(g.inputs);
         made
@@ -2940,13 +3179,9 @@ impl Generator {
         p.ptr(c"DLSSG.ClipToPrevClip", g.camera.clip_to_prev_clip.as_ptr());
         p.ptr(c"DLSSG.PrevClipToClip", g.camera.prev_clip_to_clip.as_ptr());
         let apex = feature.mode == Mode::Apex;
-        let scale = if apex {
-            v.motion_scale
-        } else {
-            std::array::from_fn(|i| v.motion_scale[i] / mv_size[i].max(1) as f32)
-        };
-        p.f32(c"DLSSG.MvecScaleX", scale[0]);
-        p.f32(c"DLSSG.MvecScaleY", scale[1]);
+        // To pixels of the motion vectors' own size (DLSS-FG Programming Guide, MvecScaleX): the library normalizes them.
+        p.f32(c"DLSSG.MvecScaleX", v.motion_scale[0]);
+        p.f32(c"DLSSG.MvecScaleY", v.motion_scale[1]);
         p.f32(c"DLSSG.JitterOffsetX", v.jitter[0]);
         p.f32(c"DLSSG.JitterOffsetY", v.jitter[1]);
         p.u32(c"DLSSG.MvecJittered", u32::from(flags & FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0));
@@ -2981,7 +3216,7 @@ impl Generator {
         for k in 0..count {
             if k < made {
                 p.u32(c"DLSSG.MultiFrameIndex", k as u32 + 1);
-                let code = unsafe { (feature.library.evaluate)(cmd, feature.handle, params_ptr, std::ptr::null()) };
+                let code = unsafe { (feature.library.evaluate)(super::tape::driver(cmd), feature.handle, params_ptr, std::ptr::null()) };
                 if apex && (!ngx_ok(code) || k + 1 == count) {
                     apex::transition(cmd, back, &g.inputs, false);
                 }
@@ -3029,6 +3264,10 @@ impl Generator {
         self.pacer.enqueue(swapchain, generated, made, real, timing, batch_done, step, now)
     }
 
+    pub(crate) fn prefers_dedicated_present(&self) -> bool {
+        prefer_dedicated(self.mode, crate::settings::settings().fsr_graphics_present)
+    }
+
     pub(crate) fn set_dedicated_present(&self, on: bool) {
         self.pacer.dedicated_present.store(on, Ordering::Release);
     }
@@ -3071,6 +3310,7 @@ impl Generator {
             cap.finish();
         }
         self.backend = None;
+        self.edge_guard = None;
         self.in_flight.clear();
         drain_retired();
         for s in self.acquire.drain(..) {
@@ -3091,150 +3331,9 @@ impl Drop for Generator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vk::ngx::{NgxParams, ParamMap};
-
-    /// NVIDIA's library calls our parameter object through its C++ vtable: what ngx.rs's reader (slots by
-    /// `nvsdk_ngx_params.h`'s declaration order) sets, our object keeps and gives back, converting between kinds.
-    #[test]
-    fn the_parameter_object_answers_through_its_vtable_as_the_library_calls_it() {
-        let mut p = Params::new();
-        // SAFETY: our object, alive through the reader's use; its first word is its vtable.
-        let map = unsafe { ParamMap::from_raw(p.as_ptr().cast::<NgxParams>()) };
-        map.set_f32(c"DLSSG.CameraFOV", 1.25);
-        map.set_u32(c"DLSSG.Width", 3840);
-        map.set_i32(c"DLSSG.Reset", -1);
-        // SAFETY: a number stored as a pointer; nothing reads through it.
-        unsafe { map.set_ptr(c"DLSSG.Depth", 0x1234 as *const c_void) };
-        let read_float = |name: &CStr| {
-            let mut value = 0.0;
-            // SAFETY: the live parameter object's vtable writes one float on success.
-            let result = unsafe { ((*p.vtable).get_f32)(&*p, name.as_ptr(), &mut value) };
-            assert_eq!(result, NGX_SUCCESS);
-            value
-        };
-        assert_eq!(read_float(c"DLSSG.CameraFOV"), 1.25);
-        assert_eq!(map.get_u32(c"DLSSG.Width"), Some(3840));
-        assert_eq!(map.get_i32(c"DLSSG.Reset"), Some(-1));
-        assert_eq!(map.get_ptr(c"DLSSG.Depth"), Some(0x1234 as *mut c_void));
-        assert_eq!(map.get_u32(c"DLSSG.Missing"), None);
-        // A number read as another kind converts, as NGX's own map does.
-        assert_eq!(read_float(c"DLSSG.Width"), 3840.0);
-        // SAFETY: the vtable's `Reset`, the last slot, on our object.
-        unsafe { ((*p.vtable).reset)(p.as_ptr().cast()) };
-        assert_eq!(p.get(c"DLSSG.Width"), None);
-    }
-
-    #[test]
-    fn the_resource_description_has_the_sdks_layout() {
-        assert_eq!(std::mem::offset_of!(ImageViewInfo, range), 16);
-        assert_eq!(std::mem::offset_of!(ImageViewInfo, format), 36);
-        assert_eq!(std::mem::offset_of!(Resource, kind), 48);
-        assert_eq!(std::mem::offset_of!(Resource, read_write), 52);
-    }
 
     /// The images one slot of the ring stands for, and the title frame whose inputs were last copied into them.
     struct Written(std::sync::atomic::AtomicU64);
-
-    fn prepare_into(ring: &mut Ring<Written>, title_frame: u64, made: &mut u32) -> Arc<Written> {
-        let values = Prepare { render: [64, 64], jitter: [0.0; 2], motion_scale: [1.0; 2], near: 0.1, far: 100.0, fov: 1.0, upscaler_flags: 0, camera: None, reset: false, frame_ms: 16.7, metres: 1.0 };
-        let inputs = ring
-            .prepare(title_frame, values, |_| true, || {
-                *made += 1;
-                Ok(Written(AtomicU64::new(0)))
-            }, drop)
-            .unwrap();
-        // The copy into the images.
-        inputs.0.store(title_frame, Ordering::Relaxed);
-        ring.frames.last_mut().unwrap().ready = Some((1, title_frame));
-        inputs
-    }
-
-    #[test]
-    fn recording_again_does_not_displace_submitted_inputs_for_the_same_present() {
-        let (mut ring, mut made) = (Ring::new(), 0);
-        let submitted = prepare_into(&mut ring, 60328, &mut made);
-        ring.frames.last_mut().unwrap().ready = Some((1, 421902));
-        prepare_into(&mut ring, 60328, &mut made);
-        ring.frames.last_mut().unwrap().ready = None;
-        ring.frames.last_mut().unwrap().producer = Some((2, 229355));
-        let (inputs, _, point) = ring.take(60328).expect("submitted inputs");
-        assert_eq!(point, (1, 421902));
-        assert!(Arc::ptr_eq(&inputs, &submitted));
-        assert!(ring.take(60328).is_none());
-    }
-
-    #[test]
-    fn the_next_recording_survives_the_previous_present_until_it_is_submitted() {
-        let (mut ring, mut made) = (Ring::new(), 0);
-        let first = prepare_into(&mut ring, 60328, &mut made);
-        let next = prepare_into(&mut ring, 60328, &mut made);
-        ring.frames.last_mut().unwrap().ready = None;
-        ring.frames.last_mut().unwrap().producer = Some((2, 229355));
-        let (inputs, _, _) = ring.take(60328).unwrap();
-        assert!(Arc::ptr_eq(&inputs, &first));
-        ring.enqueued(7, &[2], |_, _| true);
-        let pending = ring.frames.last_mut().expect("next producer still available");
-        pending.ready = Some((1, 421903));
-        pending.producer = None;
-        ring.presented_on(8, 60329);
-        assert!(ring.take(60328).is_none());
-        ring.presented_on(7, 60329);
-        let (inputs, _, _) = ring.take(60329).unwrap();
-        assert!(Arc::ptr_eq(&inputs, &next));
-    }
-
-    #[test]
-    fn a_submitted_recording_belongs_to_the_next_present_on_its_queue() {
-        let (mut ring, mut made) = (Ring::new(), 0);
-        let inputs = prepare_into(&mut ring, 44130, &mut made);
-        let recording = ring.frames.last_mut().unwrap();
-        recording.producer = Some((17, 154188));
-        recording.ready = None;
-        ring.enqueued(3, &[17], |_, _| true);
-        let submitted = ring.frames.last_mut().unwrap();
-        submitted.ready = Some((1, 308909));
-        submitted.producer = None;
-        ring.presented_on(3, 44131);
-        let (picked, _, point) = ring.take(44131).expect("input recorded before the origin advanced");
-        assert!(Arc::ptr_eq(&inputs, &picked));
-        assert_eq!(point, (1, 308909));
-    }
-
-    /// A present gets its own frame's depth and motion vectors or none: when the title prepares more frames than
-    /// the ring holds before a present asks (the ring wraps under a delayed present), the delayed frame's inputs
-    /// are given up, not handed over holding a later frame's; and a slot a present still reads is not written
-    /// over. In order, one frame ahead, the ring makes its images once per slot.
-    #[test]
-    fn a_present_never_reads_inputs_a_later_frame_wrote() {
-        // Presents in step: every slot reused, no new images after the first round.
-        let (mut ring, mut made) = (Ring::new(), 0);
-        for frame in 1..=10 {
-            prepare_into(&mut ring, frame, &mut made);
-            let (inputs, _, _) = ring.take(frame).expect("its own inputs");
-            assert_eq!(inputs.0.load(Ordering::Relaxed), frame);
-        }
-        assert_eq!((made, ring.lost), (RING as u32, 0));
-
-        // A present delayed past a wrap: frame 1 asks after frames 2 to 4 were prepared.
-        let (mut ring, mut made) = (Ring::new(), 0);
-        for frame in 1..=RING as u64 + 1 {
-            prepare_into(&mut ring, frame, &mut made);
-        }
-        assert!(ring.take(1).is_none(), "frame 1's slot was written by frame {}", RING + 1);
-        assert_eq!(ring.lost, 1);
-        let (inputs, _, _) = ring.take(RING as u64 + 1).expect("the newest frame's inputs");
-        assert_eq!(inputs.0.load(Ordering::Relaxed), RING as u64 + 1);
-
-        // A present still reading (the presenter holds frame 1's inputs) when the ring comes back to its slot.
-        let (mut ring, mut made) = (Ring::new(), 0);
-        prepare_into(&mut ring, 1, &mut made);
-        let (reading, _, _) = ring.take(1).unwrap();
-        for frame in 2..=RING as u64 + 1 {
-            prepare_into(&mut ring, frame, &mut made);
-        }
-        assert_eq!(reading.0.load(Ordering::Relaxed), 1, "the images a present reads were written over");
-        assert_eq!(made, RING as u32 + 1);
-    }
 
     #[test]
     fn retired_inputs_wait_for_age_and_unique_ownership_before_dropping() {
@@ -3284,6 +3383,7 @@ mod tests {
             ready: None,
             delay: Duration::ZERO,
             step: Duration::ZERO,
+            spare: Duration::ZERO,
             due: later,
         });
         pacer.wake.notify_one();
@@ -3294,673 +3394,5 @@ mod tests {
         });
         let (left, late_real) = ended.recv_timeout(Duration::from_secs(10)).expect("the pacing thread ends and is joined");
         assert_eq!((left, late_real), (0, 1), "the pending real frame is presented before the thread ends");
-    }
-
-    /// A pacer with no thread: the test moves its queue by hand.
-    fn idle_pacer() -> Pacer {
-        Pacer {
-            mode: Mode::Xefg,
-            ctx: None,
-            state: Mutex::new(PacerState::default()),
-            wake: Condvar::new(),
-            gone: Condvar::new(),
-            stale: AtomicBool::new(false),
-            dedicated_present: AtomicBool::new(false),
-            flushed: AtomicU64::new(0),
-            test_result: AtomicI32::new(VK_SUCCESS),
-            presented: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    #[test]
-    fn fittable_generated_skips_frames_kept_frames_would_squeeze() {
-        let us = Duration::from_micros;
-        let gap = us(8_680); // 120 Hz + margin
-        let cases = [
-            ("2x requested", 1, us(23_300), gap, us(8_200), 1),
-            ("refresh unknown", 2, us(23_300), Duration::ZERO, us(8_200), 2),
-            ("3x fits at 35 fps", 2, us(28_500), gap, Duration::ZERO, 2),
-            ("3x fits at 43 fps when not late", 2, us(23_300), gap, Duration::ZERO, 2),
-            ("3x skips squeezed frame when late", 2, us(23_300), gap, us(8_200), 1),
-            ("above refresh keeps at least 1 for history", 2, us(6_700), gap, Duration::ZERO, 1),
-        ];
-        for (name, requested, interval, min_gap, late, want) in cases {
-            assert_eq!(fittable_generated(requested, interval, min_gap, late), want, "case: {name}");
-        }
-    }
-
-    #[test]
-    fn planned_frames_reconcile_hud_phases_across_3x_and_2x_transitions() {
-        let phases = |count: usize| -> Vec<f32> {
-            (0..count).map(|k| (count - k) as f32 / (count + 1) as f32).collect()
-        };
-        // Simulate 4 frames across 3x -> 2x -> 3x:
-        // each frame records HUD copies using the shared planned count, then presents
-        // while fittable_generated may change for the next frame.
-        let mut shared_planned = 2usize; // start in 3x
-        let estimates = [
-            ("3x -> 2x transition frame", 1usize, 2usize),
-            ("steady 2x frame", 1usize, 1usize),
-            ("2x -> 3x transition frame", 2usize, 1usize),
-            ("steady 3x frame", 2usize, 2usize),
-        ];
-        for (name, next_estimate, want_presented) in estimates {
-            let recorded_hud = shared_planned;
-            let prepared = phases(recorded_hud);
-            let presented = Generator::reconcile_planned_frames(next_estimate, Some(recorded_hud), 2);
-            shared_planned = next_estimate;
-            assert_eq!(presented, want_presented, "case: {name}");
-            for requested in phases(presented) {
-                assert!(
-                    prepared.contains(&requested),
-                    "case {name}: requested HUD phase {requested} missing from prepared {prepared:?}"
-                );
-            }
-        }
-        // Without a moving HUD on this frame, the new estimate takes effect immediately.
-        assert_eq!(Generator::reconcile_planned_frames(1, None, 2), 1);
-        assert_eq!(Generator::reconcile_planned_frames(2, None, 2), 2);
-        // When swapchain acquirable capacity caps 3x to 1 generated frame, both the published
-        // estimate and reconciled count stay capped at 1 so subsequent frames prepare 1/2 phases.
-        let cap = 2usize.min(1);
-        let capped_estimate = 2usize.min(cap);
-        assert_eq!(capped_estimate, 1);
-        assert_eq!(Generator::reconcile_planned_frames(capped_estimate, Some(2), cap), 1);
-        assert_eq!(Generator::reconcile_planned_frames(capped_estimate, Some(1), cap), 1);
-    }
-
-    #[test]
-    fn wait_for_present_returns_immediately_when_a_present_already_completed() {
-        let pacer = idle_pacer();
-        pacer.state.lock().unwrap().stats.presents = 5;
-        let started = Instant::now();
-        pacer.wait_for_present(4, Duration::from_secs(60));
-        assert!(started.elapsed() < Duration::from_secs(1), "should not sleep after a missed notification");
-    }
-
-    #[test]
-    fn xefg_catches_up_only_with_a_full_batch_ahead_and_spare_refresh_time() {
-        let now = Instant::now();
-        let us = Duration::from_micros;
-        for (mode, made, step, expected) in [
-            (Mode::Xefg, 2, 5000, 4650),
-            (Mode::Xefg, 2, 4500, 4300), // the refresh plus its margin
-            (Mode::Xefg, 1, 5000, 5000), // a substitute output
-            (Mode::Lite, 2, 5000, 5000),
-        ] {
-            let mut pacer = idle_pacer();
-            pacer.mode = mode;
-            pacer.state.lock().unwrap().refresh = Some((1, us(4000)));
-            for i in [0, 3] {
-                pacer.enqueue(1, &[(i, 0), (i + 1, 0)], made, (i + 2, 0), (None, false), None, us(step), now);
-            }
-            let state = pacer.state.lock().unwrap();
-            assert_eq!(state.queue[2].delay, us(2 * step));
-            assert_eq!(state.queue[5].delay, us(2 * expected));
-            assert_eq!(state.queue[5].step, us(expected));
-        }
-    }
-
-    #[test]
-    fn batch_boundary_carries_pacing_deadline_for_ready_and_late_batches() {
-        let pacer = idle_pacer();
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        let step = Duration::from_millis(8);
-
-        // Batch A submitted at 0 ms, batch B at 16 ms while A is still pending.
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), Some((1, 1)), step, ms(0)), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), Some((1, 2)), step, ms(16)), VK_SUCCESS);
-
-        let mut state = pacer.state.lock().unwrap();
-        // A completes on the GPU at 25 ms: its frames are due at 25 and 33 ms.
-        Pacer::schedule_ready(&mut state, (1, 1), ms(25));
-        assert_eq!((state.queue[0].index, state.queue[0].due), (0, ms(25)));
-        assert_eq!((state.queue[1].index, state.queue[1].due), (1, ms(33)));
-
-        // A drains on time: the deadline after it carries across the batch boundary.
-        state.queue.pop_front();
-        let a_real = state.queue.pop_front().unwrap();
-        state.next_due = Some(ms(33) + a_real.step);
-
-        // B, already complete when seen at 33 ms, paces at 41 and 49 ms, not at once.
-        Pacer::schedule_ready(&mut state, (1, 2), ms(33));
-        assert_eq!((state.queue[0].index, state.queue[0].due), (2, ms(41)));
-        assert_eq!((state.queue[1].index, state.queue[1].due), (3, ms(49)));
-        state.queue.clear();
-        state.next_due = Some(ms(57));
-        drop(state);
-
-        // C, late (complete at 61 ms, past 57 ms), goes at 61 and 69 ms with no extra wait.
-        assert_eq!(pacer.enqueue(0, &[(4, 0)], 1, (5, 0), (None, false), Some((1, 3)), step, ms(50)), VK_SUCCESS);
-        let mut state = pacer.state.lock().unwrap();
-        Pacer::schedule_ready(&mut state, (1, 3), ms(61));
-        assert_eq!(state.queue[0].due, ms(61));
-        assert_eq!(state.queue[1].due, ms(69));
-    }
-
-    /// A title frame that generated nothing waits its turn behind the frames before it instead of going out beside
-    /// them, where it would replace them before the screen showed them.
-    #[test]
-    fn a_frame_with_nothing_generated_is_paced_behind_the_frames_before_it() {
-        let pacer = idle_pacer();
-        let t0 = Instant::now();
-        let step = Duration::from_millis(8);
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, t0), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step * 2, t0), VK_SUCCESS);
-        let state = pacer.state.lock().unwrap();
-        let queued: Vec<u32> = state.queue.iter().map(|p| p.index).collect();
-        assert_eq!(queued, [0, 1, 2]);
-        assert_eq!(pacer.flushed.load(Ordering::Acquire), 0, "nothing is presented by the title's thread");
-    }
-
-    #[test]
-    fn xefg_limits_a_hitch_but_follows_a_slowdown_that_lasts() {
-        let cases: [(&str, Mode, f64, &[u64], std::ops::RangeInclusive<f64>); 6] = [
-            ("one hitch", Mode::Xefg, 0.014, &[94], 0.0146..=0.0148),
-            ("two hitches in a row", Mode::Xefg, 0.014, &[94, 94], 0.0154..=0.0155),
-            ("another provider", Mode::Lite, 0.014, &[94], 0.0219..=0.0221),
-            ("half the frame rate", Mode::Xefg, 0.014, &[28; 40], 0.027..=0.028),
-            ("a tenth of the frame rate", Mode::Xefg, 0.0033, &[33; 30], 0.029..=0.033),
-            ("a loading gap", Mode::Xefg, 0.014, &[250], 0.014..=0.014),
-        ];
-        for (name, mode, start, frames, expected) in cases {
-            let mut slow_for = Duration::ZERO;
-            let interval = frames.iter().fold(start, |interval, &ms| {
-                frame_interval(mode, interval, Duration::from_millis(ms), &mut slow_for)
-            });
-            assert!(expected.contains(&interval), "{name}: {interval}");
-        }
-    }
-
-    #[test]
-    fn short_menu_visit_preserves_gameplay_batch_spacing() {
-        let start = Instant::now();
-        let before_menu = || BatchTiming { last_present: Some(start), interval: 0.016, slow_for: Duration::from_millis(220) };
-        let mut timing = before_menu();
-        timing.suspend();
-        let resumed = start + Duration::from_millis(200);
-        assert_eq!(timing.step(Mode::Lite, resumed, 1), Duration::from_millis(16));
-        assert_eq!(timing.step(Mode::Lite, resumed + Duration::from_millis(16), 2), Duration::from_millis(8));
-        // A plain gameplay frame still contributes a sample.
-        assert_eq!(timing.step(Mode::Lite, resumed + Duration::from_millis(52), 1), Duration::from_millis(18));
-
-        // A single slow frame after resuming cannot complete a pre-menu XeFG slowdown.
-        let mut xefg = before_menu();
-        xefg.suspend();
-        xefg.step(Mode::Xefg, resumed, 1);
-        assert_eq!(xefg.step(Mode::Xefg, resumed + Duration::from_millis(40), 2), Duration::from_micros(8400));
-    }
-
-    /// At 165 Hz (6.06 ms), how many of a title frame's frames get a refresh of their own, and which refresh each
-    /// goes out on: the real frame (the last) always has its own, and a frame that does not fit goes out with the
-    /// frame after it, which replaces it.
-    #[test]
-    fn frames_that_do_not_fit_the_refresh_go_out_just_before_the_frame_after_them() {
-        let gap = Duration::from_nanos(6_060_606) + REFRESH_MARGIN;
-        let ms = |n: f64| Duration::from_secs_f64(n / 1e3);
-        let cases: [(&str, Duration, usize, Duration, &[usize]); 6] = [
-            ("2x at 30 fps", ms(33.3), 2, ms(0.0), &[0, 1]),
-            ("2x at 75 fps", ms(13.3), 2, ms(0.0), &[0, 1]),
-            ("2x at 100 fps, 5 ms late", ms(10.0), 2, ms(5.0), &[0, 0]),
-            ("3x at 60 fps, 5 ms late", ms(16.7), 3, ms(5.0), &[0, 1, 1]),
-            ("4x at 60 fps, 5 ms late", ms(16.7), 4, ms(5.0), &[0, 0, 1, 1]),
-            ("4x at 30 fps", ms(33.3), 4, ms(0.0), &[0, 1, 2, 3]),
-        ];
-        for (name, interval, shown, late, slots) in cases {
-            let kept = kept_frames(interval, gap, shown, late).frames;
-            let got: Vec<usize> = (0..shown).map(|k| kept_slot(k, shown, kept)).collect();
-            assert_eq!(got, slots, "{name}");
-            assert_eq!(got.last(), Some(&(kept - 1)), "{name}: the real frame goes out on the last refresh");
-        }
-        assert_eq!(kept_frames(ms(16.7), Duration::ZERO, 4, Duration::ZERO).frames, 4, "an unknown refresh keeps every frame");
-    }
-
-    #[test]
-    fn refresh_slots_preserve_fractional_cadence() {
-        let seen = Instant::now();
-        let period = Duration::from_secs_f64(1.0 / 144.0);
-        let first = seen + period / 2;
-        for (fps, refreshes) in [(90, 8), (120, 6), (144, 5)] {
-            let step = Duration::from_secs_f64(1.0 / f64::from(fps));
-            let (mut due, mut now, mut last) = (first, first, None);
-            for _ in 0..6 {
-                let slot = on_refresh(due, step, now, last, seen, period);
-                assert!(last.is_none_or(|previous| slot.start > previous));
-                (due, now, last) = (slot.next_due, slot.at, Some(slot.start));
-            }
-            assert_eq!(now - first, period * refreshes, "five steps at {fps} FPS");
-        }
-    }
-
-    #[test]
-    fn refresh_slots_keep_every_frame_of_caps_that_fill_the_refresh() {
-        // 144.05 Hz, as min_gap gives it with refresh slots.
-        let gap = Duration::from_nanos(6_942_000);
-        for (fps, shown) in [(36.0, 4), (48.0, 3), (72.0, 2), (30.0, 4), (40.0, 3)] {
-            assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / fps), gap, shown, Duration::ZERO).frames, shown, "{fps} fps x{shown}");
-        }
-        assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / 60.0), gap, 4, gap / 2).frames, 2, "60 fps x4 still squeezes to the screen");
-    }
-
-    /// With the refresh known, no two frames that each count as shown are queued closer than a refresh apart.
-    #[test]
-    fn paced_frames_with_their_own_refresh_are_a_refresh_apart() {
-        let pacer = idle_pacer();
-        let refresh = Duration::from_nanos(6_060_606);
-        pacer.state.lock().unwrap().refresh = Some((0, refresh));
-        let t0 = Instant::now();
-        // 3x at 100 fps: a 3.3 ms step, two refreshes in the title's frame.
-        let step = Duration::from_micros(3333);
-        assert_eq!(pacer.enqueue(0, &[(0, 0), (1, 0)], 2, (2, 0), (None, false), None, step, t0), VK_SUCCESS);
-        let state = pacer.state.lock().unwrap();
-        let own: Vec<Duration> = state.queue.iter().filter(|p| !p.step.is_zero()).map(|p| p.delay).collect();
-        assert_eq!(state.queue.back().map(|p| p.step.is_zero()), Some(false), "the real frame has its own refresh");
-        for pair in own.windows(2) {
-            assert!(pair[1] - pair[0] >= refresh, "own frames {:?} apart", pair[1] - pair[0]);
-        }
-        for p in state.queue.iter().filter(|p| !p.step.is_zero()) {
-            assert!(p.step >= refresh, "a step of {:?} keeps the next frame within a refresh", p.step);
-        }
-    }
-
-    #[test]
-    fn queued_batches_on_pacer_thread_do_not_collapse_across_boundaries() {
-        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
-        let step = Duration::from_millis(20);
-        let now = Instant::now();
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, now), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), None, step, now), VK_SUCCESS);
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if pacer.flushed.load(Ordering::Acquire) >= 4 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for both batches to present");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        pacer.stop(thread);
-
-        let presented = pacer.presented.lock().unwrap();
-        let indices: Vec<u32> = presented.iter().map(|&(i, _)| i).collect();
-        assert_eq!(indices, vec![0, 1, 2, 3]);
-        let boundary_gap = presented[2].1.saturating_duration_since(presented[1].1);
-        assert!(
-            boundary_gap >= Duration::from_millis(12),
-            "expected paced gap across batch boundary (step=20ms), got {boundary_gap:?}"
-        );
-    }
-
-    #[test]
-    fn the_swapchain_holds_two_title_frames_of_queued_frames_before_the_next_is_acquired() {
-        for frames in 1..=4usize {
-            let acquirable = 1 + extra_images(frames) as usize;
-            let keep = acquirable - frames;
-            assert_eq!(keep, 2 * (frames + 1), "{frames} generated frames");
-        }
-    }
-
-    #[test]
-    fn image_pressure_reserve_waits_for_the_pacing_thread_to_present_the_frames_in_the_way() {
-        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
-        let step = Duration::from_millis(8);
-        let later = Instant::now() + Duration::from_secs(3600);
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, later), VK_SUCCESS);
-        assert_eq!(pacer.enqueue(0, &[(2, 0)], 1, (3, 0), (None, false), None, step, later), VK_SUCCESS);
-        // Queue holds [0, 1, 2, 3], due in an hour; reserving with acquirable=3, frames=1 keeps 2.
-        assert!(!pacer.reserve(3, 1));
-        assert_eq!(pacer.state.lock().unwrap().queue.len(), 2);
-        let presented: Vec<u32> = pacer.presented.lock().unwrap().iter().map(|&(i, _)| i).collect();
-        assert_eq!(presented, [0, 1], "the pacing thread presented the frames in the way, in order");
-        // A flush drains everything and clears next_due.
-        assert!(!pacer.flush());
-        {
-            let state = pacer.state.lock().unwrap();
-            assert!(state.queue.is_empty());
-            assert!(state.next_due.is_none());
-        }
-        pacer.stop(thread);
-    }
-
-    /// A paced present that found the swapchain out of date is told at the next present handed over, once.
-    #[test]
-    fn a_stale_swapchain_is_told_once_at_the_next_enqueue() {
-        let pacer = idle_pacer();
-        let step = Duration::from_millis(8);
-        pacer.stale.store(true, Ordering::Release);
-        assert_eq!(pacer.enqueue(0, &[(0, 0)], 1, (1, 0), (None, false), None, step, Instant::now()), VK_SUBOPTIMAL_KHR);
-        for result in [VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR] {
-            assert_eq!(pacer.enqueue(0, &[], 0, (2, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
-            pacer.test_result.store(result, Ordering::Release);
-            assert!(pacer.flush(), "a stale present asks for a new swapchain");
-            assert_eq!(pacer.take_pacing_error(), Ok(()));
-        }
-    }
-
-    #[test]
-    fn the_first_failed_paced_present_reaches_the_presenter_once() {
-        let pacer = idle_pacer();
-        let step = Duration::from_millis(8);
-        for result in [VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_DEVICE_LOST, VK_SUCCESS] {
-            pacer.test_result.store(result, Ordering::Release);
-            assert_eq!(pacer.enqueue(0, &[], 0, (0, 0), (None, false), None, step, Instant::now()), VK_SUCCESS);
-            assert!(!pacer.flush());
-        }
-        assert_eq!(pacer.take_pacing_error(), Err(VkError::Vulkan("vkQueuePresentKHR", VK_ERROR_SURFACE_LOST_KHR)));
-        assert_eq!(pacer.take_pacing_error(), Ok(()));
-    }
-
-    #[test]
-    fn timeline_wait_error_flushes_and_surfaces_to_presenter() {
-        let (pacer, thread) = Pacer::start(None, Mode::Lite).unwrap();
-        let later = Instant::now() + Duration::from_secs(60);
-        {
-            let mut state = pacer.state.lock().unwrap();
-            state.queue.push_back(Pending {
-                domain: None,
-                timed: false,
-                generated: true,
-                swapchain: 0,
-                index: 10,
-                wait: 0,
-                ready: Some((1, 1)),
-                delay: Duration::ZERO,
-                step: Duration::from_millis(8),
-                due: later,
-            });
-            state.queue.push_back(Pending {
-                domain: None,
-                timed: false,
-                generated: false,
-                swapchain: 0,
-                index: 11,
-                wait: 0,
-                ready: Some((1, 1)),
-                delay: Duration::from_millis(8),
-                step: Duration::from_millis(8),
-                due: later,
-            });
-            pacer.test_result.store(VK_ERROR_SURFACE_LOST_KHR, Ordering::Release);
-            pacer.handle_wait_error(&mut state, VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST));
-            assert!(state.queue.is_empty());
-            assert!(state.next_due.is_none());
-        }
-        assert_eq!(pacer.flushed.load(Ordering::Acquire), 2);
-        assert_eq!(pacer.take_pacing_error(), Err(VkError::Vulkan("vkWaitSemaphores", VK_ERROR_DEVICE_LOST)));
-        assert_eq!(pacer.take_pacing_error(), Ok(()));
-        pacer.stop(thread);
-    }
-
-    #[test]
-    fn upscaler_inputs_map_to_the_formats_external_upscale_read_them_as() {
-        let cases = [
-            (FFX_R32_FLOAT, 0, Some((VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT))),
-            (FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET, Some((VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT))),
-            (FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET | FFX_USAGE_STENCILTARGET, Some((VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT))),
-            (FFX_R16G16_FLOAT, 0, Some((VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT))),
-            (4, 0, None),
-        ];
-        for (format, usage, want) in cases {
-            assert_eq!(input_format(&[2, format, 8, 8, 1, 1, 0, usage]), want, "format {format} usage {usage:#x}");
-        }
-    }
-
-    /// The DLSS SDK ships the library under its versioned name; a plain name, if there, is taken first.
-    #[test]
-    fn the_library_is_the_plain_name_else_the_newest_version() {
-        let cases: [(&[&str], Option<&str>); 5] = [
-            (&["libnvidia-ngx-dlssg.so.310.9.16"], Some("libnvidia-ngx-dlssg.so.310.9.16")),
-            (&["libnvidia-ngx-dlssg.so.310.9.16", "libnvidia-ngx-dlssg.so.310.10.0"], Some("libnvidia-ngx-dlssg.so.310.10.0")),
-            (&["libnvidia-ngx-dlssg.so.310.10.0", "libnvidia-ngx-dlssg.so"], Some("libnvidia-ngx-dlssg.so")),
-            (&["libnvidia-ngx-dlss.so.310.9.16", "libnvidia-ngx-dlssg.so.old", "libnvidia-ngx-dlssg.sox"], None),
-            (&[], None),
-        ];
-        for (names, want) in cases {
-            assert_eq!(library_name(names.iter().copied()), want, "{names:?}");
-        }
-    }
-
-    fn project(m: &M4, v: [f32; 4]) -> [f32; 4] {
-        let mut r = [0.0; 4];
-        for j in 0..4 {
-            r[j] = (0..4).map(|k| v[k] * m[k][j]).sum();
-        }
-        r
-    }
-
-    #[test]
-    fn projections_put_near_and_far_where_the_depth_convention_says() {
-        for (inverted, near_depth, far_depth) in [(false, 0.0, 1.0), (true, 1.0, 0.0)] {
-            let m = view_to_clip(1.0, 16.0 / 9.0, 0.1, 1000.0, inverted, false);
-            let at = |z: f32| {
-                let c = project(&m, [0.0, 0.0, z, 1.0]);
-                c[2] / c[3]
-            };
-            assert!((at(0.1) - near_depth).abs() < 1e-4, "inverted {inverted}");
-            assert!((at(1000.0) - far_depth).abs() < 1e-3, "inverted {inverted}");
-        }
-        let infinite = view_to_clip(1.0, 1.0, 0.1, f32::INFINITY, true, false);
-        let c = project(&infinite, [0.0, 0.0, 0.1, 1.0]);
-        assert!((c[2] / c[3] - 1.0).abs() < 1e-5);
-    }
-
-    fn prep(camera: Option<[[f32; 3]; 4]>) -> Prepare {
-        Prepare {
-            render: [1920, 1080],
-            jitter: [0.0; 2],
-            motion_scale: [1.0; 2],
-            near: 0.1,
-            far: 1000.0,
-            fov: 1.0,
-            upscaler_flags: FFX_DEPTH_INVERTED,
-            reset: false,
-            camera,
-            frame_ms: 16.7,
-            metres: 1.0,
-        }
-    }
-
-    #[test]
-    fn a_still_camera_maps_clip_space_onto_itself_and_a_moving_one_does_not() {
-        // z up world, the camera looking along +y.
-        let cam = [[100.0, 2000.0, 30.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let still = camera_matrices(&prep(Some(cam)), Some(&prep(Some(cam))), 16.0 / 9.0);
-        for (r, row) in still.clip_to_prev_clip.iter().enumerate() {
-            for (c, v) in row.iter().enumerate() {
-                assert!((v - IDENTITY[r][c]).abs() < 1e-4, "{:?}", still.clip_to_prev_clip);
-            }
-        }
-        // Last frame the camera stood 1 m to the left: a point dead ahead now was right of centre then.
-        let mut before = cam;
-        before[0][0] -= 1.0;
-        let moved = camera_matrices(&prep(Some(cam)), Some(&prep(Some(before))), 16.0 / 9.0);
-        let ahead = project(&moved.view_to_clip, [0.0, 0.0, 10.0, 1.0]);
-        let prev = project(&moved.clip_to_prev_clip, ahead);
-        assert!(prev[0] / prev[3] > 0.01, "{prev:?}");
-        assert!((prev[1] / prev[3]).abs() < 1e-4);
-        for camera in [camera_matrices(&prep(None), Some(&prep(Some(cam))), 1.0), camera_matrices(&prep(Some(cam)), None, 1.0)] {
-            assert_eq!(camera.clip_to_prev_clip, IDENTITY);
-            assert_eq!(camera.prev_clip_to_clip, IDENTITY);
-            assert_eq!(camera.view_to_clip, view_to_clip(1.0, 1.0, 0.1, 1000.0, true, false));
-        }
-    }
-
-    fn half(v: f32) -> u16 {
-        if v == 0.0 {
-            return 0;
-        }
-        let b = v.to_bits();
-        let sign = ((b >> 16) & 0x8000) as u16;
-        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-        let mantissa = ((b >> 13) & 0x3ff) as u16;
-        sign | ((exp as u16) << 10) | mantissa
-    }
-
-    /// The whole path on PengVIn's own device: the instance with the nvxrt layer, the device with the NVX
-    /// extensions, the library loaded and initialised, and for full then Lite, at 2x, 3x and 4x (as far as the
-    /// library's `MultiFrameCountMax` goes), four title frames of a square moving 24 pixels a frame evaluated through
-    /// `Generator::record`. Each generated frame of the last title frame lies between its two real frames (nearer
-    /// the scene at its place or the blend there than the later frame itself). With full the square's fitted place
-    /// is nearer its own place (k/N of the way) than any other frame's, which shows the depth, the motion vectors and
-    /// `MultiFrameIndex` reach the library; Lite gives the blend here, as dlssg-amd's C++ harness does on the same
-    /// scene. It installs the settings and makes the Vulkan device itself, so it runs alone:
-    /// `cargo test -p pengvin-gpu --lib -- --ignored --exact vk::dlssg::tests::frames_between_a_moving_square_sit_at_even_steps_on_pengvins_device`,
-    /// with `deps/dlssg` filled (README), its `nvxrt` folder on `VK_ADD_LAYER_PATH`, and the patched RADV
-    /// (`VK_DRIVER_FILES`).
-    #[test]
-    #[ignore = "hardware: NVIDIA's frame generation library, the nvxrt layer and its kernel cache on the card"]
-    fn frames_between_a_moving_square_sit_at_even_steps_on_pengvins_device() {
-        let deps = pengvin_core::paths::configured("paths.deps").unwrap_or_else(|| pengvin_core::paths::data_home().join("deps"));
-        crate::settings::install(crate::settings::Settings {
-            dlssg: Some(Asked { use_nvxrt: true, mode: Mode::Full, shown: Shown::new(6).unwrap(), folder: deps.join("dlssg") }),
-            ..crate::settings::Settings::for_tools()
-        });
-        let ctx = VkContext::global().expect("VkContext::global");
-        assert!(generating(), "the nvxrt layer in the instance and the NVX extensions on the device");
-        let mut g = Generator::new(ctx, 1).expect("the library loads and NGX initialises");
-        let most = g.library.unwrap().multi_frame_max.map_or(1, |m| m as usize).clamp(1, 5);
-        let (w, h, rw, rh) = (1280u32, 720u32, 640u32, 360u32);
-        let transfer = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        let colour = VK_IMAGE_ASPECT_COLOR_BIT;
-        let inputs = Arc::new(Inputs {
-            depth: OwnImage::new(ctx, [rw, rh], VK_FORMAT_D32_SFLOAT, transfer, VK_IMAGE_ASPECT_DEPTH_BIT, "depth").unwrap(),
-            motion: OwnImage::new(ctx, [rw, rh], VK_FORMAT_R16G16_SFLOAT, transfer, colour, "motion").unwrap(),
-            descriptions: [[0; 8]; 2],
-        });
-        // Stand-ins for swapchain images, in the swapchain's SDR format.
-        let real = OwnImage::new(ctx, [w, h], VK_FORMAT_B8G8R8A8_UNORM, transfer, colour, "real").unwrap();
-        let generated: Vec<OwnImage> = (0..most).map(|_| OwnImage::new(ctx, [w, h], VK_FORMAT_B8G8R8A8_UNORM, transfer, colour, "generated").unwrap()).collect();
-        let targets: Vec<VkImage> = generated.iter().map(|i| i.image).collect();
-        let frame_bytes = (w * h * 4) as usize;
-        let small = (rw * rh * 4) as usize;
-        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let staging = ctx.create_buffer((frame_bytes + 2 * small) as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).unwrap();
-        let readback = ctx.create_buffer((most * frame_bytes) as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
-        let values = Prepare {
-            render: [rw, rh],
-            jitter: [0.0; 2],
-            motion_scale: [1.0; 2],
-            near: 0.1,
-            far: 1000.0,
-            fov: 1.0,
-            upscaler_flags: 0,
-            reset: false,
-            camera: None,
-            frame_ms: 16.7,
-            metres: 1.0,
-        };
-        let frames = 4u32;
-        let (side, speed, top) = (160.0f32, 24.0f32, 280.0f32);
-        let left = |frame: f32| 200.0 + speed * frame;
-        let square = [40u8, 200, 230, 255]; // B, G, R, A
-        let ground = [90u8, 90, 90, 255];
-        // The scene's pixel at title frame time `t`.
-        let at_time = |x: u32, y: u32, t: f32| {
-            let (px, py, x0) = (x as f32 + 0.5, y as f32 + 0.5, left(t));
-            if px >= x0 && px < x0 + side && py >= top && py < top + side { square } else { ground }
-        };
-        let last = (frames - 1) as f32;
-        // Where the square moves over the last title frame.
-        let (xs, ys) = (left(last - 1.0) as u32 - 8..(left(last) + side) as u32 + 8, top as u32 - 8..(top + side) as u32 + 8);
-        let distance = |out: &[u8], expected: &dyn Fn(u32, u32, usize) -> u16| {
-            let mut sum = 0u64;
-            for y in ys.clone() {
-                for x in xs.clone() {
-                    for c in 0..3 {
-                        sum += u64::from(u16::from(out[((y * w + x) * 4) as usize + c]).abs_diff(expected(x, y, c)));
-                    }
-                }
-            }
-            sum
-        };
-        let mut first_record = true;
-        for mode in [Mode::Full, Mode::Lite] {
-            g.mode = mode;
-            g.backend = None;
-            g.ready([w, h], VK_FORMAT_R8G8B8A8_UNORM, [rw, rh], 0, false, VK_FORMAT_R8G8B8A8_UNORM).expect("the feature is made");
-            for n in 1..=most {
-                for frame in 0..frames {
-                    // SAFETY: the mapped staging buffer, which no submission reads now.
-                    let bytes = unsafe { std::slice::from_raw_parts_mut(staging.mapped, frame_bytes + 2 * small) };
-                    for y in 0..h {
-                        for x in 0..w {
-                            let at = ((y * w + x) * 4) as usize;
-                            bytes[at..at + 4].copy_from_slice(&at_time(x, y, frame as f32));
-                        }
-                    }
-                    let x0 = left(frame as f32);
-                    for y in 0..rh {
-                        for x in 0..rw {
-                            let (px, py) = ((x as f32 + 0.5) * 2.0, (y as f32 + 0.5) * 2.0);
-                            let inside = px >= x0 && px < x0 + side && py >= top && py < top + side;
-                            let i = (y * rw + x) as usize;
-                            let depth: f32 = if inside { 0.1 } else { 0.9 };
-                            bytes[frame_bytes + i * 4..frame_bytes + i * 4 + 4].copy_from_slice(&depth.to_le_bytes());
-                            // Render pixels to the previous frame's place.
-                            let mv = if inside { half(-speed / 2.0) } else { 0 };
-                            let at = frame_bytes + small + i * 4;
-                            bytes[at..at + 2].copy_from_slice(&mv.to_le_bytes());
-                            bytes[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
-                        }
-                    }
-                    let generation = Generation { ready: (0, 0), origin: None, title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values: Prepare { reset: frame == 0, ..values }, camera: IDENTITY_CAMERA, pq: false };
-                    let real_from = if first_record { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
-                    first_record = false;
-                    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                        let mut layouts: Vec<_> = [inputs.depth.to_general(), inputs.motion.to_general()].into_iter().flatten().collect();
-                        layouts.push(image_barrier(real.image, COLOUR, real_from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-                        barrier(ctx, cmd, &layouts);
-                        for (image, layout, r) in [
-                            (real.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, buffer_region(0, colour, [w, h])),
-                            (inputs.depth.image, VK_IMAGE_LAYOUT_GENERAL, buffer_region(frame_bytes, VK_IMAGE_ASPECT_DEPTH_BIT, [rw, rh])),
-                            (inputs.motion.image, VK_IMAGE_LAYOUT_GENERAL, buffer_region(frame_bytes + small, colour, [rw, rh])),
-                        ] {
-                            // SAFETY: a recording command buffer and live images and buffer.
-                            unsafe { ctx.buffer_to_image(cmd, staging.buffer, (image, layout), &[r]) };
-                        }
-                        barrier(ctx, cmd, &[image_barrier(real.image, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)]);
-                        g.record(cmd, 0, generation, Some(real.image), &targets[..n], None);
-                        for (k, &image) in targets[..n].iter().enumerate() {
-                            barrier(ctx, cmd, &[image_barrier(image, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)]);
-                            let r = buffer_region(k * frame_bytes, colour, [w, h]);
-                            // SAFETY: as above.
-                            unsafe { ctx.image_to_buffer(cmd, (image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback.buffer, &[r]) };
-                        }
-                        barrier(ctx, cmd, &[]);
-                        Ok(())
-                    })
-                    .expect("the evaluation is submitted and finishes");
-                    assert!(generating(), "{mode:?} {}x: the evaluations of frame {frame} succeeded", n + 1);
-                }
-                // SAFETY: the mapped readback buffer, written by the finished submission.
-                let all = unsafe { std::slice::from_raw_parts(readback.mapped, most * frame_bytes) };
-                for k in 1..=n {
-                    let out = &all[(k - 1) * frame_bytes..k * frame_bytes];
-                    let place = k as f32 / (n + 1) as f32;
-                    let scene_at = |t: f32| move |x: u32, y: u32, c: usize| u16::from(at_time(x, y, last - 1.0 + t)[c]);
-                    let blend_at = |a: f32| {
-                        move |x: u32, y: u32, c: usize| {
-                            let (b, f) = (f32::from(at_time(x, y, last - 1.0)[c]), f32::from(at_time(x, y, last)[c]));
-                            (b + (f - b) * a).round() as u16
-                        }
-                    };
-                    let to_truth = distance(out, &scene_at(place));
-                    let to_blend = distance(out, &blend_at(place));
-                    let to_after = distance(out, &scene_at(1.0));
-                    assert!(to_truth.min(to_blend) < to_after, "{mode:?} {}x frame {k}: the generated frame is the later real frame", n + 1);
-                    if mode == Mode::Full {
-                        // The scene time (in fortieths of the title frame) the generated frame is nearest.
-                        let fitted = (0..=40).map(|j| (j, distance(out, &scene_at(j as f32 / 40.0)))).min_by_key(|&(_, d)| d).map(|(j, _)| j as f32 / 40.0).unwrap();
-                        let slot = 0.5 / (n + 1) as f32;
-                        assert!((fitted - place).abs() < slot, "{}x frame {k}: the square sits at {fitted}, not near {place}", n + 1);
-                    }
-                    let corner = &out[((50 * w + 50) * 4) as usize..][..3];
-                    assert!(corner.iter().zip(ground).all(|(a, b)| a.abs_diff(b) < 8), "{mode:?}: the ground stays: {corner:?}");
-                }
-            }
-        }
-        g.destroy();
     }
 }

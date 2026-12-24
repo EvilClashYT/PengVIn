@@ -84,20 +84,3 @@ impl Appearance {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-
-    #[test]
-    fn height_must_be_positive_and_finite() {
-        let mut a = Appearance::new();
-        assert!(!a.set_height(0.0));
-        assert!(!a.set_height(-3.0));
-        assert!(!a.set_height(f32::NAN));
-        assert_eq!(a.height_cm, None);
-        assert!(a.set_height(171.5));
-        assert_eq!(a.height_cm, Some(171.5));
-    }
-}

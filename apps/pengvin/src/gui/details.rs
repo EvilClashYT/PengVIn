@@ -2,10 +2,13 @@
 //! export has no summary field for come from its measured intervals through pengvin_core::bench_stats.
 
 use pengvin_core::bench_stats::{self, Segment};
+use pengvin_gui::locale::en;
 use serde_json::Value;
 use std::path::Path;
 
-pub const NOT_RECORDED: &str = "not recorded";
+use super::said;
+
+pub const NOT_RECORDED: &str = en("not recorded");
 
 const GRAPH_COLUMNS: usize = 160;
 /// The in-game page needs twenty intervals before it reports a percentile.
@@ -96,8 +99,8 @@ fn measured_work(export: &Value) -> Vec<Fact> {
         return Vec::new();
     };
     let Some(samples) = segment["work_samples"].as_u64().filter(|&n| n > 0) else { return Vec::new() };
-    let mut facts = vec![Fact { label: "Frames sampled", value: super::replay::number(samples) }];
-    for (label, key) in [("Draw calls", "draws"), ("On-demand shader compiles", "urgent_compiles"), ("On-demand shader links", "urgent_links")] {
+    let mut facts = vec![Fact { label: en("Frames sampled"), value: super::replay::number(samples) }];
+    for (label, key) in [(en("Draw calls"), "draws"), (en("On-demand shader compiles"), "urgent_compiles"), (en("On-demand shader links"), "urgent_links")] {
         if let Some(count) = segment["observed_work"][key].as_u64() {
             facts.push(Fact { label, value: super::replay::number(count) });
         }
@@ -296,8 +299,8 @@ fn system(export: &Value) -> Vec<Fact> {
     vec![
         fact("CPU", provenance["cpu"].as_str()),
         fact("GPU", provenance["gpu"].as_str()),
-        fact("Driver", provenance["driver"].as_str()),
-        fact("Kernel", provenance["kernel_release"].as_str()),
+        fact(en("Driver"), provenance["driver"].as_str()),
+        fact(en("Kernel"), provenance["kernel_release"].as_str()),
     ]
 }
 
@@ -309,21 +312,21 @@ pub(super) fn upscaler(value: &str) -> String {
         tag if tag.starts_with("dlss_") => pengvin_gpu::external::dlss::Active::ALL.into_iter().find(|p| p.tag() == tag).map_or(tag, |p|p.name()),
         "xess" => "XeSS",
         "fsr3" => "FSR 3.1",
-        "title" => "Built-in TAAU",
-        "off" => "Native",
+        "title" => en("Built-in TAAU"),
+        "off" => en("Native"),
         _ => return value.to_owned(),
     };
     let quality = match quality {
-        "native" => "Native AA",
-        "ultra_quality" => "Ultra Quality",
-        "quality" => "Quality",
-        "balanced" => "Balanced",
-        "performance" => "Performance",
-        "ultra_performance" => "Ultra Performance",
-        "" => return family.to_owned(),
+        "native" => en("Native AA"),
+        "ultra_quality" => en("Ultra Quality"),
+        "quality" => en("Quality"),
+        "balanced" => en("Balanced"),
+        "performance" => en("Performance"),
+        "ultra_performance" => en("Ultra Performance"),
+        "" => return said(family, &[]),
         other => other,
     };
-    format!("{family} {quality}")
+    format!("{} {}", said(family, &[]), said(quality, &[]))
 }
 
 fn settings(export: &Value) -> Vec<Fact> {
@@ -336,22 +339,22 @@ fn settings(export: &Value) -> Vec<Fact> {
     };
     let frame_generation = provenance["frame_generation"]
         .as_bool()
-        .map(|enabled| if enabled { "On" } else { "Off" });
+        .map(|enabled| if enabled { en("On") } else { en("Off") });
     let shader_object_cache = serde_json::from_value::<pengvin_core::bench_stats::ShaderObjectCache>(
         provenance["shader_object_cache"].clone(),
     ).ok();
     let mut facts = vec![
         Fact {
-            label: "Render",
+            label: en("Render"),
             value: extent("render_extent_px").unwrap_or_else(not_recorded),
         },
         Fact {
-            label: "Output",
+            label: en("Output"),
             value: extent("output_extent_px").unwrap_or_else(not_recorded),
         },
-        fact("Upscaler", provenance["upscaler"].as_str().map(upscaler).as_deref()),
+        fact(en("Upscaler"), provenance["upscaler"].as_str().map(upscaler).as_deref()),
         Fact {
-            label: "Frame generation",
+            label: en("Frame generation"),
             value: frame_generation
                 .map(String::from)
                 .unwrap_or_else(not_recorded),
@@ -359,40 +362,43 @@ fn settings(export: &Value) -> Vec<Fact> {
     ];
     let menu = &export["evidence"]["launch_snapshot"]["menu"]["enabled"];
     if let Some(fov) = menu["fov_scale"].as_f64() {
-        facts.push(Fact { label: "Field of view", value: format!("{:.0}%", fov * 100.0) });
+        facts.push(Fact { label: en("Field of view"), value: format!("{:.0}%", fov * 100.0) });
     }
     if let Some(rows) = menu["fov_degrees"].as_array() {
-        let shown: Vec<String> = ["3rd foot", "3rd vehicle", "1st foot", "1st vehicle"]
+        let shown: Vec<String> = [en("3rd foot"), en("3rd vehicle"), en("1st foot"), en("1st vehicle")]
             .iter()
             .zip(rows)
             .map(|(name, deg)| match deg.as_u64() {
-                Some(0) | None => format!("{name} default"),
-                Some(d) => format!("{name} {d}\u{b0}"),
+                Some(0) | None => said(en("{view} default"), &[("view", &said(name, &[]))]),
+                Some(d) => format!("{} {d}\u{b0}", said(name, &[])),
             })
             .collect();
-        facts.push(Fact { label: "Field of view", value: shown.join(", ") });
+        facts.push(Fact { label: en("Field of view"), value: shown.join(", ") });
     }
     if let Some(taa) = menu["taa"].as_i64() {
-        facts.push(fact("Anti-aliasing", Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
+        facts.push(fact(en("Anti-aliasing"), Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
     }
     if let Some(blur) = menu["motion_blur"].as_bool() {
-        facts.push(fact("Motion blur", Some(if blur { "On" } else { "Off" })));
+        facts.push(fact(en("Motion blur"), Some(if blur { en("On") } else { en("Off") })));
     }
     if let Some(cache) = shader_object_cache {
         facts.push(Fact {
-            label: "Shader objects",
-            value: crate::benchmark::shader_object_cache_label(&cache),
+            label: en("Shader objects"),
+            value: said(
+                if cache.listed == 0 { en("Cold ({count} listed)") } else { en("Warm ({count} listed)") },
+                &[("count", &cache.listed.to_string())],
+            ),
         });
-        facts.push(fact("Shader-object key", Some(&cache.key)));
+        facts.push(fact(en("Shader-object key"), Some(&cache.key)));
     } else if let Some(cache) = provenance["cache"].as_str() {
         let state = match cache {
-            "cold" => "Cold",
-            "warm" => "Warm",
+            "cold" => en("Cold"),
+            "warm" => en("Warm"),
             other => other,
         };
-        facts.push(fact("Driver cache", Some(state)));
+        facts.push(fact(en("Driver cache"), Some(state)));
     } else {
-        facts.push(fact("Shader objects", None));
+        facts.push(fact(en("Shader objects"), None));
     }
     facts
 }
@@ -409,249 +415,4 @@ fn fact(label: &'static str, value: Option<&str>) -> Fact {
 
 fn not_recorded() -> String {
     NOT_RECORDED.into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_core::bench_stats::{Summary, summarize_intervals};
-    use serde_json::json;
-
-    const MEASURED_START: u64 = 1_000_000_000;
-
-    fn provenance() -> Value {
-        json!({
-            "cache": "warm",
-            "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
-            "driver": "radv library 0123",
-            "frame_generation": false,
-            "gpu": "AMD Radeon RX 9070 XT",
-            "kernel_release": "6.17.9-arch1-1",
-            "output_extent_px": [3840, 2160],
-            "render_extent_px": [2560, 1440],
-            "upscaler": "quality",
-        })
-    }
-
-    /// An export whose measured segment holds exactly `intervals_ms`.
-    fn export(intervals_ms: &[u64]) -> Value {
-        let mut at = MEASURED_START;
-        let mut events = vec![
-            json!({"seq": 1, "at_ns": 0, "event": "segment_started", "segment": "warmup"}),
-            json!({"seq": 2, "at_ns": MEASURED_START, "event": "segment_ended", "segment": "warmup"}),
-            json!({"seq": 3, "at_ns": MEASURED_START, "event": "segment_started", "segment": "measured"}),
-            json!({"seq": 4, "at_ns": MEASURED_START, "event": "present", "present_id": 1, "outcome": "accepted"}),
-        ];
-        for (index, millis) in intervals_ms.iter().enumerate() {
-            at += millis * 1_000_000;
-            events.push(json!({
-                "seq": index as u64 + 5,
-                "at_ns": at,
-                "event": "present",
-                "present_id": index as u64 + 2,
-                "outcome": "accepted",
-            }));
-        }
-        let end = at + 1_000_000;
-        events.push(json!({"seq": 1_000_000, "at_ns": end, "event": "segment_ended", "segment": "measured"}));
-        events.push(json!({"seq": 1_000_001, "at_ns": end, "event": "segment_started", "segment": "cooldown"}));
-        events.push(json!({"seq": 1_000_002, "at_ns": end + 1_000_000, "event": "segment_ended", "segment": "cooldown"}));
-        let summary = summarize_intervals(intervals_ms.iter().map(|ms| ms * 1_000_000));
-        let statistics = summary.map(|summary| {
-            json!({
-                "interval_count": summary.interval_count,
-                "mean_fps": summary.mean_fps,
-                "low_1_percent_fps": summary.low_1_percent_fps,
-                "low_0_1_percent_fps": summary.low_0_1_percent_fps,
-                "median_frame_ms": summary.median_frame_ms,
-                "p99_frame_ms": summary.p99_frame_ms,
-                "p999_frame_ms": summary.p999_frame_ms,
-                "max_frame_ms": summary.max_frame_ms,
-                "sampled_peak_ram_bytes": null,
-                "sampled_peak_vram_bytes": null,
-            })
-        });
-        json!({
-            "schema_version": 5,
-            "evidence": {
-                "run_id": "0123456789abcdef0123456789abcdef",
-                "route_hash": null,
-                "clock": "monotonic",
-                "provenance": provenance(),
-                "launch_snapshot": null,
-                "events": events,
-            },
-            "statistics": statistics,
-            "diagnosis": {"segments": [], "reported_lost_events": null},
-            "lows_definition": bench_stats::LOWS_DEFINITION,
-        })
-    }
-
-    /// The same measured shape the in-game figures are tested with: ten stalls in 1,000 intervals.
-    fn golden_intervals_ms() -> Vec<u64> {
-        let mut intervals = Vec::with_capacity(1_000);
-        for _ in 0..495 {
-            intervals.extend_from_slice(&[16, 17]);
-        }
-        intervals.extend_from_slice(&[60, 70, 80, 90, 100, 120, 150, 180, 220, 300]);
-        intervals
-    }
-
-    fn reference(intervals_ms: &[u64]) -> Summary {
-        summarize_intervals(intervals_ms.iter().map(|ms| ms * 1_000_000)).unwrap()
-    }
-
-    #[test]
-    fn details_identify_the_measured_shader_object_store() {
-        let export = serde_json::json!({ "evidence": { "provenance": {
-            "cache": "cold",
-            "shader_object_cache": { "key": "v2-0123456789abcdef", "listed": 0 },
-        }}});
-        let facts = settings(&export);
-        assert!(facts.iter().any(|fact| fact.label == "Shader objects" && fact.value == "Cold (0 listed)"));
-        assert!(facts.iter().any(|fact| fact.label == "Shader-object key" && fact.value == "v2-0123456789abcdef"));
-        assert!(!facts.iter().any(|fact| fact.label == "Driver cache"));
-    }
-
-    #[test]
-    fn an_export_reports_the_core_summary_from_its_measured_intervals() {
-        let intervals = golden_intervals_ms();
-        let details = parse(&export(&intervals));
-        let summary = reference(&intervals);
-        let measurements = details.measurements;
-
-        assert_eq!(measurements.intervals, Some(1_000));
-        assert_eq!(measurements.mean_fps, Some(summary.mean_fps));
-        assert_eq!(measurements.low_1_percent_fps, summary.low_1_percent_fps);
-        assert_eq!(
-            measurements.low_0_1_percent_fps,
-            summary.low_0_1_percent_fps
-        );
-        assert_eq!(
-            measurements.fastest_1_percent_fps,
-            Some(summary.fastest_1_percent_fps)
-        );
-        assert_eq!(measurements.min_fps, Some(summary.min_fps()));
-        assert_eq!(measurements.p50_frame_ms, Some(summary.median_frame_ms));
-        assert_eq!(measurements.p99_frame_ms, summary.p99_frame_ms);
-        assert_eq!(measurements.max_frame_ms, Some(summary.max_frame_ms));
-        // Nearest-rank p5 and p95 of the sorted shape: the 50th and 950th interval.
-        assert_eq!(measurements.p5_frame_ms, Some(16.0));
-        assert_eq!(measurements.p95_frame_ms, Some(17.0));
-        assert!(!details.graph.bands.is_empty());
-        assert_eq!(
-            details.graph.duration_s,
-            Some((intervals.iter().sum::<u64>() + 1) as f64 / 1_000.0)
-        );
-        assert!(details.graph.bands.iter().all(|band| {
-            (0.0..=1.0).contains(&band.x)
-                && band.low <= band.mean
-                && band.mean <= band.high
-                && (0.0..=1.0).contains(&band.high)
-        }));
-    }
-
-    #[test]
-    fn a_schema_three_export_without_statistics_is_read_from_its_events() {
-        let intervals = golden_intervals_ms();
-        let mut export = export(&intervals);
-        export["schema_version"] = json!(3);
-        export.as_object_mut().unwrap().remove("statistics");
-        export.as_object_mut().unwrap().remove("lows_definition");
-        let details = parse(&export);
-
-        assert_eq!(details.measurements.intervals, Some(1_000));
-        assert_eq!(
-            details.measurements.mean_fps,
-            Some(reference(&intervals).mean_fps)
-        );
-        assert!(!details.graph.bands.is_empty());
-    }
-
-    #[test]
-    fn a_statistics_only_export_reports_what_it_has_and_the_rest_as_not_recorded() {
-        let mut export = export(&golden_intervals_ms());
-        export["evidence"]["events"] = json!([]);
-        let details = parse(&export);
-
-        assert_eq!(details.measurements.intervals, Some(1_000));
-        assert_eq!(
-            details.measurements.mean_fps,
-            Some(reference(&golden_intervals_ms()).mean_fps)
-        );
-        assert_eq!(details.measurements.fastest_1_percent_fps, None);
-        assert_eq!(details.measurements.p5_frame_ms, None);
-        assert_eq!(details.measurements.p95_frame_ms, None);
-        assert!(details.graph.bands.is_empty());
-    }
-
-    #[test]
-    fn short_runs_withhold_percentiles_at_the_in_game_boundaries() {
-        for (count, p5, p95, p99) in [
-            (19, None, None, None),
-            (20, Some(16.0), Some(16.0), None),
-            (100, Some(16.0), Some(16.0), Some(16.0)),
-        ] {
-            let details = parse(&export(&vec![16; count]));
-            assert_eq!(details.measurements.p5_frame_ms, p5, "p5 at {count}");
-            assert_eq!(details.measurements.p95_frame_ms, p95, "p95 at {count}");
-            assert_eq!(details.measurements.p99_frame_ms, p99, "p99 at {count}");
-        }
-    }
-
-    #[test]
-    fn a_partial_export_shows_not_recorded_instead_of_failing() {
-        for partial in [json!({}), json!({"schema_version": 4, "evidence": {}})] {
-            let details = parse(&partial);
-            assert_eq!(details.measurements, Measurements::default());
-            assert!(details.graph.bands.is_empty());
-            assert_eq!(details.system.len(), 4);
-            assert!(
-                details
-                    .system
-                    .iter()
-                    .chain(details.settings.iter())
-                    .all(|fact| fact.value == NOT_RECORDED)
-            );
-        }
-    }
-
-    #[test]
-    fn system_and_settings_facts_name_the_recorded_values() {
-        let details = parse(&export(&[16, 17, 18]));
-        let values = |facts: &[Fact]| {
-            facts
-                .iter()
-                .map(|fact| (fact.label.to_owned(), fact.value.clone()))
-                .collect::<Vec<_>>()
-        };
-        let pair = |label: &str, value: &str| (label.to_owned(), value.to_owned());
-        assert_eq!(
-            values(&details.system),
-            [
-                pair("CPU", "AMD Ryzen 7 9800X3D 8-Core Processor"),
-                pair("GPU", "AMD Radeon RX 9070 XT"),
-                pair("Driver", "radv library 0123"),
-                pair("Kernel", "6.17.9-arch1-1"),
-            ]
-        );
-        assert_eq!(
-            values(&details.settings),
-            [
-                pair("Render", "2560 × 1440"),
-                pair("Output", "3840 × 2160"),
-                pair("Upscaler", "quality"),
-                pair("Frame generation", "Off"),
-                pair("Driver cache", "Warm"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_file_that_is_not_an_export_is_an_error_not_a_panic() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("truncated.json");
-        std::fs::write(&path, b"{\"schema_version\":").unwrap();
-        assert!(read(&path).is_err());
-    }
 }

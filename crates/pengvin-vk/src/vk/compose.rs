@@ -52,6 +52,8 @@ pub struct Plane<'a> {
     pub source: Option<[i32; 4]>,
     pub placement: Option<[f32; 4]>,
     pub key: Option<[f32; 4]>,
+    /// Keep UI colours even when this is the first or only plane, as on the splash and its prompt readback.
+    pub ui_only: bool,
 }
 
 /// Normalize the title's PresentX list before taking the UI plane or a capture. Do not
@@ -62,7 +64,15 @@ pub fn scene_first(planes: &mut [Plane]) {
     }
 }
 
-impl Plane<'_> {
+impl<'a> Plane<'a> {
+    pub fn new(image: &'a NativeImage, space: Space) -> Self {
+        Self { image, space, source: None, placement: None, key: None, ui_only: false }
+    }
+
+    pub fn ui(image: &'a NativeImage, space: Space) -> Self {
+        Self { ui_only: true, ..Self::new(image, space) }
+    }
+
     fn shape(&self) -> Shape {
         Shape {
             width: self.image.desc.width,
@@ -189,6 +199,12 @@ pub(crate) fn picture_in(base: &Plane, extent: VkExtent2D) -> Option<[f32; 4]> {
     (w > 0.0 && h > 0.0).then(|| {
         [origin.0 / w, origin.1 / h, (origin.0 + size.0) / w, (origin.1 + size.1) / h]
     })
+}
+
+/// The title's picture covers a window of `extent` whole, without bars.
+pub(crate) fn fills(base: &Plane, extent: VkExtent2D) -> bool {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    base.shape().spot() == whole && picture_in(base, extent) == Some(whole)
 }
 
 /// From larp's `planes::place` (GIMZZY's build, after Darner; GPL-3.0-or-later).
@@ -779,8 +795,8 @@ impl Composer {
     }
 
     /// Whether the scene is drawn through the Colour Filter's correction now.
-    fn correcting(&self) -> bool {
-        self.can_correct && self.colour_filter.load(std::sync::atomic::Ordering::Relaxed)
+    fn correcting(&self, plane: &Plane) -> bool {
+        !plane.ui_only && self.can_correct && self.colour_filter.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `over`: drawn over the planes beneath (every plane but the first): blended, and an SDR one premultiplied. How
@@ -790,7 +806,7 @@ impl Composer {
         let sampling = plane_filter(self.output == Output::Hdr10, plane.image, placed);
         // Grade the scene before blending the HUD, including when both planes share a scaling grid.
         let graded = self.graded[onto][plane.space as usize][usize::from(srgb)][sampling];
-        let pipeline = if !over && graded != VK_NULL_HANDLE && self.correcting() {
+        let pipeline = if !over && graded != VK_NULL_HANDLE && self.correcting(plane) {
             graded
         } else {
             self.pipelines[onto][usize::from(over)][plane.space as usize][usize::from(srgb)][sampling]
@@ -837,7 +853,7 @@ impl Composer {
         };
         // The Colour Filter corrects on the grid, so it takes a lone plane off the shortcut. With no grid to draw on
         // that plane goes out as the title made it.
-        let grid = if lone.is_none() || self.correcting() { self.grid(extent) } else { None };
+        let grid = if lone.is_none_or(|plane| self.correcting(&plane)) { self.grid(extent) } else { None };
         match (grid, lone) {
             (Some(grid), _) => Ok(HdrComposition { planes: planes.to_vec(), extent, hdr: Hdr::Grid(grid) }),
             (None, Some(plane)) => Ok(HdrComposition { planes: vec![plane], extent, hdr: Hdr::Unchanged }),

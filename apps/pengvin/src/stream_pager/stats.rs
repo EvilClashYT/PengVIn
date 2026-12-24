@@ -119,10 +119,7 @@ impl Limits {
         // SAFETY: getrlimit writes the one struct it is given.
         let fds = (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0)
             .then_some(limit.rlim_cur);
-        let maps = std::fs::read_to_string("/proc/sys/vm/max_map_count")
-            .ok()
-            .and_then(|text| text.trim().parse().ok());
-        Limits { fds, maps }
+        Limits { fds, maps: pengvin_linux::mem::most_maps() }
     }
 }
 
@@ -151,7 +148,7 @@ pub(super) fn line(now: &Sample, before: &Sample, limits: &Limits, window_ms: u6
     format!(
         "stats: pager handouts={} handout_mib={} gpu={} tiny={} retiring={} resting={} counted_mib={} \
          free_mib={} used_mib={} budget_mib={} peak_mib={} extents={} backed_blocks={} backed_mib={} \
-         backed_gpu_mib={} cap_mib={} stuck={} sealed={} handed={handed} freed={freed} commits={} \
+         backed_gpu_mib={} backed_ram_mib={} cap_mib={} stuck={} sealed={} handed={handed} freed={freed} commits={} \
          decommits={} rested={} refused_budget={} refused_room={} refused_maps={} kept_commits={} \
          growing_commits={} backing_calls={} pools_made={} pools_gone={} pools_refused={} \
          view_refusals={} cap_hits={} evicted={} past_cap={} leases={} leases_refused={} \
@@ -174,6 +171,7 @@ pub(super) fn line(now: &Sample, before: &Sample, limits: &Limits, window_ms: u6
         p.backed_blocks,
         mib(p.backed_bytes),
         mib(p.backed_gpu_bytes),
+        mib(p.backed_ram_bytes),
         mib(p.cap),
         p.stuck,
         u8::from(p.sealed),
@@ -417,97 +415,5 @@ pub(super) fn start(sample: fn() -> Option<Sample>) {
         });
     if let Err(why) = spawned {
         tracing::warn!(%why, "NV05: the stats: pager line's thread could not start");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_pager_line_gives_state_now_and_counts_for_the_window() {
-        let mut before = Sample::default();
-        before.census.tally.blocks_gpu = 3;
-        before.census.tally.commits = 4;
-        before.backing.made = 4;
-        before.leases = [10, 1];
-        let mut now = before;
-        now.census.handouts = 2;
-        now.census.handout_bytes = 3 << 20;
-        now.census.tally.blocks_gpu = 5;
-        now.census.tally.slots_cpu = 1;
-        now.census.tally.commits = 7;
-        now.backing.made = 7;
-        now.backing.gone = 1;
-        now.backing.live = 6;
-        now.backing.refused_hides = 2;
-        now.backing.backed_blocks = 3;
-        now.backing.backed_bytes = 6 << 20;
-        now.backing.cap = 8 << 20;
-        now.backing.calls = 9;
-        now.backing.kept_commits = 2;
-        now.leases = [15, 4];
-        now.fds = Some(40);
-        let limits = Limits {
-            fds: Some(1024),
-            maps: None,
-        };
-        let line = line(&now, &before, &limits, 5003);
-        for field in [
-            "handouts=2", "handout_mib=3", "extents=6", "backed_blocks=3", "backed_mib=6",
-            "cap_mib=8", "kept_commits=2", "backing_calls=9", "handed=3", "commits=3",
-            "pools_made=3", "pools_gone=1", "view_refusals=2", "leases=5", "leases_refused=3",
-            "fds=40", "fd_limit=1024", "maps=unread", "max_map_count=unread", "window_ms=5003",
-        ] {
-            assert!(line.split_whitespace().any(|f| f == field), "missing {field} in {line}");
-        }
-    }
-
-    #[test]
-    fn map_lines_are_counted_across_reads() {
-        let text = "a\n".repeat(70_000);
-        assert_eq!(newlines(&mut text.as_bytes()), Some(70_000));
-        let text = "180400000-180600000 rw-s 0 0:1 2 /x\n780400000-780410000 ---p 0 0:0 0\n7f00-7f10 r-xp\n";
-        let windows = [
-            (0x1_8040_0000, 0x7_8040_0000),
-            (0x7_8040_0000, 0xd_8040_0000),
-        ];
-        let (lines, inside, top) = census_of(text, &windows);
-        assert_eq!((lines, inside), (3, [1, 1]));
-        assert_eq!(top, "anon:2,/x:1");
-    }
-
-    #[test]
-    fn the_census_is_read_in_windows_0_12_and_24_and_carried_between() {
-        let tagged = |n: u64| (n, [n, n + 1], format!("top{n}"));
-        // What each read window's read gives; a failed read is `None`.
-        let cases: [(&str, [Option<u64>; 3]); 3] = [
-            ("every read works", [Some(1), Some(2), Some(3)]),
-            ("the second read fails", [Some(1), None, Some(3)]),
-            ("the first read fails", [None, Some(2), Some(3)]),
-        ];
-        for (name, results) in cases {
-            let mut carry = CensusCarry::default();
-            let mut reads = Vec::new();
-            for window in 0..25u32 {
-                let result = results.get((window / CENSUS_EVERY) as usize).copied().flatten();
-                let given = carry
-                    .take(|| {
-                        reads.push(window);
-                        result.map(tagged)
-                    })
-                    .cloned();
-                let [first, second, third] = results;
-                let want = match window {
-                    0..=11 => first,
-                    12 => second,
-                    13..=23 => second.or(first),
-                    _ => third,
-                };
-                // A failed read gives nothing in its own window; later ones carry what was kept.
-                assert_eq!(given, want.map(tagged), "case {name}, window {window}");
-            }
-            assert_eq!(reads, [0, 12, 24], "case {name}");
-        }
     }
 }

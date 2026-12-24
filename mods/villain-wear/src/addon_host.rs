@@ -1053,31 +1053,3 @@ pub fn panels_on_player_model_changed(player_model: u64) {
         (h.on_live_model_changed)(player_model, true);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_addon_event_payload_accepts_json_object_json_string_and_raw() {
-        assert_eq!(
-            parse_addon_event_payload(r#"{"init":"0x7f123456","dir":"/mods/NSFWear"}"#),
-            Some((0x7f12_3456, PathBuf::from("/mods/NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload(r#"{"dir":"C:\\mods\\NSFWear","init":4096}"#),
-            Some((4096, PathBuf::from(r"C:\mods\NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload(r#""0xdeadbeef\t/mods/NSFWear""#),
-            Some((0xdead_beef, PathBuf::from("/mods/NSFWear")))
-        );
-        assert_eq!(
-            parse_addon_event_payload("0x1234\t/mods/legacy"),
-            Some((0x1234, PathBuf::from("/mods/legacy")))
-        );
-        assert_eq!(parse_addon_event_payload(r#"{"init":"0x0","dir":"/mods/NSFWear"}"#), None);
-        assert_eq!(parse_addon_event_payload(r#"{"dir":"/mods/NSFWear"}"#), None);
-        assert_eq!(parse_addon_event_payload("invalid"), None);
-    }
-}

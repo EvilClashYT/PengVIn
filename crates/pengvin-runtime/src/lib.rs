@@ -2,6 +2,7 @@ pub mod hud;
 pub mod route;
 mod native_catalog;
 pub mod mods;
+pub mod phone;
 pub mod script_hook;
 pub mod settings;
 pub mod flight_check;

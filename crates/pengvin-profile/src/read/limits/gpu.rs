@@ -27,6 +27,7 @@ struct Work {
     active_lanes: u64,
     possible_lanes: u64,
     lane_instructions: u64,
+    banks: std::collections::BTreeMap<u64, (u64, u64, Vec<u64>)>,
 }
 
 impl Work {
@@ -74,6 +75,15 @@ impl Work {
                 self.possible_lanes += possible;
             }
         }
+        let bank = self.banks.entry(mask).or_default();
+        bank.0 += 1;
+        bank.1 += ns;
+        bank.2.resize(Counted::NAMES.len(), 0);
+        for &(kind, n) in counts {
+            if let Some(into) = bank.2.get_mut(kind as usize) {
+                *into += n;
+            }
+        }
         self.counted.resize(Counted::NAMES.len(), 0);
         for &(kind, n) in counts {
             if let Some(into) = self.counted.get_mut(kind as usize) {
@@ -89,7 +99,6 @@ impl Work {
         let write = get(Writes32) * 32 + get(Writes64) * 64 + get(Writes128) * 128 + get(Writes256) * 256;
         let read_bw = ratio(read, self.read_ns);
         let write_bw = ratio(write, self.write_ns);
-        let active = get(Busy);
         let counts = Counted::NAMES
             .iter()
             .take(self.counted.len())
@@ -99,12 +108,19 @@ impl Work {
             .collect::<serde_json::Map<String, Value>>();
         let peak = |bytes, measured| if measured > 0 { ratio(bytes, gbps) } else { None };
         let has = |kind: Counted| self.valid & (1 << kind as u8) != 0;
-        let measured_ratio = |a, b, scale| {
-            if has(a) && has(b) {
-                ratio(get(a), get(b).saturating_mul(scale))
-            } else {
-                None
-            }
+        let together = |a: Counted, b: Counted| {
+            let both = 1u64 << a as u8 | 1 << b as u8;
+            self.banks
+                .iter()
+                .filter(|&(&mask, _)| measured(mask) & both == both)
+                .fold((0u64, 0u64, 0u64), |(x, y, ns), (_, (_, took, counted))| {
+                    let get = |kind: Counted| counted.get(kind as usize).copied().unwrap_or(0);
+                    (x + get(a), y + get(b), ns + took)
+                })
+        };
+        let measured_ratio = |a, b, scale: u64| {
+            let (x, y, _) = together(a, b);
+            if has(a) && has(b) { ratio(x, y.saturating_mul(scale)) } else { None }
         };
         let launch = if has(Items) && has(Waves32) && has(Waves64) {
             ratio(get(Items), get(Waves32) * 32 + get(Waves64) * 64)
@@ -113,22 +129,24 @@ impl Work {
         };
         let resident = measured_ratio(WaveCycles, Busy, simd);
         let occupancy = resident.filter(|_| wave_limit > 0).map(|n| n / wave_limit as f64);
-        let utilization = has(ValuCycles)
-            .then(|| ratio(get(ValuCycles), active.saturating_mul(simd)))
-            .flatten();
+        let utilization = measured_ratio(ValuCycles, Busy, simd);
+        let (cycles, _, cycles_ns) = together(ValuCycles, Busy);
         let cycle_floor = has(ValuCycles)
-            .then(|| ratio(get(ValuCycles), simd * mhz).map(|t| t * 1000.0))
+            .then(|| ratio(cycles, simd * mhz).map(|t| t * 1000.0))
             .flatten();
         json!({"normal_ns":self.elapsed,"normal_commands":self.calls,"isolated_commands":self.deep_calls,"isolated_ns":self.deep_ns,
-            "counters":counts,"read_commands":self.reads,"write_commands":self.writes,
+            "counters":counts,
+            "banks":self.banks.iter().map(|(&mask, (commands, ns, counted))| json!({"commands":commands,"ns":ns,"counters":Counted::NAMES.iter().zip(counted).enumerate()
+                .filter(|&(at, (_, &n))| n > 0 || measured(mask) & (1 << at) != 0)
+                .map(|(_, (name, n))| (name.to_string(), json!(n))).collect::<serde_json::Map<String, Value>>()})).collect::<Vec<_>>(),"read_commands":self.reads,"write_commands":self.writes,
             "l2_read_request_bytes":(self.reads>0).then_some(read),"l2_write_request_bytes":(self.writes>0).then_some(write),
             "read_ns":self.read_ns,"write_ns":self.write_ns,"l2_read_request_gb_s":read_bw,"l2_write_request_gb_s":write_bw,
             "read_if_all_dram_at_peak_ns":peak(read,self.reads),"write_if_all_dram_at_peak_ns":peak(write,self.writes),
             "launch_lane_share":launch,"valu_lane_ratio":ratio(self.active_lanes,self.possible_lanes),
             "valu_lane_instructions":self.lane_instructions,"valu_lane_coverage":has(ValuItems).then(||ratio(self.lane_instructions,get(Valu))).flatten(),
             "resident_waves_per_simd":resident,"occupancy_during_busy":occupancy,"shader_engine_busy_share":measured_ratio(SqBusy,SqCycles,1),
-            "valu_busy_share":utilization,"valu_at_peak_ns":cycle_floor,"valu_per_wave":ratio(get(Valu),get(Waves)),
-            "salu_per_wave":ratio(get(Salu),get(Waves)),"l0_miss_share":ratio(get(L0Misses),get(L0Requests)),"l2_miss_share":ratio(get(L2Misses),get(L2Requests))})
+            "valu_busy_share":utilization,"valu_at_peak_ns":cycle_floor,"valu_ns":cycles_ns,"valu_per_wave":measured_ratio(Valu,Waves,1),
+            "salu_per_wave":measured_ratio(Salu,Waves,1),"l0_miss_share":measured_ratio(L0Misses,L0Requests,1),"l2_miss_share":measured_ratio(L2Misses,L2Requests,1)})
     }
 }
 
@@ -335,7 +353,7 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
                 out,
                 "    observed valu cycles at peak {:.2} µs · isolated commands {:.2} µs",
                 ideal / 1000.0,
-                all.deep_ns as f64 / 1000.0
+                total["valu_ns"].as_u64().unwrap_or(0) as f64 / 1000.0
             );
         }
         let _ = writeln!(

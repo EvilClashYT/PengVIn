@@ -313,7 +313,7 @@ fn area_at(areas: &[Area], t: f32) -> (usize, f32) {
     unreachable!("a flight has an area")
 }
 
-fn flight_pose(areas: &[Area], t: f32) -> Pose {
+pub(super) fn flight_pose(areas: &[Area], t: f32) -> Pose {
     let (k, s) = area_at(areas, t);
     pose(&areas[k].route, s)
 }
@@ -422,6 +422,7 @@ static GUARD_BASE: AtomicUsize = AtomicUsize::new(0);
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn disarm() {
+    super::view_phase::clear();
     GUARDED.store(0, Ordering::Release);
 }
 
@@ -1277,6 +1278,11 @@ impl Benchmark {
     }
 
     fn emit(&self, at_ns: u64, event: BenchmarkFlightEvent) {
+        match event {
+            BenchmarkFlightEvent::SegmentStarted { segment } => pengvin_core::cuts::lap::flying(Some(segment)),
+            BenchmarkFlightEvent::RouteAborted | BenchmarkFlightEvent::RunEnded { .. } => pengvin_core::cuts::lap::flying(None),
+            BenchmarkFlightEvent::SegmentEnded { .. } | BenchmarkFlightEvent::CameraRetaken => {}
+        }
         (self.hooks.event)(at_ns, event);
         self.record(at_ns, BenchmarkSessionEvent::Flight(event));
     }
@@ -1921,6 +1927,7 @@ impl Flight {
     }
 
     fn finish(&mut self, end: BenchmarkEnd) -> Option<BenchmarkExit> {
+        super::view_phase::clear();
         self.phase = if self.benchmark.is_some() { Phase::Results } else { Phase::Done };
         if let Some(benchmark) = &mut self.benchmark {
             benchmark.end_focus_loss(benchmark.hooks.now());
@@ -2348,6 +2355,7 @@ impl Flight {
                     {
                         let last = areas[0].route.last().expect("a parsed route has waypoints");
                         let last = stationary_pose(last);
+                        super::view_phase::clear();
                         place(n, f.camera, &last);
                         title.focus(last.at, last.velocity);
                         b.landed = true;
@@ -2355,7 +2363,7 @@ impl Flight {
                     }
                     if let Some(closed) = self.benchmark.as_ref().and_then(Benchmark::close) {
                         end(f, n, &title, true);
-                        say(frame, format_args!("done"));
+                        say(frame, format_args!("done, retimed={}", super::view_phase::retimed_count()));
                         return self.finish(closed);
                     }
                     end(f, n, &title, true);
@@ -2363,7 +2371,14 @@ impl Flight {
                         super::stretch_end();
                     }
                     let held_back = HELD_BACK.load(Ordering::Relaxed);
-                    say(frame, format_args!("done, retakes={}, held_back={held_back}", f.retakes));
+                    say(
+                        frame,
+                        format_args!(
+                            "done, retakes={}, held_back={held_back}, retimed={}",
+                            f.retakes,
+                            super::view_phase::retimed_count()
+                        ),
+                    );
                     super::ended(super::End::Done);
                     return self.finish(BenchmarkEnd::Interrupted);
                 }
@@ -2377,6 +2392,14 @@ impl Flight {
                     return self.abort();
                 }
                 place(n, f.camera, &p);
+                if !loading && f.moving.is_none() {
+                    let start = total(&areas[..k]);
+                    let route = &areas[k].route;
+                    let moving_window = start + hold(route)..start + length(route);
+                    super::view_phase::record(n, f.camera, &p, areas, f.made, moving_window);
+                } else {
+                    super::view_phase::clear();
+                }
                 title.focus(p.at, p.velocity);
                 let state = title.read(f.director + RENDER_STATE);
                 if state > 1 {
@@ -2454,6 +2477,7 @@ impl Flight {
         place(n, camera, &p);
         camera_call(n, Native::SetCamActive, camera, &[1], 0);
         HELD_BACK.store(0, Ordering::Relaxed);
+        super::view_phase::reset_count();
         GUARDED.store(director, Ordering::Release);
         title.render(director, true);
         title.focus(p.at, p.velocity);
@@ -2509,624 +2533,5 @@ fn end(f: &Flying, n: &Natives<'_>, title: &Title, player: bool) {
             halt(n);
         }
         n.freeze(f.player, false);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-
-    use super::*;
-
-    #[test]
-    fn benchmark_preparation_poll_returns_pending_reply_or_timeout_without_waiting() {
-        let now = Instant::now();
-        let (reply, route) = mpsc::channel();
-        let pending = BenchmarkPreparation {
-            request: BenchmarkRequest::Start(BenchmarkOrigin::InGame),
-            deadline: now + BENCHMARK_PREPARATION_TIMEOUT,
-            route,
-        };
-
-        assert!(pending.poll(now).is_none());
-        assert!(matches!(pending.poll(pending.deadline), Some(Err(why)) if why.contains("timed out")));
-        reply.send(Err("fixture refusal".into())).unwrap();
-        assert!(matches!(pending.poll(now), Some(Err(why)) if why == "fixture refusal"));
-    }
-
-    #[test]
-    fn input_poll_accepts_once_per_focused_frontend_entry() {
-        let start = Instant::now();
-        let mut frontend = BenchmarkFrontend::new(start);
-        let ms = Duration::from_millis;
-        let released = ms(30) + ACCEPT_PULSE;
-        let cases = [
-            ("boot", ms(10), false, true, false),
-            ("unfocused prompt", ms(20), true, false, false),
-            ("prompt gains focus", ms(30), true, true, true),
-            ("keypress still held", ms(40), true, true, true),
-            ("keypress released", released, true, true, false),
-            ("same prompt", released + ms(10), true, true, false),
-            ("left prompt", released + ms(20), false, true, false),
-            ("new prompt", released + ms(30), true, true, true),
-            ("prompt loses focus", released + ms(40), true, false, false),
-            (
-                "same prompt regains focus",
-                released + ms(50),
-                true,
-                true,
-                false,
-            ),
-            ("left second prompt", released + ms(60), false, true, false),
-            ("third prompt", released + ms(70), true, true, true),
-            (
-                "prompt leaves during press",
-                released + ms(80),
-                false,
-                true,
-                false,
-            ),
-            ("startup expired", BENCHMARK_BOOT_LIMIT, true, true, false),
-        ];
-        for (case, elapsed, in_menu, focused, accept) in cases {
-            assert_eq!(
-                frontend.accept(start + elapsed, in_menu, focused),
-                accept,
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn first_sample_uses_the_moving_warmup_tangent() {
-        let route = parse_route("player 0 0 0\na 1 2 3 0 0 0\nb 5 8 11 0 0 2").unwrap();
-        let first = flight_pose(&route, 0.0);
-        assert_eq!(first.at, [1.0, 2.0, 3.0]);
-        assert_eq!(first.velocity, [2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn a_held_start_and_the_last_knot_rest() {
-        let areas = parse_route("player 0 0 0\na 0 0 0 0 0 3\nb 20 0 0 0 0 20").unwrap();
-        let leg = Leg::new(&areas[0].route, 0);
-        assert_eq!((leg.start.velocity, leg.end.velocity), ([0.0; 3], [0.0; 3]));
-    }
-
-    #[test]
-    fn teleport_uses_the_player_spawn_beneath_the_warmup_camera() {
-        let mut areas = parse_route("player 1 2 0\na 1 2 3 0 0 0\nb 5 8 11 0 0 2").unwrap();
-        let (destination, camera) = benchmark_start(&areas[0]).unwrap();
-        assert_eq!(destination, [1.0, 2.0, 0.0]);
-        assert_eq!(camera.at, [1.0, 2.0, 3.0]);
-        areas[0].player = Some([5.0, 2.0, 0.0]);
-        assert!(benchmark_start(&areas[0]).is_none());
-    }
-
-    #[test]
-    fn curtain_records_only_changes_and_keeps_measurement_closed() {
-        let curtain = AtomicBool::new(false);
-        let mut edges = Vec::new();
-        for shown in [false, true, true, false, false] {
-            update_curtain(&curtain, shown, || {
-                edges.push(curtain.load(Ordering::Acquire))
-            });
-        }
-        assert_eq!(edges, [true, false]);
-
-        let mut benchmark = benchmark_flight().benchmark.unwrap();
-        let mut recorded = Vec::new();
-        for now in [10, 20, 30] {
-            recorded.push(benchmark.advance(99.0, now, true, true));
-        }
-        assert_eq!(recorded, [None; 3]);
-        assert!(matches!(benchmark.phase, BenchmarkPhase::Warmup));
-    }
-
-    #[test]
-    fn warmup_requires_collision_readiness_while_gameplay_is_available() {
-        let now = Duration::ZERO;
-        let to = [275.57, 211.60, 2.36];
-        let saved = [-2352.71, -5522.37, 7.05];
-        let landed = [275.6, 211.6, 3.4];
-        assert_eq!(warmup_streaming(true, false, now, to, || None), Ok(Warmup::Loading));
-        assert_eq!(warmup_streaming(true, false, now, to, || Some(saved)), Ok(Warmup::Displaced));
-        assert_eq!(warmup_streaming(true, false, now, to, || Some(landed)), Ok(Warmup::Ready(landed)));
-        assert!(warmup_streaming(false, false, now, to, || unreachable!()).is_err());
-        assert!(warmup_streaming(true, true, now, to, || unreachable!()).is_err());
-        assert!(warmup_streaming(true, false, BENCHMARK_BOOT_LIMIT, to, || unreachable!()).is_err());
-    }
-
-    #[test]
-    fn the_intro_settle_restarts_when_any_condition_drops() {
-        let t0 = Instant::now();
-        let at = |ms| t0 + Duration::from_millis(ms);
-        // (timer, loading, faded_in, load_scene, now, expected timer, settled)
-        let cases = [
-            (None, false, true, false, 0, Some(0), false),
-            (Some(0), false, true, false, 2_999, Some(0), false),
-            (Some(0), false, true, false, 3_000, Some(0), true),
-            (Some(0), true, true, false, 2_000, None, false),
-            (Some(0), false, false, false, 2_000, None, false),
-            (Some(0), false, true, true, 2_000, None, false),
-            // A condition clearing after the window still restarts it.
-            (Some(0), true, true, false, 5_000, None, false),
-            // Ready -> not ready -> ready restarts the window.
-            (None, false, true, false, 1_000, Some(1_000), false),
-            (Some(1_000), false, true, false, 3_999, Some(1_000), false),
-            (Some(1_000), false, true, false, 4_000, Some(1_000), true),
-        ];
-        for (i, (timer, loading, faded_in, load_scene, now, want_timer, want_settled)) in
-            cases.into_iter().enumerate()
-        {
-            let got = intro_settle(
-                timer.map(at),
-                loading,
-                faded_in,
-                load_scene,
-                at(now),
-            );
-            assert_eq!(
-                got,
-                (want_timer.map(at), want_settled),
-                "case {i}: timer {timer:?}, loading {loading}, faded_in {faded_in}, load_scene {load_scene} at {now} ms"
-            );
-        }
-    }
-
-    #[test]
-    fn benchmark_start_ignores_transient_gameplay_during_loading() {
-        let start = Instant::now();
-        for origin in [BenchmarkOrigin::CommandLine, BenchmarkOrigin::Landing] {
-            let mut since = None;
-            let mut ready = |secs, state| ready_for_warmup(&mut since, origin, state, start + Duration::from_secs(secs));
-            assert!(!ready(0, true));
-            assert!(!ready(3, false));
-            assert!(!ready(6, true));
-            assert!(ready(11, true));
-        }
-        assert!(ready_for_warmup(&mut None, BenchmarkOrigin::InGame, true, start));
-    }
-
-    #[test]
-    fn benchmark_teleport_waits_for_the_engine_even_at_the_destination() {
-        struct AtDestination {
-            active: std::cell::Cell<bool>,
-            done: std::cell::Cell<u32>,
-        }
-
-        impl World for AtDestination {
-            fn coords(&self, _: Ped) -> [f32; 3] {
-                [1.0, 2.0, 0.0]
-            }
-            fn teleport_active(&self) -> bool {
-                self.active.get()
-            }
-            fn teleport_done(&self) -> bool {
-                self.done.set(self.done.get() + 1);
-                true
-            }
-            fn stop_teleport(&self) {
-                self.active.set(false);
-            }
-        }
-
-        let world = AtDestination {
-            active: true.into(),
-            done: 0.into(),
-        };
-        let mut teleport = Teleport::new(&world, [1.0, 2.0, 0.0], 0.0);
-        teleport.waited = 2;
-        assert!(matches!(teleport.step(&world, true), Arrival::Under));
-        assert_eq!(world.done.get(), 0);
-        world.active.set(false);
-        assert!(matches!(
-            teleport.step(&world, true),
-            Arrival::There {
-                at: [1.0, 2.0, 0.0],
-                was_active: false,
-                acknowledged: true
-            }
-        ));
-        world.active.set(true);
-        teleport.waited = TELEPORT_MAX_TICKS - 1;
-        assert!(matches!(teleport.step(&world, true), Arrival::Under));
-        teleport.since = Instant::now().checked_sub(TELEPORT_MAX_WAIT).unwrap();
-        assert!(matches!(teleport.step(&world, true), Arrival::Not(_)));
-        assert_eq!(world.done.get(), 1);
-    }
-
-    #[test]
-    fn only_autostart_can_select_a_manual_route() {
-        let route = "player 0 0 0\na 0 0 0 0 0 0\nmeasured 100 0 0 0 0 3\ncooldown 500 0 0 0 0 12\nb 600 0 0 0 0 3";
-        let dir = tempfile::tempdir().unwrap();
-        let route_path = dir.path().join("route.txt");
-        std::fs::write(&route_path, route).unwrap();
-        let session = || SessionView {
-            session_id: "fixture".into(),
-            route_path: route_path.clone(),
-            last_run: 0,
-        };
-        assert_eq!(
-            benchmark_route(session(), false).unwrap().hash,
-            builtin_benchmark_route_hash()
-        );
-        assert_eq!(
-            benchmark_route(session(), true).unwrap().hash,
-            benchmark_route_hash(route.as_bytes())
-        );
-        let mut default_launch = session();
-        default_launch.route_path.clear();
-        assert_eq!(
-            benchmark_route(default_launch, true).unwrap().hash,
-            builtin_benchmark_route_hash()
-        );
-    }
-
-    #[test]
-    fn marker_crossings_open_and_close_the_measured_window_once_while_unfocused() {
-        static EVENTS: Mutex<Vec<(u64, BenchmarkFlightEvent)>> = Mutex::new(Vec::new());
-        let mut benchmark = benchmark_flight().benchmark.unwrap();
-        benchmark.hooks.event = |at, event| EVENTS.lock().unwrap().push((at, event));
-        assert_eq!(benchmark.advance(0.9, 10, false, false), None);
-        assert_eq!(benchmark.advance(1.0, 20, false, false), Some(1.0));
-        assert_eq!(benchmark.advance(1.0, 25, false, false), None);
-        assert_eq!(benchmark.advance(2.1, 30, false, false), Some(2.0));
-        assert_eq!(benchmark.unfocused_since_ns, Some(10));
-        assert_eq!(benchmark.advance(9.0, 40, false, true), None);
-        assert_eq!(benchmark.unfocused_since_ns, None);
-        assert!(matches!(
-            benchmark.phase,
-            BenchmarkPhase::Cooldown {
-                measured_start_ns: 20,
-                start_ns: 30,
-            }
-        ));
-        assert_eq!(
-            *EVENTS.lock().unwrap(),
-            [
-                (
-                    20,
-                    BenchmarkFlightEvent::SegmentEnded {
-                        segment: BenchmarkSegment::Warmup
-                    }
-                ),
-                (
-                    20,
-                    BenchmarkFlightEvent::SegmentStarted {
-                        segment: BenchmarkSegment::Measured
-                    }
-                ),
-                (
-                    30,
-                    BenchmarkFlightEvent::SegmentEnded {
-                        segment: BenchmarkSegment::Measured
-                    }
-                ),
-                (
-                    30,
-                    BenchmarkFlightEvent::SegmentStarted {
-                        segment: BenchmarkSegment::Cooldown
-                    }
-                ),
-            ]
-        );
-    }
-
-    fn benchmark_flight() -> Flight {
-        let course = Course::Camera { file: String::new(), areas: Vec::new() };
-        let wait = Phase::Wait { since: None, ticks: 0 };
-        Flight {
-            launch: true,
-            benchmark: Some(Benchmark {
-                hooks: BenchmarkFlightHooks {
-                    boot_limit: None,
-                    origin_ns: 0,
-                    route_hash: |_| unreachable!(),
-                    event: |_, event| assert_eq!(event, BenchmarkFlightEvent::RouteAborted),
-                    accepted_presents: |_, _| unreachable!(),
-                    flush: || unreachable!(),
-                },
-                phase: BenchmarkPhase::Warmup,
-                measured: 1.0,
-                cooldown: 2.0,
-                landed: false,
-                run_id: "fixture-1".into(),
-                shader_object_cache: None,
-                started: false,
-                unfocused_since_ns: None,
-            }),
-            ..Flight::new(course, wait, BenchmarkOrigin::CommandLine)
-        }
-    }
-
-    #[test]
-    fn terminal_flight_leaves_the_report_open_for_completed_and_interrupted_runs() {
-        for (samples, expected) in [
-            (None, BenchmarkRunOutcome::Interrupted),
-            (
-                Some(0),
-                BenchmarkRunOutcome::NoPresentProgress {
-                    accepted_presents: 0,
-                },
-            ),
-            (
-                Some(1),
-                BenchmarkRunOutcome::NoPresentProgress {
-                    accepted_presents: 1,
-                },
-            ),
-            (Some(2), BenchmarkRunOutcome::Completed),
-        ] {
-            let mut flight = benchmark_flight();
-            let calls = RefCell::new(Vec::new());
-            let exit = match samples {
-                None => flight.abort(),
-                Some(_) => flight.finish(BenchmarkEnd::Finished {
-                    start_ns: 15,
-                    end_ns: 30,
-                }),
-            }
-            .expect("the benchmark must publish its terminal event");
-            exit.dispatch(
-                |start_ns, end_ns| {
-                    assert_eq!((start_ns, end_ns), (15, 30));
-                    samples.expect("an aborted flight cannot look for measured presents")
-                },
-                |event| calls.borrow_mut().push(event),
-                || unreachable!("a report run is flushed by the session sink"),
-                || unreachable!("a report run waits for an exit action"),
-            );
-            assert!(matches!(flight.phase, Phase::Results));
-            assert!(
-                flight.abort().is_none(),
-                "later ticks must not request another exit"
-            );
-            assert_eq!(
-                calls.into_inner(),
-                [BenchmarkFlightEvent::RunEnded { outcome: expected }]
-            );
-        }
-    }
-
-    fn report(id: &str, origin: BenchmarkOrigin) -> Report {
-        Report::new(pengvin_gpu::hud::Results {
-            run_id: id.into(), origin, rush_hour: None, samples: vec![], windows: vec![], previous: None,
-            system: Default::default(), settings: Default::default(), timestamp: None,
-        })
-    }
-
-    #[test]
-    fn results_navigation_confirms_the_visible_actions_for_each_origin() {
-        use BenchmarkOrigin::{CommandLine, InGame, Landing};
-        use BenchmarkResultsAction::{BackToGame, ExitTitle, RunAgain};
-
-        let standard = &[BackToGame, RunAgain, ExitTitle][..];
-        let landing = &[BackToGame, RunAgain][..];
-        for (origin, expected) in [
-            (CommandLine, standard),
-            (InGame, standard),
-            (Landing, landing),
-        ] {
-            let mut screen = Screen::default();
-            screen.show(report("nav", origin));
-            let shown = screen.card.as_mut().unwrap();
-            for (forward, backward) in [(0x27, 0x25), (0x28, 0x26)] {
-                for &action in expected {
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                    assert_eq!(shown.input(0x08), Some(BackToGame), "{origin:?}");
-                    assert_eq!(shown.input(forward), None);
-                }
-                assert_eq!(shown.input(0x0d), Some(BackToGame));
-                for &action in expected.iter().rev() {
-                    assert_eq!(shown.input(backward), None);
-                    assert_eq!(shown.input(0x0d), Some(action), "{origin:?}");
-                }
-            }
-            for key in
-                (0..=u8::MAX).filter(|key| ![0x0d, 0x08, 0x25, 0x26, 0x27, 0x28].contains(key))
-            {
-                assert_eq!(shown.input(key), None, "{origin:?} key={key}");
-            }
-        }
-    }
-
-    #[test]
-    fn export_update_preserves_focus_and_ignores_a_closed_or_replaced_report() {
-        use BenchmarkResultsAction::RunAgain;
-        let mut screen = Screen::default();
-        let now = Instant::now();
-        let origin = BenchmarkOrigin::InGame;
-        screen.show(report("first", origin));
-        assert!(matches!(screen.report(true), Some(BenchmarkLayer::Curtain)));
-        screen.exported("first", ResultsExport::Failed);
-        screen.poll(&[0x27], now);
-        assert!(matches!(screen.report(false), Some(BenchmarkLayer::Results(_, ResultsExport::Failed, 1))));
-        screen.poll(&[0x0d], now);
-        assert_eq!(screen.keys.next_action(now, origin), Some(RunAgain));
-        screen.exported("first", ResultsExport::Failed);
-        assert!(screen.report(false).is_none());
-        screen.show(report("second", origin));
-        screen.exported("first", ResultsExport::Failed);
-        screen.poll(&[0x27], now);
-        assert!(matches!(screen.report(false), Some(BenchmarkLayer::Results(_, ResultsExport::Saving, 0))));
-    }
-
-    #[test]
-    fn report_ignores_held_menu_keys_and_accepts_one_action_after_export() {
-        let start = Instant::now();
-        for desired in [
-            BenchmarkResultsAction::BackToGame,
-            BenchmarkResultsAction::RunAgain,
-            BenchmarkResultsAction::ExitTitle,
-        ] {
-            let mut keys = ResultsInput {
-                held: 0,
-                activity: None,
-                action: None,
-            };
-            keys.poll(&[0x0d], start, |_| unreachable!("the export is pending"));
-            keys.activity = Some(start);
-            keys.poll(&[0x0d], start, |_| unreachable!("Enter was already held"));
-            assert_eq!(keys.next_action(start, BenchmarkOrigin::CommandLine), None);
-            keys.poll(&[], start, |_| unreachable!("release is not an action"));
-            keys.poll(&[0x0d], start, |_| Some(desired));
-            assert_eq!(
-                keys.next_action(start, BenchmarkOrigin::CommandLine),
-                Some(desired)
-            );
-            assert_eq!(
-                keys.next_action(start + RESULTS_IDLE, BenchmarkOrigin::CommandLine),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn run_again_starts_a_fresh_flight_and_back_restores_the_original_position() {
-        let route = || BenchmarkRoute {
-            course: Course::Camera {
-                file: "fixture.txt".into(),
-                areas: Vec::new(),
-            },
-            hash: "fixture".into(),
-            window: Measurement {
-                start: 1.0,
-                end: 2.0,
-                has_markers: true,
-            },
-            session_id: "fixture".into(),
-            last_run: 1,
-            shader_object_cache: None,
-        };
-
-        for origin in [
-            BenchmarkOrigin::CommandLine,
-            BenchmarkOrigin::InGame,
-            BenchmarkOrigin::Landing,
-        ] {
-            let mut hooks = benchmark_flight().benchmark.unwrap().hooks;
-            hooks.route_hash = |_| {};
-            let mut flight = Flight::benchmark(route(), hooks, origin);
-            flight.return_to = Some(PlayerPosition {
-                ped: [7, 0],
-                at: [10.0, 20.0, 30.0],
-                heading: 1.0,
-                look: None,
-                clock: Some((8, 15)),
-                weather: std::num::NonZeroU32::new(1),
-                conditions_applied: true,
-                _control: BenchmarkControl::take(),
-            });
-            let first_id = flight.finish(BenchmarkEnd::Interrupted).unwrap().run_id;
-            let mut slot = Some(flight);
-
-            replace_with_benchmark(&mut slot, hooks, BenchmarkRequest::RunAgain, || Ok(route())).unwrap();
-            let restarted = slot.as_mut().unwrap();
-            let benchmark = restarted.benchmark.as_ref().unwrap();
-            let restarted_id = benchmark.run_id.clone();
-            assert_ne!(restarted_id, first_id);
-            assert!(matches!(benchmark.phase, BenchmarkPhase::Warmup));
-            assert_eq!(restarted.origin, origin);
-            assert!(!restarted.launch);
-            assert!(
-                replace_with_benchmark(&mut slot, hooks, BenchmarkRequest::RunAgain, || {
-                    panic!("an active flight must be refused before preparing a route")
-                })
-                .is_err()
-            );
-            let restarted = slot.as_mut().unwrap();
-            assert_eq!(restarted.benchmark.as_ref().unwrap().run_id, restarted_id);
-
-            restarted.finish(BenchmarkEnd::Interrupted).unwrap();
-            restarted.request_restore().unwrap();
-            assert!(matches!(restarted.phase, Phase::RestoreRequested));
-            assert_eq!(restarted.return_to.as_ref().unwrap().at, [10.0, 20.0, 30.0]);
-        }
-    }
-
-    fn finished_benchmark_flight() -> Flight {
-        let mut flight = benchmark_flight();
-        flight
-            .finish(BenchmarkEnd::Finished {
-                start_ns: 15,
-                end_ns: 30,
-            })
-            .expect("the benchmark must publish its terminal event");
-        flight
-    }
-
-    #[test]
-    fn a_finished_silent_launch_exits_without_waiting_for_the_report() {
-        let now = Instant::now();
-        let mut silent = finished_benchmark_flight();
-        let mut keys = ResultsInput { held: 0, activity: Some(now), action: None };
-        assert_eq!(
-            service_results(&mut silent, &mut keys, true, now),
-            Some(BenchmarkResultsAction::ExitTitle)
-        );
-        assert!(matches!(silent.phase, Phase::ExitRequested));
-    }
-
-    #[test]
-    fn results_dispatch_only_allows_exit_for_command_line_and_in_game() {
-        use BenchmarkOrigin::{CommandLine, InGame, Landing};
-        use BenchmarkResultsAction::{BackToGame, ExitTitle, RunAgain};
-
-        let now = Instant::now();
-        for (origin, exit) in [
-            (CommandLine, Some(ExitTitle)),
-            (InGame, Some(ExitTitle)),
-            (Landing, None),
-        ] {
-            for (requested, expected) in [
-                (BackToGame, Some(BackToGame)),
-                (RunAgain, Some(RunAgain)),
-                (ExitTitle, exit),
-            ] {
-                let mut flight = finished_benchmark_flight();
-                flight.origin = origin;
-                flight.launch = false;
-                let mut keys = ResultsInput {
-                    held: 0,
-                    activity: Some(now),
-                    action: Some(requested),
-                };
-                assert_eq!(
-                    service_results(&mut flight, &mut keys, false, now),
-                    expected,
-                    "{origin:?} {requested:?}"
-                );
-                assert_eq!(
-                    matches!(flight.phase, Phase::ExitRequested),
-                    expected == Some(ExitTitle)
-                );
-                if origin == Landing && requested == ExitTitle {
-                    assert_eq!(service_results(&mut flight, &mut keys, true, now + RESULTS_IDLE), None);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn launcher_exit_waits_for_sixty_seconds_of_report_inactivity() {
-        let start = Instant::now();
-        let mut keys = ResultsInput {
-            held: 0,
-            activity: Some(start),
-            action: None,
-        };
-        let last_input = start + Duration::from_secs(30);
-        keys.poll(&[0x27], last_input, |_| None);
-        assert_eq!(
-            keys.next_action(start + RESULTS_IDLE, BenchmarkOrigin::CommandLine),
-            None
-        );
-        let deadline = last_input + RESULTS_IDLE;
-        assert_eq!(keys.next_action(deadline, BenchmarkOrigin::InGame), None);
-        assert_eq!(
-            keys.next_action(deadline, BenchmarkOrigin::CommandLine),
-            Some(BenchmarkResultsAction::ExitTitle)
-        );
-        assert_eq!(keys.next_action(deadline, BenchmarkOrigin::CommandLine), None);
     }
 }

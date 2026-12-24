@@ -1,7 +1,7 @@
 // The boot screen's Saves picker (`pengvin pick-save`): a playthrough, then one of its story saves to start the title
 // from. Esc cancels; a save is picked by click, Enter or double-click on its row.
 import { ScrollView } from "std-widgets.slint";
-import { Ink, Action, ActionKind, Pressable, Select, SectionTitle, Caption } from "kit.slint";
+import { Ink, Locale, Action, ActionKind, Pressable, Select, SectionTitle, Caption } from "kit.slint";
 
 export struct SaveRow {
     title: string,
@@ -23,7 +23,7 @@ export component PickWindow inherits Window {
         if root.selected * 52px < -list.content-y { list.content-y = -root.selected * 52px; }
         if (root.selected + 1) * 52px > list.visible-height - list.content-y { list.content-y = list.visible-height - (root.selected + 1) * 52px; }
     }
-    title: "Saves";
+    title: Locale.t("Saves");
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 560px;
     min-width: 420px;
@@ -47,11 +47,11 @@ export component PickWindow inherits Window {
         }
         VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-3;
-            SectionTitle { text: "Saves"; }
-            Caption { text: "Pick a save to start from."; font-size: Ink.body-size; }
+            SectionTitle { text: Locale.t("Saves"); }
+            Caption { text: Locale.t("Pick a save to start from."); font-size: Ink.body-size; }
             HorizontalLayout {
                 spacing: Ink.space-3;
-                Text { text: "Playthrough"; color: Ink.text; font-size: Ink.body-size; vertical-alignment: center; }
+                Text { text: Locale.t("Playthrough"); color: Ink.text; font-size: Ink.body-size; vertical-alignment: center; }
                 Select {
                     horizontal-stretch: 1;
                     model: root.playthroughs;
@@ -59,7 +59,7 @@ export component PickWindow inherits Window {
                     picked(index) => { root.playthrough = index; root.selected = 0; root.playthrough-picked(index); }
                 }
             }
-            if root.saves.length == 0: Caption { text: "No saves in this playthrough yet."; font-size: Ink.body-size; }
+            if root.saves.length == 0: Caption { text: Locale.t("No saves in this playthrough yet."); font-size: Ink.body-size; }
             list := ScrollView {
                 vertical-stretch: 1;
                 min-height: 200px;
@@ -87,14 +87,14 @@ export component PickWindow inherits Window {
             }
             Caption {
                 text: root.pad
-                    ? "Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel"
-                    : "↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel";
+                    ? Locale.t("Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel")
+                    : Locale.t("↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel");
             }
             HorizontalLayout {
                 spacing: Ink.space-2; padding-top: Ink.space-2; alignment: end;
-                Action { label: "Cancel"; activate => { root.cancel(); } }
+                Action { label: Locale.t("Cancel"); activate => { root.cancel(); } }
                 Action {
-                    label: "Load"; kind: ActionKind.primary; enabled: root.saves.length > 0;
+                    label: Locale.t("Load"); kind: ActionKind.primary; enabled: root.saves.length > 0;
                     activate => { root.load(root.playthrough, root.selected); }
                 }
             }

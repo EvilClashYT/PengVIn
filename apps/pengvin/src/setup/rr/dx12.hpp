@@ -1,6 +1,9 @@
 #pragma once
+#include "nearest.hpp"
 #include "resources.hpp"
+#include "steps.hpp"
 #include <cstdio>
+#include <optional>
 
 #define WIN __attribute__((ms_abi))
 
@@ -158,7 +161,27 @@ struct Location {
 struct State {
     const Methods *methods;
     Pipeline pipeline;
+    Network network;
+    const Layer *layer{};
+    const Step *step{};
+    std::vector<u32> code;
+    u32 wave{};
     State(const Methods *m, VkDevice d) : methods(m), pipeline(d) {}
+
+    void finish(const std::array<Resource *, 32> &resources) {
+        u32 halves = 0;
+        for (u32 i = 0; i < pipeline.bindings.size(); ++i) {
+            const auto &b = pipeline.bindings[i];
+            if (b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
+            const bool half = isHalf(resources[b.first]->desc.format);
+            for (u32 at = b.first; at < b.first + b.count; ++at)
+                if (isHalf(resources[at]->desc.format) != half) throw std::runtime_error("Mixed denoiser formats");
+            halves |= u32(half) << i;
+        }
+        const auto rounded = Nearest::round(code, halves);
+        pipeline.init(rounded.data(), rounded.size() * sizeof(u32), wave);
+        code.clear();
+    }
 };
 struct ComputeDesc {
     Root *root;
@@ -170,7 +193,11 @@ struct List {
     const Methods *methods;
     Device *device;
     Commands commands;
+    State *state{};
     Pipeline *pass{};
+    const Network *network{};
+    const Layer *layer{};
+    std::optional<Dispatch> held;
     Root *root{};
     Resource **tables[2]{};
     u64 constants[2]{};
@@ -184,22 +211,41 @@ struct Error {
     }
 };
 
+struct Pool {
+    using Digest = std::array<u64, 2>;
+
+    std::deque<Resource> resources;
+    std::deque<State> states;
+    std::vector<std::pair<Digest, State *>> programs;
+    bool ready{};
+
+    State *find(const Digest &digest) {
+        for (auto &[known, state] : programs)
+            if (known == digest) return state;
+        return nullptr;
+    }
+};
+
 struct Device {
     const Methods *methods;
     VkDevice vk;
+    bool matrices;
     VkPhysicalDeviceMemoryProperties memory;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkSampler sampler{};
     std::deque<Heap> heaps;
     std::deque<Root> roots;
+    std::shared_ptr<Pool> pool;
+    bool sparse;
+    static constexpr u64 mapBytes = 4 << 20;
+    Resource *mask{}, *maps{};
     std::deque<Resource> resources;
-    std::deque<State> states;
     List list;
     Error error;
     size_t initialized{};
     std::vector<VkImageMemoryBarrier> transitions;
 
-    Device(VkPhysicalDevice gpu, VkDevice vk);
+    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool);
     ~Device() { vkDestroySampler(vk, sampler, nullptr); }
     template <class F> u32 create(F body) noexcept {
         try {
@@ -223,6 +269,8 @@ struct Device {
         return false;
     }
     Resource *allocate(ResourceDesc desc, bool upload = false);
+    Resource &lend(ResourceDesc desc);
+    Resource *share(ResourceDesc desc, size_t index);
     void planTransitions();
     void prepare(VkCommandBuffer cmd);
 };
@@ -232,7 +280,7 @@ static_assert(offsetof(List, methods) == 0);
 static_assert(offsetof(Resource, methods) == 0);
 static_assert(sizeof(Methods) == 44 * sizeof(Method));
 
-inline Resource *Device::allocate(ResourceDesc desc, bool upload) {
+inline const Methods *resourceMethods() {
     static const Methods ops = [] {
         Methods m;
         m.set(7, [] WIN(Resource *r, const Guid *, Device **out) {
@@ -251,16 +299,32 @@ inline Resource *Device::allocate(ResourceDesc desc, bool upload) {
         m.set(11, [] WIN(Resource *r) { return Address(r->upload.data()); });
         return m;
     }();
-    auto &r = resources.emplace_back(&ops, this, vk, desc);
+    return &ops;
+}
+
+inline Resource *Device::allocate(ResourceDesc desc, bool upload) {
+    auto &r = resources.emplace_back(resourceMethods(), this, vk, desc);
     r.allocate(memory, upload);
+    // Where a filter does not run, its network reads what is left there. That of another filter smears its picture.
+    if (sparse && desc.dimension == 1 && !upload && desc.width >= mapBytes) maps = &r;
     return &r;
+}
+
+inline Resource &Device::lend(ResourceDesc desc) {
+    auto &r = pool->resources.emplace_back(resourceMethods(), nullptr, vk, desc);
+    r.allocate(memory, false);
+    return r;
+}
+
+inline Resource *Device::share(ResourceDesc desc, size_t index) {
+    if (!sparse) return allocate(desc);
+    return &resources.emplace_back(this, index < pool->resources.size() ? pool->resources[index] : lend(desc));
 }
 
 inline void Device::planTransitions() {
     transitions.clear();
-    for (; initialized < resources.size(); ++initialized) {
-        const auto &r = resources[initialized];
-        if (!r.image) continue;
+    const auto prepare = [&](const Resource &r) {
+        if (!r.image || r.borrowed) return;
         VkImageMemoryBarrier init{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         init.image = r.image;
         init.subresourceRange = Resource::color;
@@ -268,7 +332,10 @@ inline void Device::planTransitions() {
         init.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         init.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         transitions.push_back(init);
-    }
+    };
+    for (; initialized < resources.size(); ++initialized) prepare(resources[initialized]);
+    if (!pool->ready)
+        for (const auto &r : pool->resources) prepare(r);
 }
 
 inline void Device::prepare(VkCommandBuffer cmd) {
@@ -300,12 +367,38 @@ inline Methods deviceMethods() {
     });
     m.set(11, [] WIN(Device *d, const ComputeDesc *desc, const Guid *, State **out) {
         return d->create([&] {
-            State &state = d->states.emplace_back(&object, d->vk);
+            Pool::Digest digest{};
+            if (desc->size >= 20) std::memcpy(digest.data(), static_cast<const char *>(desc->code) + 4, sizeof(digest));
+            if (auto *known = d->pool->find(digest)) {
+                *out = known;
+                return;
+            }
+            State &state = d->pool->states.emplace_back(&object, d->vk);
+            state.pipeline.gated = d->sparse;
+            state.layer = layer(desc->code, desc->size);
+            if (state.layer && (!d->matrices || matrix(*state.layer))) {
+                state.network.init(state.pipeline, *state.layer, d->matrices);
+                d->pool->programs.emplace_back(digest, &state);
+                *out = &state;
+                return;
+            }
+            if (d->sparse && (state.step = step(desc->code, desc->size))) {
+                state.step->init(state.pipeline);
+                d->pool->programs.emplace_back(digest, &state);
+                *out = &state;
+                return;
+            }
             Translation translator;
             u32 wave{};
-            auto spv = translator.compile(desc->code, desc->size, wave);
+            auto spv = translator.compile(desc->code, desc->size, wave, d->matrices);
             state.pipeline.bindings = std::move(translator.bindings);
-            state.pipeline.init(spv.data, spv.size, wave);
+            if (Nearest::writes(spv)) {
+                state.code = std::move(spv);
+                state.wave = wave;
+            } else {
+                state.pipeline.init(spv.data(), spv.size() * sizeof(u32), wave);
+            }
+            d->pool->programs.emplace_back(digest, &state);
             *out = &state;
         });
     });

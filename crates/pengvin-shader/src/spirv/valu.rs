@@ -42,31 +42,6 @@ const LOG2_DIRECT: [f64; 12] = {
     q
 };
 
-#[cfg(test)]
-pub(crate) fn log2_in_f64(x: u32) -> u32 {
-    let x = if x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x };
-    if x & 0x7fff_ffff > 0x7f80_0000 || x == 0x7f80_0000 {
-        return x;
-    }
-    if x & 0x7fff_ffff == 0 {
-        return 0xff80_0000;
-    }
-    if x & 0x8000_0000 != 0 {
-        return 0xffc0_0000;
-    }
-    let (m, e) = log2_reduce(x);
-    let t = f64::from(f32::from_bits(m)) - 1.0;
-    let u = (t - f64::from_bits(LOG2_CENTRE)) * f64::from_bits(LOG2_SCALE);
-    let q = LOG2_SERIES[1..].iter().fold(f64::from_bits(LOG2_SERIES[0]), |q, &c| q * u + f64::from_bits(c));
-    ((f64::from(e as i32) + t * q) as f32).to_bits()
-}
-
-#[cfg(test)]
-fn log2_reduce(x: u32) -> (u32, u32) {
-    let (m, e) = (x & 0x007f_ffff | 0x3f80_0000, (x >> 23).wrapping_sub(127));
-    if m > 0x3fb5_04f3 { (m - 0x0080_0000, e.wrapping_add(1)) } else { (m, e) }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wide {
     F32,
@@ -257,7 +232,9 @@ impl<'a> LoweringCtx<'a> {
             "v_nop" | "v_pipeflush" | "v_clrexcp" => return Ok(()),
             "v_readfirstlane_b32" => {
                 let src0 = self.read_op_u32(&v.src[0]);
-                let res = if self.w64.active() {
+                let res = if self.w64.uniform_inputs.contains(&inst.offset) {
+                    src0
+                } else if self.w64.active() {
                     if let Some(def_val) = self.w64_readfirstlane_deferred(inst.offset, src0) {
                         def_val
                     } else if self.w64_local_half
@@ -349,7 +326,7 @@ impl<'a> LoweringCtx<'a> {
                         }
                     } else {
                         let saved = self.b.load(u32_ty, slot);
-                        if lr.pure {
+                        if lr.pure || self.saved_lane_reads.contains(&inst.offset) {
                             saved
                         } else {
                             let src0 = self.read_op_u32(&v.src[0]);
@@ -522,7 +499,11 @@ impl<'a> LoweringCtx<'a> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 let s0 = self.read_op_u32(&v.src[0]);
                 let s1 = self.read_op_u32(&v.src[1]);
-                let lane = self.subgroup_local_id();
+                let lane = if self.wave_halves && self.opts.nvk_ir() {
+                    self.w64_lane_id()
+                } else {
+                    self.subgroup_local_id()
+                };
                 let u32_ty = self.b.ty_u32();
                 let bool_ty = self.b.ty_bool();
                 let one = self.b.const_u32(1);
@@ -535,7 +516,7 @@ impl<'a> LoweringCtx<'a> {
                         && !self.w64.active())
                         || self.nvidia_shapes;
                     let result = if name == "v_mbcnt_lo_u32_b32" {
-                        let low = if self.nvidia_shapes && (!self.wave64 || self.wave_halves) {
+                        let low = if self.nvidia_shapes && !self.wave64 {
                             lane
                         } else {
                             self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32])
@@ -551,7 +532,7 @@ impl<'a> LoweringCtx<'a> {
                         && low == s1
                     {
                         self.b.emit_res(OP_I_ADD, u32_ty, &[base, lane])
-                    } else if self.nvidia_shapes && (!self.wave64 || self.wave_halves) {
+                    } else if self.nvidia_shapes && !self.wave64 {
                         s1
                     } else {
                         let low = self.b.glsl(u32_ty, GLSL_U_MIN, &[lane, c32]);
@@ -741,8 +722,9 @@ impl<'a> LoweringCtx<'a> {
                         let one = self.float_const(kind.bits(), 1.0);
                         self.b.emit_res(OP_F_DIV, ty, &[one, a])
                     }
-                    Some("sin") => self.turns(ty, a, RADV_ALU_SIN_TURNS, false),
-                    Some("cos") => self.turns(ty, a, RADV_ALU_COS_TURNS, true),
+                    Some("sin") => self.turns(ty, a, OP_SIN_TURNS, false),
+                    Some("cos") => self.turns(ty, a, OP_COS_TURNS, true),
+                    Some("log") if kind == Num::F32 && self.opts.nvk_sfu() => self.nvk_log(a),
                     Some("log") if kind == Num::F32 && !self.opts.target.log2 => self.wide_log2(a),
                     Some("fract") if kind == Num::F32 => {
                         let r = self.b.glsl(f32_ty, GLSL_FRACT, &[a]);
@@ -833,7 +815,11 @@ impl<'a> LoweringCtx<'a> {
                 let b = self.read_valu_f32(v, 1);
                 let c = self.read_valu_f32(v, 2);
                 let fma = self.b.glsl(f32_ty, GLSL_FMA, &[a, b, c]);
-                let vcc = if self.opts.target.nvidia_shapes || self.amd_lane_elision() || self.w64.active() {
+                let vcc = if self.opts.target.nvidia_shapes
+                    || self.compact_lanes
+                    || self.amd_lane_elision()
+                    || self.w64.active()
+                {
                     self.read_lane_mask_bit(&Operand::Scalar {
                         code: 106,
                         dwords: 1 + u8::from(self.wave64),
@@ -1238,6 +1224,9 @@ impl<'a> LoweringCtx<'a> {
                     let sh = self.bit_index(c, false);
                     let s = self.b.emit_res(OP_I_ADD, u32_ty, &[a, b]);
                     self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[s, sh])
+                } else if name == "v_lshl_add_u32" && self.opts.nvk_ir() && let Some(sh) = self.b.const_u32_val(b) {
+                    let factor = self.b.const_u32(1 << (sh & 31));
+                    self.b.nvk_imad(a, factor, c)
                 } else {
                     let sh = self.bit_index(b, false);
                     let s = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, sh]);
@@ -1280,6 +1269,9 @@ impl<'a> LoweringCtx<'a> {
                 };
                 let r = if name.starts_with("v_mul_hi") {
                     self.extended_hi(if signed { OP_S_MUL_EXTENDED } else { OP_U_MUL_EXTENDED }, a24, b24)
+                } else if name.starts_with("v_mad") && self.opts.nvk_ir() {
+                    let c = self.read_valu_u32(v, 2);
+                    self.b.nvk_imad(a24, b24, c)
                 } else {
                     let prod = self.b.emit_res(OP_I_MUL, u32_ty, &[a24, b24]);
                     if name.starts_with("v_mad") {
@@ -1354,6 +1346,11 @@ impl<'a> LoweringCtx<'a> {
                 let hi = self.read_valu_u32(v, 0);
                 let lo = self.read_valu_u32(v, 1);
                 let sh_raw = self.read_valu_u32(v, 2);
+                if name == "v_alignbyte_b32" && self.opts.nvk_ir() {
+                    let value = self.b.nvk_alignbyte(hi, lo, sh_raw);
+                    self.write_valu_dst_u32(v, value);
+                    return Ok(());
+                }
                 let sh = if name == "v_alignbit_b32" {
                     self.bit_index(sh_raw, false)
                 } else {
@@ -1655,9 +1652,7 @@ impl<'a> LoweringCtx<'a> {
     fn cvt_f32_i32_sat(&mut self, a: u32, signed: bool) -> u32 {
         let u32_ty = self.b.ty_u32();
         if self.opts.target.f2i_sat && !self.opts.strip_custom_ext_for_validation {
-            let ext = self.b.import_ext(RADV_ALU_EXT_NAME);
-            let op = if signed { RADV_ALU_F2I32_SAT } else { RADV_ALU_F2U32_SAT };
-            return self.b.ext_inst(u32_ty, ext, op, &[a]);
+            return self.b.emit_res(if signed { OP_F2I_SAT } else { OP_F2U_SAT }, u32_ty, &[a]);
         }
         let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
@@ -1784,13 +1779,9 @@ impl<'a> LoweringCtx<'a> {
             }
         };
 
-        let is_scalar_uniform = self.w64.active()
-            && !self.in_region
-            && v.dpp.is_none()
-            && v.sdwa.is_none()
-            && v.src
-                .iter()
-                .all(|o| !matches!(o, Operand::Vector { .. } | Operand::Attr { .. }));
+        let is_scalar_uniform = !self.in_region && (self.w64.uniform_inputs.contains(&inst.offset)
+            || self.w64.active() && v.dpp.is_none() && v.sdwa.is_none()
+                && v.src.iter().all(|o| !matches!(o, Operand::Vector { .. } | Operand::Attr { .. })));
         if is_cmpx {
             let (lo, hi) = if is_scalar_uniform {
                 let zero = self.b.const_u32(0);
@@ -1946,8 +1937,7 @@ impl<'a> LoweringCtx<'a> {
     /// exact where the card's instruction is (whole, half and quarter turns).
     fn turns(&mut self, ty: u32, a: u32, op: u32, cosine: bool) -> u32 {
         if self.opts.target.turns && !self.opts.strip_custom_ext_for_validation {
-            let ext = self.b.import_ext(RADV_ALU_EXT_NAME);
-            return self.b.ext_inst(ty, ext, op, &[a]);
+            return self.b.emit_res(op, ty, &[a]);
         }
         let (f32_ty, u32_ty, bool_ty) = (self.b.ty_f32(), self.b.ty_u32(), self.b.ty_bool());
         let half = ty != f32_ty;
@@ -1964,7 +1954,9 @@ impl<'a> LoweringCtx<'a> {
         };
         let flags = if cosine { super::turns::TURNS_COSINE } else { 0 } | if half { super::turns::TURNS_HALF } else { 0 };
         let flags = self.b.const_u32(flags);
-        let r = if self.harness.is_some() {
+        let r = if !half && self.opts.nvk_sfu() {
+            self.nvk_turns(angle, cosine)
+        } else if self.harness.is_some() {
             super::turns::write_turns_inline(&mut self.b, angle, flags)
         } else {
             let function = self.turns_function();
@@ -3096,15 +3088,17 @@ impl<'a> LoweringCtx<'a> {
 
     fn mixed_fma_f16(&mut self, ops: [u32; 3], clamp: bool) -> u32 {
         use super::rounding::Rounds;
-        let ext = self.b.import_ext(RADV_ALU_EXT_NAME);
         let f16_ty = self.b.ty_f16();
-        let op = RADV_ALU_MIX_F16 + if clamp { 2 } else { 0 };
-        match self.half_rounds() {
-            Rounds::Host | Rounds::NearestSub => self.b.ext_inst(f16_ty, ext, op, &ops),
-            Rounds::TowardZero => self.b.ext_inst(f16_ty, ext, op + 1, &ops),
+        let [a, b, c] = ops;
+        let how = if clamp { MIX_F16_CLAMP } else { 0 };
+        let half = self.half_rounds();
+        let mut mixed = |how: u32| self.b.emit_res(OP_MIX_F16, f16_ty, &[how, a, b, c]);
+        match half {
+            Rounds::Host | Rounds::NearestSub => mixed(how),
+            Rounds::TowardZero => mixed(how | MIX_F16_TOWARD_ZERO),
             Rounds::ByVariable => {
-                let near = self.b.ext_inst(f16_ty, ext, op, &ops);
-                let rtz = self.b.ext_inst(f16_ty, ext, op + 1, &ops);
+                let near = mixed(how);
+                let rtz = mixed(how | MIX_F16_TOWARD_ZERO);
                 self.by_rounding_mode(near, rtz)
             }
         }
@@ -3228,6 +3222,7 @@ impl<'a> LoweringCtx<'a> {
                 if self.in_region
                     && (self.w64.active()
                         || self.opts.target.nvidia_shapes
+                        || self.compact_lanes
                         || self.amd_lane_elision()
                         || self.native_lane_predicates && !self.quads && self.exec_all && code <= 106)
                     && let Some(&(pred, 0, _, _)) = self.region_pending.get(&c)
@@ -3821,6 +3816,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn bits_toward_zero(&mut self, bits: u32) -> u32 {
+        if self.opts.nvk_vectors() {
+            return self.b.nvk_half_rtz(bits);
+        }
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let (c13, c16, c23) = (self.b.const_u32(13), self.b.const_u32(16), self.b.const_u32(23));

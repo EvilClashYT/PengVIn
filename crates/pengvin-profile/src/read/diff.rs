@@ -67,6 +67,10 @@ pub(crate) fn segments(recording: &Recording) -> Segments {
             None => {}
         }
     }
+    for (id, began) in arrived {
+        let name = recording.entity_name(code, id).unwrap_or_else(|| format!("stop {}", id + 1));
+        out.insert((id, 1), (format!("at {name}"), began, recording.ended));
+    }
     out
 }
 

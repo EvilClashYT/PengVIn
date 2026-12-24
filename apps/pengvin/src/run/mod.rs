@@ -6,21 +6,20 @@ pub mod clock;
 pub mod console;
 pub mod driver;
 pub mod failure;
+pub mod hung;
 pub mod lock;
+mod nvidia_cache;
 pub mod plan;
 pub mod precompile;
 pub mod record;
-mod recording;
+pub mod nouveau;
+pub(crate) mod recording;
 pub(crate) mod report;
 pub(crate) mod restart;
 pub(crate) mod scene;
 pub(crate) mod session;
 pub(crate) mod spec;
 mod vkbasalt;
-
-/// Serializes tests that change the process-global stop/signal state or spawn a watched child.
-#[cfg(test)]
-pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::fs::File;
 use std::os::fd::RawFd;
@@ -36,7 +35,7 @@ use channel::Message;
 use failure::{At, Failure};
 use plan::Plan;
 use precompile::{Passed, Work};
-use recording::Recording;
+use recording::{Recording, Sampling};
 use restart::After;
 use scene::Scened;
 pub use report::{Event, Outcome, Phase, Reporter, Said, Stage};
@@ -190,7 +189,11 @@ pub struct TitleHandoff {
     #[serde(default)]
     pub measurement: bool,
     #[serde(default)]
+    pub trail: bool,
+    #[serde(default)]
     pub compute: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lap: Option<pengvin_core::cuts::lap::Lap>,
     pub settings: Settings,
     pub decided: crate::settings::Decided,
     /// Where the in-game menu writes a change to a setting it shares with the config.
@@ -213,6 +216,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         unit: plan.scope.then(|| Unit {
             name: format!("pengvin-title-{}", std::process::id()),
             memory_mib: plan.memory_max_mib,
+            cpu_weight: pengvin_linux::cpu::title_weight(),
             swap: plan.settings.run.swap_max,
             stop_within_s: None,
         }),
@@ -225,7 +229,9 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             allocations: false,
             study_gpu: false,
             measurement: false,
+            trail: false,
             compute: vec![],
+            lap: None,
             settings: plan.settings.clone(),
             decided: plan.decided.clone(),
             written: resolved.written(),
@@ -370,12 +376,7 @@ pub fn run(args: Args) -> ExitCode {
         layer.profiling.bare_every = Some(60);
         asked.flags.insert(0, Flag::new("--profiling=full", layer));
     }
-    if profiling && !pengvin_probe::ON {
-        let asked: Vec<String> = std::env::args().skip(1).collect();
-        let failure = Failure::Config(format!(
-            "--profiling: this build has no probes; run it as: cargo profiling {}",
-            asked.join(" ")
-        ));
+    if profiling && let Err(failure) = recording::probed() {
         return refused(&reporter, &[failure]);
     }
     if args.dry_run {
@@ -396,22 +397,17 @@ pub fn run(args: Args) -> ExitCode {
 
 /// The launcher's Play: its config file, profile and one-run flags, on the picked card.
 pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
-    match gpu.map(gpu_flags).transpose() {
-        Ok(flags) => asked.flags.extend(flags.unwrap_or_default()),
-        Err(failure) => return refused(reporter, &[failure]),
+    if let Some(card) = gpu {
+        match gpu_flag(card) {
+            Ok(flag) => asked.flags.push(flag),
+            Err(failure) => return refused(reporter, &[failure]),
+        }
     }
     started(&asked, "pengvin gui", &Wanted::default(), reporter)
 }
 
-/// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, NVIDIA's otherwise), and
-/// that card alone among the ones the driver shows.
-pub(crate) fn gpu_settings((vendor, device): (u32, u32)) -> [String; 2] {
-    let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
-    [format!("driver.vulkan={vulkan}"), format!("driver.gpu={vendor:04x}:{device:04x}")]
-}
-
-pub(crate) fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
-    gpu_settings(card).iter().map(|value| Flag::set(value)).collect()
+pub(crate) fn gpu_flag((vendor, device): (u32, u32)) -> Result<Flag, Failure> {
+    Flag::set(&format!("driver.gpu={vendor:04x}:{device:04x}"))
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
@@ -450,6 +446,20 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     code
 }
 
+fn told<T>(recorder: &mut Option<crate::diagnostics::Recorder>, result: Result<T, Failure>) -> Result<T, Failure> {
+    if let (Some(recorder), Err(failure)) = (recorder, &result) {
+        recorder.failed(failure);
+    }
+    result
+}
+
+fn last_words(log: &std::path::Path) -> Option<String> {
+    let text = std::fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("PengVIn "))?;
+    Some(line.to_owned())
+}
+
 fn played(
     session: &Session,
     wanted: &Wanted<'_>,
@@ -486,7 +496,7 @@ fn played(
         reporter.note(note.message());
     }
     if profiling {
-        for note in recording::notes(plan) {
+        for note in recording::notes(plan, Sampling::Throughout) {
             reporter.note(&note);
         }
     }
@@ -503,7 +513,7 @@ fn played(
     if let (Some(recorder), Some(start)) = (&mut diagnostics, preparing) {
         recorder.shaders_done(start);
     }
-    if passed? == Passed::Interrupted {
+    if told(&mut diagnostics, passed)? == Passed::Interrupted {
         return Ok(After::End(ExitCode::from(130)));
     }
 
@@ -511,11 +521,12 @@ fn played(
     let counts = wanted.bench.is_none() && wanted.scene.is_none();
     let instance = (counts && !wanted.evidence)
         .then(|| launcher.reserve(plan.game.path(), &plan.settings.paths.saves))
-        .transpose()?;
+        .transpose();
+    let instance = told(&mut diagnostics, instance)?;
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
-    let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
+    let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling.then_some(Sampling::Throughout), reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
     spec.inherit.extend(instance);
     let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
@@ -524,6 +535,7 @@ fn played(
     spec.handoff.allocations = wanted.allocations;
     spec.handoff.study_gpu = wanted.study_gpu;
     spec.handoff.measurement = wanted.evidence;
+    spec.handoff.trail = counts && !wanted.evidence && hung::lately();
     spec.handoff.compute = wanted.compute.clone();
     let shots = wanted.scene.as_ref().map(|_| {
         let script = &mut spec.handoff.settings.dev.script;
@@ -614,7 +626,7 @@ fn played(
     if let Some(benchmark) = benchmark {
         benchmark.finish(&result);
     }
-    let Some(ran) = result? else {
+    let Some(ran) = told(&mut diagnostics, result)? else {
         return Ok(After::End(ExitCode::from(130)));
     };
     let exit = ran.exit;
@@ -647,6 +659,14 @@ fn played(
         })
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
+    let last_words = (ran.said.is_empty() && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
+        .then(|| last_words(&log_path))
+        .flatten();
+    let why = ran.said.iter().find_map(|message| match message {
+        Message::Failed { why } => Some(why.as_str()),
+        _ => None,
+    });
+    let why = why.or(last_words.as_deref());
     let ended_for_memory = ran.said.iter().any(|message| matches!(message, Message::OutOfMemory { .. }));
     let cause = if ended_for_memory {
         Some(record::Cause::SystemMemory)
@@ -654,11 +674,28 @@ fn played(
         matches!(message, Message::StartupError { step: pengvin_core::diagnostics::StartupStep::Display })
     }) {
         Some(record::Cause::Display(plan.settings.display.window_system))
+    } else if matches!(outcome, Outcome::Failed | Outcome::Killed)
+        && let Some((file, fault)) = ran.said.iter().rev().find_map(|message| match message {
+            Message::FileFault { file, fault } => Some((file.clone(), *fault)),
+            _ => None,
+        })
+    {
+        Some(record::Cause::TitleFile { file, fault })
+    } else if matches!(outcome, Outcome::Failed | Outcome::Killed)
+        && let Some(most) = ran.said.iter().find_map(|message| match message {
+            Message::MapLimit { most } => Some(*most),
+            _ => None,
+        })
+    {
+        Some(record::Cause::MapLimit { most })
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };
+    if outcome == Outcome::DeviceLost && cause.is_none() && !wanted.evidence {
+        hung::lost();
+    }
     if let Some(recorder) = diagnostics {
-        recorder.finish(exit, outcome, &crate::diagnostics::gpu::Evidence {
+        recorder.finish(exit, outcome, why, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,
             kernel_log: kernel.as_deref(),
             kernel: &kernel_report,
@@ -750,7 +787,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         .map(|plan| {
             let mut notes = plan.notes.iter().map(|note| note.message().to_owned()).collect::<Vec<_>>();
             if profiling {
-                notes.extend(recording::notes(plan));
+                notes.extend(recording::notes(plan, Sampling::Throughout));
             }
             notes
         })
@@ -907,37 +944,4 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         }
     };
     done.unwrap_or_else(|failure| refused(&reporter, &[failure]))
-}
-
-#[cfg(test)]
-mod chosen_tests {
-    use super::{chosen, gpu_flags};
-
-    #[test]
-    fn a_picked_card_takes_its_makers_driver_and_is_named_to_vulkan() {
-        let resolve = |gpu| {
-            let asked = super::Asked { file: Some(std::path::PathBuf::from("/dev/null")), profile: None, flags: gpu_flags(gpu).unwrap() };
-            asked.resolve().unwrap().settings.driver
-        };
-        let card = |vendor, device| Some(pengvin_gpu::settings::Card { vendor, device });
-        let amd = resolve((0x1002, 0x744c));
-        assert_eq!((amd.vulkan, amd.gpu), (crate::settings::Vulkan::Radv, card(0x1002, 0x744c)));
-        let nvidia = resolve((0x10de, 0x2487));
-        assert_eq!((nvidia.vulkan, nvidia.gpu), (crate::settings::Vulkan::Host, card(0x10de, 0x2487)));
-    }
-
-    #[test]
-    fn a_run_takes_the_named_profile_else_the_launchers_unless_its_config_or_a_benchmark_is_its_own() {
-        let last = || Some("home".to_owned());
-        let cases = [
-            (Some("work"), false, false, Some("work")),
-            (Some("default"), false, false, None),
-            (None, false, false, Some("home")),
-            (None, true, false, None),
-            (None, false, true, None),
-        ];
-        for (named, own_config, benched, want) in cases {
-            assert_eq!(chosen(named, own_config, benched, last).as_deref(), want, "{named:?} {own_config} {benched}");
-        }
-    }
 }

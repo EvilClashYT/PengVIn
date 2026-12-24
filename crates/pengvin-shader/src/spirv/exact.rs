@@ -1282,7 +1282,7 @@ impl super::lower::LoweringCtx<'_> {
             .get(&site)
             .copied()
             .unwrap_or_default();
-        let desc = self.native_raw_vsharp([w0, upper, extent, mode], !known.ignores_index(), known);
+        let desc = self.native_raw_vsharp([w0, upper, extent, mode], !known.ignores_index(), known, false);
         let word = self.native_load(RAW_DESC_DIM_BUFFER, desc, [at, zero, zero], 0, 1)[0];
         self.b.branch(join);
         self.b.label(join);
@@ -1430,8 +1430,7 @@ impl super::lower::LoweringCtx<'_> {
         let [lo, hi] = base.map(|s| self.read_op_u32(&s));
         let ty = self.b.ty_u64();
         let pointer = self.pack_u64(lo, hi);
-        let align = self.b.const_u64(!3);
-        let base = self.b.emit_res(OP_BITWISE_AND, ty, &[pointer, align]);
+        let base = self.scalar_load_base(pointer);
         let offset = self.b.const_u64(i64::from(delta & !3) as u64);
         let address = self.b.emit_res(OP_I_ADD, ty, &[base, offset]);
         let words = self.direct_scalar_words(address, 4, (delta < 0).then_some(base));

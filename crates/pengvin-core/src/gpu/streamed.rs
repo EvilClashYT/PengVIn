@@ -155,10 +155,14 @@ pub trait MipStream: Send + Sync {
     fn set_levels(&self, handle: u64, first: u32);
     fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8;
     fn issued(&self, handle: u64);
+    /// Makes what another thread was still to make of `handle`, before the title draws with it.
+    fn make_now(&self, handle: u64);
     fn reads_pending(&self, handle: u64) -> bool;
     fn shown(&self, handle: u64) -> Option<u32>;
     fn kind(&self, handle: u64) -> Option<Kind>;
     fn release(&self, handles: &[u64]);
+    fn crowding(&self) -> f32;
+    fn reads_in_flight(&self) -> u64;
     fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError>;
     fn try_level(&self, handle: u64, level: u32, slice: u32) -> Result<Option<Plain>, ReadError>;
     fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError>;

@@ -1,7 +1,5 @@
 #version 460
-#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
 #extension GL_GOOGLE_include_directive : require
-#endif
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -16,6 +14,7 @@
 // Final gather shares the spatial search, SH evaluation and outputs.
 // The transmission program reads the second tile list and gathers t387.
 // Logical workgroup 8x4x1 (wave32). Offsets are in bytes.
+#include "buffer_format.glsl"
 layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant, std430) uniform Inputs {
@@ -23,31 +22,14 @@ layout(push_constant, std430) uniform Inputs {
 } root;
 
 #ifdef REBASED
-layout(set = 0, binding = 0, std140) uniform Globals {
-    uint64_t arena;
-    uint64_t size;
-} globals;
+#include "indexed_buffers.glsl"
+#include "indexed_math.glsl"
 
 layout(set = 0, binding = 1) uniform sampler gSamplers[];
 layout(set = 0, binding = 3) uniform texture2D gTex2dF[];
 layout(set = 0, binding = 12) uniform utexture2D gTex2dU[];
 layout(set = 0, binding = 30) uniform image2D gImg2dF[];
 layout(set = 0, binding = 37) uniform uimage2D gImg2dU[];
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
-    uvec4 q[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ReadWords {
-    uint w[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ReadVec2 {
-    uvec2 v;
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ReadVec4 {
-    uvec4 v;
-};
-
-spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
 
 const uint RAW_IMG_2D = 0x1u;
 const uint RAW_IMG_2D_D16 = 0x200001u;
@@ -59,335 +41,10 @@ const uint RAW_BUF_FMT = 0x100009u;
 layout(constant_id = 0) const uint SAMPLER_LINEAR_CLAMP = 0u;
 layout(constant_id = 1) const uint SAMPLER_LINEAR_WRAP = 0u;
 
-#define TSharp uvec4
-
-uint64_t title_va(uint64_t addr, uint64_t bytes) {
-    uint64_t ok = (globals.size >= bytes && addr <= globals.size - bytes) ? addr : 0ul;
-    return globals.arena + ok;
-}
-
-bool va_in_arena(uint64_t addr, uint64_t bytes) {
-    return globals.size >= bytes && addr <= globals.size - bytes;
-}
-
-uvec4 loadDesc(uint base, uint off) {
-    uint64_t addr = uint64_t(base & ~3u) + uint64_t(off);
-    return DescMem(title_va(addr, 16ul)).q[0];
-}
-
-TSharp loadTSharp(uint base, uint off) {
-    uvec4 h = loadDesc(base, off);
-    if ((h.x & 0x40u) != 0u) return uvec4(h.x, 0u, h.y & 0x3fffu, 0u);
-    return uvec4(h.x, h.y & 0x3fffffffu, 0u, 0u);
-}
-
 uvec4 slot0Desc(uint off) { return loadDesc(root.p[4], off); }
 uvec4 slot1Desc(uint off) { return loadDesc(root.p[5], off); }
 TSharp slot0Img(uint off) { return loadTSharp(root.p[4], off); }
 TSharp slot1Img(uint off) { return loadTSharp(root.p[5], off); }
-
-uvec4 rawBuffer(uvec4 d) {
-    uint stride = max(bitfieldExtract(d.y, 16, 14), 1u);
-    return uvec4(d.x, d.y & 0xffffu, d.z * stride, 0u);
-}
-
-uint bufSizeBytes(uvec4 d) {
-    uint stride = bitfieldExtract(d.y, 16, 14);
-    return stride > 1u ? d.z * stride : d.z;
-}
-
-uint loadWordSafe(uint64_t addr) {
-    if ((addr & 3ul) == 0ul) {
-        return ReadWords(title_va(addr, 4ul)).w[0];
-    }
-    uint64_t aligned = addr & ~3ul;
-    uint shift = uint(addr & 3ul) << 3u;
-    uint w0 = ReadWords(title_va(aligned, 4ul)).w[0];
-    uint w1 = ReadWords(title_va(aligned + 4ul, 4ul)).w[0];
-    return (w0 >> shift) | (w1 << (32u - shift));
-}
-
-uint rawBufLoad1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint off = vo + so;
-    if (sizeBytes < 4u || off > sizeBytes - 4u) return 0u;
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    return loadWordSafe(base + uint64_t(off));
-}
-
-uvec2 rawBufLoad2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint off = vo + so;
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = base + uint64_t(off);
-    if (sizeBytes >= 8u && off <= sizeBytes - 8u && (addr & 3ul) == 0ul) {
-        return ReadVec2(title_va(addr, 8ul)).v;
-    }
-    uint w0 = (sizeBytes >= 4u && off <= sizeBytes - 4u) ? loadWordSafe(addr) : 0u;
-    uint w1 = (sizeBytes >= 4u && off <= 0xfffffffbu && off + 4u <= sizeBytes - 4u) ? loadWordSafe(addr + 4ul) : 0u;
-    return uvec2(w0, w1);
-}
-
-uvec3 rawBufLoad3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint off = vo + so;
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = base + uint64_t(off);
-    if (sizeBytes >= 12u && off <= sizeBytes - 12u && (addr & 3ul) == 0ul) {
-        uint64_t a = title_va(addr, 12ul);
-        uvec2 lo = ReadVec2(a).v;
-        uint hi = ReadWords(a + 8ul).w[0];
-        return uvec3(lo, hi);
-    }
-    uint w0 = (sizeBytes >= 4u && off <= sizeBytes - 4u) ? loadWordSafe(addr) : 0u;
-    uint w1 = (sizeBytes >= 4u && off <= 0xfffffffbu && off + 4u <= sizeBytes - 4u) ? loadWordSafe(addr + 4ul) : 0u;
-    uint w2 = (sizeBytes >= 4u && off <= 0xfffffff7u && off + 8u <= sizeBytes - 4u) ? loadWordSafe(addr + 8ul) : 0u;
-    return uvec3(w0, w1, w2);
-}
-
-uvec4 rawBufLoad4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint off = vo + so;
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = base + uint64_t(off);
-    if (sizeBytes >= 16u && off <= sizeBytes - 16u && (addr & 3ul) == 0ul) {
-        return ReadVec4(title_va(addr, 16ul)).v;
-    }
-    uint w0 = (sizeBytes >= 4u && off <= sizeBytes - 4u) ? loadWordSafe(addr) : 0u;
-    uint w1 = (sizeBytes >= 4u && off <= 0xfffffffbu && off + 4u <= sizeBytes - 4u) ? loadWordSafe(addr + 4ul) : 0u;
-    uint w2 = (sizeBytes >= 4u && off <= 0xfffffff7u && off + 8u <= sizeBytes - 4u) ? loadWordSafe(addr + 8ul) : 0u;
-    uint w3 = (sizeBytes >= 4u && off <= 0xfffffff3u && off + 12u <= sizeBytes - 4u) ? loadWordSafe(addr + 12ul) : 0u;
-    return uvec4(w0, w1, w2, w3);
-}
-
-uint cbvLoad1(uvec4 d, uint off) {
-    uint sizeBytes = bufSizeBytes(d);
-    if (sizeBytes < 4u || off > sizeBytes - 4u) return 0u;
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    return ReadWords(title_va((base + uint64_t(off)) & ~3ul, 4ul)).w[0];
-}
-
-uvec2 cbvLoad2(uvec4 d, uint off) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = (base + uint64_t(off)) & ~3ul;
-    if (sizeBytes >= 8u && off <= sizeBytes - 8u) {
-        return ReadVec2(title_va(addr, 8ul)).v;
-    }
-    uint w0 = (sizeBytes >= 4u && off <= sizeBytes - 4u) ? ReadWords(title_va(addr, 4ul)).w[0] : 0u;
-    uint w1 = (sizeBytes >= 4u && off <= 0xfffffffbu && off + 4u <= sizeBytes - 4u) ? ReadWords(title_va(addr + 4ul, 4ul)).w[0] : 0u;
-    return uvec2(w0, w1);
-}
-
-uvec4 cbvLoad4(uvec4 d, uint off) {
-    uint sizeBytes = bufSizeBytes(d);
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = (base + uint64_t(off)) & ~3ul;
-    if (sizeBytes >= 16u && off <= sizeBytes - 16u) {
-        return ReadVec4(title_va(addr, 16ul)).v;
-    }
-    uvec2 lo = cbvLoad2(d, off);
-    uvec2 hi = (off <= 0xfffffff7u) ? cbvLoad2(d, off + 8u) : uvec2(0u);
-    return uvec4(lo, hi);
-}
-
-uint gfx10FmtEntry(uint fmt) {
-    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, nfmt = 0u, cnt = 0u;
-    if (fmt >= 1u && fmt <= 6u) {
-        w0 = 8u; nfmt = fmt - 1u; cnt = 1u;
-    } else if (fmt >= 7u && fmt <= 13u) {
-        w0 = 16u; nfmt = fmt - 7u; cnt = 1u;
-    } else if (fmt >= 14u && fmt <= 19u) {
-        w0 = 8u; w1 = 8u; nfmt = fmt - 14u; cnt = 2u;
-    } else if (fmt >= 20u && fmt <= 22u) {
-        w0 = 32u; nfmt = fmt - 20u + 4u; cnt = 1u;
-    } else if (fmt >= 23u && fmt <= 29u) {
-        w0 = 16u; w1 = 16u; nfmt = fmt - 23u; cnt = 2u;
-    } else if (fmt >= 30u && fmt <= 36u) {
-        w0 = 11u; w1 = 11u; w2 = 10u; nfmt = fmt - 30u; cnt = 3u;
-    } else if (fmt >= 37u && fmt <= 43u) {
-        w0 = 10u; w1 = 11u; w2 = 11u; nfmt = fmt - 37u; cnt = 3u;
-    } else if (fmt >= 44u && fmt <= 49u) {
-        w0 = 2u; w1 = 10u; w2 = 10u; w3 = 10u; nfmt = fmt - 44u; cnt = 4u;
-    } else if (fmt >= 50u && fmt <= 55u) {
-        w0 = 10u; w1 = 10u; w2 = 10u; w3 = 2u; nfmt = fmt - 50u; cnt = 4u;
-    } else if (fmt >= 56u && fmt <= 61u) {
-        w0 = 8u; w1 = 8u; w2 = 8u; w3 = 8u; nfmt = fmt - 56u; cnt = 4u;
-    } else if (fmt >= 62u && fmt <= 64u) {
-        w0 = 32u; w1 = 32u; nfmt = fmt - 62u + 4u; cnt = 2u;
-    } else if (fmt >= 65u && fmt <= 71u) {
-        w0 = 16u; w1 = 16u; w2 = 16u; w3 = 16u; nfmt = fmt - 65u; cnt = 4u;
-    } else if (fmt >= 72u && fmt <= 74u) {
-        w0 = 32u; w1 = 32u; w2 = 32u; nfmt = fmt - 72u + 4u; cnt = 3u;
-    } else if (fmt >= 75u && fmt <= 77u) {
-        w0 = 32u; w1 = 32u; w2 = 32u; w3 = 32u; nfmt = fmt - 75u + 4u; cnt = 4u;
-    } else {
-        return 0u;
-    }
-    return w0 | (w1 << 6) | (w2 << 12) | (w3 << 18) | (nfmt << 24) | (cnt << 28);
-}
-
-float normDivide(float value, float denom, float inv) {
-    precise float q = value * inv;
-    precise float r = fma(-q, denom, value);
-    return fma(r, inv, q);
-}
-
-uint widenHalfBits(uint halfBits) {
-    uint widened = floatBitsToUint(unpackHalf2x16(halfBits).x);
-    if ((halfBits & 0x7c00u) == 0x7c00u) {
-        return ((halfBits & 0x8000u) << 16) | 0x7f800000u | ((halfBits & 0x03ffu) << 13);
-    }
-    return widened;
-}
-
-uint decodeFmtChan(uint word, uint at, uint w, uint nfmt) {
-    if (nfmt == 4u) return bitfieldExtract(word, int(at), int(w));
-    if (nfmt == 5u) return uint(bitfieldExtract(int(word), int(at), int(w)));
-    if (nfmt == 0u || nfmt == 2u) {
-        float f = float(bitfieldExtract(word, int(at), int(w)));
-        if (nfmt == 0u) {
-            float denom = float((1u << w) - 1u);
-            float inv = (w == 2u) ? (1.0 / 3.0)
-                      : (w == 8u) ? (1.0 / 255.0)
-                      : (w == 10u) ? (1.0 / 1023.0)
-                      : (w == 11u) ? (1.0 / 2047.0)
-                      : (1.0 / 65535.0);
-            f = normDivide(f, denom, inv);
-        }
-        return floatBitsToUint(f);
-    }
-    if (nfmt == 1u || nfmt == 3u) {
-        float f = float(bitfieldExtract(int(word), int(at), int(w)));
-        if (nfmt == 1u) {
-            float denom = float((1u << (w - 1u)) - 1u);
-            float inv = (w == 2u) ? 1.0
-                      : (w == 8u) ? (1.0 / 127.0)
-                      : (w == 10u) ? (1.0 / 511.0)
-                      : (w == 11u) ? (1.0 / 1023.0)
-                      : (1.0 / 32767.0);
-            f = max(normDivide(f, denom, inv), -1.0);
-        }
-        return floatBitsToUint(f);
-    }
-    uint u = bitfieldExtract(word, int(at), int(w));
-    if (w == 32u) return u;
-    uint halfBits = (w == 11u) ? (u << 4) : (w == 10u ? (u << 5) : u);
-    return widenHalfBits(halfBits);
-}
-
-uvec2 fmtOutside(uint sx, uint sy, uint oneBits) {
-    return uvec2(sx == 1u ? oneBits : 0u, sy == 1u ? oneBits : 0u);
-}
-
-uint selectChan(uint sel, uvec4 raw, uint oneBits) {
-    if (sel == 0u) return 0u;
-    if (sel == 1u) return oneBits;
-    if (sel == 4u) return raw.x;
-    if (sel == 5u) return raw.y;
-    if (sel == 6u) return raw.z;
-    if (sel == 7u) return raw.w;
-    return 0u;
-}
-
-uint decodeSelected(uint sel, uvec4 raw, uint w0, uint w1, uint w2, uint w3, uint nfmt, uint cnt, uint oneBits) {
-    if (sel == 0u) return 0u;
-    if (sel == 1u) return oneBits;
-    if (sel < 4u) return 0u;
-    uint ci = sel - 4u;
-    if (ci >= cnt) return ci == 3u ? oneBits : 0u;
-    uint w = (ci == 0u) ? w0 : ((ci == 1u) ? w1 : ((ci == 2u) ? w2 : w3));
-    uint bitOff = (ci == 0u) ? 0u : ((ci == 1u) ? w0 : ((ci == 2u) ? (w0 + w1) : (w0 + w1 + w2)));
-    uint wi = bitOff >> 5;
-    uint word = (wi == 0u) ? raw.x : ((wi == 1u) ? raw.y : ((wi == 2u) ? raw.z : raw.w));
-    return decodeFmtChan(word, bitOff & 31u, w, nfmt);
-}
-
-// Guard every typed buffer element address (base + effIdx * stride) against the
-// format's hardware alignment mask before any Aligned 4 buffer_reference load:
-//   - 1-byte formats: mask=0, loads aligned dword at (addr & ~3ul) via title_va
-//   - 2-byte formats: mask=1, rejects odd addr, loads aligned dword at (addr & ~3ul)
-//   - 4..16-byte formats: mask=3, rejects any (addr & 3ul) != 0 before Aligned 4 load
-// Out-of-bounds / rejected accesses return SEL_1 (1u or 1.0f) where selected, else 0.
-uvec2 fmtLoadCommon(uvec4 d, uint idx) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
-    uint stride = bitfieldExtract(d.y, 16, 14);
-    uint mode = bitfieldExtract(d.w, 28, 2);
-    uint effIdx = idx + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
-    uint sx = d.w & 7u;
-    uint sy = (d.w >> 3) & 7u;
-
-    // Fast path for the 4-byte raw/u16x2 integer formats used by S14 (t37/t151/t389/t391).
-    if (fmt == 20u || fmt == 21u || fmt == 22u || fmt == 27u || fmt == 28u) {
-        uint oneBits = (fmt == 22u) ? 0x3f800000u : 1u;
-        uint needed = (mode == 1u || mode == 2u) ? 1u : 4u;
-        bool enabled = (mode == 0u ? stride : d.z) >= needed;
-        if (!enabled || (mode < 2u && effIdx >= d.z)) return fmtOutside(sx, sy, oneBits);
-        uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-        uint64_t addr = base + uint64_t(effIdx) * uint64_t(stride);
-        if ((addr & 3ul) != 0ul || !va_in_arena(addr, 4ul)) return fmtOutside(sx, sy, oneBits);
-        uint word = ReadWords(globals.arena + addr).w[0];
-        uvec4 ch = uvec4(word, 0u, 0u, oneBits);
-        if (fmt == 27u) {
-            ch = uvec4(word & 0xffffu, word >> 16u, 0u, 1u);
-        } else if (fmt == 28u) {
-            ch = uvec4(
-                uint(bitfieldExtract(int(word), 0, 16)),
-                uint(bitfieldExtract(int(word), 16, 16)),
-                0u,
-                1u
-            );
-        }
-        return uvec2(selectChan(sx, ch, oneBits), selectChan(sy, ch, oneBits));
-    }
-
-    uint entry = gfx10FmtEntry(fmt);
-    if (entry == 0u) return fmtOutside(sx, sy, 0x3f800000u);
-    uint w0 = entry & 63u;
-    uint w1 = (entry >> 6) & 63u;
-    uint w2 = (entry >> 12) & 63u;
-    uint w3 = (entry >> 18) & 63u;
-    uint nfmt = (entry >> 24) & 7u;
-    uint cnt = (entry >> 28) & 7u;
-    uint oneBits = (nfmt == 4u || nfmt == 5u) ? 1u : 0x3f800000u;
-    uint elemBytes = (w0 + w1 + w2 + w3) >> 3;
-    uint alignMask = min(elemBytes, 4u) - 1u;
-    uint needed = (mode == 1u || mode == 2u) ? 1u : elemBytes;
-    bool enabled = (mode == 0u ? stride : d.z) >= needed;
-    if (!enabled || (mode < 2u && effIdx >= d.z)) return fmtOutside(sx, sy, oneBits);
-
-    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
-    uint64_t addr = base + uint64_t(effIdx) * uint64_t(stride);
-    if ((addr & uint64_t(alignMask)) != 0ul || !va_in_arena(addr, uint64_t(elemBytes))) {
-        return fmtOutside(sx, sy, oneBits);
-    }
-
-    uvec4 raw = uvec4(0u);
-    if (elemBytes == 1u) {
-        uint word = ReadWords(title_va(addr & ~3ul, 4ul)).w[0];
-        raw.x = (word >> (uint(addr & 3ul) << 3u)) & 0xffu;
-    } else if (elemBytes == 2u) {
-        uint word = ReadWords(title_va(addr & ~3ul, 4ul)).w[0];
-        raw.x = (word >> (uint(addr & 2ul) << 3u)) & 0xffffu;
-    } else if (elemBytes == 4u) {
-        raw.x = ReadWords(globals.arena + addr).w[0];
-    } else if (elemBytes == 8u) {
-        raw.xy = ReadVec2(globals.arena + addr).v;
-    } else if (elemBytes == 12u) {
-        raw.xy = ReadVec2(globals.arena + addr).v;
-        raw.z = ReadWords(globals.arena + addr + 8ul).w[0];
-    } else if (elemBytes == 16u) {
-        raw = ReadVec4(globals.arena + addr).v;
-    }
-
-    return uvec2(
-        decodeSelected(sx, raw, w0, w1, w2, w3, nfmt, cnt, oneBits),
-        decodeSelected(sy, raw, w0, w1, w2, w3, nfmt, cnt, oneBits)
-    );
-}
-
-uint fmtLoad1(uvec4 d, uint idx) { return fmtLoadCommon(d, idx).x; }
-uvec2 fmtLoad2(uvec4 d, uint idx) { return fmtLoadCommon(d, idx); }
 
 vec4 rawImageLoadF(uint f, TSharp h, ivec4 coord, int s) {
     if ((h.x >> 16u) != 0x4E56u) return vec4(0.0);
@@ -434,101 +91,6 @@ void rawImageStoreD16(uint f, TSharp h, ivec4 coord, int s, uvec2 data) {
     }
 }
 
-uint f2uSat(float a) {
-    if (isnan(a)) return 0u;
-    float hi = uintBitsToFloat(0x4f800000u);
-    float prev = uintBitsToFloat(0x4f7fffffu);
-    float safe = nclamp(a, 0.0, prev);
-    return (a >= hi) ? 0xffffffffu : uint(safe);
-}
-
-int f2iSat(float a) {
-    if (isnan(a)) return 0;
-    float lo = uintBitsToFloat(0xcf000000u);
-    float hi = uintBitsToFloat(0x4f000000u);
-    float prev = uintBitsToFloat(0x4effffffu);
-    float safe = nclamp(a, lo, prev);
-    return (a >= hi) ? 2147483647 : int(safe);
-}
-
-vec2 twoSum(float a, float b) {
-    precise float s = a + b;
-    precise float v = s - a;
-    precise float sv = s - v;
-    precise float ea = a - sv;
-    precise float eb = b - v;
-    precise float err = ea + eb;
-    return vec2(s, err);
-}
-
-vec2 fastTwoSum(float a, float b) {
-    precise float s = a + b;
-    precise float sa = s - a;
-    precise float err = b - sa;
-    return vec2(s, err);
-}
-
-vec2 twoProd(float a, float b) {
-    precise float p = a * b;
-    precise float err = fma(a, b, -p);
-    return vec2(p, err);
-}
-
-vec2 dsMul(vec2 a, vec2 b) {
-    vec2 pe = twoProd(a.x, b.x);
-    precise float err = fma(a.y, b.x, pe.y);
-    err = fma(a.x, b.y, err);
-    return fastTwoSum(pe.x, err);
-}
-
-vec2 dsAdd(vec2 a, vec2 b) {
-    vec2 se = twoSum(a.x, b.x);
-    precise float err = se.y + a.y;
-    err = err + b.y;
-    return fastTwoSum(se.x, err);
-}
-
-// Double-single log2 matching pengvin-shader's valu.rs::log2_fn for hosts with target.log2 == false.
-float wideLog2(float a) {
-    uint x = floatBitsToUint(a);
-    if ((x & 0x7f800000u) == 0u) x &= 0x80000000u;
-    uint m = (x & 0x007fffffu) | 0x3f800000u;
-    uint e = (x >> 23u) - 127u;
-    if (m > 0x3fb504f3u) { m -= 0x00800000u; e += 1u; }
-    precise float t = uintBitsToFloat(m) - 1.0;
-    vec2 d01 = twoSum(t, uintBitsToFloat(0xbd7876cdu));
-    precise float d1 = d01.y + uintBitsToFloat(0x30024c99u);
-    vec2 d = fastTwoSum(d01.x, d1);
-    vec2 u = dsMul(d, vec2(uintBitsToFloat(0x403504f3u), uintBitsToFloat(0x334fe77au)));
-    precise float qf = uintBitsToFloat(0xb57442b9u);
-    qf = fma(qf, u.x, uintBitsToFloat(0x364705e2u));
-    qf = fma(qf, u.x, uintBitsToFloat(0xb6eb354fu));
-    qf = fma(qf, u.x, uintBitsToFloat(0x37c42843u));
-    qf = fma(qf, u.x, uintBitsToFloat(0xb8ac16e6u));
-    qf = fma(qf, u.x, uintBitsToFloat(0x39935dfau));
-    qf = fma(qf, u.x, uintBitsToFloat(0xba809591u));
-    vec2 q = vec2(qf, 0.0);
-    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(0x3b672013u), uintBitsToFloat(0xae7fda80u)));
-    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(0xbc584263u), uintBitsToFloat(0x2e8dbd7bu)));
-    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(0x3d579f10u), uintBitsToFloat(0x30003cefu)));
-    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(0xbe716318u), uintBitsToFloat(0xb1aaa555u)));
-    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(0x3fb347deu), uintBitsToFloat(0x329aa049u)));
-    vec2 tp = twoProd(t, q.x);
-    precise float tq_lo = fma(t, q.y, tp.y);
-    vec2 tq = fastTwoSum(tp.x, tq_lo);
-    precise float ef = float(int(e));
-    vec2 se = twoSum(ef, tq.x);
-    precise float err = se.y + tq.y;
-    precise float res_f = se.x + err;
-    uint r = floatBitsToUint(res_f);
-    uint size = x & 0x7fffffffu;
-    if ((x & 0x80000000u) != 0u) r = 0xffc00000u;
-    if (size == 0u) r = 0xff800000u;
-    if (size > 0x7f800000u || x == 0x7f800000u) r = x;
-    return uintBitsToFloat(r);
-}
-
-#define LOG2(x) wideLog2(x)
 #else
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
@@ -623,7 +185,7 @@ uint fmtLoad1(uvec4 d, uint idx) {
 uvec2 fmtLoad2(uvec4 d, uint idx) {
     TypedBuf b = typedBuf(d, false);
     // typedBuf handles X. The metadata read also needs the Y selector.
-    uint info = formatInfo(bitfieldExtract(d.w, 12, 7));
+    uint info = formatInfo(bufferFormat(d.w));
     uint channels = (info >> 5) & 7u;
     uint selY = (d.w >> 3) & 7u;
     if (selY >= channels + 4u) selY = selY == 7u ? 1u : 0u;
@@ -990,8 +552,13 @@ vec3 gatherTransmission(uvec4 ids, vec4 weights, uint fallback) {
     precise float total = 0.0;
     precise vec3 color = vec3(0);
     [[dont_unroll]]
+#ifdef FINAL_GATHER_FAST
+    for (int k = 0; k < 3; k++) {
+        bool last = k == 2;
+#else
     for (int k = 0; k < 5; k++) {
         bool last = k == 4;
+#endif
         if (last && total > 0.0) return color * (1.0 / total);
         uint id = last ? fallback : ids[k];
         float w = last ? 1.0 : weights[k];
@@ -1183,8 +750,13 @@ void main() {
             ivec2 c = clamp(cell, ivec2(0), gridSizeI - 1);
             uint id = uint(c.y * gridSizeI.x + c.x);
 
+#ifdef FINAL_GATHER_FAST
+            int maxLayers = min(layers, 2);
+#else
+            int maxLayers = layers;
+#endif
             [[dont_unroll]]
-            for (int layer = 0; layer < layers; ++layer) {
+            for (int layer = 0; layer < maxLayers; ++layer) {
                 uvec3 record = rawBufLoad3(RAW_BUF, t149, id * 12u, 0u, 0u, 0u);
                 float pDepth = uintBitsToFloat(record.y);
                 if (!(0.0 <= pDepth)) {
@@ -1227,8 +799,7 @@ void main() {
                 precise float falloff = (uintBitsToFloat(0xc8f42400u) * deviation) * deviation;
                 precise float depthRatio = (uintBitsToFloat(0x3faaaaabu) * dz) * invDepthSafe;
                 precise float weight = alignment * alignment;
-                weight *= exp2(uintBitsToFloat(0xc038aa3bu) * dist2);
-                weight *= exp2(falloff);
+                weight *= exp2(fma(uintBitsToFloat(0xc038aa3bu), dist2, falloff));
                 weight *= 1.0 - sat(depthRatio);
 
                 if (0.0 < weight) {
@@ -1240,6 +811,15 @@ void main() {
                         selSampleID = id;
                     }
 
+#ifdef FINAL_GATHER_FAST
+                    int slot = (selWeights.y < selWeights.x) ? 1 : 0;
+                    float minW = (slot == 0) ? selWeights.x : selWeights.y;
+
+                    if (minW < weight) {
+                        if (slot == 0) { selIds.x = id; selWeights.x = weight; }
+                        else { selIds.y = id; selWeights.y = weight; }
+                    }
+#else
                     int slot = 0;
                     float minW = selWeights.x;
                     if (selWeights.y < minW) { slot = 1; minW = selWeights.y; }
@@ -1253,6 +833,7 @@ void main() {
                         else if (slot == 2) { selIds.z = id; selWeights.z = weight; }
                         else { selIds.w = id; selWeights.w = weight; }
                     }
+#endif
                 }
 
                 if ((record.x & 0x80000000u) == 0u) {
@@ -1265,11 +846,16 @@ void main() {
 
     uint probeId = (selSampleID != ~0u) ? selSampleID : selNearest;
 
-    // 5-tap bent-normal filter (t43 @ slot 0 + 0xc80): 2+3 parallel loads to hide latency within 64 VGPRs.
+    // Bent-normal filter (t43 @ slot 0 + 0xc80): 1-tap under FINAL_GATHER_FAST, 5-tap otherwise.
     uint bpx = pxy & 0xffffu;
     uint bpy = pxy >> 16u;
     TSharp t43 = slot0Img(0xc80u);
     vec3 bn0 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
+#ifdef FINAL_GATHER_FAST
+    precise vec3 bent = bn0;
+    precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
+    precise float bentLen = sqrt(bentLen2);
+#else
     vec3 bn1 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx + 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn2 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx - 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn3 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy + 1u), 0, 0), 0).xyz, vec3(-1.0));
@@ -1313,6 +899,7 @@ void main() {
     precise vec3 bent = (avgBn * avgLen) * avgRlen;
     precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
     precise float bentLen = sqrt(bentLen2);
+#endif
 
     uvec4 b0 = slot1Desc(0x220u);
     bool flagT213Bit3 = (flagsPack & 0x100u) != 0u;
@@ -1366,8 +953,13 @@ void main() {
 #else
     [[dont_unroll]]
 #endif
+#ifdef FINAL_GATHER_FAST
+    for (int k = 0; k < 3; ++k) {
+        bool fallback = (k == 2);
+#else
     for (int k = 0; k < 5; ++k) {
         bool fallback = (k == 4);
+#endif
         uint sid = fallback ? probeId : selIds[k];
         float sw = fallback ? 1.0 : selWeights[k];
         bool doEval = fallback ? !(0.0 < accW) : (0.0 < sw && sid != ~0u);
@@ -1639,6 +1231,16 @@ void main() {
             precise float octU = fma(vOut + u, 0.5, 0.5);
             precise float octV = fma(u - vOut, 0.5, 0.5);
 
+#ifdef FINAL_GATHER_FAST
+            precise float mip0 = min(3.0, floor(lod + 0.5));
+            float sz0 = float(8u >> (f2uSat(mip0) & 31u));
+            precise float hi0 = sz0 - 0.5;
+            precise float rcp0 = 1.0 / sz0;
+            precise float u0 = med3(octU * sz0, 0.5, hi0) * 8.0;
+            precise float v0 = med3(octV * sz0, 0.5, hi0) * 8.0;
+            precise vec2 uv0 = atlasInv * vec2(fma(u0, rcp0, tileX), fma(v0, rcp0, tileY));
+            vec3 col = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv0, 0.0, 0.0), vec4(mip0, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+#else
             precise float mip0 = min(3.0, floor(lod));
             float sz0 = float(8u >> (f2uSat(mip0) & 31u));
             precise float hi0 = sz0 - 0.5;
@@ -1663,6 +1265,7 @@ void main() {
                 fma(c1.y - c0.y, frac, c0.y),
                 fma(c1.z - c0.z, frac, c0.z)
             );
+#endif
 
             if (pass == 0) {
 #ifdef FINAL_GATHER_TRANSMISSION

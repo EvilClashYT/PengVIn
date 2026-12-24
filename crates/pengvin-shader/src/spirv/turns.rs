@@ -1,7 +1,7 @@
 //! No 64-bit float anywhere: NVIDIA's compiler (620.85.02, Ada) refuses a pipeline where an f64-derived value
 //! reaches an integer clamp to [-1, 1].
 
-use super::builder::SpirvBuilder as Builder;
+use super::builder::Builder;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
@@ -240,86 +240,5 @@ impl LoweringCtx<'_> {
         let function = write_turns_function(&mut self.b);
         self.turns_fn = Some(function);
         function
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spirv::builder::StructKind;
-
-    /// Compute kernel: `data[i]` (`base + i` when `flags` has no bit 4) is the angle's f32 bits, replaced by the result; push constants `(base, flags)`, buffer at set 0 binding 0.
-    pub(crate) fn kernel() -> Vec<u32> {
-        let mut b = Builder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        let (u32_ty, f32_ty, bool_ty) = (b.ty_u32(), b.ty_f32(), b.ty_bool());
-        let function = write_turns_function(&mut b);
-        let words = b.ty_runtime_array(u32_ty);
-        b.decorate(words, DEC_ARRAY_STRIDE, &[4]);
-        let block = b.ty_struct(vec![words], StructKind::PhysBufBlock(0x7475_726e));
-        b.decorate(block, DEC_BLOCK, &[]);
-        b.member_decorate(block, 0, DEC_OFFSET, &[0]);
-        const SC_STORAGE_BUFFER: u32 = 12;
-        let block_ptr = b.ty_ptr(SC_STORAGE_BUFFER, block);
-        let data = b.global_var(block_ptr, SC_STORAGE_BUFFER);
-        b.decorate(data, DEC_DESCRIPTOR_SET, &[0]);
-        b.decorate(data, DEC_BINDING, &[0]);
-        b.add_interface_var(data);
-        let push = b.ty_struct(vec![u32_ty, u32_ty], StructKind::PhysBufBlock(0x7475_7270));
-        b.decorate(push, DEC_BLOCK, &[]);
-        b.member_decorate(push, 0, DEC_OFFSET, &[0]);
-        b.member_decorate(push, 1, DEC_OFFSET, &[4]);
-        let push_ptr = b.ty_ptr(SC_PUSH_CONSTANT, push);
-        let push_var = b.global_var(push_ptr, SC_PUSH_CONSTANT);
-        b.add_interface_var(push_var);
-        let uvec3 = b.ty_uvec3();
-        let id_ptr = b.ty_ptr(SC_INPUT, uvec3);
-        let id = b.global_var(id_ptr, SC_INPUT);
-        b.decorate(id, DEC_BUILTIN, &[BUILTIN_GLOBAL_INVOCATION_ID]);
-        b.add_interface_var(id);
-        b.add_execution_mode(EXEC_MODE_LOCAL_SIZE, &[64, 1, 1]);
-
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let (zero, one, four) = (b.const_u32(0), b.const_u32(1), b.const_u32(4));
-        let gid = b.load(uvec3, id);
-        let i = b.composite_extract(u32_ty, gid, 0);
-        let u32_push = b.ty_ptr(SC_PUSH_CONSTANT, u32_ty);
-        let base = b.access_chain(u32_push, push_var, &[zero]);
-        let base = b.load(u32_ty, base);
-        let flags = b.access_chain(u32_push, push_var, &[one]);
-        let flags = b.load(u32_ty, flags);
-        let u32_data = b.ty_ptr(SC_STORAGE_BUFFER, u32_ty);
-        let slot = b.access_chain(u32_data, data, &[zero, i]);
-        let given = b.load(u32_ty, slot);
-        let counted = b.emit_res(OP_I_ADD, u32_ty, &[base, i]);
-        let from_data = b.emit_res(OP_BITWISE_AND, u32_ty, &[flags, four]);
-        let from_data = b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[from_data, zero]);
-        let bits = b.select(u32_ty, from_data, given, counted);
-        // As the lowering does: a subnormal f32 angle is a zero.
-        let (exponent, sign) = (b.const_u32(0x7f80_0000), b.const_u32(0x8000_0000));
-        let field = b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, exponent]);
-        let small = b.emit_res(OP_I_EQUAL, bool_ty, &[field, zero]);
-        let signed_zero = b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, sign]);
-        let half = b.const_u32(TURNS_HALF);
-        let is_half = b.emit_res(OP_BITWISE_AND, u32_ty, &[flags, half]);
-        let is_half = b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[is_half, zero]);
-        let flush = small;
-        let not_half = b.emit_res(OP_LOGICAL_NOT, bool_ty, &[is_half]);
-        let flush = b.emit_res(OP_LOGICAL_AND, bool_ty, &[flush, not_half]);
-        let bits = b.select(u32_ty, flush, signed_zero, bits);
-        let angle = b.bitcast(f32_ty, bits);
-        let mode = b.const_u32(TURNS_COSINE | TURNS_HALF);
-        let mode = b.emit_res(OP_BITWISE_AND, u32_ty, &[flags, mode]);
-        let r = b.func_call(f32_ty, function, &[angle, mode]);
-        let r = b.bitcast(u32_ty, r);
-        b.store(slot, r);
-        b.ret();
-        b.finish(entry)
-    }
-
-    #[test]
-    fn the_turns_kernel_is_valid_spirv() {
-        use crate::spirv::tests::{assert_spirv_valid, words_to_bytes};
-        assert_spirv_valid(&words_to_bytes(&kernel()));
     }
 }

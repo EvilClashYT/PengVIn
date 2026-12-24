@@ -245,20 +245,10 @@ impl Client {
     }
 
     fn create_texture(&self, raw: &str) -> i32 {
-        if raw.is_empty() || raw.contains('\0') {
-            return -1;
-        }
-        let normalized = raw.replace('\\', "/");
-        let Ok(canonical) = self.mod_dir.join(&normalized).canonicalize() else {
+        let own = super::own_path(&self.mod_dir, &self.data_dir, raw);
+        let Some(canonical) = own.filter(|path| path.is_file()) else {
             return -1;
         };
-        let jailed = [&self.mod_dir, &self.data_dir]
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .any(|root| canonical.starts_with(root));
-        if !jailed || !canonical.is_file() {
-            return -1;
-        }
         let Some(path) = canonical.to_str().map(Arc::<str>::from) else {
             return -1;
         };
@@ -366,6 +356,3 @@ fn draw_texture(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

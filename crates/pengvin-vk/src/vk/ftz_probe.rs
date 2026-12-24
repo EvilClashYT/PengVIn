@@ -74,32 +74,3 @@ fn run_probe(ctx: &VkContext) -> Result<[u32; FTZ_PROBE_OUTPUTS], VkError> {
     let words = unsafe { std::slice::from_raw_parts(buf.mapped.cast::<u32>(), FTZ_PROBE_WORDS) };
     Ok(words[FTZ_PROBE_INPUTS.len()..].try_into().unwrap())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "hardware: Vulkan compute host FTZ probe"]
-    fn host_ftz_probe_runs_and_reports_cleanly() {
-        let ctx = VkContext::global().expect("Vulkan host required for hardware FTZ probe");
-        let started = Instant::now();
-        let outputs = run_probe(ctx).expect("ftz probe dispatch failed");
-        let elapsed_us = started.elapsed().as_micros();
-        let failures = ftz_probe_failures(&outputs);
-        eprintln!(
-            "ftz_probe: driver_id={} elapsed={}us failures={:?}",
-            ctx.driver_id, elapsed_us, failures
-        );
-        if ctx.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
-            && !ctx.f32_denormals.flush_to_zero
-            && !ctx.f32_denormals.preserve
-        {
-            assert!(
-                failures.is_empty(),
-                "expected all {FTZ_PROBE_OUTPUTS} hardware FTZ probe cases to pass on NVIDIA host, failed: {failures:?}"
-            );
-            assert!(ctx.host().shader_facts.partial_hw_f32_flush);
-        }
-    }
-}

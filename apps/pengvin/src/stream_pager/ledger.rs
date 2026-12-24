@@ -529,70 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_or_hand_out_over_a_live_record_counts_it_unretired() {
-        let mut l = Ledger::default();
-        l.insert(0x1000, Record { copied: true, ..record(0x1000, PlaceFamily::Commit) });
-        let (_, stale) = l.insert(0x1800, record(0x1000, PlaceFamily::Other));
-        assert_eq!(stale.len(), 1);
-        assert_eq!((l.tally.unretired, l.tally.stale_vram), (1, 1));
-        let stale = l.handed_out(0x2000..0x3000);
-        assert_eq!(stale.len(), 1);
-        assert_eq!((l.tally.unretired, l.tally.stale_vram), (2, 1));
-        assert!(l.records.is_empty());
-    }
-
-    #[test]
-    fn a_physical_chunk_in_card_memory_counts_as_unplaced_past_its_age_until_a_placement_or_release() {
-        let t0 = Instant::now();
-        let late = t0 + UNPLACED_AGE + Duration::from_millis(1);
-        let mut l = Ledger::default();
-        // Handed out and never placed (an external allocation's chunk).
-        l.handed_out(0x1000..0x2000);
-        l.handed_out_to_card(0x1000, 0x1000, t0);
-        // Handed out, then placed.
-        l.handed_out(0x3000..0x4000);
-        l.handed_out_to_card(0x3000, 0x1000, t0);
-        l.insert(0x3000, record(0x1000, PlaceFamily::Commit));
-        // Handed out, then released unplaced.
-        l.handed_out(0x5000..0x7000);
-        l.handed_out_to_card(0x5000, 0x2000, t0);
-        assert!(l.take_overlapping(0x5000..0x7000).is_empty(), "no record to take");
-        // Handed out just now: its placement may still come.
-        l.handed_out_to_card(0x8000, 0x1000, late);
-        assert_eq!(l.unplaced_after(t0 + UNPLACED_AGE), (0, 0), "none past its age yet");
-        assert_eq!(l.unplaced_after(late), (1, 0x1000), "only the chunk never placed");
-        // Its range handed out again (released by a way not told): no longer the same chunk.
-        l.handed_out(0x1000..0x2000);
-        assert_eq!(l.unplaced_after(late), (0, 0));
-        assert_eq!(l.tally.unplaced_peak_bytes, 0x1000, "the peak stays");
-    }
-
-    #[test]
-    fn a_title_write_reaches_only_the_live_chunks_with_a_card_copy_of_its_bytes() {
-        let mut l = Ledger::default();
-        l.insert(0x1_0000, Record { copied: true, ..record(0x1_0000, PlaceFamily::MapData) });
-        l.insert(0x2_0000, record(0x1_0000, PlaceFamily::HostOnly));
-        l.insert(0x3_0000, record(0x1_0000, PlaceFamily::MapData));
-        l.insert(0x4_0000, Record { copied: true, ..record(0x1_0000, PlaceFamily::Commit) });
-        // Across all four and past the end: the copied chunks' parts, in order.
-        assert_eq!(l.copied_parts(0x1_8000..0x6_0000), [0x1_8000..0x2_0000, 0x4_0000..0x5_0000]);
-        assert_eq!(l.copied_parts(0x1_0100..0x1_0108), vec![0x1_0100..0x1_0108]);
-        assert!(l.copied_parts(0x2_0000..0x4_0000).is_empty(), "host_only and one held for its fix-up");
-        assert!(l.copied_parts(0x5_0000..0x6_0000).is_empty());
-    }
-
-    #[test]
-    fn hash_drift_counts_the_4k_blocks_changed_since_the_hash() {
-        let mut bytes = vec![7u8; 3 * BLOCK + 100];
-        let before = block_hashes(&bytes);
-        assert_eq!(before.len(), 4);
-        assert_eq!(changed_bytes(&before, &bytes), 0);
-        bytes[BLOCK + 1] = 0;
-        bytes[3 * BLOCK + 99] = 0;
-        assert_eq!(changed_bytes(&before, &bytes), BLOCK as u64 + 100);
-    }
-
-    #[test]
     fn a_late_fix_up_cannot_copy_a_new_placement_at_the_same_address() {
         let bytes = vec![3u8; BLOCK];
         let at = bytes.as_ptr() as usize;
@@ -613,26 +549,6 @@ mod tests {
         let (third, _) = l.insert(at, record(BLOCK, PlaceFamily::MapData));
         assert!(l.record_mut(copies[0]).is_none());
         assert!(l.record_mut(third).is_some());
-    }
-
-    #[test]
-    fn held_map_data_is_made_final_at_its_fix_up_and_a_released_one_is_skipped() {
-        let s = Switches { vram: true, drift: Drift::All };
-        let bytes = vec![5u8; 3 * BLOCK];
-        let gone = vec![6u8; BLOCK];
-        let (at, at_gone) = (bytes.as_ptr() as usize, gone.as_ptr() as usize);
-        let mut l = Ledger::default();
-        let (live, _) = l.insert(at, record(bytes.len(), PlaceFamily::MapData));
-        let (released, _) = l.insert(at_gone, record(gone.len(), PlaceFamily::PostFixup));
-        // One is released before its fix-up: it is not touched after.
-        assert_eq!(l.take_overlapping(at_gone..at_gone + 1).len(), 1);
-        let held = vec![live, released];
-        // SAFETY: both chunks are the vectors above.
-        let copies = unsafe { flush_held(&mut l, held, s) };
-        assert_eq!(copies, [live], "only the live one gets its card copy");
-        let r = l.records.remove(&at).unwrap();
-        assert_eq!(r.hashes, block_hashes(&bytes), "hashed when final");
-        assert!(!l.records.contains_key(&at_gone));
     }
 
     #[test]

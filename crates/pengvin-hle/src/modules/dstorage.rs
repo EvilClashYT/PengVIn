@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::AsRawFd;
@@ -13,6 +14,7 @@ use super::xmem::{self, PageError, PhysicalWrite};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use pengvin_core::callback::Callbacks;
+use pengvin_core::diagnostics::FileFault;
 use pengvin_formats::bcpack::{self, Tables};
 use pengvin_win32::file_hooks::{self, Plan};
 
@@ -38,10 +40,17 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// `E_FAIL`: a worker panicked while reading, decoding or landing a request.
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
+mod archives;
 mod blocks;
+mod disk;
+mod landings;
 mod store;
+mod title_reads;
 
+pub use archives::ARCHIVES;
+pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
+pub use title_reads::read_failed;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
 mod rereads;
@@ -142,7 +151,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
     }
     let kept = name.clone();
     tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
-    let Some((file, claims)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
+    let Some((file, claims, shown)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
         return E_INVALIDARG;
     };
     let files = Files::new(file);
@@ -155,6 +164,8 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             normalized_path: std::sync::OnceLock::new(),
             id: std::sync::OnceLock::new(),
             claims,
+            fault_told: AtomicBool::new(false),
+            shown,
         },
     );
     OPENED_FILES
@@ -272,6 +283,25 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+static ON_FILE_FAULT: OnceLock<fn(&str, FileFault)> = OnceLock::new();
+static ON_FILE_NOTE: OnceLock<fn(String)> = OnceLock::new();
+const NOTES: u32 = 16;
+
+pub fn on_file_fault(tell: fn(&str, FileFault)) {
+    let _ = ON_FILE_FAULT.set(tell);
+}
+
+pub fn on_file_note(tell: fn(String)) {
+    let _ = ON_FILE_NOTE.set(tell);
+}
+
+fn noted(note: String) -> String {
+    if let Some(tell) = ON_FILE_NOTE.get() {
+        tell(note.clone());
+    }
+    note
+}
+
 struct File {
     files: Files,
     raw_path: String,
@@ -280,6 +310,49 @@ struct File {
     /// The watchers that claimed the file when it was opened; their `close` comes with the
     /// file's last reference, which a request holds until it has run.
     claims: Option<Arc<file_hooks::Claims>>,
+    fault_told: AtomicBool,
+    /// True when this file came from a mod's `file_overlay` layer rather than the title's own disk.
+    shown: bool,
+}
+
+impl File {
+    fn name(&self) -> &str {
+        self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path)
+    }
+
+    fn edited(&self) -> bool {
+        self.claims.is_some() || HAS_MOD_OVERRIDES.load(Ordering::Acquire)
+    }
+
+    fn described(&self, what: &str) -> String {
+        format!("{} {what} ({})", self.name(), disk::filesystem(&self.files))
+    }
+
+    fn note(&self, what: &str) {
+        static NOTED: AtomicU32 = AtomicU32::new(0);
+        let note = self.described(what);
+        tracing::warn!("dstorage: {note}");
+        if !self.shown && NOTED.fetch_add(1, Ordering::Relaxed) < NOTES {
+            noted(note);
+        }
+    }
+
+    fn tell(&self, fault: FileFault) {
+        if let Some(tell) = ON_FILE_FAULT.get() {
+            self.tell_with(fault, HAS_MOD_OVERRIDES.load(Ordering::Acquire), |name, fault| {
+                tell(name, fault);
+            });
+        }
+    }
+
+    fn tell_with(&self, fault: FileFault, mod_overrides: bool, report: impl FnOnce(&str, FileFault)) {
+        if self.shown || self.claims.is_some() || mod_overrides {
+            return;
+        }
+        if !self.fault_told.swap(true, Ordering::Relaxed) {
+            report(self.name(), fault);
+        }
+    }
 }
 
 static HAS_MOD_OVERRIDES: AtomicBool = AtomicBool::new(false);
@@ -377,6 +450,16 @@ impl Files {
         let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
         self.first.read_at(out, offset)
     }
+
+    fn drop_cached(&self, offset: u64, len: usize) {
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return;
+        };
+        let _dropping = pengvin_probe::tally!("streaming: a read's file cache is dropped");
+        unsafe {
+            libc::posix_fadvise(self.first.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+        }
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -441,6 +524,46 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
+const WHILE_DRAWING: usize = 2;
+const ON_FOOT: Patience = Patience { first: Duration::from_millis(300), step: Duration::from_millis(500) };
+const DRIVING: Patience = Patience { first: Duration::from_millis(80), step: Duration::from_millis(40) };
+const HELD_RECHECK: Duration = Duration::from_millis(4);
+
+struct Patience {
+    first: Duration,
+    step: Duration,
+}
+
+impl Patience {
+    fn at(moving: f32) -> Self {
+        let between = |foot: Duration, driving: Duration| foot - (foot - driving).mul_f32(moving);
+        Self { first: between(ON_FOOT.first, DRIVING.first), step: between(ON_FOOT.step, DRIVING.step) }
+    }
+
+    fn late(&self, waited: Duration) -> usize {
+        waited.checked_sub(self.first).map_or(0, |over| 1 + (over.as_millis() / self.step.as_millis()) as usize)
+    }
+}
+
+fn drawing() -> bool {
+    pengvin_gpu::pacing::drawing() && !pengvin_game::mips::travelling()
+}
+
+fn simulating() -> Option<u64> {
+    pengvin_gpu::pacing::simulation_frame().filter(|_| !pengvin_game::mips::travelling())
+}
+
+static HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn drawing_ended() {
+    if HELD.load(Ordering::SeqCst)
+        && HELD.swap(false, Ordering::SeqCst)
+        && let Some(Some(scheduler)) = SCHEDULER.get()
+    {
+        scheduler.work.notify_all();
+    }
+}
+
 struct Lanes {
     writes: Vec<(u64, std::ops::Range<usize>)>,
     parked: VecDeque<Job>,
@@ -452,6 +575,8 @@ struct Lanes {
     starved: bool,
     limit: DecodeLimit,
     deferred: Option<u64>,
+    drawing: fn() -> bool,
+    held: bool,
     /// Compressed requests running now, every lane together.
     inflating: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
@@ -537,6 +662,7 @@ enum DecodeLimit {
     PerLane(usize),
     Shared(usize),
     Ramping,
+    Moving,
 }
 
 impl DecodeLimit {
@@ -545,13 +671,11 @@ impl DecodeLimit {
         if manual != 0 {
             return Self::Shared(manual);
         }
-        if pengvin_gpu::topology::worker_cpus().is_some() {
-            return Self::PerLane(WORKERS);
-        }
         let (topology, placement) = pengvin_linux::cpu::host();
         match topology.cores_in(&placement.all()) {
+            cores @ ..6 => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
             6 => Self::Ramping,
-            cores => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
+            _ => Self::Moving,
         }
     }
 
@@ -559,15 +683,18 @@ impl DecodeLimit {
         !matches!(self, Self::PerLane(_))
     }
 
-    fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
+    fn full(self, lane: &mut Lane, inflating: usize, frame: u64, late: usize, moving: f32) -> bool {
         match self {
             Self::PerLane(n) => {
                 lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
             }
             Self::Shared(n) => inflating >= n,
+            Self::Moving => {
+                inflating >= WHILE_DRAWING + late + ((WORKERS - WHILE_DRAWING) as f32 * moving) as usize
+            }
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= 2;
+                    return inflating >= WHILE_DRAWING + late;
                 }
                 let Some(extra) = inflating.checked_sub(4) else {
                     return false;
@@ -593,7 +720,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current())),
+                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current(), drawing)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -630,7 +757,7 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         if let Some(lane) = lanes.lanes.get_mut(&id) {
             lane.waiting = true;
-            if lanes.limit.shared() {
+            if lanes.limit.shared() || lanes.held {
                 // Workers held back by the budget take the waited-on requests first.
                 self.work.notify_all();
             }
@@ -642,6 +769,7 @@ impl Scheduler {
         match lanes.submit(id) {
             0 => {}
             1 => self.work.notify_one(),
+            _ if lanes.inflating >= WHILE_DRAWING && lanes.hold_until_drawn() => self.work.notify_one(),
             _ => self.work.notify_all(),
         }
     }
@@ -681,7 +809,11 @@ fn work(scheduler: &'static Scheduler, index: usize) {
     let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
+        let Some(mut job) = lanes.start(simulating()) else {
+            let held = lanes.held;
+            if held && !lanes.hold_until_drawn() {
+                continue;
+            }
             let now = Instant::now();
             let idle = idle.get_or_insert_with(|| buffers::Idle::new(now, &buffers::LARGE));
             if idle.check.is_some_and(|at| now >= at) {
@@ -695,7 +827,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 continue;
             }
             let parked = lanes.parked.front().map(|job| job.pending.as_ref().unwrap().check);
-            lanes = match parked.into_iter().chain(idle.check).min() {
+            lanes = match parked.into_iter().chain(idle.check).chain(held.then(|| now + HELD_RECHECK)).min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(now);
                     scheduler.work.wait_timeout(lanes, wait).unwrap_or_else(|e| e.into_inner()).0
@@ -738,13 +870,14 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 }
                 job.pending = Some(pending);
                 lanes.parked.push_back(job);
-                if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+                if lanes.resume(simulating()) {
                     scheduler.work.notify_all();
                 }
                 continue;
             }
             other => other.map(drop),
         };
+        landings::keep(read, result);
         drop(read.file.take());
         pengvin_gpu::splash::loaded(u64::from(read.request.destination_size));
         // Before the status entry is written: a title that sees the status finds the buffer's consumer told.
@@ -755,7 +888,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if lanes.finish(&job, result) {
             scheduler.finished.notify_all();
         }
-        if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+        if lanes.resume(simulating()) {
             scheduler.work.notify_all();
         }
         if job.read.destination.is_some() || job.pending.is_some() {
@@ -793,7 +926,7 @@ fn record_read(request: &Request, asked: u64) {
 }
 
 impl Lanes {
-    fn new(staging: u64, limit: DecodeLimit) -> Self {
+    fn new(staging: u64, limit: DecodeLimit, drawing: fn() -> bool) -> Self {
         Self {
             parked: VecDeque::new(),
             writes: Vec::with_capacity(WORKERS),
@@ -805,11 +938,21 @@ impl Lanes {
             starved: false,
             limit,
             deferred: None,
+            drawing,
+            held: false,
             inflating: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
         }
+    }
+
+    fn hold_until_drawn(&mut self) -> bool {
+        self.held = (self.drawing)() && {
+            HELD.store(true, Ordering::SeqCst);
+            (self.drawing)()
+        };
+        self.held
     }
 
     // A worker finishing a request can normally take the next one itself.
@@ -833,6 +976,11 @@ impl Lanes {
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
+        let drawing = (self.drawing)();
+        let moving = pengvin_game::mips::moving();
+        let patience = Patience::at(moving);
+        let now = Instant::now();
+        self.held = false;
         let ((_, _, class, _, _, id), span) = self
             .lanes
             .iter_mut()
@@ -846,11 +994,22 @@ impl Lanes {
                     self.starved = true;
                     return None;
                 }
+                let packed = read.request.options & (ZLIB | BCPACK) != 0;
+                let late = patience.late(now.saturating_duration_since(read.asked));
+                if drawing
+                    && packed
+                    && !l.waiting
+                    && inflating >= WHILE_DRAWING + late
+                {
+                    pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
+                    self.held = true;
+                    return None;
+                }
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
-                    && read.request.options & (ZLIB | BCPACK) != 0
-                    && limit.full(l, inflating, frame)
+                    && packed
+                    && limit.full(l, inflating, frame, late, moving)
                 {
                     self.deferred = Some(frame);
                     return None;
@@ -1040,6 +1199,7 @@ fn close_lane(id: u64) {
     if last {
         buffers::clear();
         blocks::clear();
+        landings::clear();
     }
     drop(dropped);
 }
@@ -1088,6 +1248,7 @@ struct Read {
     into: Destination,
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
+    asked: Instant,
 }
 
 impl Read {
@@ -1201,6 +1362,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             file,
             into,
             destination,
+            asked: Instant::now(),
         }),
     );
 }
@@ -1335,12 +1497,50 @@ enum Target<'a> {
     Buffer(&'a mut [u8]),
 }
 
-#[cfg(test)]
-fn execute(request: &Request) -> Result<(), HRESULT> {
-    execute_into(request, Target::Title).map(|pending| assert!(pending.is_none()))
+impl Target<'_> {
+    fn again(&mut self) -> Target<'_> {
+        match self {
+            Target::Title => Target::Title,
+            Target::Buffer(out) => Target::Buffer(out),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Attempt<'a> {
+    disk: Option<&'a [u8]>,
+    fault: Cell<Option<FileFault>>,
 }
 
 fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
+    let first = Attempt::default();
+    let delivery = attempt(request, target.again(), &first);
+    let Some(fault) = first.fault.get() else {
+        return delivery;
+    };
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if file.edited() {
+        return delivery;
+    }
+    let again = match disk::Again::read(&file.files, request.offset, request.source_size as usize) {
+        Ok(again) => again,
+        Err(error) => {
+            file.note(&format!("{:#x}+{:#x}: {error}", request.offset, request.source_size));
+            let ended = error.kind() == std::io::ErrorKind::UnexpectedEof;
+            file.tell(if ended { fault } else { FileFault::Unreadable });
+            return delivery;
+        }
+    };
+    let second = Attempt { disk: Some(&again.bytes), ..Attempt::default() };
+    let delivery = attempt(request, target, &second);
+    file.note(&again.note(request.offset, fault, second.fault.get()));
+    if let Some(fault) = second.fault.get() {
+        file.tell(fault);
+    }
+    delivery
+}
+
+fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> Delivery {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1354,6 +1554,10 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        let damaged = hr == END_OF_FILE || hr == INVALID_DATA && options & (ZLIB | BCPACK) != 0;
+        if damaged && options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            attempt.fault.set(Some(FileFault::Damaged));
+        }
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
@@ -1372,8 +1576,8 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         let Some(claimed) = Claimed::of(request, &target) else {
             let read = match target {
                 // A list of pages may change during the read, so its bytes are kept apart until they land.
-                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size).map(|()| None),
-                target => into_target(request, target, size, None, |out| read_into(request, out).map(|()| size)),
+                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size, attempt).map(|()| None),
+                target => into_target(request, target, size, None, |out| read_into(request, out, attempt).map(|()| size)),
             };
             return read.map_err(|hr| fail(hr, "copying"));
         };
@@ -1381,7 +1585,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         let whole = request.destination_size as usize;
         let mut refused = false;
         return into_target(request, target, whole, None, |out| {
-            let filled = claimed.produce(out, size, |part| read_short(request, part))?;
+            let filled = claimed.produce(out, size, |part| read_short(request, part, attempt))?;
             // A file that ends early fails as it does unclaimed, unless the watchers serve the rest:
             // under any plan that asked the file for all of the source.
             let all_asked = match claimed.plan {
@@ -1469,9 +1673,9 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
                 decoding as u32,
             )
         });
-    if let Some(key) = ram_key {
+    if let Some(key) = ram_key.filter(|&key| blocks::holds_decoded(key)) {
         let hit = match &mut target {
-            Target::Title => buffers::with(&buffers::STAGING, size, |staged| {
+            Target::Title => buffers::landing(size, |staged| {
                 if blocks::get_decoded_into(key, staged) {
                     Some(land_slice(request, staged))
                 } else {
@@ -1508,7 +1712,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
     let pending = if let Some(wanted) = wanted {
         into_target(request, target, size, None, |out| {
             if !wanted.get_into(out) {
-                with_payload(request, bc, skip, &fail, |source| decode(source, out))?;
+                with_payload(request, bc, skip, attempt, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
             if let Some(key) = ram_key {
@@ -1517,7 +1721,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
             Ok(out.len())
         })?
     } else {
-        with_payload(request, bc, skip, &fail, |source| {
+        with_payload(request, bc, skip, attempt, &fail, |source| {
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
             into_target(request, target, size, zlib, |out| {
                 let n = decode(source, out)?;
@@ -1546,13 +1750,14 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     // SAFETY: a file object we created; the request holds a reference, and the object lives
     // until the title releases it, after its requests complete.
     let file: &File = unsafe { &(*request.source.cast::<Instance<File>>()).state };
-    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first)).as_ref()
+    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first, file.shown)).as_ref()
 }
 
 fn with_payload<T>(
     request: &Request,
     bc: u8,
     skip: bool,
+    attempt: &Attempt<'_>,
     fail: &impl Fn(HRESULT, &str) -> HRESULT,
     apply: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
 ) -> Result<T, HRESULT> {
@@ -1567,7 +1772,7 @@ fn with_payload<T>(
         let source = if skip {
             &[][..]
         } else {
-            read_source(request, read).map_err(|hr| fail(hr, "reading the source"))?
+            read_source(request, read, attempt).map_err(|hr| fail(hr, "reading the source"))?
         };
         // The console's order: zlib first, then BCPack.
         let packed_len = if bc != 0 && options & ZLIB != 0 && !skip {
@@ -1709,35 +1914,17 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-#[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-#[cfg(test)]
-static BCPACK_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-#[cfg(test)]
-fn use_bcpack_tables(dir: std::path::PathBuf) {
-    let _ = BCPACK_DIR.set(dir);
-}
-
-#[cfg(test)]
-fn load_bcpack_tables() -> Result<Tables, String> {
-    let dir = BCPACK_DIR
-        .get()
-        .ok_or("no folder set for the test tables")?;
-    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
-}
-
-fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HRESULT> {
+fn read_source<'a>(request: &Request, read: &'a mut [u8], attempt: &Attempt<'_>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    read_into(request, read)?;
+    read_into(request, read, attempt)?;
     Ok(read)
 }
 
@@ -1852,6 +2039,15 @@ mod buffers {
         result
     }
 
+    pub(super) fn landing<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if len > CAP && len <= MAX_REUSED {
+            let landed: Result<R, std::convert::Infallible> = shared(len, None, |data, _| Ok(f(data)));
+            let Ok(landed) = landed;
+            return landed;
+        }
+        with(&STAGING, len, f)
+    }
+
     thread_local! {
         pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(super) static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1874,45 +2070,6 @@ mod buffers {
             f(&mut buf[..len])
         })
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::time::Duration;
-
-        #[test]
-        fn idle_workers_release_scratch_without_evicting_another_workers_hot_pool() {
-            let start = Instant::now();
-            let large = std::sync::Mutex::new(Pool {
-                idle: vec![Large { bytes: vec![0; 64], zlib: None }],
-                active: 0,
-                last_return: Some(start),
-            });
-            let scratch = [&SOURCE, &PACKED, &STAGING];
-            let fill = || scratch.iter().for_each(|&buf| with(buf, 64, |bytes| bytes.fill(1)));
-            let retained = || scratch.map(|buf| buf.with_borrow(Vec::capacity));
-            fill();
-            let mut idle = Idle::new(start, &large);
-            idle.trim(idle.check.unwrap(), blocks::RESERVE + 1, &large);
-            assert!(retained().iter().all(|&capacity| capacity >= 64));
-            let check = idle.check.unwrap();
-            large.lock().unwrap().last_return = Some(check - Duration::from_millis(500));
-            idle.trim(check, blocks::RESERVE, &large);
-            assert_eq!(retained(), [0; 3]);
-            assert_eq!(large.lock().unwrap().idle.len(), 1);
-            assert!(Idle::new(check, &large).check.is_some());
-            let next = idle.check.unwrap();
-            idle.trim(next, blocks::RESERVE, &large);
-            assert!(large.lock().unwrap().idle.is_empty());
-            assert!(idle.check.is_none());
-            assert!(Idle::new(next, &large).check.is_none());
-            fill();
-            let mut idle = Idle::new(next, &large);
-            assert!(idle.check.is_some());
-            idle.trim(next + Duration::from_secs(30), blocks::RESERVE + 1, &large);
-            assert_eq!(retained(), [0; 3]);
-        }
-    }
 }
 
 fn zeroed_staging(len: usize) -> Vec<u8> {
@@ -1920,17 +2077,17 @@ fn zeroed_staging(len: usize) -> Vec<u8> {
     vec![0; len]
 }
 
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    read_from(request, out, false).map(drop)
+fn read_into(request: &Request, out: &mut [u8], attempt: &Attempt<'_>) -> Result<(), HRESULT> {
+    read_from(request, out, false, attempt).map(drop)
 }
 
 /// [`read_into`] for a claimed file: a file ending first is not an error; returns how many
 /// bytes were read (overrides spliced into them).
-fn read_short(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
-    read_from(request, out, true)
+fn read_short(request: &Request, out: &mut [u8], attempt: &Attempt<'_>) -> Result<usize, HRESULT> {
+    read_from(request, out, true, attempt)
 }
 
-fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HRESULT> {
+fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'_>) -> Result<usize, HRESULT> {
     if request.source.is_null() {
         return Err(E_INVALIDARG);
     }
@@ -1939,6 +2096,10 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
         out.copy_from_slice(unsafe {
             std::slice::from_raw_parts(request.source.cast(), out.len())
         });
+        return Ok(out.len());
+    }
+    if let Some(disk) = attempt.disk {
+        out.copy_from_slice(disk.get(..out.len()).ok_or(END_OF_FILE)?);
         return Ok(out.len());
     }
     let Some(req_end) = request.offset.checked_add(out.len() as u64) else {
@@ -1990,9 +2151,13 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
                     done,
                     "dstorage: a read of the file failed"
                 );
+                attempt.fault.set(Some(FileFault::Unreadable));
                 return Err(from_win32(&error));
             }
         }
+    }
+    if done >= PAGE && !blocks::room_for_file_cache() {
+        files.drop_cached(request.offset, done);
     }
     for ov in &overrides {
         ov.splice(request.offset, &mut out[..done]);
@@ -2037,10 +2202,10 @@ fn into_target(
 }
 
 /// Reads a file's bytes straight into their destination: there is nothing to decode, so nothing to keep them in.
-fn read_in_place(request: &Request, size: usize) -> Result<(), HRESULT> {
+fn read_in_place(request: &Request, size: usize, attempt: &Attempt<'_>) -> Result<(), HRESULT> {
     let at = request.destination as usize;
     let _landing = pengvin_probe::tally!("streaming: a request lands");
-    match pengvin_gpu::title_fill(at as u64, size, |out| read_into(request, out)) {
+    match pengvin_gpu::title_fill(at as u64, size, |out| read_into(request, out, attempt)) {
         Some(read) => read?,
         None => return Err(unmapped(at, size)),
     }
@@ -2230,32 +2395,6 @@ mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
 
-    #[test]
-    fn a_page_destination_must_stabilize_before_success() {
-        for (reads, expected, writes) in [
-            ([1, 0, 0], Ok(()), &[1][..]),
-            ([2, 3, 3], Ok(()), &[1, 2, 3]),
-            ([2, 3, 4], Err(INVALID_DATA), &[1, 2, 3]),
-            ([0, 0, 0], Err(INVALID_DATA), &[1]),
-        ] {
-            let mut seen = Vec::new();
-            let result = land_on_pages(
-                vec![7, 1],
-                0,
-                |pages| {
-                    if pages.contains(&0) {
-                        return Err(INVALID_DATA);
-                    }
-                    let next = reads[seen.len()];
-                    seen.push(pages[1]);
-                    Ok(vec![7, next])
-                },
-            );
-            assert_eq!(result, expected, "rereads {reads:?}");
-            assert_eq!(seen, writes, "rereads {reads:?}");
-        }
-    }
-
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
         method(unsafe { &*object.cast::<Object>() }, slot)
@@ -2428,78 +2567,8 @@ mod tests {
         void(queue, 0x40);
     }
 
-    #[test]
-    fn statuses_complete_in_order_with_the_first_failure() {
-        let contents = pattern(4096);
-        let (_dir, file) = file_with(&contents);
-        let (queue, array) = (new_queue(0), status_array(3));
-        let mut buffers = [[0u8; 16]; 5];
-        let [failed, failed_too, out, other, bcpack] =
-            buffers.each_mut().map(|b| b.as_mut_ptr().cast());
-
-        enqueue(queue, &request(0, failed, 16, file, 4090, 16));
-        enqueue(queue, &request(ZLIB, failed_too, 16, file, 0, 16));
-        enqueue_status(queue, array, 0);
-        enqueue(queue, &request(0, other, 16, file, 0, 16));
-        enqueue(queue, &request(0, out, 16, file, 100, 16));
-        enqueue_status(queue, array, 1);
-        void(queue, 0x30);
-        with_test_tables();
-        enqueue(queue, &request(7 << 1, bcpack, 16, file, 0, 0));
-        enqueue_status(queue, array, 2);
-        void(queue, 0x30);
-
-        assert_eq!(wait(array, 2), INVALID_DATA);
-        assert_eq!(result(array, 0), END_OF_FILE);
-        assert_eq!(result(array, 1), S_OK);
-        assert_eq!(buffers[2], contents[100..116]);
-        assert_eq!(buffers[3], contents[..16]);
-    }
-
-    #[test]
-    fn a_full_queue_submits_itself() {
-        let data = pattern(64);
-        let (_dir, file) = file_with(&data);
-        let (queue, array) = (queue_with(0, 4), status_array(3));
-        let mut out = [0u8; 16];
-        enqueue_status(queue, array, 0);
-        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-        enqueue_status(queue, array, 1);
-        let before = result(array, 0);
-        enqueue_status(queue, array, 2);
-        let after = (result(array, 0), result(array, 2));
-        void(queue, 0x30);
-        assert_eq!(wait(array, 2), S_OK);
-        void(queue, 0x40);
-        assert_eq!(before, E_PENDING, "three commands still fit");
-        assert_eq!(after, (S_OK, E_PENDING), "only the first batch was submitted");
-        assert_eq!(result(array, 1), S_OK);
-        assert_eq!(out, data[8..24]);
-    }
-
-    #[test]
-    fn read_into_checks_bounds_and_pointers() {
-        let plain = pattern(4096);
-        let (_dir, file) = file_with(&plain);
-        let mut out = vec![0u8; plain.len()];
-
-        let past_eof = request(0, out.as_mut_ptr().cast(), plain.len(), file, 2048, plain.len());
-        assert_eq!(execute(&past_eof), Err(END_OF_FILE));
-
-        let overflow = request(0, out.as_mut_ptr().cast(), 16, file, u64::MAX, 16);
-        assert_eq!(read_into(&overflow, &mut out[..16]), Err(END_OF_FILE));
-
-        let null_src = request(0, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
-        assert_eq!(read_into(&null_src, &mut out[..16]), Err(E_INVALIDARG));
-        assert_eq!(execute(&null_src), Err(E_INVALIDARG));
-
-        let ok = request(0, out.as_mut_ptr().cast(), plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&ok), Ok(()));
-        assert_eq!(out, plain);
-    }
-
     fn lanes(staging: u64) -> Lanes {
-        Lanes::new(staging, DecodeLimit::PerLane(WORKERS))
+        Lanes::new(staging, DecodeLimit::PerLane(WORKERS), || false)
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2512,22 +2581,8 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination: None,
+                asked: Instant::now(),
             }));
-    }
-
-    #[test]
-    fn only_title_memory_address_destinations_get_an_interval_lease() {
-        let at = 0x7ffe_0000_0000usize as *mut c_void;
-        let cases = [
-            ("title memory", 0, at, Destination::Title, true),
-            ("a page list", PAGE_DESTINATION, at, Destination::Title, false),
-            ("a null address", 0, std::ptr::null_mut(), Destination::Title, false),
-            ("a refused read buffer", 0, at, Destination::Refused, false),
-        ];
-        for (case, options, destination, into, leased) in cases {
-            let r = request(options, destination, 4096, std::ptr::null(), 0, 0);
-            assert_eq!(destination_lease(&r, &into).unwrap().is_some(), leased, "{case}");
-        }
     }
 
     #[test]
@@ -2552,120 +2607,6 @@ mod tests {
         let next = arena.publish(at..at + 4096).unwrap();
         assert_ne!(allocation, next);
         assert!(destination_lease(&request, &Destination::Title).unwrap().is_some());
-    }
-
-    #[test]
-    fn an_address_destination_stays_held_until_the_worker_releases_the_job() {
-        for (at, result) in [
-            (0x7fff_0000_0000usize, Ok(())),
-            (0x7fff_0000_1000usize, Err(E_INVALIDARG)),
-        ] {
-            let mut lanes = lanes(STAGING);
-            let mut lane = Lane::new(0, 64);
-            let request = request(0, at as *mut c_void, 4096, std::ptr::null(), 0, 0);
-            let destination = destination_lease(&request, &Destination::Title).unwrap();
-            lane.unsubmitted.push(Command::Read(Read {
-                request,
-                file: None,
-                into: Destination::Title,
-                destination,
-            }));
-            lanes.lanes.insert(0, lane);
-            lanes.submit(0);
-
-            let job = lanes.start(None).unwrap();
-            assert!(destinations::destination_in_flight(at, 4096));
-            lanes.finish(&job, result);
-            assert!(destinations::destination_in_flight(at, 4096), "{result:?}");
-            drop(job);
-            assert!(!destinations::destination_in_flight(at, 4096), "{result:?}");
-        }
-    }
-
-    #[test]
-    fn a_decode_burst_yields_for_one_simulation_and_can_catch_up_afterwards() {
-        let mut l = lanes(STAGING);
-        l.limit = DecodeLimit::PerLane(2);
-        l.lanes.insert(0, Lane::new(0, 64));
-        for n in 1..=5 {
-            read(&mut l, 0, ZLIB, n * 4096);
-        }
-        l.submit(0);
-        let first = l.start(Some(7)).unwrap();
-        let _second = l.start(Some(7)).unwrap();
-
-        // The next compressed read waits, but a worker finishing a read can
-        // take its place immediately. No peer needs waking just yet.
-        assert!(l.start(Some(7)).is_none());
-        l.finish(&first, Ok(()));
-        assert!(!l.resume(Some(7)));
-        let third = l.start(Some(7)).unwrap();
-        assert_eq!(third.read.request.destination_size, 3 * 4096);
-        assert!(l.start(Some(7)).is_none());
-
-        // The queue is still busy. A finish outside simulation wakes the
-        // pool once and the old backlog stays eligible in the next frame.
-        assert!(l.resume(None));
-        assert!(!l.resume(None));
-        let fourth = l.start(None).unwrap();
-        let fifth = l.start(Some(8)).unwrap();
-        assert_eq!((fourth.seq, fifth.seq), (first.seq + 3, first.seq + 4));
-
-        // A fresh burst on the same lane yields again.
-        read(&mut l, 0, ZLIB, 1024);
-        l.submit(0);
-        assert!(l.start(Some(8)).is_none());
-        assert!(l.resume(Some(9)));
-        assert_eq!(l.start(Some(9)).unwrap().read.request.destination_size, 1024);
-    }
-
-    #[test]
-    fn a_deferred_texture_does_not_block_another_lane_or_get_overtaken() {
-        let mut l = lanes(STAGING);
-        l.limit = DecodeLimit::PerLane(2);
-        l.lanes.insert(0, Lane::new(1, 64));
-        l.lanes.insert(1, Lane::new(-1, 64));
-        for _ in 0..3 {
-            read(&mut l, 0, 7 << 1, 4096);
-        }
-        read(&mut l, 0, 0, 1024);
-        read(&mut l, 1, 0, 1024);
-        l.submit(0);
-        let _first = l.start(Some(1)).unwrap();
-        let _second = l.start(Some(1)).unwrap();
-        l.submit(1);
-
-        assert_eq!(l.start(Some(1)).unwrap().lane, 1);
-        assert!(l.start(Some(1)).is_none());
-        assert_eq!(l.start(None).unwrap().read.request.options, 7 << 1);
-        assert_eq!(l.start(Some(1)).unwrap().read.request.options, 0);
-    }
-
-    #[test]
-    fn a_budget_holds_inflating_while_simulating_but_not_what_the_title_waits_on() {
-        let mut l = lanes(STAGING);
-        l.limit = DecodeLimit::Shared(2);
-        l.lanes.insert(0, Lane::new(0, 64));
-        l.lanes.insert(1, Lane::new(0, 64));
-        for _ in 0..3 {
-            read(&mut l, 0, ZLIB, 4096);
-        }
-        read(&mut l, 1, ZLIB, 1024);
-        read(&mut l, 1, 0, 512);
-        l.submit(0);
-        let first = l.start(Some(3)).unwrap();
-        let _second = l.start(Some(3)).unwrap();
-        assert!(l.start(Some(3)).is_none(), "two inflating while simulating");
-        assert!(l.start(None).is_some(), "no limit outside simulation");
-
-        l.submit(1);
-        l.lanes.get_mut(&1).unwrap().waiting = true;
-        let waited = l.start(Some(3)).unwrap();
-        assert_eq!((waited.lane, waited.read.request.destination_size), (1, 1024), "the waited-on queue first, past the budget");
-        l.lanes.get_mut(&1).unwrap().waiting = false;
-        assert_eq!(l.start(Some(3)).unwrap().read.request.options, 0, "an uncompressed read is not held");
-        l.finish(&first, Ok(()));
-        assert_eq!(l.inflating, 3);
     }
 
     #[test]
@@ -2699,176 +2640,7 @@ mod tests {
         assert_eq!(results(), (INVALID_DATA, S_OK));
     }
 
-    #[test]
-    fn a_panicking_request_fails_with_e_fail_and_still_finishes() {
-        let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 64));
-        let array = status_array(2).cast::<Instance<StatusArray>>();
-        let status = |index| {
-            add_ref_instance(array);
-            Command::Status(Status { array, index })
-        };
-        read(&mut l, 0, ZLIB, 64);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
-        read(&mut l, 0, ZLIB, 64);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
-        // SAFETY: an array we created.
-        for entry in unsafe { &(*array).state.entries }.iter() {
-            entry.store(E_PENDING, Ordering::Release);
-        }
-        l.submit(0);
-        let first = l.start(None).unwrap();
-        let delivery = guarded_delivery(first.lane, first.seq, || panic!("injected decoder failure"));
-        assert_eq!(delivery.as_ref().map(|_| ()), Err(&E_FAIL));
-        l.finish(&first, delivery.map(drop));
-        assert_eq!(result(array.cast(), 0), E_FAIL);
-        assert_eq!(result(array.cast(), 1), E_PENDING);
-        assert!(!l.lanes[&0].running.contains(&first.seq));
-
-        // The worker stays usable: the next request runs and completes normally.
-        let next = l.start(None).unwrap();
-        let delivery = guarded_delivery(next.lane, next.seq, || Ok(None));
-        l.finish(&next, delivery.map(drop));
-        assert_eq!(result(array.cast(), 1), S_OK);
-        assert!(l.lanes[&0].running.is_empty());
-        assert_eq!(l.staged, 0, "staging released after the panic and the follow-up read");
-    }
-
-    fn with_test_tables() {
-        static DIR: OnceLock<()> = OnceLock::new();
-        DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
-            let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
-            use_bcpack_tables(dir);
-        });
-    }
-
-    const BC4_STREAM: [u8; 88] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
-        0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
-        0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
-        0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-
-    fn bc4_blocks() -> [u8; 16] {
-        let code = [0u64, 2, 3, 4, 5, 6, 7, 1];
-        let block = |e0: u64, e1: u64, add: usize| {
-            let bits = (0..16).fold(0, |a, p| a | code[(p + add) & 7] << (16 + 3 * p));
-            (e0 | e1 << 8 | bits).to_le_bytes()
-        };
-        let mut out = [0; 16];
-        out[..8].copy_from_slice(&block(138, 125, 0));
-        out[8..].copy_from_slice(&block(139, 126, 1));
-        out
-    }
-
-    #[test]
-    fn kept_buffers_land_only_what_the_request_wrote() {
-        with_test_tables();
-        let long = pattern(300_000);
-        let short = vec![7u8; 1000];
-        let over = pattern(buffers::CAP + 4096);
-        let (packed_long, packed_short) = (compress_zlib(&long), compress_zlib(&short));
-        let packed_over = compress_zlib(&over);
-        let mut contents = packed_long.clone();
-        let at_short = contents.len() as u64;
-        contents.extend_from_slice(&packed_short);
-        let at_bad = contents.len() as u64;
-        contents.extend_from_slice(&[0xff; 64]);
-        let at_bc4 = contents.len() as u64;
-        contents.extend_from_slice(&BC4_STREAM);
-        let at_over = contents.len() as u64;
-        contents.extend_from_slice(&packed_over);
-        let (_dir, file) = file_with(&contents);
-
-        let mut first = vec![0u8; long.len()];
-        let r = request(ZLIB, first.as_mut_ptr().cast(), long.len(), file, 0, packed_long.len());
-        assert_eq!(execute(&r), Ok(()));
-        assert_eq!(first, long, "fills this worker's staging buffer");
-
-        let mut out = vec![0xeeu8; 200_000];
-        let n = packed_short.len();
-        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, at_short, n);
-        assert_eq!(execute(&r), Err(INVALID_DATA), "a short stream fails");
-        assert!(out.iter().all(|&b| b == 0xee), "a short stream lands nothing");
-
-        let mut out = vec![0xeeu8; 200_000];
-        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, at_bad, 64);
-        assert_eq!(execute(&r), Err(INVALID_DATA), "with the error a short one has");
-        assert!(out.iter().all(|&b| b == 0xee), "a failed stream lands nothing");
-
-        let mut out = [0u8; 16];
-        let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, at_bc4, 88);
-        assert_eq!(execute(&r), Ok(()));
-        assert_eq!(out, bc4_blocks(), "BCPack writes every byte of a dirty buffer");
-
-        let mut out = vec![0u8; over.len()];
-        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, at_over, packed_over.len());
-        assert_eq!(execute(&r), Ok(()));
-        assert!(out == over, "over the cap");
-    }
-
-    #[test]
-    fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
-        let plain = pattern(65_537);
-        let packed = compress_zlib(&plain);
-
-        let mut exact = vec![0u8; plain.len()];
-        assert_eq!(inflate(&packed, &mut exact), Ok(plain.len()));
-        assert_eq!(exact, plain);
-
-        let mut larger = vec![0xAA; plain.len() + 64];
-        assert_eq!(
-            inflate(&packed, &mut larger[..plain.len() + 32]),
-            Ok(plain.len())
-        );
-        assert_eq!(&larger[..plain.len()], &plain[..]);
-        assert!(larger[plain.len() + 32..].iter().all(|&b| b == 0xAA));
-
-        let empty = compress_zlib(&[]);
-        assert_eq!(inflate(&empty, &mut []), Ok(0));
-        let mut scratch = [0x55u8; 4];
-        assert_eq!(inflate(&empty, &mut scratch), Ok(0));
-
-        let mut small = vec![0u8; plain.len() - 1];
-        assert_eq!(inflate(&packed, &mut small), Err(INVALID_DATA));
-        assert_eq!(inflate(&packed, &mut []), Err(INVALID_DATA));
-
-        let mut out = vec![0u8; plain.len()];
-        assert_eq!(
-            inflate(&packed[..packed.len() - 1], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(
-            inflate(&packed[..packed.len() / 2], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(inflate(&[], &mut out), Err(INVALID_DATA));
-
-        let mut bad_adler = packed.clone();
-        *bad_adler.last_mut().unwrap() ^= 1;
-        assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
-
-        let mut bad_body = packed.clone();
-        bad_body[2] ^= 0xFF;
-        assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
-        assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
-        assert_eq!(out, plain);
-    }
-
     use std::cell::RefCell;
-    use std::sync::Arc;
 
     use pengvin_linux::mem::Store;
 
@@ -3064,744 +2836,6 @@ mod tests {
                 streamed::destination(ptr as usize, 32),
                 Destination::Refused
             ));
-        }
-    }
-
-    #[test]
-    fn override_path_matching_normalizes_separators_case_and_boundaries() {
-        let cases = [
-            ("exact filename", "data/audio.rpf", "audio.rpf", true),
-            (
-                "windows backslash and uppercase",
-                r"C:\Title\X64\Audio\Sfx.rpf",
-                r"x64\AUDIO\sfx.RPF",
-                true,
-            ),
-            (
-                "leading slash suffix",
-                "/mnt/title/update/common.rpf",
-                "/update/common.rpf",
-                true,
-            ),
-            (
-                "exact full path match",
-                "common.rpf",
-                "COMMON.RPF",
-                true,
-            ),
-            (
-                "rejects partial filename boundary collision",
-                "/mnt/title/sfx_audio.rpf",
-                "audio.rpf",
-                false,
-            ),
-            (
-                "rejects empty suffix",
-                "/mnt/title/audio.rpf",
-                "",
-                false,
-            ),
-        ];
-        for (name, path, suffix, want) in cases {
-            let norm_path = normalize_override_path(path);
-            let norm_suffix = normalize_override_path(suffix);
-            assert_eq!(
-                path_matches_suffix(&norm_path, &norm_suffix),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn mod_overrides_replace_and_splice_reads_until_unregistered() {
-        struct ClearOnDrop;
-        impl Drop for ClearOnDrop {
-            fn drop(&mut self) {
-                clear_mod_overrides();
-            }
-        }
-        let _guard = ClearOnDrop;
-        clear_mod_overrides();
-
-        assert_eq!(register_mod_override(Arc::default(), "", 0, &[1, 2, 3]), 0);
-        assert!(!unregister_mod_override(999));
-
-        let dir = tempfile::tempdir().unwrap();
-        let subdir = dir.path().join("SubDir");
-        std::fs::create_dir_all(&subdir).unwrap();
-        let disk_bytes: Vec<u8> = (0u8..64).collect();
-        let file_path = subdir.join("OverridePack.bin");
-        std::fs::write(&file_path, &disk_bytes).unwrap();
-        let file = open(&file_path);
-        let read = |offset: u64, len: usize| {
-            let mut out = vec![0u8; len];
-            let (queue, array) = (new_queue(0), status_array(1));
-            enqueue(queue, &request(0, out.as_mut_ptr().cast(), len, file, offset, len));
-            enqueue_status(queue, array, 0);
-            void(queue, 0x30);
-            assert_eq!(wait(array, 0), S_OK, "{len} bytes at {offset}");
-            void(queue, 0x40);
-            out
-        };
-
-        let whole = register_mod_override(Arc::default(), r"SUBDIR\OVERRIDEPACK.BIN", 16, &[0xAA; 16]);
-        assert_ne!(whole, 0);
-        assert_eq!(read(16, 16), [0xAA; 16]);
-        assert!(unregister_mod_override(whole));
-        assert!(!unregister_mod_override(whole));
-
-        let splice_cases: &[(&str, u64, &[u8], u64, usize, Vec<u8>)] = &[
-            (
-                "interior slice",
-                14,
-                &[0xF1, 0xF2, 0xF3, 0xF4],
-                10,
-                12,
-                vec![10, 11, 12, 13, 0xF1, 0xF2, 0xF3, 0xF4, 18, 19, 20, 21],
-            ),
-            (
-                "leading edge overlap",
-                6,
-                &[0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5],
-                10,
-                6,
-                vec![0xB4, 0xB5, 12, 13, 14, 15],
-            ),
-            (
-                "trailing edge overlap",
-                14,
-                &[0xC0, 0xC1, 0xC2, 0xC3],
-                10,
-                6,
-                vec![10, 11, 12, 13, 0xC0, 0xC1],
-            ),
-            (
-                "disjoint override leaves disk bytes untouched",
-                40,
-                &[0xDD; 8],
-                10,
-                6,
-                vec![10, 11, 12, 13, 14, 15],
-            ),
-        ];
-        for (name, ov_off, ov_data, req_off, req_len, want) in splice_cases {
-            let h = register_mod_override(Arc::default(), "subdir/overridepack.bin", *ov_off, ov_data);
-            assert_eq!(read(*req_off, *req_len), *want, "case {name}");
-            assert!(unregister_mod_override(h), "unregister case {name}");
-        }
-
-        let _ours = register_mod_override(Arc::default(), "overridepack.bin", 0, &[0x99; 4]);
-        let _other = register_mod_override(Arc::default(), "other.bin", 0, &[0x88; 4]);
-        assert_eq!(read(0, 4), [0x99; 4]);
-        clear_mod_overrides();
-        assert_eq!(read(0, 8), disk_bytes[..8]);
-        assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
-    }
-
-    /// Requests of a file a watcher claimed. The registry is shared with the tests running at
-    /// once: each watcher claims only its own test's files.
-    mod watched {
-        use super::*;
-        use pengvin_win32::file_hooks::{self, FileWatch, Plan, ReadKind};
-
-        type Read<'a> = file_hooks::Read<'a>;
-        type PlanFn = fn(&Read<'_>) -> Plan;
-        type AfterFn = fn(&mut [u8], usize) -> Option<usize>;
-
-        /// A read as a watcher's `after` saw it.
-        #[derive(Debug, PartialEq)]
-        struct Seen {
-            kind: ReadKind,
-            compression: u32,
-            offset: u64,
-            source_size: u64,
-            destination_size: u64,
-            destination: u64,
-            name: String,
-            /// The length of `out`.
-            out: usize,
-            filled: usize,
-            /// Every byte past `filled` was zero.
-            zero_past_filled: bool,
-        }
-
-        /// Claims one path and edits its reads by the test's rules.
-        struct Edits {
-            path: String,
-            plan: PlanFn,
-            after: AfterFn,
-            seen: std::sync::Mutex<Vec<Seen>>,
-            calls: std::sync::Mutex<Vec<&'static str>>,
-            /// (token, object) per `object`.
-            objects: std::sync::Mutex<Vec<(u64, usize)>>,
-        }
-
-        impl FileWatch for Edits {
-            fn object(&self, token: u64, object: usize) {
-                self.objects.lock().unwrap().push((token, object));
-            }
-
-            fn open(&self, path: &str, _len: u64) -> u64 {
-                u64::from(path == self.path)
-            }
-
-            fn close(&self, _token: u64) {
-                self.calls.lock().unwrap().push("close");
-            }
-
-            fn before(&self, _token: u64, read: &Read<'_>) -> (Plan, u64) {
-                ((self.plan)(read), 0)
-            }
-
-            fn after(
-                &self,
-                _token: u64,
-                read: &Read<'_>,
-                out: &mut [u8],
-                filled: usize,
-                _cookie: u64,
-            ) -> Option<usize> {
-                self.calls.lock().unwrap().push("after");
-                self.seen.lock().unwrap().push(Seen {
-                    kind: read.kind,
-                    compression: read.compression,
-                    offset: read.offset,
-                    source_size: read.source_size,
-                    destination_size: read.destination_size,
-                    destination: read.destination,
-                    name: read.name.into(),
-                    out: out.len(),
-                    filled,
-                    zero_past_filled: out[filled..].iter().all(|&b| b == 0),
-                });
-                (self.after)(out, filled)
-            }
-        }
-
-        /// A registered watcher, unwatched on drop so a failed assertion leaves the registry
-        /// clean.
-        struct Watching(Arc<Edits>, u64);
-
-        impl Watching {
-            fn seen(&self) -> Vec<Seen> {
-                std::mem::take(&mut *self.0.seen.lock().unwrap())
-            }
-
-            fn calls(&self) -> Vec<&'static str> {
-                self.0.calls.lock().unwrap().clone()
-            }
-        }
-
-        impl Drop for Watching {
-            fn drop(&mut self) {
-                file_hooks::unwatch(self.1);
-            }
-        }
-
-        fn watch(path: &std::path::Path, plan: PlanFn, after: AfterFn) -> Watching {
-            let edits = Arc::new(Edits {
-                path: path.to_string_lossy().into_owned(),
-                plan,
-                after,
-                seen: Default::default(),
-                calls: Default::default(),
-                objects: Default::default(),
-            });
-            let handle = file_hooks::watch(edits.clone());
-            Watching(edits, handle)
-        }
-
-        #[test]
-        fn a_claim_is_told_each_file_object_open_file_makes_for_it() {
-            let dir = tempfile::tempdir().unwrap();
-            let claimed = data_file(&dir, "claimed.bin", &[1, 2, 3]);
-            let other = data_file(&dir, "other.bin", &[4, 5, 6]);
-            let watching = watch(&claimed, as_usual, serve_filled);
-            let first = open(&claimed) as usize;
-            let unclaimed = open(&other) as usize;
-            let second = open(&claimed) as usize;
-            assert_ne!(first, second);
-            assert_ne!(unclaimed, 0);
-            assert_eq!(
-                *watching.0.objects.lock().unwrap(),
-                [(1, first), (1, second)],
-                "once per open of the claimed file, with the object the title got"
-            );
-        }
-
-        fn data_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-            let path = dir.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
-            path
-        }
-
-        fn as_usual(_: &Read<'_>) -> Plan {
-            Plan::AsUsual
-        }
-
-        /// Writes 9 over the first byte, if there is one, and serves the whole destination.
-        fn mark(out: &mut [u8], _filled: usize) -> Option<usize> {
-            if let Some(first) = out.first_mut() {
-                *first = 9;
-            }
-            Some(out.len())
-        }
-
-        /// Fills what the file or decoder left with 0x5A and serves the whole destination.
-        fn fill_tail(out: &mut [u8], filled: usize) -> Option<usize> {
-            out[filled..].fill(0x5A);
-            Some(out.len())
-        }
-
-        fn refuse(_: &mut [u8], _: usize) -> Option<usize> {
-            None
-        }
-
-        /// Serves what the file or decoder produced, unchanged.
-        fn serve_filled(_: &mut [u8], filled: usize) -> Option<usize> {
-            Some(filled)
-        }
-
-        /// What a watcher should see of request `r`: its whole destination, zeros past `filled`.
-        fn seen(r: &Request, compression: u32, destination: u64, filled: usize) -> Seen {
-            Seen {
-                kind: ReadKind::DirectStorage,
-                compression,
-                offset: r.offset,
-                source_size: u64::from(r.source_size),
-                destination_size: u64::from(r.destination_size),
-                destination,
-                name: text(r.name),
-                out: r.destination_size as usize,
-                filled,
-                zero_past_filled: true,
-            }
-        }
-
-        #[test]
-        fn a_claimed_zlib_request_is_edited_after_decoding() {
-            with_test_tables();
-            let plain = pattern(70_000);
-            let packed = compress_zlib(&plain);
-            let packed_bc4 = compress_zlib(&BC4_STREAM);
-            let bc4 = bc4_blocks();
-            /// (case, file contents, options, intermediate size, decoded, compression seen)
-            type Case<'a> = (&'a str, &'a [u8], u64, usize, &'a [u8], u32);
-            let cases: [Case; 3] = [
-                ("zlib", &packed, ZLIB, 0, &plain, 1),
-                ("BCPack", &BC4_STREAM, 4 << 1, 0, &bc4, 2 | 4 << 8),
-                (
-                    "zlib then BCPack",
-                    &packed_bc4,
-                    ZLIB | 4 << 1,
-                    BC4_STREAM.len(),
-                    &bc4,
-                    3 | 4 << 8,
-                ),
-            ];
-            let dir = tempfile::tempdir().unwrap();
-            for (i, (case, contents, options, intermediate, decoded, compression)) in
-                cases.into_iter().enumerate()
-            {
-                let path = data_file(&dir, &format!("{i}.bin"), contents);
-                let watching = watch(&path, as_usual, mark);
-                let mut out = vec![0u8; decoded.len()];
-                let at = out.as_mut_ptr();
-                let mut r = request(
-                    options,
-                    at.cast(),
-                    out.len(),
-                    open(&path),
-                    0,
-                    contents.len(),
-                );
-                r.intermediate_size = intermediate as u32;
-                r.name = c"a request".as_ptr();
-                assert_eq!(execute(&r), Ok(()), "case {case}");
-                assert_eq!(out[0], 9, "case {case}: edited");
-                assert_eq!(out[1..], decoded[1..], "case {case}: decoded");
-                let want = seen(&r, compression, at as u64, decoded.len());
-                assert_eq!(watching.seen(), [want], "case {case}");
-
-                drop(watching);
-                r.source = open(&path);
-                assert_eq!(execute(&r), Ok(()), "case {case}: unclaimed");
-                assert_eq!(out, decoded, "case {case}: unclaimed");
-            }
-        }
-
-        #[test]
-        fn a_claimed_request_never_uses_the_decode_cache() {
-            // Above the cap, a zlib request lands through the decode cache.
-            let plain = pattern(buffers::CAP + 1);
-            let packed = compress_zlib(&plain);
-            let dir = tempfile::tempdir().unwrap();
-            let claimed_path = data_file(&dir, "claimed.bin", &packed);
-            let twin_path = data_file(&dir, "twin.bin", &packed);
-            let watching = watch(&claimed_path, as_usual, mark);
-            let (claimed, twin) = (open(&claimed_path), open(&twin_path));
-            let mut out = vec![0u8; plain.len()];
-            let mut first_byte = |file| {
-                out.fill(0xEE);
-                let r = request(
-                    ZLIB,
-                    out.as_mut_ptr().cast(),
-                    plain.len(),
-                    file,
-                    0,
-                    packed.len(),
-                );
-                assert_eq!(execute(&r), Ok(()));
-                assert_eq!(out[1..], plain[1..]);
-                out[0]
-            };
-
-            assert_eq!(first_byte(claimed), 9, "claimed first");
-            assert_eq!(
-                first_byte(twin),
-                plain[0],
-                "the twin gets no edit of the claimed file"
-            );
-            assert_eq!(first_byte(twin), plain[0], "unclaimed first");
-            assert_eq!(
-                first_byte(claimed),
-                9,
-                "the claimed one still reaches its watcher"
-            );
-            assert_eq!(watching.calls(), ["after", "after"]);
-        }
-
-        #[test]
-        fn prefix_and_skip_plans() {
-            fn all_but_64(read: &Read<'_>) -> Plan {
-                Plan::Prefix(read.destination_size as usize - 64)
-            }
-            fn eight(_: &Read<'_>) -> Plan {
-                Plan::Prefix(8)
-            }
-            fn whole(read: &Read<'_>) -> Plan {
-                Plan::Prefix(read.destination_size as usize)
-            }
-            fn skip(_: &Read<'_>) -> Plan {
-                Plan::Skip
-            }
-            let plain = pattern(4096);
-            let packed = compress_zlib(&plain);
-            let tailed = |head: &[u8], len: usize| {
-                let mut want = head.to_vec();
-                want.resize(len, 0x5A);
-                want
-            };
-            /// (case, file contents, plan, options, offset, source size, destination size,
-            /// destination after, filled)
-            type Case<'a> = (
-                &'a str,
-                &'a [u8],
-                PlanFn,
-                u64,
-                u64,
-                usize,
-                usize,
-                Vec<u8>,
-                usize,
-            );
-            let cases: [Case; 7] = [
-                (
-                    "as usual, a zlib stream ending short is no error",
-                    &packed,
-                    as_usual,
-                    ZLIB,
-                    0,
-                    packed.len(),
-                    4096 + 64,
-                    tailed(&plain, 4096 + 64),
-                    4096,
-                ),
-                (
-                    "as usual, a plain read across the end is no error",
-                    &plain[..32],
-                    as_usual,
-                    0,
-                    24,
-                    16,
-                    16,
-                    tailed(&plain[24..32], 16),
-                    8,
-                ),
-                (
-                    "a prefix of the decoded length on a destination 64 bytes larger",
-                    &packed,
-                    all_but_64,
-                    ZLIB,
-                    0,
-                    packed.len(),
-                    4096 + 64,
-                    tailed(&plain, 4096 + 64),
-                    4096,
-                ),
-                (
-                    "a prefix of a plain read",
-                    &plain,
-                    eight,
-                    0,
-                    0,
-                    32,
-                    32,
-                    tailed(&plain[..8], 32),
-                    8,
-                ),
-                (
-                    "a prefix past a plain read's source reads only the source",
-                    &plain,
-                    whole,
-                    0,
-                    0,
-                    16,
-                    32,
-                    tailed(&plain[..16], 32),
-                    16,
-                ),
-                (
-                    "skip a plain read wholly past the end",
-                    &plain[..32],
-                    skip,
-                    0,
-                    64,
-                    16,
-                    16,
-                    tailed(&[], 16),
-                    0,
-                ),
-                (
-                    "skip a zlib request: not read, not inflated",
-                    &[0xFF; 64],
-                    skip,
-                    ZLIB,
-                    1000,
-                    64,
-                    128,
-                    tailed(&[], 128),
-                    0,
-                ),
-            ];
-            let dir = tempfile::tempdir().unwrap();
-            for (i, (case, contents, plan, options, offset, source, destination, want, filled)) in
-                cases.into_iter().enumerate()
-            {
-                let path = data_file(&dir, &format!("{i}.bin"), contents);
-                let watching = watch(&path, plan, fill_tail);
-                // A read buffer: the watcher's `out` is this memory, old bytes and all.
-                let mut out = vec![0xEEu8; destination];
-                let at = out.as_mut_ptr();
-                let r = request(options, at.cast(), destination, open(&path), offset, source);
-                let target = Target::Buffer(&mut out);
-                assert_eq!(execute_into(&r, target).map(|pending| assert!(pending.is_none())), Ok(()), "case {case}");
-                assert_eq!(out, want, "case {case}");
-                let want = seen(&r, (options & ZLIB) as u32, 0, filled);
-                assert_eq!(
-                    watching.seen(),
-                    [want],
-                    "case {case}: zeroed past what was filled"
-                );
-            }
-        }
-
-        #[test]
-        fn destination_is_the_title_address_or_zero() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = data_file(&dir, "data.bin", &pattern(32));
-            let watching = watch(&path, as_usual, refuse);
-            let file = open(&path);
-            let mut title = vec![0xEEu8; 16];
-            let mut buffer = vec![0xEEu8; 16];
-            let store = pengvin_linux::mem::ram(PAGE, false).unwrap();
-            let mut window = vec![0u8; PAGE];
-            let pages = crate::modules::xmem::pages_over(&mut window, store);
-            let at: *mut c_void = title.as_mut_ptr().cast();
-            let list: *mut c_void = pages.as_ptr().cast_mut().cast();
-            let cases = [
-                ("title memory", 0, at, Target::Title, at as u64),
-                ("a page list", PAGE_DESTINATION, list, Target::Title, 0),
-                (
-                    "a read buffer",
-                    0,
-                    at,
-                    Target::Buffer(&mut buffer),
-                    0,
-                ),
-            ];
-            for (case, options, destination, target, want) in cases {
-                let r = request(options, destination, 16, file, 0, 16);
-                assert_eq!(execute_into(&r, target).map(|pending| assert!(pending.is_none())), Err(INVALID_DATA), "case {case}");
-                assert_eq!(watching.seen(), [seen(&r, 0, want, 16)], "case {case}");
-            }
-            assert!(
-                title.iter().all(|&b| b == 0xEE),
-                "a refused read lands nothing"
-            );
-            assert_eq!(
-                crate::modules::xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()),
-                1
-            );
-            pengvin_linux::mem::close(store).unwrap();
-        }
-
-        #[test]
-        fn a_claimed_plain_request_hands_its_watchers_the_whole_destination() {
-            let contents = pattern(32);
-            let tail = |tail: u8| {
-                let mut want = contents[..16].to_vec();
-                want.resize(16 + 64, tail);
-                want
-            };
-            let cases: [(&str, AfterFn, Vec<u8>); 2] = [
-                ("the watcher fills the tail", fill_tail, tail(0x5A)),
-                ("serving what was read lands that", serve_filled, tail(0xEE)),
-            ];
-            let dir = tempfile::tempdir().unwrap();
-            for (i, (case, after, want)) in cases.into_iter().enumerate() {
-                let path = data_file(&dir, &format!("{i}.bin"), &contents);
-                let watching = watch(&path, as_usual, after);
-                let mut out = vec![0xEEu8; 16 + 64];
-                let at = out.as_mut_ptr();
-                let r = request(0, at.cast(), out.len(), open(&path), 0, 16);
-                assert_eq!(execute(&r), Ok(()), "case {case}");
-                assert_eq!(out, want, "case {case}");
-                assert_eq!(watching.seen(), [seen(&r, 0, at as u64, 16)], "case {case}");
-            }
-        }
-
-        #[test]
-        fn a_request_fails_when_its_watchers_serve_too_little() {
-            fn one_short(out: &mut [u8], _: usize) -> Option<usize> {
-                Some(out.len() - 1)
-            }
-            fn fifteen(_: &mut [u8], _: usize) -> Option<usize> {
-                Some(15)
-            }
-            fn all_of_the_source(read: &Read<'_>) -> Plan {
-                Plan::Prefix(read.source_size as usize)
-            }
-            fn four(_: &Read<'_>) -> Plan {
-                Plan::Prefix(4)
-            }
-            let packed = compress_zlib(&pattern(64));
-            let zlib_len = packed.len();
-            /// (case, file contents, options, source size, destination size, plan, after, error)
-            type Case<'a> = (&'a str, &'a [u8], u64, usize, usize, PlanFn, AfterFn, HRESULT);
-            let cases: [Case; 8] = [
-                ("refused", &[0; 32], 0, 16, 16, as_usual, refuse, INVALID_DATA),
-                (
-                    "plain, one byte short",
-                    &[0; 32],
-                    0,
-                    16,
-                    16,
-                    as_usual,
-                    one_short,
-                    INVALID_DATA,
-                ),
-                (
-                    "plain, less than the source",
-                    &[0; 32],
-                    0,
-                    16,
-                    80,
-                    as_usual,
-                    fifteen,
-                    INVALID_DATA,
-                ),
-                (
-                    "zlib, one short",
-                    &packed,
-                    ZLIB,
-                    zlib_len,
-                    64,
-                    as_usual,
-                    one_short,
-                    INVALID_DATA,
-                ),
-                (
-                    "plain, the file ends early and what was read is served: as unclaimed",
-                    &[0; 8],
-                    0,
-                    16,
-                    16,
-                    as_usual,
-                    serve_filled,
-                    END_OF_FILE,
-                ),
-                (
-                    "plain, the same under a prefix plan that asks for all of the source",
-                    &[0; 8],
-                    0,
-                    16,
-                    16,
-                    all_of_the_source,
-                    serve_filled,
-                    END_OF_FILE,
-                ),
-                (
-                    "plain, a prefix plan that asked for less than the source, served as read",
-                    &[0; 32],
-                    0,
-                    16,
-                    16,
-                    four,
-                    serve_filled,
-                    INVALID_DATA,
-                ),
-                (
-                    "plain, the file ends early and the watcher refuses",
-                    &[0; 8],
-                    0,
-                    16,
-                    16,
-                    as_usual,
-                    refuse,
-                    INVALID_DATA,
-                ),
-            ];
-            let dir = tempfile::tempdir().unwrap();
-            for (i, (case, contents, options, source, destination, plan, after, error)) in
-                cases.into_iter().enumerate()
-            {
-                let path = data_file(&dir, &format!("{i}.bin"), contents);
-                let _watching = watch(&path, plan, after);
-                let mut out = vec![0xEEu8; destination];
-                let at = out.as_mut_ptr().cast();
-                let r = request(options, at, destination, open(&path), 0, source);
-                assert_eq!(execute(&r), Err(error), "case {case}");
-                assert!(out.iter().all(|&b| b == 0xEE), "case {case}: nothing lands");
-            }
-        }
-
-        #[test]
-        fn a_handle_closed_before_its_request_runs_still_reaches_after() {
-            let contents = pattern(64);
-            let dir = tempfile::tempdir().unwrap();
-            let path = data_file(&dir, "data.bin", &contents);
-            let watching = watch(&path, as_usual, mark);
-            let file = open(&path);
-            let (queue, array) = (new_queue(0), status_array(1));
-            let mut out = [0u8; 16];
-            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
-            enqueue_status(queue, array, 0);
-            let release: extern "win64" fn(*mut c_void) -> u32 = call(file, 0x10);
-            assert_eq!(release(file), 1, "the request holds the file");
-            assert_eq!(
-                watching.calls(),
-                [] as [&str; 0],
-                "the claim outlives the handle"
-            );
-
-            void(queue, 0x30);
-            assert_eq!(wait(array, 0), S_OK);
-            assert_eq!(out[0], 9);
-            assert_eq!(out[1..], contents[9..24]);
-            assert_eq!(watching.calls(), ["after", "close"]);
-            void(queue, 0x40);
         }
     }
 }

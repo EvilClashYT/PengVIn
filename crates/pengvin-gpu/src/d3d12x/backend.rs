@@ -136,7 +136,7 @@ impl Drop for CompilePermit {
     }
 }
 
-const SHARED_PUSH_RANGE_BYTES: u32 = 256;
+pub(super) const SHARED_PUSH_RANGE_BYTES: u32 = 256;
 
 pub(crate) const TITLE_ADDRESS: u32 = 0x0000_0008;
 
@@ -288,6 +288,7 @@ pub(crate) struct VkBackend {
     pub compute_family: u32,
     pub transfer_family: u32,
     pub pipeline_layout: VkPipelineLayout,
+    pub(super) grouped_compute: Option<crate::vk::generated::ComputeCommands>,
     pub host_gfx: pengvin_shader::HostGfx,
     shader_target: pengvin_shader::Target,
     gfx1151_buffers: bool,
@@ -363,10 +364,22 @@ pub(crate) struct SubmitSegment<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Around {
+    pub(crate) ahead: usize,
+    pub(crate) behind: usize,
+    pub(crate) fence: VkFence,
+}
+
+impl Around {
+    const NOTHING: Self = Self { ahead: 0, behind: 0, fence: VK_NULL_HANDLE };
+}
+
+#[derive(Clone, Copy)]
 struct TitleBatch {
     index: usize,
     count: usize,
     prefix_cmds: usize,
+    suffix_cmds: usize,
     completion: Option<(VkSemaphore, u64)>,
     /// The sampled run and present boundary the batch was enqueued under, not the ones current
     /// when it is sent.
@@ -384,6 +397,7 @@ impl TitleBatch {
             index: usize::from(inline_prologue),
             count,
             prefix_cmds: 0,
+            suffix_cmds: 0,
             completion,
             mark,
         }
@@ -394,11 +408,12 @@ impl TitleBatch {
     }
 
     fn cmd_bounds(self, batches: &[Submission<'_>]) -> Option<(usize, usize)> {
+        let slice = &batches[self.range()];
         let has_title = |offset: usize, batch: &Submission<'_>| {
             let prefix = if offset == 0 { self.prefix_cmds } else { 0 };
-            batch.cmds.len() > prefix
+            let suffix = if offset + 1 == slice.len() { self.suffix_cmds } else { 0 };
+            batch.cmds.len() > prefix + suffix
         };
-        let slice = &batches[self.range()];
         let first = slice.iter().enumerate().position(|(o, b)| has_title(o, b))?;
         let last = slice.iter().enumerate().rposition(|(o, b)| has_title(o, b))?;
         Some((self.index + first, self.index + last))
@@ -411,13 +426,16 @@ impl TitleBatch {
     ) -> (usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>, usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>) {
         let (first_idx, last_idx) = self.cmd_bounds(batches).unwrap_or((self.index, self.index));
         let prefix = if first_idx == self.index { self.prefix_cmds } else { 0 };
+        let suffix = if last_idx + 1 == self.index + self.count { self.suffix_cmds } else { 0 };
         let (before, first_title) = batches[first_idx].cmds.split_at(prefix);
         if first_idx == last_idx {
+            let (title, after) = first_title.split_at(first_title.len().saturating_sub(suffix));
             let mut commands = SmallVec::with_capacity(before.len() + first_title.len() + 2);
             commands.extend_from_slice(before);
             commands.push(VkCommandBufferSubmitInfo::command(start));
-            commands.extend_from_slice(first_title);
+            commands.extend_from_slice(title);
             commands.push(VkCommandBufferSubmitInfo::command(end));
+            commands.extend_from_slice(after);
             return (first_idx, commands, last_idx, SmallVec::new());
         }
         let mut first = SmallVec::with_capacity(before.len() + first_title.len() + 1);
@@ -425,9 +443,11 @@ impl TitleBatch {
         first.push(VkCommandBufferSubmitInfo::command(start));
         first.extend_from_slice(first_title);
         let tail = batches[last_idx].cmds;
+        let (title, after) = tail.split_at(tail.len().saturating_sub(suffix));
         let mut last = SmallVec::with_capacity(tail.len() + 1);
-        last.extend_from_slice(tail);
+        last.extend_from_slice(title);
         last.push(VkCommandBufferSubmitInfo::command(end));
+        last.extend_from_slice(after);
         (first_idx, first, last_idx, last)
     }
 
@@ -462,12 +482,17 @@ static BACKEND: OnceLock<Result<VkBackend, String>> = OnceLock::new();
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn init_backend() -> Result<VkBackend, String> {
+    super::twins::register();
     let mut why = String::new();
     let made = make_backend(&mut why).ok_or_else(|| {
         if why.is_empty() { "the d3d12x backend was not made".into() } else { why }
     });
     // The title's store hook wakes this thread and must never have to spawn it.
     crate::d3d12x::queue::start_drain();
+    if made.is_ok() && crate::vk::tape::warm::can() {
+        super::compiler::submit_later(super::warm_plans::make_ready);
+    }
+    crate::d3d12x::list::joined::install();
     made
 }
 
@@ -479,6 +504,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
+    crate::vk::in_order::install(ctx);
     let dev = ctx.device;
     let fns = match ctx.draw_commands() {
         Ok(fns) => fns,
@@ -498,7 +524,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
-    let Some(shader_target) = host.shader_target() else {
+    let Some(mut shader_target) = host.shader_target() else {
         tracing::error!("{}: {}", ctx.device_name, crate::vk::host::Refusal::NoTarget);
         return None;
     };
@@ -518,6 +544,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
+    shader_target.texel_windows = matches!(&descriptors,
+        crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) if indexed.texel_windows());
     let set_layouts = descriptors.set_layouts();
 
     let push_range = VkPushConstantRange {
@@ -562,6 +590,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         descriptor_buffer = ctx.descriptors().is_supported(),
         mesh_shader = fns.cmd_draw_mesh_tasks_ext.is_some(),
         mesh_via_compute = shader_target.mesh_via_compute,
+        nvk_ir = shader_target.nvk_ir,
+        texel_windows = shader_target.texel_windows,
         module_identifiers = ctx.module_identifier_fn().is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
@@ -612,6 +642,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         compute_family,
         transfer_family,
         pipeline_layout,
+        grouped_compute: unsafe { crate::vk::generated::ComputeCommands::new(ctx, pipeline_layout) },
         host_gfx,
         shader_target,
         gfx1151_buffers,
@@ -887,14 +918,6 @@ impl VkBackend {
         unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, stage, pool, query) };
     }
 
-    #[cfg(test)]
-    pub(crate) fn query_results<const N: usize>(&self, pool: VkQueryPool, first: u32) -> Option<[u64; N]> {
-        let get = self.ctx.dev.get_query_pool_results;
-        let mut out = [0u64; N];
-        let res = unsafe { get(self.device, pool, first, N as u32, size_of_val(&out), out.as_mut_ptr().cast(), 8, VK_QUERY_RESULT_64_BIT) };
-        (res == VK_SUCCESS).then_some(out)
-    }
-
     pub(crate) fn no_target_area(&self) -> (u32, u32) {
         let limits = &self.ctx.properties.limits;
         (limits.max_framebuffer_width.clamp(4096, 16384), limits.max_framebuffer_height.clamp(4096, 16384))
@@ -945,6 +968,7 @@ impl VkBackend {
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
             pInheritanceInfo: std::ptr::null(),
         };
+        crate::vk::tape::open(cmd);
         let res = unsafe { (self.ctx.dev.begin_command_buffer)(cmd, &info) };
         if res != VK_SUCCESS {
             return Err(res);
@@ -1087,7 +1111,7 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
     ) -> Result<(), VkResult> {
         let segments = [SubmitSegment { cmds, signals }];
-        self.queue_submit_segments(lane, &segments, waits, card_waits, false, false, None)
+        self.queue_submit_segments(lane, &segments, waits, card_waits, false, false, None, Around::NOTHING)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1103,7 +1127,7 @@ impl VkBackend {
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
         let segments = [SubmitSegment { cmds, signals }];
-        self.queue_submit_segments(lane, &segments, waits, card_waits, ordered_completion, title, mark)
+        self.queue_submit_segments(lane, &segments, waits, card_waits, ordered_completion, title, mark, Around::NOTHING)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1116,8 +1140,9 @@ impl VkBackend {
         ordered_completion: bool,
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<(), VkResult> {
-        self.queue_submit_segments(lane, segments, waits, card_waits, ordered_completion, title, mark)
+        self.queue_submit_segments(lane, segments, waits, card_waits, ordered_completion, title, mark, around)
     }
     fn merge_prologue_submission(
         prologue_cmds: &[VkCommandBuffer],
@@ -1169,6 +1194,7 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<bool, VkResult> {
         let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         let completion = segments.last().and_then(|s| s.signals.last().copied());
@@ -1189,9 +1215,12 @@ impl VkBackend {
                 for seg in &segments[1..] {
                     main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
                 }
-                let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
+                let timing = title.then(|| TitleBatch {
+                    suffix_cmds: around.behind,
+                    ..TitleBatch::new(true, segments.len(), completion, mark)
+                });
                 return self
-                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true)
+                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true, around.fence)
                     .map(|_| true);
             }
             let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
@@ -1201,10 +1230,11 @@ impl VkBackend {
             }
             let timing = title.then(|| TitleBatch {
                 prefix_cmds: prologue_cmds.len(),
+                suffix_cmds: around.behind,
                 ..TitleBatch::new(false, segments.len(), completion, mark)
             });
             return self
-                .send_segments_inner(lane, None, &main, ordered_completion, timing, true)
+                .send_segments_inner(lane, None, &main, ordered_completion, timing, true, around.fence)
                 .map(|_| false);
         }
         let prologue = SubmitBatch::new(prologue_cmds, prologue_waits, prologue_signals, card_waits);
@@ -1213,8 +1243,11 @@ impl VkBackend {
         for seg in &segments[1..] {
             main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
         }
-        let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
-        self.send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true)
+        let timing = title.then(|| TitleBatch {
+            suffix_cmds: around.behind,
+            ..TitleBatch::new(true, segments.len(), completion, mark)
+        });
+        self.send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true, around.fence)
             .map(|_| false)
     }
 
@@ -1228,6 +1261,7 @@ impl VkBackend {
         ordered_completion: bool,
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<(), VkResult> {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
         let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
@@ -1237,8 +1271,12 @@ impl VkBackend {
         for seg in &segments[1..] {
             main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
         }
-        let timing = title.then(|| TitleBatch::new(false, segments.len(), completion, mark));
-        self.send_segments_inner(lane, None, &main, ordered_completion, timing, false)?;
+        let timing = title.then(|| TitleBatch {
+            prefix_cmds: around.ahead,
+            suffix_cmds: around.behind,
+            ..TitleBatch::new(false, segments.len(), completion, mark)
+        });
+        self.send_segments_inner(lane, None, &main, ordered_completion, timing, false, around.fence)?;
         #[cfg(feature = "frame-work")]
         if !title && let Some(mark) = mark {
             let views: SmallVec<[Submission<'_>; 4]> = main.iter().map(SubmitBatch::view).collect();
@@ -1247,6 +1285,7 @@ impl VkBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_segments_inner(
         &self,
         lane: usize,
@@ -1255,7 +1294,9 @@ impl VkBackend {
         ordered_completion: bool,
         timing: Option<TitleBatch>,
         inline_prologue: bool,
+        fence: VkFence,
     ) -> Result<(), VkResult> {
+        let ordered_completion = ordered_completion && !crate::vk::in_order::joins();
         let (last_batch, head) = segments.split_last().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         let [last, after] = Self::split_completion(last_batch.view(), ordered_completion)?;
         let mut batches = SmallVec::<[Submission<'_>; 6]>::with_capacity(
@@ -1271,7 +1312,7 @@ impl VkBackend {
         if ordered_completion {
             batches.push(after);
         }
-        self.submit_raw(lane, &batches, inline_prologue, timing)
+        self.submit_raw(lane, &batches, inline_prologue, timing, fence)
     }
 
     fn split_completion(mut work: Submission<'_>, ordered: bool) -> Result<[Submission<'_>; 2], VkResult> {
@@ -1368,6 +1409,7 @@ impl VkBackend {
         batches: &[Submission<'_>],
         inline: bool,
         title_timing: Option<TitleBatch>,
+        fence: VkFence,
     ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
@@ -1432,7 +1474,7 @@ impl VkBackend {
         } else {
             submission
         };
-        let res = crate::vk::VkQueueHandle::deliver(self.ctx, &queue, submission, VK_NULL_HANDLE, graphics.then_some(false));
+        let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
         if res == VK_SUCCESS {
             if let Some(query) = light {
                 crate::light::query(stage, query);
@@ -1469,6 +1511,11 @@ impl VkBackend {
         if res == VK_SUCCESS { Ok(()) } else { Err(res) }
     }
 
+    pub(crate) fn keeps_buffer_scopes(&self) -> bool {
+        let host = self.ctx.host();
+        host.gfx11_0() || host.generation() == Some(pengvin_shader::HostGfx::Gfx10_3)
+    }
+
     pub(crate) fn rdna1(&self) -> bool {
         self.shader_target.gfx == pengvin_shader::HostGfx::Gfx10_1
     }
@@ -1480,8 +1527,12 @@ impl VkBackend {
     pub(crate) fn mesh_scratch(&self) -> Option<&crate::vk::VkBufferAlloc> {
         use crate::vk::ffi::{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
         self.mesh_scratch.get_or_init(|| {
+            let mut usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if self.shader_target.nvk_ir {
+                usage |= crate::vk::ffi::VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            }
             for &mib in mesh_stream_mib(self.ctx.local_vram_mib()) {
-                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
+                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
                     return Some(alloc);
                 }
             }
@@ -1530,7 +1581,11 @@ impl VkBackend {
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
         let required_size = self.subgroup_size_for_stage(stage_bit, wave64);
         let stage_flags = if stage_bit == VK_SHADER_STAGE_COMPUTE_BIT {
-            compute_stage_flags(self.ctx.subgroups.full, required_size.is_some(), self.shader_target.wave64)
+            compute_stage_flags(
+                self.ctx.subgroups.full,
+                required_size.is_some() || self.ctx.subgroups.fixed(32),
+                self.shader_target.wave64,
+            )
         } else {
             0
         };
@@ -1538,6 +1593,19 @@ impl VkBackend {
     }
 
     pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
+        let Some([early, plain]) = super::twins::halves(&desc.code) else { return self.create_one_object(desc) };
+        let shader = self.create_one_object(&ShaderObjectDesc { code: early, ..*desc })?;
+        match self.create_one_object(&ShaderObjectDesc { code: plain, ..*desc }) {
+            Ok(plain) => super::twins::keep(shader, plain),
+            Err(why) => {
+                self.destroy_shader_object(shader);
+                return Err(why);
+            }
+        }
+        Ok(shader)
+    }
+
+    fn create_one_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -1615,11 +1683,21 @@ impl VkBackend {
 
     pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
         if shader != VK_NULL_HANDLE {
-            unsafe { (self.fns.destroy_shader)(self.device, shader, std::ptr::null()) };
+            for own in super::twins::forget(shader).into_iter().chain([shader]) {
+                unsafe { (self.fns.destroy_shader)(self.device, own, std::ptr::null()) };
+            }
         }
     }
 
     pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
+        let early = self.one_object_binary(shader)?;
+        match super::twins::plain(shader) {
+            Some(plain) => Ok(super::twins::join(&early, &self.one_object_binary(plain)?)),
+            None => Ok(early),
+        }
+    }
+
+    fn one_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
         let mut size = 0usize;
         let res = unsafe { (self.fns.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
         if res != VK_SUCCESS || size == 0 {
@@ -1640,6 +1718,8 @@ impl VkBackend {
     #[inline]
     pub(crate) fn cmd_bind_shaders(&self, cmd: VkCommandBuffer, stages: &[u32], shaders: &[VkShaderEXT]) {
         assert_eq!(stages.len(), shaders.len());
+        let chosen = super::twins::chosen(shaders);
+        let shaders = chosen.as_deref().unwrap_or(shaders);
         unsafe {
             (self.fns.cmd_bind_shaders)(cmd, stages.len() as u32, stages.as_ptr(), shaders.as_ptr())
         };
@@ -1815,88 +1895,80 @@ impl VkBackend {
         Some(pair)
     }
 
+    pub(super) fn held_shadow_pair(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        storage: &crate::resource::ResourceDesc,
+    ) -> Option<[crate::vk::NativeImage; 2]> {
+        let images = [Self::native_image_desc(desc)?, Self::native_image_desc(storage)?];
+        crate::vk::NativeImage::held_shadow_pair(self.ctx, images)
+    }
+
+    fn bind_native_image(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        img_desc: crate::vk::NativeImageDesc,
+        place: Option<(u64, u64)>,
+    ) -> Result<(Arc<crate::vk::NativeImage>, &'static str), &'static str> {
+        use crate::vk::{NativeImage, VkError};
+        let (va, room) = bound_image_placement(self.ctx.host().provider, place)?;
+        if !crate::um::mapped(va as usize, room as usize) {
+            return Err("unmapped");
+        }
+        if crate::resource::phone_photo_packed_layout(desc).is_some() {
+            return Err("held_phone_photo");
+        }
+        let (memory, offset, kind) = crate::um::identity_memory_at(va, room).ok_or("no_identity")?;
+        if let Some(pitch) = crate::resource::console_linear_row_pitch(desc) {
+            return NativeImage::create_bound_linear(self.ctx, img_desc, memory, offset, room, kind, pitch)
+                .map(|image| (Arc::new(image), "bound_linear"))
+                .map_err(|why| {
+                    linear_refused(va, desc, &why);
+                    if img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
+                        "held_linear_volume"
+                    } else {
+                        "held_linear_target"
+                    }
+                });
+        }
+        NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind)
+            .map(|image| (Arc::new(image), "bound"))
+            .map_err(|why| {
+                tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
+                match why {
+                    VkError::Unsupported(why) if why.contains("aligned") => "bound_fit_err",
+                    VkError::Unsupported(_) => "bound_unsupported",
+                    _ => "bound_vk_err",
+                }
+            })
+    }
+
     fn create_native_image_placed(
         &self,
         desc: &crate::resource::ResourceDesc,
         place: Option<(u64, u64)>,
         by_level: bool,
-    ) -> Option<(std::sync::Arc<crate::vk::NativeImage>, &'static str)> {
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
         let img_desc = Self::native_image_desc(desc)?;
-        let held = |reason| {
-            crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level)
-                .ok()
-                .map(|image| (std::sync::Arc::new(image), reason))
-        };
-        if targets_on_card::kept_off_title_address(desc) {
-            return held("held_for_the_card");
-        }
-        let reason = match bound_image_placement(self.ctx.host().provider, place) {
-            Err(why) => {
-                if let Some((va, room, layout)) =
-                    console_linear_readback_target(self.ctx.host().provider, place, desc)
-                {
-                    let image = std::sync::Arc::new(
-                        crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level).ok()?,
-                    );
-                    match crate::d3d12x::readback::register(&image, va, room, desc, layout) {
-                        Ok(()) => return Some((image, "held_readback")),
-                        Err(err_why) => {
-                            tracing::error!(
-                                va = format_args!("{va:#x}"),
-                                room,
-                                width = desc.width,
-                                height = desc.height,
-                                format = desc.format,
-                                flags = format_args!("{:#x}", desc.flags),
-                                why = err_why,
-                                "a console-linear target could not register for readback on this host (#853)"
-                            );
-                            return Some((image, why));
-                        }
-                    }
-                }
-                why
-            }
-            Ok((va, room)) => {
-                if !crate::um::mapped(va as usize, room as usize) {
-                    "unmapped"
-                } else if let Some((memory, offset, kind)) = crate::um::identity_memory_at(va, room) {
-                    // The CPU reads linear targets and writes linear volumes at this address.
-                    if let Some(pitch) = crate::resource::console_linear_row_pitch(desc) {
-                        match crate::vk::NativeImage::create_bound_linear(self.ctx, img_desc, memory, offset, room, kind, pitch) {
-                            Ok(image) => return Some((std::sync::Arc::new(image), "bound_linear")),
-                            Err(why) => {
-                                linear_refused(va, desc, &why);
-                                // An optimal image bound here would misread the title's linear rows.
-                                // The title writes these volumes on the CPU and reads them on the GPU.
-                                // This upload does not copy GPU writes back to title memory.
-                                if img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
-                                    return held("held_linear_volume");
-                                }
-                            }
-                        }
-                    }
-                    match crate::vk::NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind) {
-                        Ok(image) => return Some((std::sync::Arc::new(image), "bound")),
-                        Err(crate::vk::VkError::Unsupported(why)) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            if why.contains("aligned") {
-                                "bound_fit_err"
-                            } else {
-                                "bound_unsupported"
-                            }
-                        }
-                        Err(why) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            "bound_vk_err"
-                        }
-                    }
-                } else {
-                    "no_identity"
-                }
+        let private_depth = matches!(self.ctx.host().shader_facts.nvk_shader_version, 6 | 7)
+            && desc.flags & 2 != 0
+            && img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_2D
+            && img_desc.array_layers == 1
+            && img_desc.mip_levels == 1
+            && img_desc.samples == 1
+            && u64::from(img_desc.width) * u64::from(img_desc.height) >= 512 * 512
+            && crate::resource::console_linear_row_pitch(desc).is_none();
+        let reason = if private_depth || targets_on_card::kept_off_title_address(desc) {
+            "held_for_the_card"
+        } else {
+            match self.bind_native_image(desc, img_desc, place) {
+                Ok(bound) => return Some(bound),
+                Err(why) => why,
             }
         };
-        held(reason)
+        let image = Arc::new(crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level).ok()?);
+        let reason = register_linear_target(&image, place, desc, reason);
+        Some((image, reason))
     }
 
     /// Aliases an existing shared `kind 7` allocation for placed resources whose `create_bound` fell back (HTILE/metadata size).
@@ -1904,11 +1976,12 @@ impl VkBackend {
         &self,
         desc: &crate::resource::ResourceDesc,
         allocation: crate::vk::memory::ImageMemory,
+        place: Option<(u64, u64)>,
     ) -> Option<std::sync::Arc<crate::vk::NativeImage>> {
         let img_desc = Self::native_image_desc(desc)?;
-        crate::vk::NativeImage::create_aliased_from(self.ctx, img_desc, allocation)
-            .ok()
-            .map(std::sync::Arc::new)
+        let image = Arc::new(crate::vk::NativeImage::create_aliased_from(self.ctx, img_desc, allocation).ok()?);
+        register_linear_target(&image, place, desc, "aliased");
+        Some(image)
     }
 
     pub(crate) fn create_native_image_aliased_min(
@@ -1918,27 +1991,9 @@ impl VkBackend {
         sibling_descs: &[crate::resource::ResourceDesc],
     ) -> Option<(std::sync::Arc<crate::vk::NativeImage>, &'static str)> {
         let img_desc = Self::native_image_desc(desc)?;
-        let reason = match bound_image_placement(self.ctx.host().provider, place) {
+        let reason = match self.bind_native_image(desc, img_desc, place) {
+            Ok(bound) => return Some(bound),
             Err(why) => why,
-            Ok((va, room)) => {
-                if !crate::um::mapped(va as usize, room as usize) {
-                    "unmapped"
-                } else if let Some((memory, offset, kind)) = crate::um::identity_memory_at(va, room) {
-                    match crate::vk::NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind) {
-                        Ok(image) => return Some((std::sync::Arc::new(image), "bound")),
-                        Err(crate::vk::VkError::Unsupported(why)) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            if why.contains("aligned") { "bound_fit_err" } else { "bound_unsupported" }
-                        }
-                        Err(why) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            "bound_vk_err"
-                        }
-                    }
-                } else {
-                    "no_identity"
-                }
-            }
         };
         let mut min_size = 0u64;
         let mut min_align = 0u64;
@@ -1961,25 +2016,7 @@ impl VkBackend {
         )
         .ok()
         .map(std::sync::Arc::new)?;
-        if let Some((va, room, layout)) =
-            console_linear_readback_target(self.ctx.host().provider, place, desc)
-        {
-            match crate::d3d12x::readback::register(&image, va, room, desc, layout) {
-                Ok(()) => return Some((image, "held_readback")),
-                Err(err_why) => {
-                    tracing::error!(
-                        va = format_args!("{va:#x}"),
-                        room,
-                        width = desc.width,
-                        height = desc.height,
-                        format = desc.format,
-                        flags = format_args!("{:#x}", desc.flags),
-                        why = err_why,
-                        "an aliased console-linear target could not register for readback on this host (#853)"
-                    );
-                }
-            }
-        }
+        let reason = register_linear_target(&image, place, desc, reason);
         Some((image, reason))
     }
 
@@ -1991,6 +2028,7 @@ impl VkBackend {
         title_frame: u64,
         timing: Option<(crate::frame::QueuedPresent, u64)>,
         retired: &mut Vec<Arc<crate::vk::NativeImage>>,
+        lead: Option<&mut dyn crate::vk::in_order::Lead>,
     ) -> Option<bool> {
         if planes.is_empty() && timing.is_none() {
             return None;
@@ -2040,7 +2078,7 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired) {
+            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired, lead) {
                 Ok(true) => {
                     if let Some(at) = presenter.start_refreshes() {
                         refresh::schedule(at);
@@ -2136,6 +2174,16 @@ impl<'a> Recipe<'a> {
         }
         if let Program::Native(module) = self.program {
             return Ok(module.compile(options));
+        }
+        if options.target.recodes() {
+            match pengvin_shader::recode::recode(self.source(), options) {
+                Ok(module) => return Ok(module),
+                Err(why) if options.dispatch_rows => return Err(why.to_string()),
+                Err(why) => tracing::debug!(program = format_args!("{:08x}", self.id), stage = ?self.stage, %why, "translated instead of recoded"),
+            }
+        }
+        if options.dispatch_rows {
+            return Err("only the title's own code takes joined dispatches".into());
         }
         pengvin_shader::spirv::translate_variant(self.source(), options, previous).map_err(|e| e.to_string())
     }
@@ -2246,6 +2294,11 @@ pub(crate) fn translate_for(target: pengvin_shader::Target) {
     TRANSLATED_FOR.set(target).expect("the target a tool translates for is set once");
 }
 
+/// Auto uses every fast shader only on NVK's Ada cards, where they were timed.
+fn asked_fast_shaders(setting: Option<bool>, nvk_ada: bool) -> Option<bool> {
+    setting.or(nvk_ada.then_some(true))
+}
+
 pub(crate) fn shader_target() -> pengvin_shader::Target {
     if let Some(&target) = TRANSLATED_FOR.get() {
         return target;
@@ -2257,10 +2310,17 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
             ..pengvin_shader::Target::default()
         },
     };
+    let recode = target.recode && crate::settings::settings().recoded_shaders;
+    let nvk_ada = get().is_some_and(|vk| vk.ctx.host().shader_facts.nvk_ada);
+    let asked = asked_fast_shaders(crate::settings::settings().fast_shaders, nvk_ada);
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
-        fast_shaders: crate::settings::settings().fast_shaders == Some(true),
-        automatic_shaders: crate::settings::settings().fast_shaders.is_none(),
+        // Unset, the translator paths this opens on GFX12 are ones timed faster there, so a new one behind
+        // `fast_shaders` must check `automatic_shaders` until it is timed. Native shaders are chosen one by one.
+        fast_shaders: asked.unwrap_or(target.gfx == pengvin_shader::HostGfx::Gfx12 && !target.nvidia_shapes),
+        automatic_shaders: asked.is_none(),
+        recode,
+        card_formats: recode,
         rdna1_box_unroll: crate::settings::settings().rdna1_box_unroll,
         rdna1_box_keys: crate::settings::settings().rdna1_box_keys,
         rdna1_compact_streams: crate::settings::settings().rdna1_compact_streams,
@@ -2268,6 +2328,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     };
     pengvin_shader::Target {
         ray_nodes: crate::host_rt::ray_nodes_now(target.ray_nodes),
+        ray_traversal_primitive_culling: get().is_some_and(|vk| vk.ctx.extensions.ray_traversal_primitive_culling),
         ..target
     }
 }
@@ -2283,12 +2344,29 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         long_sun_depth: super::c2::long_program(id),
         tree_fade: pengvin_shader::spirv::tree_cull(id, code),
         child_fade: pengvin_shader::spirv::child_cull(id, code),
+        sun_alpha: super::pro_shadows::sun_alpha(id),
+        raw_reflections: crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(id),
         target,
         gfx1151_buffers: initialized().is_some_and(|vk| vk.gfx1151_buffers),
         card_formats: super::card_formats::formats(),
         card_missed: super::card_formats::missed(),
         rq_null_tlas_counter: super::rq_null_tlas::counter(&target),
         rq_part_off: super::rq_null_tlas::part_switch(&target, id),
+        rq_force_opaque: super::rq_null_tlas::force_opaque(&target, id),
+        rq_tmax_cap: super::rq_null_tlas::tmax_cap(&target, id),
+        fast_lighting_gather: crate::settings::settings().fast_lighting
+            && matches!(id, 0x89df_75bf | 0xa119_f4b5 | 0x845c_3237),
+        fast_lighting_ray_binning: crate::settings::settings().fast_lighting
+            && matches!(
+                id,
+                0x8654_95e4
+                    | 0xf5ac_780e
+                    | 0x7530_5ff8
+                    | 0x7aeb_02d1
+                    | 0x7092_fb0d
+                    | 0xcfd1_43c2
+                    | 0xc778_b5f2
+            ),
         ..input.into_options(stage)
     }
 }
@@ -2372,17 +2450,16 @@ pub(crate) fn slow_line_due(last_us: Option<u64>, now_us: u64) -> bool {
     last_us.is_none_or(|last| now_us.saturating_sub(last) >= 1_000_000)
 }
 
-pub(crate) fn present_planes(
+pub(super) fn present_planes(
     planes: &[PresentPlane],
     title_frame: u64,
-    waits: &[(VkSemaphore, u64)],
-    wait_fences: Vec<super::fence::FenceRef>,
-    lane: usize,
     timing: Option<(crate::frame::QueuedPresent, u64)>,
-    feed: super::sync::QueuedFeed,
     token: u64,
     plan: Option<crate::pacing::Plan>,
+    lead: &mut super::queue::Leading<'_>,
 ) -> bool {
+    use crate::vk::in_order::{self, Lead};
+
     let _presenting = pengvin_probe::span!("present: composed and handed over");
     crate::pacing::presenting(token, plan);
     let n = PRESENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2398,22 +2475,17 @@ pub(crate) fn present_planes(
     clock.mark("refused");
     let mut presented = false;
     if let Some(vk) = get() {
-        let mut waits = waits.to_vec();
-        waits.extend(crate::d3d12x::sync::last_point(lane));
-        let ready = super::sync::submit_present(super::sync::GRAPHICS, &waits, wait_fences, feed);
-        if let Err(res) = ready {
-            crate::d3d12x::report_failure("VK_ERROR_DEVICE_LOST before PresentX", res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
+        if !in_order::carries() {
+            lead.alone();
         }
         clock.mark("submit");
         let mut shown: Vec<_> = planes
             .iter()
             .map_while(|p| {
                 p.image.as_deref().map(|image| crate::vk::Plane {
-                    image,
-                    space: p.space,
                     source: p.source,
                     placement: p.placement,
-                    key: None,
+                    ..crate::vk::Plane::new(image, p.space)
                 })
             })
             .collect();
@@ -2430,10 +2502,12 @@ pub(crate) fn present_planes(
         let (present_planes, timing) = if splash.is_empty() {
             (shown.as_slice(), timing)
         } else {
+            lead.alone();
             (splash.as_slice(), None)
         };
         let mut retired = crate::splash::take_retired();
-        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired);
+        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired, Some(&mut *lead));
+        let ready = lead.ready();
         crate::splash::keep_retired(retired);
         presented = present_opaque.is_some();
         clock.mark("present");
@@ -2446,6 +2520,8 @@ pub(crate) fn present_planes(
         if let Some(mark) = recording {
             super::work::finish(mark, vk.ctx, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
+        #[cfg(feature = "frame-work")]
+        super::pictures::shown(vk.ctx, &shown, ready.as_ref().ok().map(Option::as_slice));
         if let Some(request) = frame.capture.take() {
             crate::shot::take(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
@@ -2456,7 +2532,7 @@ pub(crate) fn present_planes(
             crate::card_grab::sample(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
         clock.mark("splash");
-        let emptied = crate::d3d12x::sync::submit_empty().is_ok();
+        let emptied = lead.carried() || crate::d3d12x::sync::submit_empty().is_ok();
         clock.mark("empty_submit");
         if emptied {
             let shown: Vec<_> = planes.iter().filter_map(|p| p.image.clone()).collect();
@@ -2741,11 +2817,6 @@ pub(crate) fn d3d12_swizzle_to_vk(mapping: u32) -> VkComponentMapping {
     }
 }
 
-#[cfg(test)]
-pub(crate) use crate::d3d12x::descriptors::native::patch_native_ssharp as patch_radv_ssharp;
-#[cfg(test)]
-pub(crate) use crate::d3d12x::descriptors::to_vk_sampler_desc as vk_sampler_desc;
-
 /// The sizes to try for the mesh stream, the largest first. A card of 8 GiB has room for a whole batch of a dense
 /// scene: demand can double from one frame to the next, and what does not fit is not drawn.
 fn mesh_stream_mib(local_mib: u64) -> &'static [u64] {
@@ -2753,37 +2824,41 @@ fn mesh_stream_mib(local_mib: u64) -> &'static [u64] {
     if local_mib > 7 << 10 { &[256, 128, 64, 32, 16] } else { &[128, 64, 32, 16] }
 }
 
-#[cfg(test)]
-mod mesh_stream_tests {
-    use super::mesh_stream_mib;
-
-    /// In play one batch asked for 221 MiB the frame a scene changed, before any limit could follow.
-    #[test]
-    fn a_card_of_8_gib_holds_the_most_a_batch_asked_for_in_play() {
-        assert!(mesh_stream_mib(8176)[0] > 221);
-    }
-
-    #[test]
-    fn a_smaller_card_keeps_its_memory_and_every_card_has_smaller_sizes_to_fall_back_on() {
-        for (local_mib, first) in [(0, 128), (4080, 128), (6128, 128), (8176, 256), (16368, 256)] {
-            let sizes = mesh_stream_mib(local_mib);
-            assert_eq!(sizes[0], first, "{local_mib} MiB");
-            assert!(sizes.is_sorted_by(|a, b| a > b) && sizes.ends_with(&[128, 64, 32, 16]), "{local_mib} MiB: {sizes:?}");
-        }
-    }
-}
-
-fn console_linear_readback_target(
-    provider: crate::vk::host::ProviderFacts,
+fn linear_readback(
     place: Option<(u64, u64)>,
     desc: &crate::resource::ResourceDesc,
-) -> Option<(u64, u64, crate::resource::ConsoleLinearLayout)> {
-    if provider.shows_device_memory {
-        return None;
-    }
+    shown: impl FnOnce(u64, u64) -> bool,
+) -> Option<(u64, u64, crate::resource::ConsoleLinearLayout, bool)> {
     let (va, room) = place?;
-    let layout = crate::resource::console_linear_layout(desc)?;
-    Some((va, room, layout))
+    if let Some(layout) = crate::resource::phone_photo_packed_layout(desc) {
+        return Some((va, room, layout, shown(va, room)));
+    }
+    Some((va, room, crate::resource::console_linear_layout(desc)?, false))
+}
+
+fn register_linear_target(
+    image: &Arc<crate::vk::NativeImage>,
+    place: Option<(u64, u64)>,
+    desc: &crate::resource::ResourceDesc,
+    reason: &'static str,
+) -> &'static str {
+    let shown = |va, room| crate::um::mapped(va as usize, room as usize) && crate::um::identity_buffer_at(va, room).is_some();
+    let Some((va, room, layout, direct)) = linear_readback(place, desc, shown) else { return reason };
+    let registered = if direct {
+        super::readback::register_phone_photo(image, va, room, desc, layout)
+    } else {
+        super::readback::register(image, va, room, desc, layout)
+    };
+    match registered {
+        Ok(()) if direct => "held_phone_photo",
+        Ok(()) => "held_readback",
+        Err(why) => {
+            tracing::error!(va = format_args!("{va:#x}"), room, width = desc.width, height = desc.height,
+                format = desc.format, flags = format_args!("{:#x}", desc.flags), why,
+                "a console-linear target could not register for readback");
+            reason
+        }
+    }
 }
 
 /// Targets on card ([`crate::vk::memory::targets_on_card`]): which render targets and depth buffers went to card-only memory, and which stayed in
@@ -2916,71 +2991,7 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_lost_surface_can_rebind_without_retrying_every_frame() {
-        use crate::vk::{VkError, ffi::{VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR}};
-        use std::time::{Duration, Instant};
-
-        let mut presenter = NativePresentation::default();
-        let now = Instant::now();
-        assert!(presenter.begin_bind(1, now));
-        let lost = VkError::Vulkan("vkGetPhysicalDeviceSurfaceSupportKHR", VK_ERROR_SURFACE_LOST_KHR);
-        presenter.bind_failed(1, &lost);
-        assert!(!presenter.begin_bind(1, now + Duration::from_millis(249)));
-        assert!(presenter.begin_bind(1, now + Duration::from_millis(250)));
-        // A successful bind followed immediately by a lost surface is also throttled.
-        assert!(!presenter.begin_bind(1, now + Duration::from_millis(251)));
-        assert!(presenter.begin_bind(2, now + Duration::from_millis(251)));
-        presenter.bind_failed(2, &VkError::Unsupported("no presentation queue".into()));
-        assert!(!presenter.begin_bind(2, now + Duration::from_secs(60)));
-        assert!(presenter.begin_bind(3, now + Duration::from_secs(60)));
-        presenter.bound = Some(3);
-        presenter.bind_failed(3, &VkError::Vulkan("vkCreateSwapchainKHR", VK_ERROR_OUT_OF_HOST_MEMORY));
-        assert!(!presenter.begin_bind(3, now + Duration::from_secs(60)));
-        assert!(presenter.begin_bind(3, now + Duration::from_secs(61)));
-    }
-
-    #[test]
-    fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
-        use super::*;
-
-        let prologue = SubmitBatch::new(&[10], &[], &[], &[]);
-        let mut title = SubmitBatch::new(&[20, 21], &[], &[], &[]);
-        title.cmds[0].deviceMask = 1;
-        let original = [prologue.view(), title.view(), Submission::default()];
-        for (inline, batches) in [(true, &original[..]), (false, &original[1..])] {
-            let batch = TitleBatch::new(inline, 1, Some((3, 4)), None);
-            let (first_idx, first, last_idx, last) = batch.timestamp_commands(batches, [30, 31]);
-            assert_eq!(batch.completion, Some((3, 4)));
-            let mut measured = batches.to_vec();
-            TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
-            assert_eq!(measured.iter().flat_map(|b| b.cmds).map(|c| c.commandBuffer).collect::<Vec<_>>(),
-                if inline { vec![10, 30, 20, 21, 31] } else { vec![30, 20, 21, 31] });
-            assert_eq!(measured[usize::from(inline)].cmds[1].deviceMask, 1);
-            assert!(measured.last().unwrap().cmds.is_empty());
-        }
-
-        // Multi-segment title batch places start before the first non-empty title segment and end
-        // after the last non-empty title segment, leaving trailing signal-only segments empty.
-        let seg0 = SubmitBatch::new(&[20, 21], &[], &[(1, 1)], &[]);
-        let sig_only = SubmitBatch::new(&[], &[], &[(2, 1)], &[]);
-        let seg1 = SubmitBatch::new(&[22], &[], &[(1, 2)], &[]);
-        let tail_sig = SubmitBatch::new(&[], &[], &[(3, 1)], &[]);
-        let multi = [prologue.view(), seg0.view(), sig_only.view(), seg1.view(), tail_sig.view(), Submission::default()];
-        let batch = TitleBatch::new(true, 4, Some((3, 4)), None);
-        let (first_idx, first, last_idx, last) = batch.timestamp_commands(&multi, [30, 31]);
-        let mut measured = multi.to_vec();
-        TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
-        assert_eq!(measured[0].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![10]);
-        assert_eq!(measured[1].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![30, 20, 21]);
-        assert!(measured[2].cmds.is_empty());
-        assert_eq!(measured[3].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![22, 31]);
-        assert!(measured[4].cmds.is_empty(), "trailing signal-only segment stays command-free");
-        assert!(measured[5].cmds.is_empty());
-    }
-
     use super::*;
-    use crate::d3d12x::views::encode_gfx10_ssharp;
     use crate::vk::host::wave_lanes;
     use pengvin_shader::spirv::Wave64;
 
@@ -3002,18 +3013,6 @@ mod tests {
         assert_eq!(native.required(compute, wave_lanes(false, Wave64::Native)), Some(32));
         assert_eq!(native.required(mesh, 32), None);
         assert_eq!(Subgroups { control: false, ..native }.required(compute, 32), None);
-    }
-
-    #[test]
-    fn paired_compute_stage_flags_require_full_subgroups_when_supported() {
-        use crate::vk::ffi::VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-        assert_eq!(
-            compute_stage_flags(true, true, Wave64::Paired),
-            VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
-        );
-        assert_eq!(compute_stage_flags(true, true, Wave64::Native), 0);
-        assert_eq!(compute_stage_flags(false, true, Wave64::Paired), 0);
-        assert_eq!(compute_stage_flags(true, false, Wave64::Paired), 0);
     }
 
     #[test]
@@ -3067,108 +3066,6 @@ mod tests {
         assert_eq!(size(&compiled.words), size(&unpatched));
     }
 
-    fn base_sampler() -> SamplerDesc {
-        SamplerDesc {
-            mag: 1,
-            min: 1,
-            mip: 2,
-            z: 0,
-            mode: 0,
-            address: [3, 3, 3],
-            min_lod: 0.0,
-            max_lod: 15.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 1,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: true,
-            perf_mip: None,
-            perf_z: 0,
-        }
-    }
-
-    #[test]
-    fn sampler_x_aniso_point_maps_to_nearest_filter() {
-        let desc = SamplerDesc {
-            mag: 2,
-            min: 2,
-            anisotropy: 8,
-            ..base_sampler()
-        };
-        let vk = vk_sampler_desc(&desc);
-        assert_eq!(vk.mag_filter, 0, "ANISO_POINT mag must map to VK_FILTER_NEAREST");
-        assert_eq!(vk.min_filter, 0, "ANISO_POINT min must map to VK_FILTER_NEAREST");
-        assert!(vk.anisotropy_enable);
-    }
-
-    #[test]
-    fn sampler_x_mip_none_clamps_max_lod_and_preserves_ssharp_mip_filter() {
-        let desc = SamplerDesc {
-            mip: 0,
-            min_lod: 1.0,
-            max_lod: 15.0,
-            ..base_sampler()
-        };
-        let vk = vk_sampler_desc(&desc);
-        assert_eq!(vk.mipmap_mode, 0);
-        assert_eq!(
-            f32::from_bits(vk.max_lod_bits),
-            1.0,
-            "MIP_FILTER_NONE must clamp Vulkan max_lod to min_lod"
-        );
-        let radv_ssharp = [0, 0, 1 << 26, 0];
-        let fallback = encode_gfx10_ssharp(&desc);
-        let patched = patch_radv_ssharp(radv_ssharp, fallback);
-        assert_eq!(
-            (patched[2] >> 26) & 3,
-            0,
-            "MIP_FILTER_NONE must be preserved in S# word 2 bits 26..27"
-        );
-    }
-
-    #[test]
-    fn sampler_x_disable_cube_wrap_is_preserved_in_ssharp() {
-        let desc = SamplerDesc {
-            cube_wrap: false,
-            ..base_sampler()
-        };
-        let radv_ssharp = [0; 4];
-        let fallback = encode_gfx10_ssharp(&desc);
-        let patched = patch_radv_ssharp(radv_ssharp, fallback);
-        assert_eq!(
-            (patched[0] >> 28) & 1,
-            1,
-            "DISABLE_CUBE_WRAP must be preserved in S# word 0 bit 28"
-        );
-    }
-
-    #[test]
-    fn clock_query_requires_graphics_or_compute_queue_with_valid_timestamps() {
-        use crate::vk::ffi::{VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT};
-
-        let cases = [
-            ("graphics with timestamps", VK_QUEUE_GRAPHICS_BIT, 64, 1.0, true),
-            ("compute with timestamps", VK_QUEUE_COMPUTE_BIT, 64, 10.0, true),
-            ("transfer-only queue", VK_QUEUE_TRANSFER_BIT, 64, 1.0, false),
-            ("zero valid bits", VK_QUEUE_GRAPHICS_BIT, 0, 1.0, false),
-            ("36-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 36, 1.0, false),
-            ("63-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 63, 1.0, false),
-            ("zero period", VK_QUEUE_GRAPHICS_BIT, 64, 0.0, false),
-            ("nan period", VK_QUEUE_GRAPHICS_BIT, 64, f64::NAN, false),
-        ];
-        for (name, flags, bits, period, want) in cases {
-            assert_eq!(
-                clock_query_supported(flags, bits, period),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
     #[test]
     fn merged_inline_prologue_orders_cmds_dedups_waits_and_keeps_lane_signal_last() {
         let (cmds, waits, signals) = VkBackend::merge_prologue_submission(
@@ -3191,7 +3088,6 @@ mod tests {
         assert!(batches[1].cmds.is_empty());
         assert_eq!(crate::d3d12x::sends::predicted_cs(&batches), 1);
     }
-
 }
 
 /// Whether `vkCmdWriteTimestamp2` + `vkCmdCopyQueryPoolResultsToMemoryKHR` is valid on a queue

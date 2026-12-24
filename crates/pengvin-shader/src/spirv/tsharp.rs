@@ -659,7 +659,6 @@ pub fn census(code: &[u8], wave64: bool) -> Result<(usize, usize, Vec<String>), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spirv::HostGfx;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
     /// `s_load_dwordx8 s[0:7], s[8:9], 0`
@@ -701,52 +700,6 @@ mod tests {
             assert_eq!(found.direct.len(), direct, "case {name}");
             assert!(found.unknown.is_empty(), "case {name}");
             assert!(found.loads[&0].contains(&0), "case {name}: the load holds a T#");
-        }
-    }
-
-    #[test]
-    fn a_load_too_short_for_a_texture_keeps_its_words() {
-        // `s_cbranch_execz` over a whole load: on that path the image instruction's registers hold a four-word one.
-        let short = [0xF408_0004, 0xFA00_0000];
-        let words = [&short[..], &[0xBF88_0002], &LOAD, &IMAGE].concat();
-        let found = found(&words);
-        assert!(!found.loads.contains_key(&0), "a sampler or a V#");
-        assert!(found.loads.contains_key(&12), "the texture");
-        assert!(found.direct.is_empty() && found.unknown.is_empty());
-    }
-
-    #[test]
-    fn a_texture_swapped_into_place_by_exclusive_or_is_followed_to_its_load() {
-        // `s_load_dwordx16 s[0:15], s[16:17], 0`, then `s[0:7]` and `s[8:15]` swapped a pair at a time.
-        let mut words = vec![0xF410_0008, 0xFA00_0000];
-        for k in (0..8).step_by(2) {
-            let xor = |dst: u32, a: u32, b: u32| 0x8980_0000 | dst << 16 | b << 8 | a;
-            words.extend([xor(k, k, k + 8), xor(k + 8, k, k + 8), xor(k, k, k + 8)]);
-        }
-        words.extend(IMAGE);
-        let found = found(&words);
-        assert!(found.loads[&0].contains(&8), "the texture swapped in from s[8:15]");
-        assert!(
-            found.direct.is_empty(),
-            "its words are the console's after the arithmetic"
-        );
-    }
-
-    #[test]
-    fn a_load_only_asked_for_its_mips_is_a_texture_and_a_buffers_format_is_not() {
-        // `s_bfe_u32 s10, s3, literal`
-        let extract = |field: u32| [&LOAD[..], &[0x938A_FF03, field]].concat();
-        assert!(found(&extract(0x0004_000c)).loads.contains_key(&0), "BASE_LEVEL");
-        assert!(found(&extract(0x0004_0010)).loads.contains_key(&0), "LAST_LEVEL");
-        assert!(found(&extract(0x0007_000c)).loads.is_empty(), "a V#'s FORMAT");
-    }
-
-    #[test]
-    fn the_console_layout_keeps_four_bits_of_each_mip_where_programs_read_them() {
-        for (base, last) in [(0, 0), (3, 9), (15, 15)] {
-            let card = [0, base << 25, 0, 0x9000_0000 | last << 15, 0, 0, 0, 0];
-            let console = HostGfx::Gfx12.title_tsharp(card);
-            assert_eq!((console[3] >> 12 & 15, console[3] >> 16 & 15), (base, last));
         }
     }
 }

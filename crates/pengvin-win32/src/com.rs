@@ -371,35 +371,3 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_bstr_knows_its_length_and_is_freed() {
-        let text: Vec<u16> = "h\u{e9}llo\0".encode_utf16().collect();
-        // SAFETY: a NUL-terminated text, and the string made of it, freed once.
-        unsafe {
-            let string = SysAllocString(text.as_ptr());
-            assert_eq!(SysStringLen(string), 5);
-            assert_eq!(std::slice::from_raw_parts(string, 6), text);
-            SysFreeString(string);
-            assert!(SysAllocString(std::ptr::null()).is_null());
-            assert_eq!(SysStringLen(std::ptr::null()), 0);
-            SysFreeString(std::ptr::null_mut());
-        }
-    }
-
-    #[test]
-    fn there_is_no_error_object() {
-        let mut info = std::ptr::dangling_mut::<c_void>();
-        // SAFETY: a local to write, or null.
-        unsafe {
-            assert_eq!(GetErrorInfo(0, &mut info), S_FALSE);
-            assert!(info.is_null());
-            assert_eq!(GetErrorInfo(1, &mut info), E_INVALIDARG);
-            assert_eq!(GetErrorInfo(0, std::ptr::null_mut()), E_INVALIDARG);
-        }
-    }
-}

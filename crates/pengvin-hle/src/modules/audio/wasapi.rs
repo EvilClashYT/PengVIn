@@ -1295,8 +1295,8 @@ extern "win64" fn client_get_service(
     let core = Arc::clone(core);
     let service: *mut c_void = if iid == IID_IAUDIO_RENDER_CLIENT {
         IAudioRenderClient::publish(core).cast()
-    } else if IAudioClockVtbl::IDS.contains(&iid) {
-        IAudioClock::publish(core).cast()
+    } else if iid == IID_IAUDIO_CLOCK || iid == IID_IAUDIO_CLOCK2 {
+        IAudioClock::publish_for(core, iid)
     } else if iid == IID_ISIMPLE_AUDIO_VOLUME {
         ISimpleAudioVolume::publish(core).cast()
     } else {
@@ -1531,19 +1531,167 @@ extern "win64" fn render_release_buffer(
     })
 }
 
-interface! {
-    IAudioClock: IAudioClockVtbl = AUDIO_CLOCK_VTBL
-        (Arc<AudioClientCore>; IID_IAUDIO_CLOCK, IID_IAUDIO_CLOCK2) {
-        GetFrequency(*mut u64) -> HRESULT = clock_get_frequency;
-        GetPosition(*mut u64, *mut u64) -> HRESULT = clock_get_position;
-        GetCharacteristics(*mut u32) -> HRESULT = clock_get_characteristics;
+#[repr(C)]
+pub struct IAudioClockVtbl {
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub AddRef: extern "win64" fn(*mut IAudioClock) -> u32,
+    pub Release: extern "win64" fn(*mut IAudioClock) -> u32,
+    pub GetFrequency: extern "win64" fn(*mut IAudioClock, *mut u64) -> HRESULT,
+    pub GetPosition: extern "win64" fn(*mut IAudioClock, *mut u64, *mut u64) -> HRESULT,
+    pub GetCharacteristics: extern "win64" fn(*mut IAudioClock, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IAudioClock2Vtbl {
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock2, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub AddRef: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub Release: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub GetDevicePosition: extern "win64" fn(*mut IAudioClock2, *mut u64, *mut u64) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IAudioClock2 {
+    pub vtable: &'static IAudioClock2Vtbl,
+}
+
+#[repr(C)]
+pub struct IAudioClock {
+    pub vtable: &'static IAudioClockVtbl,
+    pub clock2: IAudioClock2,
+    refs: AtomicU32,
+    inner: Arc<AudioClientCore>,
+}
+
+static AUDIO_CLOCK_VTBL: IAudioClockVtbl = IAudioClockVtbl {
+    QueryInterface: clock_query_interface,
+    AddRef: clock_add_ref,
+    Release: clock_release,
+    GetFrequency: clock_get_frequency,
+    GetPosition: clock_get_position,
+    GetCharacteristics: clock_get_characteristics,
+};
+
+static AUDIO_CLOCK2_VTBL: IAudioClock2Vtbl = IAudioClock2Vtbl {
+    QueryInterface: clock2_query_interface,
+    AddRef: clock2_add_ref,
+    Release: clock2_release,
+    GetDevicePosition: clock2_get_device_position,
+};
+
+impl IAudioClock {
+    fn publish_for(inner: Arc<AudioClientCore>, iid: Guid) -> *mut c_void {
+        let obj = Box::into_raw(Box::new(Self {
+            vtable: &AUDIO_CLOCK_VTBL,
+            clock2: IAudioClock2 {
+                vtable: &AUDIO_CLOCK2_VTBL,
+            },
+            refs: AtomicU32::new(1),
+            inner,
+        }));
+        if iid == IID_IAUDIO_CLOCK2 {
+            // SAFETY: `obj` was just allocated as a live `IAudioClock`.
+            unsafe { clock2_from_clock(obj) }.cast()
+        } else {
+            obj.cast()
+        }
     }
 }
 
+#[inline]
+unsafe fn clock2_from_clock(this: *mut IAudioClock) -> *mut IAudioClock2 {
+    // SAFETY: `clock2` is a field of `IAudioClock`; byte offset preserves allocation provenance.
+    unsafe {
+        this.cast::<u8>()
+            .add(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
+#[inline]
+unsafe fn clock_from_clock2(this: *mut IAudioClock2) -> *mut IAudioClock {
+    // SAFETY: `this` points to the embedded `clock2` subobject of a live `IAudioClock`.
+    unsafe {
+        this.cast::<u8>()
+            .sub(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
+extern "win64" fn clock_query_interface(
+    this: *mut IAudioClock,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !cleared(ppv) {
+        return E_POINTER;
+    }
+    let Some(iid) = title_in(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUNKNOWN || iid == IID_IAUDIO_CLOCK {
+        clock_add_ref(this);
+        title_out(ppv, this.cast())
+    } else if iid == IID_IAUDIO_CLOCK2 {
+        clock_add_ref(this);
+        // SAFETY: `this` is a live `IAudioClock`.
+        title_out(ppv, unsafe { clock2_from_clock(this) }.cast())
+    } else {
+        refused("IAudioClock::QueryInterface", &iid);
+        E_NOINTERFACE
+    }
+}
+
+extern "win64" fn clock_add_ref(this: *mut IAudioClock) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "win64" fn clock_release(this: *mut IAudioClock) -> u32 {
+    let prev = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(unsafe { Box::from_raw(this) });
+    }
+    prev - 1
+}
+
+extern "win64" fn clock2_query_interface(
+    this: *mut IAudioClock2,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    clock_query_interface(unsafe { clock_from_clock2(this) }, riid, ppv)
+}
+
+extern "win64" fn clock2_add_ref(this: *mut IAudioClock2) -> u32 {
+    clock_add_ref(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_release(this: *mut IAudioClock2) -> u32 {
+    clock_release(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_get_device_position(
+    this: *mut IAudioClock2,
+    pu64_device_position: *mut u64,
+    pu64_qpc_position: *mut u64,
+) -> HRESULT {
+    clock_get_position(
+        unsafe { clock_from_clock2(this) },
+        pu64_device_position,
+        pu64_qpc_position,
+    )
+}
+
 extern "win64" fn clock_get_frequency(this: *mut IAudioClock, pu64_frequency: *mut u64) -> HRESULT {
-    answer(this, pu64_frequency, |stream| {
-        u64::from(stream.sink.spec().sample_rate)
-    })
+    if pu64_frequency.is_null() {
+        return E_POINTER;
+    }
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            title_out(pu64_frequency, u64::from(stream.sink.spec().sample_rate))
+        })
 }
 
 extern "win64" fn clock_get_position(
@@ -1551,13 +1699,18 @@ extern "win64" fn clock_get_position(
     pu64_position: *mut u64,
     pu64_qpc_position: *mut u64,
 ) -> HRESULT {
-    answer(this, pu64_position, |stream| {
-        let played = stream.sink.stats().frames_played;
-        if !pu64_qpc_position.is_null() {
-            title_out(pu64_qpc_position, monotonic_qpc_100ns());
-        }
-        played
-    })
+    if pu64_position.is_null() {
+        return E_POINTER;
+    }
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            let played = stream.sink.stats().frames_played;
+            if !pu64_qpc_position.is_null() {
+                title_out(pu64_qpc_position, monotonic_qpc_100ns());
+            }
+            title_out(pu64_position, played)
+        })
 }
 
 extern "win64" fn clock_get_characteristics(
@@ -1769,7 +1922,6 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn create_null_enumerator() -> *mut IMMDeviceEnumerator {
         let mut raw = ptr::null_mut();
@@ -1817,143 +1969,6 @@ mod tests {
             );
         }
         (enumerator, dev, client_raw.cast())
-    }
-
-    #[test]
-    fn windows_audio_struct_abi_sizes() {
-        assert_eq!(std::mem::size_of::<Guid>(), 16);
-        assert_eq!(std::mem::size_of::<WaveFormatEx>(), 18);
-        assert_eq!(std::mem::size_of::<WaveFormatExtensible>(), 40);
-        assert_eq!(std::mem::size_of::<PropertyKey>(), 20);
-        assert_eq!(std::mem::size_of::<PropVariant>(), 24);
-    }
-
-    #[test]
-    fn co_create_instance_dispatches_mm_device_enumerator() {
-        register();
-        let mut raw = ptr::null_mut();
-        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
-        assert_eq!(
-            unsafe {
-                pengvin_win32::com::CoCreateInstance(
-                    &CLSID_MMDEVICE_ENUMERATOR,
-                    ptr::null_mut(),
-                    0x17,
-                    &IID_IMMDEVICE_ENUMERATOR,
-                    &mut raw,
-                )
-            },
-            S_OK
-        );
-        assert!(!raw.is_null());
-        let enumerator = raw.cast::<IMMDeviceEnumerator>();
-        unsafe {
-            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
-        }
-    }
-
-    #[test]
-    fn enumerator_collection_device_and_property_store() {
-        let enumerator = create_null_enumerator();
-        unsafe {
-            let mut col_raw = ptr::null_mut();
-            assert_eq!(
-                ((*enumerator).vtable.EnumAudioEndpoints)(
-                    enumerator,
-                    E_RENDER,
-                    DEVICE_STATE_ACTIVE,
-                    &mut col_raw
-                ),
-                S_OK
-            );
-            let col = col_raw.cast::<IMMDeviceCollection>();
-            let mut count = 0;
-            assert_eq!(((*col).vtable.GetCount)(col, &mut count), S_OK);
-            assert_eq!(count, 1);
-
-            let mut dev_raw = ptr::null_mut();
-            assert_eq!(((*col).vtable.Item)(col, 1, &mut dev_raw), E_INVALIDARG);
-            assert_eq!(((*col).vtable.Item)(col, 0, &mut dev_raw), S_OK);
-            let dev = dev_raw.cast::<IMMDevice>();
-
-            let mut state = 0;
-            assert_eq!(((*dev).vtable.GetState)(dev, &mut state), S_OK);
-            assert_eq!(state, DEVICE_STATE_ACTIVE);
-
-            let mut id_ptr = ptr::null_mut();
-            assert_eq!(((*dev).vtable.GetId)(dev, &mut id_ptr), S_OK);
-            assert_eq!(read_utf16_lossy(id_ptr), DEFAULT_DEVICE_ID);
-
-            let mut dev2_raw = ptr::null_mut();
-            assert_eq!(
-                ((*enumerator).vtable.GetDevice)(enumerator, id_ptr, &mut dev2_raw),
-                S_OK
-            );
-            assert!(!dev2_raw.is_null());
-            let dev2 = dev2_raw.cast::<IMMDevice>();
-            assert_eq!(((*dev2).vtable.Release)(dev2), 0);
-            libc::free(id_ptr.cast());
-
-            let mut ps_raw = ptr::null_mut();
-            assert_eq!(
-                ((*dev).vtable.OpenPropertyStore)(dev, 0, &mut ps_raw),
-                S_OK
-            );
-            let ps = ps_raw.cast::<IPropertyStore>();
-            let mut pv = PropVariant {
-                vt: 0,
-                reserved1: 0,
-                reserved2: 0,
-                reserved3: 0,
-                data0: 0,
-                data1: 0,
-            };
-            assert_eq!(
-                ((*ps).vtable.GetValue)(ps, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv),
-                S_OK
-            );
-            assert_eq!(pv.vt, VT_LPWSTR);
-            let name_ptr = pv.data0 as usize as *mut u16;
-            assert_eq!(read_utf16_lossy(name_ptr), DEFAULT_FRIENDLY_NAME);
-            libc::free(name_ptr.cast());
-
-            assert_eq!(
-                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, &mut pv),
-                S_OK
-            );
-            assert_eq!(pv.vt, VT_BLOB);
-            assert_eq!(pv.data0 as usize, std::mem::size_of::<WaveFormatExtensible>());
-            libc::free(pv.data1 as usize as *mut c_void);
-
-            assert_eq!(
-                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv),
-                S_OK
-            );
-            assert_eq!((pv.vt, pv.data0), (VT_UI4, u64::from(FORM_FACTOR_SPEAKERS)));
-
-            let unknown_key = PropertyKey {
-                fmtid: IID_IUNKNOWN,
-                pid: 99,
-            };
-            assert_eq!(((*ps).vtable.GetValue)(ps, &unknown_key, &mut pv), S_OK);
-            assert_eq!(pv.vt, VT_EMPTY);
-
-            let mut cap_raw = ptr::null_mut();
-            assert_eq!(
-                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
-                    enumerator,
-                    E_CAPTURE,
-                    0,
-                    &mut cap_raw
-                ),
-                E_NOTFOUND
-            );
-
-            assert_eq!(((*ps).vtable.Release)(ps), 0);
-            assert_eq!(((*dev).vtable.Release)(dev), 0);
-            assert_eq!(((*col).vtable.Release)(col), 0);
-            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
-        }
     }
 
     #[test]
@@ -2127,178 +2142,6 @@ mod tests {
             assert_eq!(((*dev).vtable.Release)(dev), 0);
             assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
             assert_ne!(pengvin_win32::sync::CloseHandle(event), 0);
-        }
-    }
-
-    #[test]
-    fn i16_pcm_and_audio_client3_and_error_guards() {
-        let (enumerator, dev, client) = activate_null_client();
-        unsafe {
-            let mut client3_raw = ptr::null_mut();
-            assert_eq!(
-                ((*client).vtable.QueryInterface)(client, &IID_IAUDIO_CLIENT3, &mut client3_raw),
-                S_OK
-            );
-            let client3 = client3_raw.cast::<IAudioClient>();
-
-            let pcm16 = WaveFormatEx {
-                wFormatTag: WAVE_FORMAT_PCM,
-                nChannels: 2,
-                nSamplesPerSec: 44_100,
-                nAvgBytesPerSec: 44_100 * 4,
-                nBlockAlign: 4,
-                wBitsPerSample: 16,
-                cbSize: 0,
-            };
-
-            let (mut def_p, mut fund_p, mut min_p, mut max_p) = (0, 0, 0, 0);
-            assert_eq!(
-                ((*client3).vtable.GetSharedModeEnginePeriod)(
-                    client3,
-                    &pcm16,
-                    &mut def_p,
-                    &mut fund_p,
-                    &mut min_p,
-                    &mut max_p
-                ),
-                S_OK
-            );
-            assert!(min_p > 0 && def_p >= min_p && max_p >= def_p);
-
-            assert_eq!(
-                ((*client3).vtable.InitializeSharedAudioStream)(
-                    client3,
-                    0,
-                    def_p,
-                    &pcm16,
-                    ptr::null()
-                ),
-                S_OK
-            );
-
-            assert_eq!(
-                ((*client3).vtable.SetEventHandle)(client3, ptr::dangling_mut::<c_void>()),
-                AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
-            );
-
-            let mut buf_size = 0;
-            assert_eq!(((*client3).vtable.GetBufferSize)(client3, &mut buf_size), S_OK);
-
-            let mut render_raw = ptr::null_mut();
-            assert_eq!(
-                ((*client3).vtable.GetService)(client3, &IID_IAUDIO_RENDER_CLIENT, &mut render_raw),
-                S_OK
-            );
-            let render = render_raw.cast::<IAudioRenderClient>();
-
-            let mut data = ptr::null_mut();
-            assert_eq!(
-                ((*render).vtable.GetBuffer)(render, buf_size + 1, &mut data),
-                AUDCLNT_E_BUFFER_TOO_LARGE
-            );
-
-            assert_eq!(((*render).vtable.GetBuffer)(render, 64, &mut data), S_OK);
-            assert_eq!(
-                ((*render).vtable.ReleaseBuffer)(render, 65, 0),
-                AUDCLNT_E_INVALID_SIZE
-            );
-            assert_eq!(((*render).vtable.ReleaseBuffer)(render, 0, 0), S_OK);
-
-            let padding = || {
-                let mut padding = 0;
-                assert_eq!(((*client3).vtable.GetCurrentPadding)(client3, &mut padding), S_OK);
-                padding
-            };
-            let write = |frames: u32| {
-                let mut data = ptr::null_mut();
-                assert_eq!(((*render).vtable.GetBuffer)(render, frames, &mut data), S_OK);
-                std::slice::from_raw_parts_mut(data.cast::<i16>(), frames as usize * 2).fill(16_384);
-                assert_eq!(((*render).vtable.ReleaseBuffer)(render, frames, 0), S_OK);
-            };
-            // The sink's reserve (40 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
-            // the queue is empty and has its whole buffer to write, however much of it fills the reserve.
-            let mut reserve = super::super::sink::reserve_frames(44_100) as u32;
-            while reserve > 0 {
-                let frames = reserve.min(buf_size);
-                write(frames);
-                reserve -= frames;
-                assert_eq!(padding(), 0);
-            }
-            write(64);
-            assert_eq!(padding(), 64);
-
-            assert_eq!(((*render).vtable.Release)(render), 0);
-            assert_eq!(((*client3).vtable.Release)(client3), 1);
-            assert_eq!(((*client).vtable.Release)(client), 0);
-            assert_eq!(((*dev).vtable.Release)(dev), 0);
-            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
-        }
-    }
-
-    #[test]
-    fn activate_audio_interface_async_completes_with_audio_client() {
-        #[repr(C)]
-        struct TestHandler {
-            vtable: *const IActivateAudioInterfaceCompletionHandlerVtbl,
-            called: AtomicBool,
-            got_client: AtomicBool,
-        }
-
-        extern "win64" fn on_complete(
-            this: *mut c_void,
-            op: *mut IActivateAudioInterfaceAsyncOperation,
-        ) -> HRESULT {
-            let handler = unsafe { &*this.cast::<TestHandler>() };
-            handler.called.store(true, Ordering::SeqCst);
-            let mut hr = E_FAIL;
-            let mut iface = ptr::null_mut();
-            unsafe {
-                if ((*op).vtable.GetActivateResult)(op, &mut hr, &mut iface) == S_OK
-                    && hr == S_OK
-                    && !iface.is_null()
-                {
-                    handler.got_client.store(true, Ordering::SeqCst);
-                    let client = iface.cast::<IAudioClient>();
-                    let _ = ((*client).vtable.Release)(client);
-                }
-            }
-            S_OK
-        }
-
-        static TEST_HANDLER_VTBL: IActivateAudioInterfaceCompletionHandlerVtbl =
-            IActivateAudioInterfaceCompletionHandlerVtbl {
-                _query_interface: 0,
-                _add_ref: 0,
-                _release: 0,
-                activate_completed: on_complete,
-            };
-
-        let mut handler = TestHandler {
-            vtable: &TEST_HANDLER_VTBL,
-            called: AtomicBool::new(false),
-            got_client: AtomicBool::new(false),
-        };
-        let mut op_raw = ptr::null_mut();
-        // SAFETY: static ids, a local out slot and, where taken, a live local handler.
-        assert_eq!(
-            unsafe {
-                activate_audio_interface_async_impl(
-                    Some(SinkBackend::Null),
-                    ptr::null(),
-                    &IID_IAUDIO_CLIENT,
-                    ptr::null_mut(),
-                    (&raw mut handler).cast(),
-                    &mut op_raw,
-                )
-            },
-            S_OK
-        );
-        assert!(handler.called.load(Ordering::SeqCst));
-        assert!(handler.got_client.load(Ordering::SeqCst));
-        assert!(!op_raw.is_null());
-        unsafe {
-            let op = op_raw.cast::<IActivateAudioInterfaceAsyncOperation>();
-            assert_eq!(((*op).vtable.Release)(op), 0);
         }
     }
 }

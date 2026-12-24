@@ -12,6 +12,9 @@ extern "win64" fn mark(frame: u64, phase: u8, value: u64) {
     if pengvin_gpu::pacing::frame_trace_mark(frame, phase) {
         pengvin_hle::request_input_poll();
     }
+    if !pengvin_gpu::pacing::drawing() {
+        pengvin_hle::modules::dstorage::drawing_ended();
+    }
     // SAFETY: `place` stored the way to the title's function, of this signature, before the detour could be reached.
     let original = unsafe { std::mem::transmute::<usize, extern "win64" fn(u64, u8, u64)>(ORIGINAL.load(Ordering::Acquire)) };
     original(frame, phase, value);
@@ -22,6 +25,7 @@ extern "win64" fn mark(frame: u64, phase: u8, value: u64) {
 /// no title thread has run yet.
 pub unsafe fn place(base: usize, trace: &FrameTrace) -> Result<(), pengvin_loader::detour::DetourError> {
     let mark_fn = trace.mark;
+    pengvin_gpu::frame_cost::watch_render_wait(trace.render_wait_counters().map(|rva| base + rva));
     // SAFETY: as this function's contract: the function's first whole instructions, checked, hold no relative branch,
     // and `mark` has its signature and lives for the process.
     unsafe { pengvin_loader::detour::detour(base + mark_fn.rva, mark_fn.entry, mark_fn.rip_relative, mark as *const () as usize, &ORIGINAL) }

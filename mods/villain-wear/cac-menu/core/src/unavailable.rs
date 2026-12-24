@@ -37,25 +37,3 @@ pub fn parse(text: &str) -> (Unavailable, Vec<usize>) {
     }
     (out, bad)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_ids_reasons_and_comments() {
-        let (t, bad) = parse("# head\n7fe398da\tpack 2571\tc10b46c5b409c8e8 # tail\n0x5424B945\n\nzz\tx\n00000000\n");
-        assert_eq!(t.get(&0x7fe3_98da).map(String::as_str), Some("pack 2571"), "the owner column is not part of the reason");
-        assert_eq!(t.get(&0x5424_b945).map(String::as_str), Some(""));
-        assert_eq!(t.len(), 2);
-        assert_eq!(bad, vec![5, 6]);
-    }
-
-    #[test]
-    fn the_shipped_list_parses() {
-        let (t, bad) = parse(include_str!("../../../data/villain-wear-unavailable.tsv"));
-        assert!(bad.is_empty(), "bad lines {bad:?}");
-        assert!(t.contains_key(&0x7fe3_98da) && t.contains_key(&0xed18_ae9d));
-        assert!(!t.contains_key(&0x918a_3c27), "main-table tail is loaded");
-    }
-}

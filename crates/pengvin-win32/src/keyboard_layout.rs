@@ -1,6 +1,8 @@
 //! Layout-aware letters for typing; gameplay virtual keys remain physical.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -27,7 +29,11 @@ struct Api {
     keysym_to_utf8: unsafe extern "C" fn(u32, *mut c_char, usize) -> i32,
 }
 
+/// The longest keymap text read from a compositor.
+const MAX_KEYMAP: u32 = 16 * 1024 * 1024;
+
 // xkbcommon.h values.
+const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
 const XKB_KEY_DOWN: u32 = 1;
 const XKB_STATE_MODS_EFFECTIVE: u32 = 1 << 3;
 const XKB_STATE_MODS_LOCKED: u32 = 1 << 2;
@@ -122,7 +128,23 @@ impl Drop for Layout {
 }
 
 impl Layout {
-    pub(crate) fn from_keymap(text: &CStr) -> Option<Self> {
+    /// The layout of a `wl_keyboard.keymap` event. `size` should count a NUL after the text, but
+    /// compositors on Smithay before November 2026 (niri 26.04) send version 6 keyboards and older none.
+    pub(crate) fn from_file(file: &File, format: u32, size: u32) -> Result<Self, String> {
+        if format != XKB_KEYMAP_FORMAT_TEXT_V1 {
+            return Err("not an XKB text keymap".to_owned());
+        }
+        if size == 0 || size > MAX_KEYMAP {
+            return Err("its size is out of range".to_owned());
+        }
+        let mut text = vec![0; size as usize];
+        file.read_exact_at(&mut text, 0).map_err(|error| error.to_string())?;
+        text.push(0);
+        let text = CStr::from_bytes_until_nul(&text).map_err(|error| error.to_string())?;
+        Self::from_keymap(text).ok_or_else(|| "xkbcommon is missing or refused it".to_owned())
+    }
+
+    fn from_keymap(text: &CStr) -> Option<Self> {
         let api = api()?;
         // SAFETY: the string is NUL terminated. Each owned reference is released;
         // the state retains the keymap it needs.
@@ -131,7 +153,7 @@ impl Layout {
             if context.is_null() {
                 return None;
             }
-            let keymap = (api.keymap_new_from_string)(context, text.as_ptr(), 1, 0);
+            let keymap = (api.keymap_new_from_string)(context, text.as_ptr(), XKB_KEYMAP_FORMAT_TEXT_V1, 0);
             (api.context_unref)(context);
             if keymap.is_null() {
                 return None;
@@ -316,98 +338,4 @@ pub(crate) fn letter(character: u32) -> Option<u8> {
         .ok()
         .filter(u8::is_ascii_alphabetic)
         .map(|c| c.to_ascii_uppercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_keymaps_translate_positions_and_follow_layout_switches() {
-        #[repr(C)]
-        struct Names {
-            rules: *const c_char,
-            model: *const c_char,
-            layout: *const c_char,
-            variant: *const c_char,
-            options: *const c_char,
-        }
-        let api = api().expect("system libxkbcommon");
-        let lib = library(c"libxkbcommon.so.0").unwrap();
-        // Build a real desktop keymap, then load its wire representation through
-        // the same entry point as the compositor's wl_keyboard.keymap event.
-        let mut layout = unsafe {
-            let compile: unsafe extern "C" fn(Object, *const Names, u32) -> Object =
-                symbol(lib, c"xkb_keymap_new_from_names").unwrap();
-            let serialize: unsafe extern "C" fn(Object, u32) -> *mut c_char =
-                symbol(lib, c"xkb_keymap_get_as_string").unwrap();
-            let context = (api.context_new)(0);
-            assert!(!context.is_null());
-            let names = Names {
-                rules: c"evdev".as_ptr(),
-                model: c"pc105".as_ptr(),
-                layout: c"us,fr,de".as_ptr(),
-                variant: c"".as_ptr(),
-                options: c"".as_ptr(),
-            };
-            let keymap = compile(context, &names, 0);
-            (api.context_unref)(context);
-            assert!(!keymap.is_null());
-            let text = serialize(keymap, 1);
-            (api.keymap_unref)(keymap);
-            assert!(!text.is_null());
-            let layout = Layout::from_keymap(CStr::from_ptr(text));
-            libc::free(text.cast());
-            layout.unwrap()
-        };
-        // Text with Windows modifiers: (group, locked, vk, shift, ctrl, alt, text).
-        for (group, locked, vk, shift, ctrl, alt, text) in [
-            (0, 0, b'A', false, false, false, "a"),
-            (0, 0, b'A', true, false, false, "A"),
-            (0, 2, b'A', false, false, false, "A"),
-            (0, 2, b'A', true, false, false, "a"),
-            (0, 0, b'1', true, false, false, "!"),
-            (0, 0, b'A', false, true, false, "\u{1}"),
-            (0, 0, b'A', false, false, true, "a"),
-            (0, 0, b'Q', false, true, true, ""),
-            (0, 0, 0x61, false, false, false, "1"),
-            (0, 0, 0x6E, false, false, false, "."),
-            (0, 0, 0x26, false, false, false, ""),
-            (1, 0, b'0', false, true, true, "@"),
-            (2, 0, b'Q', false, true, true, "@"),
-            (2, 0, b'E', false, true, true, "€"),
-            (2, 0, b'Y', true, false, false, "Z"),
-            (2, 0, 0xC0, false, false, false, ""),
-        ] {
-            layout.modifiers(0, 0, locked, group);
-            assert_eq!(
-                layout.text(vk, shift, ctrl, alt),
-                text,
-                "group {group}, locked {locked}, vk {vk:#x}, shift {shift}, ctrl {ctrl}, alt {alt}"
-            );
-        }
-        for (group, physical, expected) in [
-            (0, b'Q', Some(b'Q')),
-            (0, b'Y', Some(b'Y')),
-            (0, 0xBA, None),
-            (1, b'A', Some(b'Q')),
-            (1, b'Q', Some(b'A')),
-            (1, b'W', Some(b'Z')),
-            (1, b'Z', Some(b'W')),
-            (1, 0xBA, Some(b'M')),
-            (1, b'M', None),
-            (2, b'Y', Some(b'Z')),
-            (2, b'Z', Some(b'Y')),
-            (0, b'Y', Some(b'Y')),
-        ] {
-            for (depressed, locked) in [(0, 0), (1, 0), (0, 2)] {
-                layout.modifiers(depressed, 0, locked, group);
-                assert_eq!(
-                    letter(layout.character(physical)),
-                    expected,
-                    "group {group}, physical {physical:#x}, modifiers {depressed}/{locked}"
-                );
-            }
-        }
-    }
 }

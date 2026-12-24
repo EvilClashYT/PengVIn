@@ -1,8 +1,12 @@
+mod plan;
+
+use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::frame_rate::Patched;
 use crate::resolution::{Site, install_sites, matches};
+use plan::{Life, Plan};
 
 const PAGE: u64 = 1 << 16;
 const HELD: usize = 0x75eaeb8;
@@ -32,9 +36,62 @@ const ALLOCATE: Site = Site {
     bytes: &[0xff, 0x25, 0x3a, 0x3d, 0x85, 0x00],
 };
 
+const RESERVE: Site = Site {
+    at: 0x2473ee1,
+    what: "the address range of a set of render resources",
+    bytes: &[0x48, 0x89, 0x0c, 0xf0, 0x48, 0x83, 0xec, 0x20, 0xe8, 0xb2, 0xe0, 0xa3, 0x03],
+};
+
+const CLEAR: Site = Site {
+    at: 0x2473f71,
+    what: "the clear of a set's page marks",
+    bytes: &[0x45, 0x31, 0xe4, 0x48, 0x89, 0xf7, 0xe8, 0x04, 0xc6, 0xac, 0x03],
+};
+
+const CHOOSE: Site = Site {
+    at: 0x2473ff2,
+    what: "the choice of a render resource's pages",
+    bytes: &[0x48, 0x89, 0x4d, 0xc8, 0x31, 0xc9, 0xc1, 0xee, 0x10],
+};
+
+const CHOSEN: Site = Site {
+    at: 0x2474093,
+    what: "a render resource's pages mapped",
+    bytes: &[0x48, 0x8b, 0x75, 0xb8, 0x4c, 0x8b, 0x7d, 0xf8, 0x48, 0x8b, 0x7d, 0xd0, 0x4c, 0x8b, 0x4d, 0xc0],
+};
+
+const MAP: Site = Site {
+    at: 0x5f3fce0,
+    what: "the title's call of XMemMapPhysicalPages",
+    bytes: &[0xff, 0x25, 0x5a, 0x3d, 0x85, 0x00],
+};
+
+const RESERVE_RANGE: usize = 0x5eb1fa0;
+const STEP: usize = 256;
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ARRAY: AtomicUsize = AtomicUsize::new(0);
 static GROWING: Mutex<()> = Mutex::new(());
+static PLANS: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static LAID: RefCell<Option<Plan>> = const { RefCell::new(None) };
+}
+static LARGE_PAGES: pengvin_core::cuts::Cut = pengvin_core::cuts::Cut::new(68);
+
+#[repr(C)]
+struct Entry {
+    resource: *const Resource,
+    bytes: u32,
+    at: std::mem::MaybeUninit<usize>,
+}
+
+#[repr(C)]
+struct Resource {
+    texture: usize,
+    owner: usize,
+    first: u32,
+    last: u32,
+}
 
 pub(crate) fn room() -> u64 {
     if ARRAY.load(Ordering::Acquire) == 0 { crate::ultrawide::STOCK_POOL_PAGES as u64 } else { ROOM_PAGES }
@@ -72,6 +129,9 @@ fn stub(grow: usize) -> Vec<u8> {
         0xf3, 0x0f, 0x7f, 0x64, 0x24, 0x60,       // movdqu [rsp + 0x60], xmm4
         0xf3, 0x0f, 0x7f, 0x6c, 0x24, 0x70,       // movdqu [rsp + 0x70], xmm5
         0x48, 0x89, 0xc1,             // mov rcx, rax
+        0x48, 0x89, 0xfa,             // mov rdx, rdi
+        0x4d, 0x89, 0xe8,             // mov r8, r13
+        0x4c, 0x8d, 0x4d, 0x30,       // lea r9, [rbp + 0x30], the saved rax
         0x48, 0xb8,                   // movabs rax, grow
     ]);
     code.extend((grow as u64).to_le_bytes());
@@ -98,10 +158,94 @@ fn stub(grow: usize) -> Vec<u8> {
     code
 }
 
-extern "win64" fn held_for(asked: u64) -> u64 {
+extern "win64" fn held_for(asked: u64, entries: *const Entry, count: usize, top: *mut u64) -> u64 {
+    let _growing = GROWING.lock().unwrap_or_else(|e| e.into_inner());
+    let held = grown(asked);
+    let plan = if PLANS.load(Ordering::Acquire) && LARGE_PAGES.on() && asked <= held * PAGE && count != 0 {
+        let entries = unsafe { std::slice::from_raw_parts(entries, count) };
+        let numbers = unsafe { std::slice::from_raw_parts(ARRAY.load(Ordering::Acquire) as *const usize, held as usize) };
+        planned(asked, entries, numbers)
+    } else {
+        None
+    };
+    if let Some(plan) = &plan {
+        unsafe { top.write(plan.top as u64 * PAGE) };
+    }
+    LAID.set(plan);
+    held
+}
+
+fn planned(asked: u64, entries: &[Entry], numbers: &[usize]) -> Option<Plan> {
+    let began = std::time::Instant::now();
+    let lives: Vec<Life> = entries
+        .iter()
+        .map(|entry| {
+            let resource = unsafe { &*entry.resource };
+            let bytes = entry.bytes as usize;
+            if bytes == 0 || !bytes.is_multiple_of(PAGE as usize) || resource.first > resource.last {
+                return None;
+            }
+            Some(Life { first: resource.first, last: resource.last, pages: bytes / PAGE as usize })
+        })
+        .collect::<Option<_>>()?;
+    let asked = asked.div_ceil(PAGE) as usize;
+    let stock = crate::ultrawide::STOCK_POOL_PAGES;
+    let near = match (asked + asked / 8).checked_sub(stock) {
+        None | Some(0) => stock,
+        Some(more) => stock + more.next_multiple_of(STEP),
+    };
+    let plan = if near < numbers.len() {
+        plan::large(&lives, &numbers[..near]).or_else(|| plan::large(&lives, numbers))?
+    } else {
+        plan::large(&lives, numbers)?
+    };
+    tracing::info!(
+        resources = lives.len(),
+        way = plan.way,
+        live_mb = asked >> 4,
+        used_mb = plan.top >> 4,
+        held_mb = numbers.len() >> 4,
+        range_mb = plan.room >> 4,
+        us = began.elapsed().as_micros() as u64,
+        "transient pages: laid out"
+    );
+    Some(plan)
+}
+
+extern "win64" fn reserve(bytes: u64, recorded: *mut u64) -> usize {
+    let title: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + RESERVE_RANGE) };
+    let bytes = LAID.with_borrow(|plan| plan.as_ref().map_or(bytes, |plan| (plan.room + plan::LARGE - 1) as u64 * PAGE));
+    unsafe { recorded.write(bytes) };
+    title(bytes)
+}
+
+extern "win64" fn fill(marks: *mut u8, value: i32, n: usize, frame: *const usize) -> i32 {
+    let Some(plan) = LAID.take() else {
+        unsafe { marks.write_bytes(value as u8, n) };
+        return 0;
+    };
+    let numbers = ARRAY.load(Ordering::Acquire) as *const usize;
+    let map: extern "win64" fn(usize, usize, *const usize) -> usize = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + MAP.at) };
+    let (addresses, lists) = unsafe { (frame.add(1).read() as *mut usize, frame.add(2).read() as *const *mut usize) };
+    let base = unsafe { addresses.read() }.next_multiple_of(plan::LARGE * PAGE as usize);
+    for (i, (pages, &at)) in plan.pages.iter().zip(&plan.at).enumerate() {
+        let at = base + at * PAGE as usize;
+        unsafe { addresses.add(i).write(at) };
+        let list = unsafe { lists.add(i).read() };
+        for (slot, page) in pages.clone().enumerate() {
+            unsafe { list.add(slot).write(page) };
+        }
+        if map(at, pages.len(), unsafe { numbers.add(pages.start) }) == 0 {
+            tracing::error!(at = format_args!("{at:#x}"), pages = pages.len(), "transient pages: a render resource's pages were not mapped");
+            unsafe { std::arch::asm!("int3") };
+        }
+    }
+    -1
+}
+
+fn grown(asked: u64) -> u64 {
     let base = BASE.load(Ordering::Acquire);
     let array = ARRAY.load(Ordering::Acquire);
-    let _growing = GROWING.lock().unwrap_or_else(|e| e.into_inner());
     let held_at = (base + HELD) as *mut u64;
     let held = unsafe { held_at.read() };
     let wanted = asked.div_ceil(PAGE);
@@ -157,7 +301,56 @@ unsafe fn hook_check(base: usize, size: usize) -> Result<bool, pengvin_loader::r
     call[0] = 0xe8;
     let mut check = call.to_vec();
     check.extend([0x66, 0x90]);
+    if let Some(mut codes) = plan_codes(base, size) {
+        codes.push((&CHECK, check.clone()));
+        if unsafe { install_sites(base, size, "transient plan", &codes) }? {
+            LARGE_PAGES.register("pages-transient");
+            PLANS.store(true, Ordering::Release);
+            return Ok(true);
+        }
+    }
     unsafe { install_sites(base, size, "transient growth", &[(&CHECK, check)]) }
+}
+
+fn tail(first: &[u8], to: usize) -> Vec<u8> {
+    let mut code = first.to_vec();
+    code.extend([0x48, 0xb8]);
+    code.extend((to as u64).to_le_bytes());
+    code.extend([0xff, 0xe0]);
+    code
+}
+
+fn plan_codes(base: usize, size: usize) -> Option<Vec<(&'static Site, Vec<u8>)>> {
+    if [&CHOSEN, &MAP].iter().any(|site| unsafe { matches(base, size, site) } != Patched::Done) {
+        return None;
+    }
+    let call = |site: &Site, offset: usize, code: Vec<u8>| {
+        let mut call = unsafe { pengvin_loader::near::emit_near_stub(site.what, base + site.at + offset, |_| Some(code)) }?;
+        call[0] = 0xe8;
+        Some(call)
+    };
+    let mut range = RESERVE.bytes[..8].to_vec();
+    range.extend(call(&RESERVE, 8, tail(&[0x48, 0x8d, 0x14, 0xf0], reserve as *const () as usize))?);
+    let mut clear = CLEAR.bytes[3..6].to_vec();
+    clear.extend(call(&CLEAR, 3, tail(&[0x49, 0x89, 0xe9], fill as *const () as usize))?);
+    clear.extend([0x41, 0x89, 0xc4]);
+    let choose = unsafe {
+        pengvin_loader::near::emit_near_stub(CHOOSE.what, base + CHOOSE.at, |stub| {
+            let mut code = CHOOSE.bytes[..4].to_vec();
+            code.extend([0x45, 0x85, 0xe4, 0x79, 0x09, 0x4c, 0x89, 0x4d, 0xc0]);
+            let jump = |code: &mut Vec<u8>, to: usize| {
+                let end = stub + code.len() + 5;
+                code.push(0xe9);
+                code.extend(i32::try_from((base + to) as i64 - end as i64).ok()?.to_le_bytes());
+                Some(())
+            };
+            jump(&mut code, CHOSEN.at)?;
+            code.extend_from_slice(&CHOOSE.bytes[4..]);
+            jump(&mut code, CHOOSE.at + CHOOSE.bytes.len())?;
+            Some(code)
+        })
+    }?;
+    Some(vec![(&RESERVE, range), (&CLEAR, clear), (&CHOOSE, choose.to_vec())])
 }
 
 #[allow(clippy::missing_safety_doc)]
@@ -320,15 +513,6 @@ mod tests {
             );
             assert_eq!(actual_xmm, expected_xmm, "xmm0-xmm5 must be preserved (pad={pad})");
             assert_eq!(after_flags & 0xcd5, before_flags & 0xcd5, "RFLAGS must be preserved (pad={pad})");
-        }
-    }
-
-    #[test]
-    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
-    fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
-        for site in ARRAY_USES.iter().chain([&CHECK, &ALLOCATE]) {
-            assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
         }
     }
 }

@@ -1,6 +1,8 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include "dxil_spirv_c.h"
+#include "gate.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -21,12 +23,14 @@ struct Binding {
     u32 index;
     u32 count{1};
     u32 first{};
+    bool wide{}, mask{};
 };
 
 struct Translation {
     dxil_spv_parsed_blob blob{};
     dxil_spv_converter converter{};
     std::vector<Binding> bindings;
+    static constexpr u32 cooperativeMatrix = 4456;
 
     u32 descriptors{};
 
@@ -71,7 +75,7 @@ struct Translation {
         return true;
     }
 
-    dxil_spv_compiled_spirv compile(const void *data, size_t size, u32 &wave) {
+    std::vector<u32> compile(const void *data, size_t size, u32 &wave, bool matrices) {
         verify(dxil_spv_parse_dxil_blob(data, size, &blob));
         verify(dxil_spv_create_converter(blob, &converter));
         bindings.reserve(32);
@@ -108,13 +112,18 @@ struct Translation {
         option(dxil_spv_option_ssbo_alignment{{DXIL_SPV_OPTION_SSBO_ALIGNMENT}, 8});
         option(dxil_spv_option_subgroup_properties{{DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64});
         option(dxil_spv_option_compute_shader_derivatives{{DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, false, true});
-        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT}, true, false});
+        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT}, matrices, false});
         option(dxil_spv_option_vulkan_memory_model{{DXIL_SPV_OPTION_VULKAN_MEMORY_MODEL}, true});
         verify(dxil_spv_converter_run(converter));
         dxil_spv_compiled_spirv result{};
         verify(dxil_spv_converter_get_compiled_spirv(converter, &result));
         verify(dxil_spv_converter_get_compute_required_wave_size(converter, &wave));
-        return result;
+        const auto *words = static_cast<const u32 *>(result.data);
+        const size_t count = result.size / sizeof(u32);
+        if (!matrices)
+            for (size_t at = 5; at < count; at += std::max(words[at] >> 16, 1u))
+                if ((words[at] & 0xffff) == cooperativeMatrix) throw std::runtime_error("Unknown denoiser layer");
+        return {words, words + count};
     }
 };
 
@@ -124,6 +133,7 @@ struct Pipeline {
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
     std::vector<Binding> bindings;
+    bool gated{};
 
     explicit Pipeline(VkDevice device) : device(device) {}
     Pipeline(const Pipeline &) = delete;
@@ -133,7 +143,18 @@ struct Pipeline {
         vkDestroyDescriptorSetLayout(device, set, nullptr);
     }
 
-    void init(const void *code, size_t bytes, u32 wave, u32 pushBytes = 0) {
+    void init(const void *code, size_t bytes, u32 wave, u32 pushBytes = 0,
+              const VkSpecializationInfo *constants = nullptr) {
+        std::vector<u32> gate;
+        if (gated) {
+            Binding mask{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_UAV, 0};
+            mask.mask = true;
+            gate = Gate{}.open(static_cast<const u32 *>(code), bytes / sizeof(u32), bindings.size());
+            bindings.push_back(mask);
+            code = gate.data();
+            bytes = gate.size() * sizeof(u32);
+            pushBytes = sizeof(u32);
+        }
         std::vector<VkDescriptorSetLayoutBinding> slots;
         u32 offset = 0;
         for (auto &b : bindings) {
@@ -141,6 +162,7 @@ struct Pipeline {
             slots.push_back({u32(slots.size()), b.type, b.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             offset += b.count;
         }
+        if (offset > 32) throw std::runtime_error("Too many denoiser descriptors");
         VkDescriptorSetLayoutCreateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sets.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
         sets.bindingCount = slots.size();
@@ -161,14 +183,15 @@ struct Pipeline {
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, wave};
         VkComputePipelineCreateInfo create{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        create.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
         create.layout = layout;
         create.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                         wave ? &subgroup : nullptr,
-                        0,
+                        constants ? u32(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) : 0,
                         VK_SHADER_STAGE_COMPUTE_BIT,
                         module,
                         "main",
-                        nullptr};
+                        constants};
         auto status = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &pipeline);
         vkDestroyShaderModule(device, module, nullptr);
         check(status, "compute pipeline");

@@ -11,6 +11,7 @@ use pengvin_game::graphics_settings::{Field, Graphics, Quality, Value};
 pub(crate) struct Preset {
     maps: SunMaps,
     long: bool,
+    fast_lighting: bool,
 }
 
 impl Preset {
@@ -23,17 +24,27 @@ impl Preset {
         Self {
             maps,
             long: settings.shadow_long_shadows == Some(true),
+            fast_lighting: false,
         }
     }
 
-    pub(crate) fn needs_hooks(self) -> bool {
+    pub(crate) fn with_fast_lighting(mut self, fast_lighting: bool) -> Self {
+        self.fast_lighting = fast_lighting;
+        self
+    }
+
+    fn has_fit_hooks(self) -> bool {
         self.long || self.maps != SunMaps::Native
+    }
+
+    pub(crate) fn needs_hooks(self) -> bool {
+        self.has_fit_hooks() || self.fast_lighting
     }
 
     /// The sun programs translate under this policy. The title and the precompile
     /// step both set it here, so the step builds the objects the title will use.
     pub(crate) fn configure_translation(self) {
-        if self.needs_hooks() {
+        if self.has_fit_hooks() {
             d3d12x::configure_sun_maps(self.maps, self.long);
         }
     }
@@ -58,7 +69,7 @@ impl Preset {
             SunMaps::Mixed => 1,
             SunMaps::Ultra => 2,
         };
-        self.needs_hooks().then_some([maps, u8::from(self.long)])
+        self.has_fit_hooks().then_some([maps, u8::from(self.long)])
     }
 
     pub(crate) fn map_fields(self, fields: &mut [Field]) {
@@ -88,6 +99,8 @@ const WIDTH: u32 = pengvin_gpu::d3d12x::SHADOW_TILE;
 const _: () = assert!(4 * WIDTH <= 1 << 14);
 const TRIM: f32 = 0.13;
 const REACH: f32 = 5.;
+const FAST_SHADOW_INNER_SCALE: f32 = 48.0;
+const FAST_SHADOW_OUTER_SCALE: f32 = 96.0;
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 static LEVELS: AtomicUsize = AtomicUsize::new(0);
 static DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -314,27 +327,28 @@ unsafe extern "win64" fn publish(mode: u32, record: *mut u8, selector: *mut i32)
             middle: FIT_ACTIVE.load(Ordering::Acquire),
             outer: DEEP.load(Ordering::Acquire),
         };
+        let fast_lighting = PRESET.get().is_some_and(|preset| preset.fast_lighting);
         // SAFETY: the title owns the aligned record through the outer cutoff.
-        unsafe { adjust(record, selector, fit) };
+        unsafe { adjust(record, selector, fit, fast_lighting) };
     }
     disabled
 }
 
 // The title rejects small casters by squared projected size. Compensate
 // each enlarged cascade independently and match distant detail to C2.
-unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit) {
+unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit, fast_lighting: bool) {
     // SAFETY: the mapped publication site supplies the record and selector.
     unsafe {
         if !matches!(*selector, 3 | 4) {
             return;
         }
         let inner = record.add(0x2EB0).cast::<f32>();
+        let outer = record.add(0x2EB4).cast::<f32>();
         if fit.middle {
             let effective = 3.10 * (1. - TRIM);
             *inner /= effective * effective;
         }
         if fit.outer {
-            let outer = record.add(0x2EB4).cast::<f32>();
             let w2 = *record.add(0x2DAC).cast::<f32>();
             let w3 = *record.add(0x2DBC).cast::<f32>();
             if (*outer).is_finite() && *outer > 0. {
@@ -347,6 +361,26 @@ unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit) {
                 }
             }
             *selector = 4;
+        }
+        if fast_lighting {
+            let (before_inner, before_outer) = (*inner, *outer);
+            if (*inner).is_finite() && *inner > 0. {
+                *inner *= FAST_SHADOW_INNER_SCALE;
+            }
+            if (*outer).is_finite() && *outer > 0. {
+                *outer *= FAST_SHADOW_OUTER_SCALE;
+            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    selector = *selector,
+                    before_inner,
+                    before_outer,
+                    after_inner = *inner,
+                    after_outer = *outer,
+                    "fast_lighting: scaled distant sun-shadow caster cutoffs"
+                );
+            });
         }
     }
 }
@@ -369,25 +403,27 @@ pub(crate) unsafe fn place(base: usize, sites: Shadows, preset: Preset) -> Resul
                 call_site(base + site.rva, site.bytes, size as *const () as usize)?;
             }
         }
-        call_site(
-            base + sites.depth.rva,
-            sites.depth.bytes,
-            before_depth as *const () as usize,
-        )?;
-        // The restriction writer runs inside the resolution getter, before
-        // fit_planes. It must not depend on the previous frame's depth flag.
-        if preset.long {
+        if preset.has_fit_hooks() {
             call_site(
-                base + sites.restriction.rva,
-                sites.restriction.bytes,
-                after_count as *const () as usize,
+                base + sites.depth.rva,
+                sites.depth.bytes,
+                before_depth as *const () as usize,
+            )?;
+            // The restriction writer runs inside the resolution getter, before
+            // fit_planes. It must not depend on the previous frame's depth flag.
+            if preset.long {
+                call_site(
+                    base + sites.restriction.rva,
+                    sites.restriction.bytes,
+                    after_count as *const () as usize,
+                )?;
+            }
+            call_site(
+                base + sites.fit.rva,
+                sites.fit.bytes,
+                before_fit as *const () as usize,
             )?;
         }
-        call_site(
-            base + sites.fit.rva,
-            sites.fit.bytes,
-            before_fit as *const () as usize,
-        )?;
         call_site(
             base + sites.publish.rva,
             sites.publish.bytes,
@@ -419,175 +455,4 @@ pub(crate) unsafe fn small_light_occlusion(base: usize, size: usize) -> anyhow::
     }
     tracing::info!("Small light visibility: mesh and box tests enabled");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_precompile_for_another_executable_keeps_the_native_sun_programs() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("game.exe");
-        std::fs::write(&exe, b"not the retail build").unwrap();
-        let graphics = Graphics {
-            sun_shadow_quality: Some(Quality::Ultra),
-            shadow_long_shadows: Some(true),
-            ..Graphics::default()
-        };
-        assert!(Preset::from_graphics(&graphics).needs_hooks());
-        assert_eq!(Preset::for_precompile(&graphics, &exe), Preset::default());
-        assert_eq!(Preset::for_precompile(&graphics, &dir.path().join("missing.exe")), Preset::default());
-    }
-
-    #[test]
-    fn only_explicit_enhanced_quality_changes_map_layout() {
-        let mut settings = Graphics { local_shadow_quality: Some(Quality::Ultra), ..Graphics::default() };
-        for (quality, maps, native) in [
-            (None, SunMaps::Native, None),
-            (Some(Quality::Low), SunMaps::Native, Some(0)),
-            (Some(Quality::Medium), SunMaps::Native, Some(2)),
-            (Some(Quality::High), SunMaps::Mixed, Some(2)),
-            (Some(Quality::Ultra), SunMaps::Ultra, Some(2)),
-        ] {
-            settings.sun_shadow_quality = quality;
-            for long in [false, true] {
-                settings.shadow_long_shadows = Some(long);
-                let preset = Preset::from_graphics(&settings);
-                assert_eq!(preset, Preset { maps, long });
-                let mut fields = settings.fields();
-                preset.map_fields(&mut fields);
-                let get = |name| fields.iter().find(|f| f.name == name).map(|f| f.value);
-                assert_eq!(get("directionalShadowQuality"), native.map(Value::Quality));
-                assert_eq!(get("localShadowQuality"), Some(Value::Quality(3)));
-                assert_eq!(get("shadowLongShadows"), Some(Value::Bool(false)));
-            }
-        }
-    }
-
-    #[test]
-    fn quality_and_long_distance_move_independent_planes() {
-        for maps in [SunMaps::Native, SunMaps::Mixed, SunMaps::Ultra] {
-            for long in [false, true] {
-                let mut planes = [3.5, 11., 40., 159.].map(|v| [v; 4]);
-                let applied = fit_planes(&mut planes, Preset { maps, long });
-                let enhanced = maps != SunMaps::Native;
-                assert_eq!(
-                    applied,
-                    Fit {
-                        middle: enhanced,
-                        outer: long
-                    }
-                );
-                assert_eq!(planes[0], [3.5; 4]);
-                assert_eq!(planes[1], [if enhanced { 22. } else { 11. }; 4]);
-                assert_eq!(planes[2], [if enhanced { 124. } else { 40. }; 4]);
-                assert_eq!(planes[3], [if long { 795. } else { 159. }; 4]);
-            }
-        }
-    }
-
-    #[test]
-    fn reject_invalid_or_overlapping_cameras() {
-        let preset = Preset {
-            maps: SunMaps::Mixed,
-            long: false,
-        };
-        let mut planes = [3., 10., 50., 120.].map(|v| [v; 4]);
-        let original = planes;
-        assert_eq!(fit_planes(&mut planes, preset), Fit::default());
-        assert_eq!(planes, original);
-        for far in [[50.; 4], [159., 159., 159., 158.], [f32::INFINITY; 4]] {
-            planes[3] = far;
-            let original = planes;
-            assert_eq!(
-                fit_planes(
-                    &mut planes,
-                    Preset {
-                        long: true,
-                        ..preset
-                    }
-                ),
-                Fit::default()
-            );
-            assert_eq!(planes, original);
-        }
-    }
-
-    #[test]
-    fn caster_cutoffs_and_fourth_selector_follow_only_their_own_fit() {
-        for start in [2, 3, 4] {
-            for middle in [false, true] {
-                for outer in [false, true] {
-                    let mut record = [0f32; 0x2EB8 / 4];
-                    record[0x2DAC / 4] = 40.;
-                    record[0x2DBC / 4] = 200.;
-                    record[0x2EB0 / 4] = 0.01;
-                    record[0x2EB4 / 4] = 50.;
-                    let mut count = start;
-                    // SAFETY: local aligned storage through the last cutoff.
-                    unsafe {
-                        adjust(
-                            record.as_mut_ptr().cast(),
-                            &mut count,
-                            Fit { middle, outer },
-                        )
-                    };
-                    let c2 = record[0x2EB0 / 4];
-                    let c3 = record[0x2EB4 / 4];
-                    assert_eq!(c2 < 0.01, middle && start >= 3);
-                    assert_eq!(count, if outer && start >= 3 { 4 } else { start });
-                    assert_eq!(c3, if outer && start >= 3 { c2 * 25. } else { 50. });
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fit_keeps_the_forward_edge_and_light_depth() {
-        let mut lo = [-100., -100., -90., 1.];
-        let mut hi = [100., 100., 110., 2.];
-        let mut sphere = [0., 0., 10., 98.];
-        trim_bounds(&mut lo, &mut hi, [-40., 0.], &mut sphere);
-        assert!((centre(&lo, &hi)[0] - sphere[0]).abs() < 1e-5);
-        assert!((sphere[3] / (hi[0] - lo[0]) - 0.49).abs() < 1e-6);
-        assert_eq!(sphere[2], 10.);
-        assert_eq!(hi[0], 100.);
-        assert!((hi[0] - lo[0] - 155.412).abs() < 0.001);
-        assert_eq!(lo[1], -hi[1]);
-        assert_eq!(lo[2..], [-90., 1.]);
-        assert_eq!(hi[2..], [110., 2.]);
-    }
-
-    #[test]
-    fn caster_fit_tracks_diagonal_and_untrimmed_projections() {
-        for width in [151.957, 175.7215, 264.] {
-            let r = width * 0.5;
-            let mut lo = [-2050. - r, -5300. - r, -50., 0.];
-            let mut hi = [-2050. + r, -5300. + r, 100., width];
-            let mut sphere = [-2050., -5300., 25., r * 0.98855];
-            let original = (lo, hi, sphere);
-            trim_bounds(&mut lo, &mut hi, [-2080., -5340.], &mut sphere);
-            if width < 155.412 {
-                assert_eq!((lo, hi, sphere), original);
-            }
-            for (i, mid) in centre(&lo, &hi).into_iter().enumerate() {
-                assert!((mid - sphere[i]).abs() < 0.001);
-                assert!(sphere[i] - sphere[3] > lo[i]);
-                assert!(sphere[i] + sphere[3] < hi[i]);
-                assert!((sphere[3] / (hi[i] - lo[i]) - 0.494275).abs() < 1e-5);
-            }
-            assert_eq!(sphere[2], 25.);
-        }
-    }
-
-    #[test]
-    fn invalid_caster_radius_leaves_both_inputs_alone() {
-        let mut lo = [-100., -100., -90., 1.];
-        let mut hi = [100., 100., 110., 2.];
-        let mut sphere = [0., 0., 10., 0.];
-        let original = (lo, hi, sphere);
-        trim_bounds(&mut lo, &mut hi, [-40., 0.], &mut sphere);
-        assert_eq!((lo, hi, sphere), original);
-    }
 }

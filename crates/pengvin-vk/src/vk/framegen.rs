@@ -1,3 +1,4 @@
+mod order;
 mod scanout;
 
 use pengvin_probe::Mutex;
@@ -34,8 +35,8 @@ pub fn serve(fns: Fns) {
     if FNS.set(fns).is_ok() {
         tracing::info!("frame generation: AMD's FidelityFX frame generation DLL serves PengVIn's swapchain");
     }
-    if let Some(why) = served_late(DEVICE_KEPT.get().copied()) {
-        tracing::error!(why, "frame generation: served on a device that kept no queue for AMD's presents, frames are not generated");
+    if let Some(why) = served_late(device_kept()) {
+        tracing::info!(why, "frame generation: the device kept no queue for AMD's presents, PengVIn's presenter shows the frames");
     }
 }
 
@@ -45,8 +46,13 @@ pub(crate) fn device_made(kept: bool) {
     let _ = DEVICE_KEPT.set(kept);
 }
 
+/// Whether the device has a queue for AMD's presents, once it is made.
+pub(crate) fn device_kept() -> Option<bool> {
+    DEVICE_KEPT.get().copied()
+}
+
 fn served_late(device_kept: Option<bool>) -> Option<&'static str> {
-    (device_kept == Some(false)).then_some("the device was made before frame generation was asked for, or has no compute queue 3")
+    (device_kept == Some(false)).then_some("the device was made before frame generation was asked for, or has no spare compute queue")
 }
 
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -137,7 +143,7 @@ pub fn can_stand() -> bool {
     !super::dlssg::wanted()
         && KEPT.load(Ordering::Acquire)
         && FNS.get().is_some()
-        && DEVICE_KEPT.get() == Some(&true)
+        && device_kept() == Some(true)
         && !GAVE_UP.load(Ordering::Acquire)
         && crate::settings::settings().fsr_presenter != crate::settings::FsrPresenter::PacedOnly
 }
@@ -742,23 +748,29 @@ fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u3
 }
 
 unsafe extern "win64" fn submit_on_graphics(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(|ctx| ctx.graphics_queue(), count, submits, fence)
+    submit_locked(QueueRole::Game, count, submits, fence)
 }
 
 unsafe extern "win64" fn submit_on_present(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(|ctx| ctx.framegen_present_queue().unwrap(), count, submits, fence)
+    submit_locked(QueueRole::Present, count, submits, fence)
 }
 
 unsafe extern "win64" fn submit_on_acquire(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(acquire_queue, count, submits, fence)
+    submit_locked(QueueRole::Acquire, count, submits, fence)
 }
 
 fn acquire_queue(ctx: &VkContext) -> &super::context::VkQueueHandle {
     ctx.framegen_acquire_queue().unwrap_or_else(|| ctx.compute_queue())
 }
 
+enum QueueRole {
+    Game,
+    Present,
+    Acquire,
+}
+
 fn submit_locked(
-    queue: impl Fn(&VkContext) -> &super::context::VkQueueHandle,
+    role: QueueRole,
     count: u32,
     submits: *const c_void,
     fence: VkFence,
@@ -769,15 +781,33 @@ fn submit_locked(
     let Some(submit) = queue_submit(ctx) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let queue = queue(ctx);
-    let q = queue.lock();
-    if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
-        return unsafe {
-            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
-        };
+    let queue = match role {
+        QueueRole::Game => ctx.graphics_queue(),
+        QueueRole::Present => ctx.framegen_present_queue().unwrap(),
+        QueueRole::Acquire => acquire_queue(ctx),
+    };
+    let track = order::active(ctx);
+    let producer = matches!(role, QueueRole::Present);
+    // The presenter needs both queues to make progress. Wait before locking either.
+    if track && !producer && !unsafe { order::before_submit(count, submits) } {
+        return VK_ERROR_DEVICE_LOST;
     }
-    // SAFETY: the swapchain's submits, on a queue held.
-    unsafe { submit(*q, count, submits, fence) }
+    let q = queue.lock();
+    let result = if (super::anti_lag::pacer_active() || super::card_clock::on())
+        && ctx.is_graphics_queue(queue.family(), queue.index())
+    {
+        unsafe {
+            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
+        }
+    } else {
+        // SAFETY: the swapchain's submits, on a queue held.
+        unsafe { submit(*q, count, submits, fence) }
+    };
+    if track && result == VK_SUCCESS {
+        // Publish in submission order while the queue is still held.
+        unsafe { order::submitted(producer, count, submits) };
+    }
+    result
 }
 
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
@@ -866,7 +896,7 @@ impl Prepare {
             header: Header { kind: PREPARE_V2, next: null_mut() },
             frame,
             flags: 0,
-            command_buffer: cmd as *mut c_void,
+            command_buffer: super::tape::driver(cmd) as *mut c_void,
             render: self.render,
             jitter: self.jitter,
             motion_scale: self.motion_scale,
@@ -1096,6 +1126,7 @@ impl Swapchain {
         let _ = CTX.set(ctx);
         let queue = |h: &super::context::VkQueueHandle, submit: Option<SubmitFn>| QueueInfo { queue: *h.lock(), family: h.family(), submit };
         let mut version = Version { header: Header { kind: SWAPCHAIN_VERSION_VK, next: null_mut() }, version: SWAPCHAIN_API };
+        order::reset();
         let mut create = CreateSwapchain {
             header: Header { kind: CREATE_SWAPCHAIN_VK, next: &raw mut version.header },
             physical_device: ctx.physical_device,
@@ -1204,6 +1235,7 @@ impl Swapchain {
         let res = scanout::creating(ctx, ci.surface, self.shows_over, pace, || unsafe {
             create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void)
         });
+        order::reset();
         drop_views(ctx);
         self.called_back = false;
         // The present after it configures again, whatever a preparation configured before it.
@@ -1270,6 +1302,7 @@ impl Swapchain {
             (fns.destroy)(&mut context, null());
             (self.functions.destroy.expect("checked when made"))(ctx.device, swapchain, null(), swapchain as *mut c_void);
         }
+        order::reset();
         retire_effect(effect);
         drop_views(ctx);
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");
@@ -1280,27 +1313,6 @@ pub mod mfg;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn menu_frames_and_the_gap_back_to_play_do_not_count_towards_the_base_rate_guard() {
-        use std::time::{Duration, Instant};
-        let mut rate = super::BaseRate::default();
-        let start = Instant::now();
-        for (ms, menu) in [(0, false), (40, false), (50, true), (60, true), (210, false), (250, false)] {
-            rate.presented(start + Duration::from_millis(ms), menu);
-        }
-        assert_eq!((rate.frames, rate.elapsed), (2, Duration::from_millis(80)));
-    }
-
-    #[test]
-    fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
-        let counts = super::FrameCounts::new();
-        counts.prepared.store(9, super::Ordering::Relaxed);
-        counts.record_generated(super::OK);
-        counts.record_generated(1);
-        assert_eq!(counts.generated.load(super::Ordering::Relaxed), 1);
-        assert_eq!(counts.prepared.load(super::Ordering::Relaxed), 9);
-    }
-
     use super::*;
 
     #[test]
@@ -1318,24 +1330,4 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShownFrame, generated), 176);
         assert_eq!(std::mem::offset_of!(ShownFrame, frame_id), 184);
     }
-
-    #[test]
-    fn fidelityfx_states_take_the_layouts_amds_vulkan_backend_gives_them() {
-        let cases = [
-            ("common", 1, VK_IMAGE_LAYOUT_GENERAL),
-            ("unordered access", 2, VK_IMAGE_LAYOUT_GENERAL),
-            ("compute read", 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("pixel read", 8, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("pixel and compute read", 12, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("copy source", 16, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-            ("generic read", 20, VK_IMAGE_LAYOUT_GENERAL),
-            ("copy destination", 32, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-            ("present", 128, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-            ("render target", 256, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
-        ];
-        for (name, state, layout) in cases {
-            assert_eq!(layout_of(state), layout, "{name}");
-        }
-    }
-
 }

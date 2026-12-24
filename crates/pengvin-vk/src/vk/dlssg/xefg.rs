@@ -39,9 +39,9 @@ fn flags(upscaler: u32) -> u32 {
 }
 
 // Both images rotate between the current input and history after each frame.
-pub(in crate::vk) fn scene_image(ctx: &'static VkContext, size: [u32; 2], format: VkFormat) -> Result<OwnImage, String> {
+pub(in crate::vk) fn scene_image(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, drawn_into: bool) -> Result<OwnImage, String> {
     let mut usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if format == VK_FORMAT_B8G8R8A8_UNORM {
+    if drawn_into {
         usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     OwnImage::new(ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "XeFG scene")
@@ -51,7 +51,8 @@ impl Engine {
     pub(super) fn new(
         ctx: &'static VkContext,
         size: [u32; 2],
-        format: VkFormat,
+        (format, drawn_into): (VkFormat, bool),
+        output: VkFormat,
         render: [u32; 2],
         upscaler: u32,
         slots: usize,
@@ -62,11 +63,11 @@ impl Engine {
             .extensions
             .xefg
             .ok_or("XeFG unavailable on this Vulkan device")?;
-        let color = scene_image(ctx, size, format)?;
+        let color = scene_image(ctx, size, format, drawn_into)?;
         let model = bridge::Model::new(pci, size, render, if hdr { 24 } else { 28 }, flags)?;
         Ok(Self {
             model,
-            compute: compute::Compute::new(ctx, hdr),
+            compute: compute::Compute::new(ctx, hdr, output == VK_FORMAT_B8G8R8A8_UNORM),
             color,
             previous: None,
             held: vec![None; slots],
@@ -77,6 +78,7 @@ impl Engine {
     pub(super) fn fits(&self, render: [u32; 2], upscaler: u32) -> bool {
         self.render == render && self.flags == flags(upscaler)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate(
         &mut self,
         cmd: VkCommandBuffer,
@@ -84,6 +86,7 @@ impl Engine {
         back: &OwnImage,
         out: &OwnImage,
         count: usize,
+        pen: &Pen,
         emit: impl FnMut(),
     ) -> Result<(), String> {
         let (prev, v) = self.previous.as_ref().ok_or("XeFG has no previous frame")?;
@@ -105,6 +108,7 @@ impl Engine {
             &mut ops,
             tensors,
             count,
+            pen,
             emit,
         )?;
         self.model.recycle(ops);

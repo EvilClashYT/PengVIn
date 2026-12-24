@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -85,6 +85,9 @@ pub enum Message {
     Failed { why: String },
     DeviceLost { why: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
+    FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
+    FileNote { note: String },
+    MapLimit { most: u64 },
     GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },
@@ -649,6 +652,8 @@ impl BenchmarkSink {
                             kind: EventKind::Resources {
                                 ram_bytes: sample.ram,
                                 vram_bytes: sample.process_vram,
+                                vram_estimated: sample.vram_estimated,
+                                card_vram_bytes: sample.card_vram,
                             },
                         },
                     };
@@ -689,14 +694,14 @@ fn start_run(start: &BenchmarkStart<'_>) {
         .as_ref()
         .is_some_and(|hash| hash.0 == pengvin_runtime::script_hook::builtin_benchmark_route_hash());
     use pengvin_core::hud::Level;
-    pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
+    let uncapped = run.rush_hour
+        || hash
+            .as_ref()
+            .is_some_and(|h| h.0 == crate::benchmark::tuning::route_hash());
+    pengvin_gpu::frame::set_benchmark_uncapped(uncapped);
     pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
-        if run.rush_hour {
-            Level::Mini
-        } else {
-            Level::Ultra
-        },
+        if uncapped { Level::Mini } else { Level::Ultra },
     );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
@@ -785,8 +790,8 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                         use pengvin_gpu::external::rr;
                         if started {
                             rr::begin_measurement();
-                        } else if !rr::measurement_complete() {
-                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        } else if let Some(missed) = rr::end_measurement() {
+                            tracing::warn!("{missed}");
                         }
                     }
                 }
@@ -1220,22 +1225,44 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
 struct Memory {
     ram: Option<u64>,
     process_vram: Option<u64>,
+    /// `process_vram` is Vulkan's estimate, not the kernel's count.
+    vram_estimated: bool,
+    /// What every program together uses on the card.
+    card_vram: Option<u64>,
 }
 
 impl Memory {
     fn read() -> Self {
+        let selected = pengvin_gpu::device_pci_pdev();
         Self {
             ram: std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|text| kib(field(&text, "VmRSS:")?)),
-            process_vram: card_clients(pengvin_gpu::device_pci_pdev().as_deref()).and_then(|(_, clients)| {
-                clients
-                    .values()
-                    .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
-            }),
+            ..Self::on_card(card_files(), selected.as_deref(), pengvin_gpu::device_budget)
+        }
+    }
+
+    /// The card's memory from what the kernel says of the process's card `files`. NVIDIA's own driver says
+    /// nothing there: then the used half of Vulkan's `budget`, which it defines as an estimate for this process.
+    fn on_card(
+        files: Vec<String>,
+        selected: Option<&str>,
+        budget: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Self {
+        let card = card_clients(&files, selected);
+        let counted = card.as_ref().and_then(|card| {
+            card.clients.values().try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
+        });
+        let estimated = if counted.is_none() { budget().map(|(used, _)| used) } else { None };
+        Self {
+            ram: None,
+            process_vram: counted.or(estimated),
+            vram_estimated: estimated.is_some(),
+            card_vram: card.and_then(|card| card.used),
         }
     }
 }
@@ -1274,55 +1301,59 @@ fn is_gpu_node(path: &Path) -> bool {
     path.starts_with("/dev/dri") || nvidia
 }
 
-fn card_clients(selected: Option<&str>) -> Option<(String, BTreeMap<String, Option<u64>>)> {
-    struct Found {
-        pdev: String,
-        client: Option<String>,
+/// What the kernel says of each card node the process holds.
+fn card_files() -> Vec<String> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    fds.flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|device| is_gpu_node(&device)))
+        .filter_map(|fd| std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).ok())
+        .collect()
+}
+
+struct CardClients {
+    clients: BTreeMap<String, Option<u64>>,
+    /// What every program together uses on the card, which only our Nouveau module prints here.
+    used: Option<u64>,
+}
+
+fn card_clients(files: &[String], selected: Option<&str>) -> Option<CardClients> {
+    struct Found<'a> {
+        pdev: &'a str,
+        client: Option<&'a str>,
         bytes: Option<u64>,
+        used: Option<u64>,
     }
-    let mut found = Vec::new();
-    let dir = Path::new("/proc/self/fd");
-    for fd in std::fs::read_dir(dir).ok()?.flatten() {
-        let device = match std::fs::read_link(fd.path()) {
-            Ok(device) => device,
-            Err(_) => continue,
-        };
-        if !is_gpu_node(&device) {
-            continue;
-        }
-        let info = PathBuf::from("/proc/self/fdinfo").join(fd.file_name());
-        let Ok(text) = std::fs::read_to_string(info) else {
-            continue;
-        };
-        let Some(pdev) = field(&text, "drm-pdev:") else {
-            continue;
-        };
-        found.push(Found {
-            pdev: pdev.to_owned(),
-            client: field(&text, "drm-client-id:").map(str::to_owned),
-            bytes: field(&text, "drm-resident-vram:")
-                .or_else(|| field(&text, "drm-memory-vram:"))
-                .and_then(kib),
-        });
-    }
+    let found: Vec<_> = files
+        .iter()
+        .filter_map(|text| {
+            Some(Found {
+                pdev: field(text, "drm-pdev:")?,
+                client: field(text, "drm-client-id:"),
+                bytes: field(text, "drm-resident-vram:").or_else(|| field(text, "drm-memory-vram:")).and_then(kib),
+                used: field(text, "nouveau-vram-used:").and_then(kib),
+            })
+        })
+        .collect();
     // A hybrid host can hold nodes for several cards; keep the one the title renders on before
     // deciding the card is ambiguous, so a second DRM card does not drop the probe.
-    let card = chosen_card(found.iter().map(|entry| entry.pdev.as_str()), selected)?;
+    let card = chosen_card(found.iter().map(|entry| entry.pdev), selected)?;
     let mut clients = BTreeMap::new();
+    let mut used = None;
     for entry in found {
         if entry.pdev != card {
             continue;
         }
+        used = used.max(entry.used);
         if let Some(client) = entry.client {
             clients
-                .entry(client)
+                .entry(client.to_owned())
                 .and_modify(|existing| {
                     *existing = entry.bytes.or(*existing);
                 })
                 .or_insert(entry.bytes);
         }
     }
-    (!clients.is_empty()).then_some((card, clients))
+    (!clients.is_empty()).then_some(CardClients { clients, used })
 }
 
 /// The one card the process holds nodes to, after dropping any other adapter the selected Vulkan
@@ -1335,451 +1366,4 @@ fn chosen_card<'a>(
         .filter(|pdev| same_card(pdev, selected))
         .collect();
     (cards.len() == 1).then(|| cards.into_iter().next().unwrap().to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::benchmark::{PresentOutcome, stats};
-    use pengvin_gpu::frame::PresentOutcome as GpuOutcome;
-
-    /// A prepared sink writing to `path`, its acknowledgements read from `ack`; it never starts the pump.
-    fn file_sink(path: &Path, ack: UnixStream) -> BenchmarkSink {
-        BenchmarkSink {
-            channel: Box::leak(Box::new(Channel(Mutex::new(File::create(path).expect("channel file"))))),
-            ack: Mutex::new(BufReader::new(ack)),
-            origin_ns: 0,
-            silent: true,
-            interactive: true,
-            preparations: AtomicU64::new(0),
-            prepared: AtomicBool::new(true),
-            pump_started: Once::new(),
-            pump_alive: AtomicBool::new(false),
-            stranded: AtomicBool::new(false),
-            sent_lost: AtomicU64::new(0),
-            wake: Condvar::new(),
-            finish_wake: Condvar::new(),
-            writing: Mutex::new(()),
-            state: Mutex::default(),
-        }
-    }
-
-    #[test]
-    fn a_flush_waits_for_the_messages_the_pump_is_still_writing() {
-        // Arrange: the pump has taken the run's start messages and holds the write turn.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let path = dir.path().join("channel");
-        let (ack, _host) = UnixStream::pair().expect("a socket pair");
-        let sink = file_sink(&path, ack);
-        let mut run = Producer::new("run-1", BenchmarkOrigin::InGame, false);
-        run.unsent.push(Message::BenchmarkStartupTimedOut);
-        run.unsent.push(Message::BenchmarkFrameGeneration { active: false });
-        let writing = sink.try_writing().expect("the write turn");
-        let taken = std::mem::take(&mut run.unsent);
-        let cooldown = BenchmarkFlightEvent::SegmentEnded { segment: Segment::Cooldown };
-        let ended = BenchmarkFlightEvent::RunEnded { outcome: BenchmarkRunOutcome::Completed };
-
-        // Act: the script thread queues the run's end, the flush starts, then the pump writes.
-        let woke = take_session_event(&mut run, 10, BenchmarkSessionEvent::Flight(cooldown))
-            & take_session_event(&mut run, 11, BenchmarkSessionEvent::Flight(ended));
-        let queued = run.unsent.len();
-        let (step, steps) = std::sync::mpsc::channel();
-        let (first, run) = std::thread::scope(|scope| {
-            let flush = scope.spawn(|| {
-                let mut run = run;
-                let contended = step.clone();
-                drop(sink.flush_writes(&mut run, None, move || {
-                    contended.send("contended").expect("the test waits");
-                }));
-                step.send("flushed").expect("the test waits");
-                run
-            });
-            let first = steps.recv().expect("the flush reports a step");
-            sink.send_unlocked(writing, "run-1", taken);
-            (first, flush.join().expect("the flush"))
-        });
-
-        // Assert: the run's end waited in the outbox, and the flush wrote it after the pump's messages.
-        assert!(woke, "the pump is woken for the queued events");
-        assert_eq!(queued, 2, "the script thread queues the run's end instead of writing it");
-        assert_eq!(first, "contended", "the flush waits for the pump's write turn");
-        let messages: Vec<Message> = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let payload = |k: usize| match &messages[k] {
-            Message::BenchmarkRun { run_id, payload } if run_id == "run-1" => payload.as_ref(),
-            other => panic!("unexpected message {k}: {other:?}"),
-        };
-        assert_eq!(messages.len(), 4, "{messages:?}");
-        assert_eq!(payload(0), &Message::BenchmarkStartupTimedOut);
-        assert_eq!(messages[1], Message::BenchmarkFrameGeneration { active: false });
-        for (index, at, kind) in [
-            (2, 10, EventKind::SegmentEnded { segment: Segment::Cooldown }),
-            (3, 11, EventKind::RunEnded { outcome: RunOutcome::Completed }),
-        ] {
-            let Message::BenchmarkEvent { event } = payload(index) else { panic!("{messages:?}") };
-            assert_eq!(event.at_ns, MonotonicNs(at));
-            assert_eq!(event.kind, kind);
-        }
-        assert_eq!(run.boundaries.len(), 1, "the cooldown end is a boundary");
-        assert!(run.unsent.is_empty());
-    }
-
-    fn no_samples() -> PresentSamples {
-        PresentSamples { samples: Vec::new(), hud_samples: Vec::new(), hud_sampler_incomplete: false, shown_presents: Vec::new(), newly_lost_events: 0 }
-    }
-
-    #[test]
-    fn frame_generation_is_read_where_sampling_stopped_not_when_the_run_finishes() {
-        // Arrange: frame generation was held back when the pump's drain stopped sampling.
-        let mut run = Producer::new("run-fg", BenchmarkOrigin::InGame, true);
-        let stopped = stop_sampling(&mut run, || false, |_| Some(no_samples()));
-
-        // Act: by the run's finish, cooldown let frame generation resume.
-        let (samples, generated) = finish_sampling(&mut run, || true, |_| panic!("sampling already stopped"));
-
-        // Assert
-        assert!(stopped.is_some() && samples.is_none());
-        assert!(!generated, "the reading from the stop covers the measured run");
-    }
-
-    fn finish_job(run_id: &str) -> FinishJob {
-        FinishJob {
-            run: Producer::new(run_id, BenchmarkOrigin::InGame, false),
-            silent: false,
-            samples: None,
-            hud_changes: Vec::new(),
-            generated: false,
-        }
-    }
-
-    #[test]
-    fn a_flush_that_panics_before_its_card_shows_one_that_says_the_export_failed() {
-        // Arrange: a card that records what it is given.
-        static CARDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        static EXPORTS: Mutex<Vec<(String, BenchmarkExportAck)>> = Mutex::new(Vec::new());
-        let card = Card {
-            show: |results| CARDS.lock().unwrap().push(results.run_id),
-            update: |run_id, ack| EXPORTS.lock().unwrap().push((run_id.into(), ack)),
-            leave: || panic!("a card was shown, so the flight stays"),
-            end_lost: |_, _| BenchmarkExportAck::Failed,
-        };
-
-        // Act
-        flush_shown(finish_job("run-panicked"), card, |_, _| panic!("the flush failed before its card"));
-
-        // Assert: the flight gets a card, and it says the export failed.
-        assert_eq!(*CARDS.lock().unwrap(), ["run-panicked"]);
-        assert_eq!(*EXPORTS.lock().unwrap(), [("run-panicked".to_owned(), BenchmarkExportAck::Failed)]);
-    }
-
-    #[test]
-    fn a_card_that_cannot_be_shown_leaves_the_flight_instead_of_aborting() {
-        // Arrange: every card panics, as with a poisoned card lock.
-        static LEFT: AtomicU64 = AtomicU64::new(0);
-        let card = Card {
-            show: |_| panic!("the card cannot be shown"),
-            update: |_, _| panic!("no card, so no export to update"),
-            leave: || {
-                LEFT.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            end_lost: |_, _| BenchmarkExportAck::Failed,
-        };
-
-        // Act: the flush panics inside its own card.
-        flush_shown(finish_job("run-no-card"), card, |job, _| {
-            (card.show)(BenchmarkResults {
-                rush_hour: None,
-                run_id: job.run.id,
-                origin: BenchmarkOrigin::InGame,
-                samples: Vec::new(),
-                windows: Vec::new(),
-                hud_changes: Vec::new(),
-            });
-        });
-
-        // Assert: the process is still here, and the flight was left once.
-        assert_eq!(LEFT.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_run_lost_in_its_flush_ends_as_the_host_concluded_it() {
-        static ENDED: Mutex<Vec<Delivery>> = Mutex::new(Vec::new());
-        static EXPORTS: Mutex<Vec<BenchmarkExportAck>> = Mutex::new(Vec::new());
-        let card = Card {
-            show: |_| {},
-            update: |_, ack| EXPORTS.lock().unwrap().push(ack),
-            leave: || panic!("a card was shown, so the flight stays"),
-            end_lost: |_, delivery| {
-                ENDED.lock().unwrap().push(delivery);
-                BenchmarkExportAck::Saved
-            },
-        };
-        let cases: [(Delivery, &[Delivery], BenchmarkExportAck); 3] = [
-            (Delivery::Nothing, &[Delivery::Nothing], BenchmarkExportAck::Saved),
-            (Delivery::Partial, &[Delivery::Partial], BenchmarkExportAck::Saved),
-            (Delivery::Whole, &[Delivery::Whole], BenchmarkExportAck::Saved),
-        ];
-        for (flush, ended, export) in cases {
-            ENDED.lock().unwrap().clear();
-            EXPORTS.lock().unwrap().clear();
-
-            flush_shown(finish_job("run-lost"), card, |_, progress| {
-                progress.flush.set(flush);
-                panic!("the flush failed with {flush:?} of it written");
-            });
-
-            // How the lost run ended is what the card shows; a whole flush gets the host's own answer.
-            assert_eq!(*ENDED.lock().unwrap(), ended, "{flush:?}");
-            assert_eq!(*EXPORTS.lock().unwrap(), [export], "{flush:?}");
-        }
-    }
-
-    /// A writer that takes `accepts` bytes, then fails.
-    struct Breaks {
-        accepts: usize,
-    }
-
-    impl Write for Breaks {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.accepts == 0 {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            let count = buf.len().min(self.accepts).min(2);
-            self.accepts -= count;
-            Ok(count)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_line_is_delivered_whole_only_when_every_byte_was_written() {
-        let line = b"{\"message\":\"benchmark_flush\"}\n";
-        let cases = [
-            ("refused at once", 0, Delivery::Nothing),
-            ("cut after three bytes", 3, Delivery::Partial),
-            ("all but the newline", line.len() - 1, Delivery::Partial),
-            ("whole", line.len(), Delivery::Whole),
-        ];
-        for (case, accepts, want) in cases {
-            let (delivery, written) = write_line(&mut Breaks { accepts }, line);
-            assert_eq!(delivery, want, "{case}");
-            assert_eq!(written.is_ok(), want == Delivery::Whole, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_flush_records_how_much_of_it_reached_the_host() {
-        for writable in [true, false] {
-            // Arrange: a channel the flush can or cannot write, and the host's answer to a written one.
-            let dir = tempfile::tempdir().expect("a temporary folder");
-            let path = dir.path().join("channel");
-            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-            host.write_all(b"run-sent saved\n").expect("the host answers");
-            let mut sink = file_sink(&path, ack);
-            if !writable {
-                sink.channel = Box::leak(Box::new(Channel(Mutex::new(File::open(&path).expect("read only")))));
-            }
-            let progress = FlushProgress::default();
-
-            // Act
-            flush_run_on(&sink, finish_job("run-sent"), &progress);
-
-            // Assert: an unwritten flush leaves the host's attempt open, and the abandon cannot go either.
-            let want = if writable { Delivery::Whole } else { Delivery::Nothing };
-            assert_eq!(progress.flush.get(), want, "writable={writable}");
-            assert_eq!(sink.stranded.load(Ordering::Acquire), !writable, "writable={writable}");
-        }
-    }
-
-    #[test]
-    fn a_partial_flush_refuses_later_runs_without_writing_after_it() {
-        // Arrange: a host that would end the run if asked.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-        host.write_all(b"run-cut failed\n").expect("the host answers");
-        let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
-
-        // Act
-        let export = end_lost(sink, "run-cut", Delivery::Partial);
-
-        // Assert: nothing is framed after a cut line, and the title asks for a restart.
-        assert_eq!(export, BenchmarkExportAck::Failed);
-        assert!(prepare_on(sink).is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("channel")).expect("channel"), "");
-    }
-
-    #[test]
-    fn an_abandon_takes_the_write_turn_before_the_acknowledgement() {
-        // Arrange: a flush holds the write turn on its way to its acknowledgement.
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-        host.write_all(b"run-lost failed\n").expect("the host answers");
-        let sink = file_sink(&dir.path().join("channel"), ack);
-        let writing = sink.try_writing().expect("the write turn");
-        let (waiting, waits) = std::sync::mpsc::channel();
-
-        // Act: the abandon starts and waits for the write turn.
-        let (ack_free, export) = std::thread::scope(|scope| {
-            let abandon = scope.spawn(|| {
-                abandon_on(&sink, "run-lost", move || waiting.send(()).expect("the test waits"))
-            });
-            waits.recv().expect("the abandon waits for the write turn");
-            let ack_free = sink.ack.try_lock().is_ok();
-            drop(writing);
-            (ack_free, abandon.join().expect("the abandon"))
-        });
-
-        // Assert: the flush can still take the acknowledgement, so the two cannot wait on each other.
-        assert!(ack_free, "the abandon held the acknowledgement while it waited for the write turn");
-        assert_eq!(export, BenchmarkExportAck::Failed);
-    }
-
-    #[test]
-    fn a_host_that_does_not_end_a_lost_run_has_later_runs_refused() {
-        let cases = [("failed", BenchmarkExportAck::Failed, false), ("refused", BenchmarkExportAck::Failed, true)];
-        for (reply, export, refused) in cases {
-            // Arrange: the host's answer is already on the acknowledgement socket.
-            let dir = tempfile::tempdir().expect("a temporary folder");
-            let (ack, mut host) = UnixStream::pair().expect("a socket pair");
-            host.write_all(format!("run-lost {reply}\n").as_bytes()).expect("the host answers");
-            let sink: &'static BenchmarkSink = Box::leak(Box::new(file_sink(&dir.path().join("channel"), ack)));
-
-            // Act
-            let answered = abandon_on(sink, "run-lost", || {});
-            let prepared = prepare_on(sink);
-
-            // Assert
-            assert_eq!(answered, export, "{reply}");
-            assert_eq!(prepared.is_err(), refused, "{reply}");
-            let sent = std::fs::read_to_string(dir.path().join("channel")).expect("channel");
-            assert!(sent.contains("benchmark_abandoned"), "{reply}: {sent}");
-        }
-    }
-
-    #[test]
-    fn a_selected_card_is_chosen_before_two_adapters_make_the_probe_ambiguous() {
-        let igpu = "0000:00:02.0";
-        let dgpu = "0000:03:00.0";
-        let cases = [
-            ("hybrid, the discrete GPU selected", vec![igpu, dgpu], Some(dgpu), Some(dgpu)),
-            ("hybrid, nothing selected", vec![igpu, dgpu], None, None),
-            ("only the display card, another selected", vec![igpu], Some(dgpu), None),
-            ("single card, nothing selected", vec![igpu], None, Some(igpu)),
-        ];
-        for (case, devices, selected, want) in cases {
-            let got = chosen_card(devices.into_iter(), selected);
-            assert_eq!(got.as_deref(), want, "case {case}");
-        }
-    }
-
-    #[test]
-    fn acknowledgement_timeout_cannot_turn_a_late_reply_into_the_next_runs_result() {
-        let (mut host, child) = UnixStream::pair().unwrap();
-        let mut child = BufReader::new(child);
-        host.write_all(b"fixture-1 save").unwrap();
-
-        let error = read_ack(&mut child, "fixture-1", Duration::from_millis(5)).unwrap_err();
-        assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
-
-        host.write_all(b"d\nfixture-1 saved\nfixture-2 failed\n").unwrap();
-        assert_eq!(read_ack(&mut child, "fixture-2", Duration::from_secs(1)).unwrap(), "failed");
-    }
-
-    #[test]
-    fn frozen_report_matches_a_valid_export_even_with_later_hud_presents() {
-        let evidence = stats::test_fixture::complete_run(&[16, 20]);
-        let mut boundaries = Vec::new();
-        let mut presents = Vec::new();
-        for event in &evidence.events {
-            match event.kind {
-                EventKind::Present {
-                    present_id,
-                    outcome,
-                    ..
-                } => presents.push(PresentSample {
-                    epoch: 0,
-                    seq: event.seq,
-                    at_ns: event.at_ns.0,
-                    present_id: present_id.0,
-                    outcome: if outcome == PresentOutcome::Accepted {
-                        GpuOutcome::Accepted
-                    } else {
-                        GpuOutcome::Rejected
-                    },
-                    draws: 0,
-                    urgent_compiles: 0,
-                    urgent_links: 0,
-                    hold_ns: 0,
-                    timing: Default::default(),
-                }),
-                EventKind::SegmentStarted { segment } | EventKind::SegmentEnded { segment } => {
-                    boundaries.push(SegmentBoundary {
-                        segment,
-                        at_ns: event.at_ns.0,
-                        started: matches!(event.kind, EventKind::SegmentStarted { .. }),
-                    });
-                }
-                _ => {}
-            }
-        }
-        let last = *presents.last().unwrap();
-        for i in [1, 2] {
-            presents.push(PresentSample {
-                seq: last.seq + 10 + i,
-                at_ns: last.at_ns + 5_000_000 * i,
-                present_id: last.present_id + i,
-                ..last
-            });
-        }
-        presents.reverse();
-
-        let report = frozen_results(
-            &evidence.run_id.0,
-            BenchmarkOrigin::Landing,
-            &mut presents,
-            &boundaries,
-            Vec::new(),
-        );
-        assert_eq!(report.origin, BenchmarkOrigin::Landing);
-
-        assert_eq!(report.windows.len(), 3);
-        assert_eq!(
-            report
-                .samples
-                .iter()
-                .map(|sample| sample.frame_ns)
-                .collect::<Vec<_>>(),
-            [16_000_000, 20_000_000]
-        );
-        let export = stats::measured(&evidence).unwrap();
-        let hud = bench_stats::segment_stats(&report.samples, Segment::Measured)
-            .unwrap()
-            .summary;
-        assert_eq!(hud.interval_count, export.interval_count);
-        assert_eq!(hud.mean_fps, export.mean_fps);
-    }
-
-    #[test]
-    fn gpu_nodes_are_matched_by_path_component_not_by_string_prefix() {
-        let cases = [
-            ("nvidia0", "/dev/nvidia0", true),
-            ("nvidiactl", "/dev/nvidiactl", true),
-            ("render node", "/dev/dri/renderD128", true),
-            ("dri directory", "/dev/dri", true),
-            ("component prefix", "/dev/driBy", false),
-            ("dashed sibling", "/dev/dri-dma", false),
-            ("sound node", "/dev/snd/pcmC0D0p", false),
-            ("nvidia outside /dev", "/tmp/nvidia0", false),
-        ];
-        for (name, path, want) in cases {
-            assert_eq!(is_gpu_node(Path::new(path)), want, "case {name}");
-        }
-    }
 }

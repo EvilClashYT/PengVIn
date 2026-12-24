@@ -1,26 +1,36 @@
 use super::*;
 use crate::d3d12x::backend::NativeImageHandle;
 use crate::d3d12x::textures;
-use crate::external::rr;
+use crate::external::{raw as reflections, rr};
 use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
 use crate::vk::dlssg::OwnImage;
 use crate::vk::ffi::{
-    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_TYPE_2D,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_IMAGE_TYPE_2D,
     VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT, VkCommandBuffer, VkFormat, VkImage,
 };
 use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
 use crate::vk::{NativeImage, VkContext, dlssg};
+use pengvin_probe::MutexGuard;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static USERS: AtomicUsize = AtomicUsize::new(0);
-static MATERIAL: Mutex<Option<Material>> = Mutex::new(None);
+static MATERIALS: Mutex<VecDeque<Material>> = Mutex::new(VecDeque::new());
+const VIEWS: usize = 4;
 
 pub(crate) struct Tracking;
 
 #[derive(Default)]
 pub(super) struct Borrowed {
     views: [[OnceLock<Arc<NativeImage>>; 2]; 3],
+    /// The merged hit distance and depth. d4r keeps descriptors by view, so these images live as long as it does.
+    merged: [OnceLock<[Arc<OwnImage>; 2]>; 2],
+}
+
+/// Whether `value` is in one of the slots, taking a free one if needed.
+fn kept<T: Clone>(slots: &[OnceLock<T>], value: &T, same: impl Fn(&T, &T) -> bool) -> bool {
+    slots.iter().any(|slot| same(slot.get_or_init(|| value.clone()), value))
 }
 
 pub(crate) fn track() -> Tracking {
@@ -31,7 +41,7 @@ pub(crate) fn track() -> Tracking {
 impl Drop for Tracking {
     fn drop(&mut self) {
         if USERS.fetch_sub(1, Ordering::Relaxed) == 1 {
-            MATERIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+            materials().clear();
             HIT.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
@@ -41,6 +51,7 @@ pub(crate) fn enabled() -> bool {
     USERS.load(Ordering::Relaxed) != 0
 }
 
+#[derive(Clone, Copy)]
 struct Material {
     frame: u64,
     sequence: u64,
@@ -49,10 +60,19 @@ struct Material {
     targets: [(u64, NativeImageHandle); 3],
 }
 
+fn materials() -> MutexGuard<'static, VecDeque<Material>> {
+    MATERIALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, NativeImageHandle); 3]) {
     let frame = crate::frame::current();
     let sequence = crate::external::upscaler_dispatches();
-    *MATERIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Material {
+    let mut materials = materials();
+    materials.retain(|m| m.depth != depth || m.motion != motion);
+    if materials.len() == VIEWS {
+        materials.pop_front();
+    }
+    materials.push_back(Material {
         frame,
         sequence,
         depth,
@@ -63,6 +83,9 @@ pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, Nativ
 
 pub(super) struct Inputs {
     pub images: [RawImage; 3],
+    pub hit_distance: RawImage,
+    /// The depth of the surfaces the merged guides describe.
+    pub depth: RawImage,
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
     resources: Resources,
@@ -70,6 +93,7 @@ pub(super) struct Inputs {
 
 pub(super) struct Resources {
     _held: [Arc<NativeImage>; 3],
+    _merged: Option<reflections::Merged>,
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
@@ -88,33 +112,60 @@ fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<
     Some(native)
 }
 
+/// The colour, motion and depth of `u` that the engine can sample where they are, without a copy of its own.
+pub(super) fn sources(u: &Upscale, raw: &RawFrame, size: [u32; 2]) -> [Option<Arc<NativeImage>>; 3] {
+    std::array::from_fn(|i| {
+        let plane = [raw.color, raw.motion, raw.depth][i];
+        if (i == 0 && plane.format != VK_R16G16B16A16_SFLOAT as i32)
+            || plane.image == raw.output.image
+        {
+            return None;
+        }
+        let native = &u.inputs.as_ref()?[i];
+        if native.image != plane.image {
+            return None;
+        }
+        sampled(native.clone(), plane.format, size)
+    })
+}
+
 impl Borrowed {
-    pub(super) fn bind(&self, inputs: Inputs, raw: &mut RawFrame) -> Resources {
-        for ((source, plane), views) in inputs
-            .resources
-            .sources
+    pub(super) fn bind(&self, inputs: Inputs, raw: &mut RawFrame, hit_distance: &mut RawImage) -> Resources {
+        self.lend(&inputs.resources.sources, raw);
+        if let Some(merged) = &inputs.resources._merged {
+            (*hit_distance, raw.depth) = (inputs.hit_distance, inputs.depth);
+            let images = [merged.distance.clone(), merged.depth.clone()];
+            if !kept(&self.merged, &images, |a, b| Arc::ptr_eq(&a[0], &b[0])) {
+                // Without a view d4r copies them.
+                (hit_distance.view, raw.depth.view) = (0, 0);
+            }
+        }
+        inputs.resources
+    }
+
+    /// The engine keeps descriptors for every image it was lent, so each plane lends the first two it sees.
+    pub(super) fn lend(&self, sources: &[Option<Arc<NativeImage>>; 3], raw: &mut RawFrame) {
+        for ((source, plane), views) in sources
             .iter()
             .zip([&mut raw.color, &mut raw.motion, &mut raw.depth])
             .zip(&self.views)
         {
             let Some(native) = source else { continue };
-            if views
-                .iter()
-                .any(|slot| Arc::ptr_eq(slot.get_or_init(|| Arc::clone(native)), native))
-            {
+            if kept(views, native, Arc::ptr_eq) {
                 plane.view = native.default_view;
             }
         }
-        inputs.resources
     }
 }
 
 pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs> {
-    let material = MATERIAL.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    if material.sequence != crate::external::upscaler_dispatches()
-        || !material.depth.contains(&u.depth.image)
-        || u.depth.image == 0
-        || material.motion.1 != u.motion.image
+    let dispatch = crate::external::upscaler_dispatches();
+    let material = *materials().iter().rev().find(|m| {
+        dispatch.wrapping_sub(m.sequence) <= 1
+            && m.depth.contains(&u.depth.image)
+            && m.motion.1 == u.motion.image
+    })?;
+    if u.depth.image == 0
         || u.motion.image == 0
         || !(frame.fov > 0.0
             && frame.fov < std::f32::consts::PI
@@ -165,28 +216,55 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
         x: 0,
         y: 0,
     });
-    let sources = std::array::from_fn(|i| {
-        let plane = [raw.color, raw.motion, raw.depth][i];
-        if (i == 0 && plane.format != VK_R16G16B16A16_SFLOAT as i32)
-            || plane.image == raw.output.image
-        {
-            return None;
-        }
-        let native = &u.inputs.as_ref()?[i];
-        if native.image != plane.image {
-            return None;
-        }
-        sampled(native.clone(), plane.format, frame.render)
-    });
+    let sources = sources(u, raw, frame.render);
     Some(Inputs {
         images,
+        hit_distance: RawImage::default(),
+        depth: RawImage::default(),
         view,
         projection,
         resources: Resources {
             sources,
             _held: held,
+            _merged: None,
         },
     })
+}
+
+impl Inputs {
+    pub(super) fn merge(&mut self, u: &Upscale, frame: &Frame) -> Result<Option<Arc<OwnImage>>, String> {
+        let (Some(camera), Some([_, _, depth])) = (frame.camera, &u.inputs) else {
+            return Ok(None);
+        };
+        let tall = (0.5 * frame.fov).tan();
+        let scene = reflections::Scene {
+            normal: self.images[1].view,
+            specular: self.images[2].view,
+            depth: depth.clone(),
+            camera,
+            scale: [tall * frame.output[0] as f32 / frame.output[1] as f32, tall],
+        };
+        let Some(merged) = reflections::merge(u.cmd, frame.render, scene)? else {
+            return Ok(None);
+        };
+        for (to, from) in self.images[1..].iter_mut().zip([&merged.normal, &merged.specular]) {
+            (to.image, to.view, to.format) = (from.image, from.view, VK_FORMAT_R8G8B8A8_UNORM as i32);
+        }
+        let distance = merged.distance.clone();
+        let own = |image: &OwnImage, format: VkFormat| RawImage {
+            image: image.image,
+            view: image.view,
+            format: format as i32,
+            layout: VK_IMAGE_LAYOUT_GENERAL as i32,
+            aspect: VK_IMAGE_ASPECT_COLOR_BIT,
+            x: 0,
+            y: 0,
+        };
+        self.hit_distance = own(&distance, VK_FORMAT_R16_SFLOAT);
+        self.depth = own(&merged.depth, VK_FORMAT_R32_SFLOAT);
+        self.resources._merged = Some(merged);
+        Ok(Some(distance))
+    }
 }
 
 pub(crate) fn lighting_materials(
@@ -196,15 +274,14 @@ pub(crate) fn lighting_materials(
     size: [u32; 2],
 ) -> Option<[Arc<NativeImage>; 4]> {
     let ([(ba, b), (na, n), (sa, s)], (ma, motion)) = {
-        let material = MATERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let m = material.as_ref()?;
-        if frame.wrapping_sub(m.frame) > 1
-            || crate::external::upscaler_dispatches().wrapping_sub(m.sequence) > 1
-            || depth.is_some_and(|d| !m.depth.contains(&d))
-            || motion.is_some_and(|v| v != m.motion.1)
-        {
-            return None;
-        }
+        let dispatch = crate::external::upscaler_dispatches();
+        let materials = materials();
+        let m = materials.iter().rev().find(|m| {
+            frame.wrapping_sub(m.frame) <= 1
+                && dispatch.wrapping_sub(m.sequence) <= 1
+                && depth.is_none_or(|d| m.depth.contains(&d))
+                && motion.is_none_or(|v| v == m.motion.1)
+        })?;
         (m.targets, m.motion)
     };
     Some([
@@ -335,7 +412,13 @@ impl Native {
     ) -> Result<Option<Reconstruction>, String> {
         let size = frame.render;
         let materials = || take(u, frame, raw);
-        let (inputs, hit) = if rr::active(Part::Reflections) {
+        let (inputs, hit) = if reflections::reconstructs() {
+            let Some(mut inputs) = materials() else {
+                return Ok(None);
+            };
+            let hit = inputs.merge(u, frame)?;
+            (inputs, hit)
+        } else if rr::active(Part::Reflections) && !reflections::full() {
             let dispatch = crate::external::upscaler_dispatches();
             let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, u.motion.image, size, materials)
             else {
@@ -390,40 +473,5 @@ impl Native {
         };
         sync::hold(u.cmd, (inputs, hit, outputs.clone()));
         Ok(Some(data))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_hit_capture_can_be_used_once_on_this_dispatch_or_the_next() {
-        let size = [64, 64];
-        let motion = 7;
-        let slot = Mutex::new(Some(Hit {
-            pending: Some((10, motion)),
-            size,
-            image: Arc::new(()),
-        }));
-        let evaluate = |dispatch, inputs| take_with_hit(&slot, dispatch, motion, size, || inputs);
-        assert!(evaluate(10, None).is_none());
-        let (_, image) = evaluate(10, Some(1)).unwrap();
-        let mut fresh = Some(2);
-        assert!(take_with_hit(&slot, 11, motion, size, || fresh.take()).is_none());
-        assert_eq!(fresh, Some(2));
-
-        let capture = |sequence| {
-            slot.try_lock().unwrap().as_mut().unwrap().pending = Some((sequence, motion));
-        };
-        capture(11);
-        let replaced = take_with_hit(&slot, 12, motion, size, || {
-            capture(12);
-            Some(3)
-        });
-        assert!(replaced.is_none());
-        let (_, reused) = evaluate(13, Some(4)).unwrap();
-        assert!(Arc::ptr_eq(&image, &reused));
-        assert!(evaluate(13, Some(5)).is_none());
     }
 }

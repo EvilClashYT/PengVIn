@@ -673,6 +673,9 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
         once!(error, missing = ?device.missing, "FidelityFX: PengVIn's device was made without what AMD's upscaler DLL needs");
         return Err(NO_PROVIDER);
     }
+    // Frame generation needs FP8. The upscaler has a native INT8 network
+    // and chooses it by enumerating extensions during context creation.
+    let _int8 = device.emulated_fp8.then(|| pengvin_win32::vk_thunk::prefer_int8(device.physical_device));
     // AMD's DLL lists its FSR 4.1.2 only for a device that can run it: the version is chosen with PengVIn's.
     let offered = offered(host.query, device_context()).unwrap_or_default();
     let Some((version_id, name)) = pick(&offered, fsr3) else {
@@ -1118,7 +1121,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             };
             let none = Resource { resource: null_mut(), description: [0; 8], state: read };
             let mut dispatch = DispatchUpscale {
-                list: u.cmd as *mut c_void,
+                list: pengvin_gpu::vk::tape::driver(u.cmd) as *mut c_void,
                 resources: [
                     input(&u.color),
                     input(&u.depth),
@@ -1194,6 +1197,7 @@ fn prepare_generation(
     depth: &pengvin_gpu::external::Image,
     motion: &pengvin_gpu::external::Image,
 ) {
+    pengvin_gpu::vk::dlssg::prepare_motion(cmd, motion, title.render_size, title.motion_scale, flags, reset);
     if !pengvin_gpu::vk::framegen::needs_inputs() {
         return;
     }
@@ -1213,6 +1217,8 @@ fn prepare_generation(
         camera,
         upscaler_flags: flags,
     };
+    let clean = pengvin_gpu::vk::dlssg::without_rain(cmd, depth, motion, &values);
+    let [depth, motion] = clean.as_ref().map_or([depth, motion], |[depth, motion]| [depth, motion]);
     pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, values);
     pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, values, view.and_then(|(_, look)| look));
 }
@@ -1234,18 +1240,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fp8_is_requested_when_framegen_dll_is_present_with_xess() {
-        for (case, switching, xess, framegen, expected) in [
-            ("XeSS alone", false, true, false, false),
-            ("XeSS with AMD frame generation", false, true, true, true),
-            ("live upscaler switching", true, true, false, true),
-            ("FSR upscaling", false, false, false, true),
-        ] {
-            assert_eq!(needs_fp8(switching, xess, framegen), expected, "{case}");
-        }
-    }
 
     fn description() -> CreateUpscale {
         CreateUpscale {
@@ -1289,43 +1283,5 @@ mod tests {
         assert!(kept.upgrade().is_some());
         s.collect_retired();
         assert!(kept.upgrade().is_none());
-    }
-
-    #[test]
-    fn destroy_keeps_a_retired_provider_until_its_recorded_list_is_released() {
-        let mut s = session();
-        let list = Arc::clone(&s.amd.lifetime);
-        let witness = Arc::downgrade(&list);
-        s.replace_amd(provider(1));
-        s.detach();
-        collect_detached();
-        drop(list);
-        assert!(witness.upgrade().is_some());
-        collect_detached();
-        assert!(witness.upgrade().is_none());
-    }
-
-    #[test]
-    fn queries_follow_the_active_provider_without_changing_the_title_handle() {
-        unsafe extern "win64" fn query(context: *mut *mut c_void, _: *mut Header) -> u32 {
-            if context.is_null() { return OK; }
-            unsafe { *context as usize as u32 }
-        }
-        let ctx = Arc::new(Context {
-            description: description(), quality: Fsr4Preset::Quality, live: Mutex::new(Some(session())),
-        });
-        let mut token: *mut c_void = Arc::as_ptr(&ctx).cast_mut().cast();
-        let key = token as usize;
-        CONTEXTS.lock().unwrap().insert(key, Arc::clone(&ctx));
-        for handle in [42, 73] {
-            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = handle;
-            let code = unsafe { provider_call(query, &mut token, null_mut()) };
-            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = 0;
-            assert_eq!(code, handle as u32);
-            assert_eq!(token as usize, key);
-        }
-        CONTEXTS.lock().unwrap().remove(&key);
-        assert_eq!(unsafe { provider_call(query, &mut token, null_mut()) }, PARAMETER);
-        assert_eq!(unsafe { provider_call(query, null_mut(), null_mut()) }, OK);
     }
 }

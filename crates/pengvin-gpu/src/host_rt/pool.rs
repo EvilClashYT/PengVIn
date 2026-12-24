@@ -667,12 +667,7 @@ impl DeviceRing {
     fn make(&mut self, need: u64) -> Result<Chunk, String> {
         let allocate = |ring: &Self| {
             if ring.upload {
-                ring.ctx.create_shared_buffer(
-                    need,
-                    ring.usage,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                    true,
-                )
+                ring.ctx.create_fed_buffer(need, ring.usage, true)
             } else {
                 ring.ctx.create_buffer(need, ring.usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true)
             }
@@ -852,29 +847,35 @@ impl RowUpdates {
 #[derive(Clone)]
 pub struct RemapTableBuf {
     uploaded: Arc<Mutex<UploadedRows>>,
-    pub buf: Arc<VkBufferAlloc>,
+    rows: Arc<VkBufferAlloc>,
+    counts: Arc<VkBufferAlloc>,
     pub cap: u32,
-    pub stats_offset: u64,
+    stats_offset: u64,
 }
 
 impl RemapTableBuf {
     pub fn create(ctx: &'static VkContext, blas_count: usize) -> Result<Self, String> {
         let cap = remap_table_cap_for(blas_count);
-        let table_bytes = u64::from(cap) * 16;
-        let total_bytes = table_bytes + REMAP_TAILS * REMAP_TAIL_BYTES;
-        let alloc = ctx
+        let bytes = u64::from(cap) * 16;
+        let told = |e| format!("host_rt BLAS address table ({bytes}B): {e}");
+        let rows = ctx.create_fed_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false).map_err(told)?;
+        let counts = ctx
             .create_buffer(
-                total_bytes,
+                REMAP_TAILS * REMAP_TAIL_BYTES,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 true,
             )
-            .map_err(|e| format!("host_rt BLAS address table ({total_bytes}B): {e}"))?;
-        unsafe { std::ptr::write_bytes(alloc.mapped, 0, total_bytes as usize) };
+            .map_err(told)?;
+        unsafe {
+            std::ptr::write_bytes(rows.mapped, 0, bytes as usize);
+            std::ptr::write_bytes(counts.mapped, 0, counts.size as usize);
+        }
         Ok(Self {
-            buf: Arc::new(alloc),
+            rows: Arc::new(rows),
+            counts: Arc::new(counts),
             cap,
-            stats_offset: table_bytes,
+            stats_offset: 0,
             uploaded: Default::default(),
         })
     }
@@ -882,7 +883,7 @@ impl RemapTableBuf {
     pub(super) fn next_tail(&self, blas_count: usize) -> Option<Self> {
         let stats_offset = self.stats_offset + REMAP_TAIL_BYTES;
         (self.cap == remap_table_cap_for(blas_count)
-            && stats_offset < u64::from(self.cap) * 16 + REMAP_TAILS * REMAP_TAIL_BYTES)
+            && stats_offset < REMAP_TAILS * REMAP_TAIL_BYTES)
             .then(|| Self {
                 stats_offset,
                 ..self.clone()
@@ -890,13 +891,18 @@ impl RemapTableBuf {
     }
 
     fn owns_rows(&self) -> bool {
-        self.stats_offset == u64::from(self.cap) * 16
+        self.stats_offset == 0
+    }
+
+    pub(super) fn pin(&self, pinned: &mut PinnedResources) {
+        pinned.push_buf(Arc::clone(&self.rows));
+        pinned.push_buf(Arc::clone(&self.counts));
     }
 
     /// Streams a pre-hashed table into the mapped buffer and zeroes the stats tail; never reads the mapped (WC) memory.
     pub(super) fn write_hashed(&self, slots: &[[u64; 2]], updates: &RowUpdates) {
-        let mapped = self.buf.mapped;
-        if mapped.is_null() {
+        let mapped = self.rows.mapped;
+        if mapped.is_null() || self.counts.mapped.is_null() {
             return;
         }
         assert_eq!(slots.len(), self.cap as usize);
@@ -911,31 +917,31 @@ impl RemapTableBuf {
             });
         }
         unsafe {
-            std::ptr::write_bytes(mapped.add(self.stats_offset as usize), 0, REMAP_STATS_WORDS * 4);
+            std::ptr::write_bytes(self.counts.mapped.add(self.stats_offset as usize), 0, REMAP_STATS_WORDS * 4);
         }
     }
 
     pub fn alone(&self) -> bool {
-        Arc::strong_count(&self.buf) == 1 && Arc::weak_count(&self.buf) == 0
+        [&self.rows, &self.counts].into_iter().all(|buf| Arc::strong_count(buf) == 1 && Arc::weak_count(buf) == 0)
     }
 
     pub fn table_va(&self) -> u64 {
-        self.buf.device_address
+        self.rows.device_address
     }
 
     pub fn stats_va(&self) -> u64 {
-        self.buf.device_address + self.stats_offset
+        self.counts.device_address + self.stats_offset
     }
 
     /// The stats tail as the card left it; meaningful only once every command buffer that ran the instance pass over it has finished.
     pub fn read_stats(&self) -> RemapStats {
-        if self.buf.mapped.is_null() {
+        if self.counts.mapped.is_null() {
             return RemapStats::default();
         }
         let mut words = [0u32; REMAP_STATS_WORDS];
         unsafe {
             let ptr = self
-                .buf
+                .counts
                 .mapped
                 .add(self.stats_offset as usize)
                 .cast::<u32>();
@@ -1009,7 +1015,7 @@ impl RemapTablePool {
                 self.free.push(table);
             }
         } else if self.retired.len() < MAX_POOLED_REMAP_TABLES * 2
-            && !self.retired.iter().any(|t| Arc::ptr_eq(&t.buf, &table.buf))
+            && !self.retired.iter().any(|t| Arc::ptr_eq(&t.rows, &table.rows))
         {
             self.retired.push(table);
         }

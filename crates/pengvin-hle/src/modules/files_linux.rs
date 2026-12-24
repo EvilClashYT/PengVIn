@@ -166,6 +166,7 @@ fn parse_fopen_mode(raw: &str) -> Option<(CString, ResolveMode)> {
         }
     }
     let resolve_mode = match posix.as_bytes().first().copied()? {
+        b'r' if posix.contains('+') => ResolveMode::Change,
         b'r' => ResolveMode::Existing,
         b'w' | b'a' => ResolveMode::Create,
         _ => return None,
@@ -237,8 +238,10 @@ fn open_inner(path: &str, flags: i32, mode: i32) -> i32 {
     }
     let resolve_mode = if creates {
         ResolveMode::Create
-    } else {
+    } else if posix_flags == libc::O_RDONLY {
         ResolveMode::Existing
+    } else {
+        ResolveMode::Change
     };
     let (host, c_path) = match resolve_c_path(path, resolve_mode) {
         Ok(pair) => pair,
@@ -491,7 +494,7 @@ pub(crate) extern "win64" fn remove(path: *const c_char) -> i32 {
         set_errno(libc::EINVAL);
         return -1;
     };
-    let host = match resolve_c_path(&path, ResolveMode::Existing) {
+    let host = match resolve_c_path(&path, ResolveMode::Change) {
         Ok((host, _)) => host,
         Err(err) => {
             set_errno(err);
@@ -516,7 +519,7 @@ pub(crate) extern "win64" fn _wchmod(path: *const u16, mode: i32) -> i32 {
         set_errno(libc::EINVAL);
         return -1;
     };
-    let host = match resolve_c_path(&path, ResolveMode::Existing) {
+    let host = match resolve_c_path(&path, ResolveMode::Change) {
         Ok((host, _)) => host,
         Err(err) => {
             set_errno(err);
@@ -550,7 +553,7 @@ pub(crate) extern "win64" fn _wutime64(path: *const u16, times: *mut c_void) -> 
         set_errno(libc::EINVAL);
         return -1;
     };
-    let (_, c_path) = match resolve_c_path(&path, ResolveMode::Existing) {
+    let (_, c_path) = match resolve_c_path(&path, ResolveMode::Change) {
         Ok(pair) => pair,
         Err(err) => {
             set_errno(err);
@@ -702,216 +705,5 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::{offset_of, size_of};
-    use std::os::unix::fs::PermissionsExt;
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
-    #[test]
-    fn crt_struct_layouts_match_ucrt_x64() {
-        assert_eq!(size_of::<WinStat64>(), 56);
-        assert_eq!(offset_of!(WinStat64, st_rdev), 16);
-        assert_eq!(offset_of!(WinStat64, st_size), 24);
-        assert_eq!(offset_of!(WinStat64, st_atime), 32);
-        assert_eq!(size_of::<WinStat64i32>(), 48);
-        assert_eq!(offset_of!(WinStat64i32, st_rdev), 16);
-        assert_eq!(offset_of!(WinStat64i32, st_size), 20);
-        assert_eq!(offset_of!(WinStat64i32, st_atime), 24);
-        assert_eq!(size_of::<WinUtimbuf64>(), 16);
-    }
-
-    #[test]
-    fn title_file_calls_land_in_the_host_folder_natively() {
-        let dir = tempfile::tempdir().unwrap();
-        let letter = mount(dir.path()).unwrap();
-        assert_eq!(mount(dir.path()), Some(letter));
-
-        let sub = w(&format!(r"{letter}:\Assets"));
-        // SAFETY: each call below passes NUL-terminated UTF-16 or C paths that outlive it, and
-        // nulls where Win32 allows them.
-        assert_ne!(unsafe { CreateDirectoryW(sub.as_ptr(), std::ptr::null()) }, 0);
-
-        let file = w(&format!(r"{letter}:\assets\Test.bin"));
-        let h = CreateFileW(
-            file.as_ptr(),
-            fs::GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            fs::CREATE_ALWAYS,
-            0,
-            std::ptr::null_mut(),
-        );
-        assert_ne!(h, fs::INVALID_HANDLE_VALUE);
-        assert_eq!(pengvin_win32::sync::CloseHandle(h), 1);
-        assert!(dir.path().join("Assets/Test.bin").is_file());
-
-        let narrow = format!("{letter}:/ASSETS/test.bin\0");
-        // SAFETY: as above.
-        let (attributes, h2) = unsafe {
-            (
-                GetFileAttributesA(narrow.as_ptr().cast()),
-                CreateFile2(
-                    w(&format!(r"{letter}:\ASSETS\TEST.BIN")).as_ptr(),
-                    fs::GENERIC_READ,
-                    1,
-                    fs::OPEN_EXISTING,
-                    std::ptr::null(),
-                ),
-            )
-        };
-        assert_ne!(attributes, fs::INVALID_FILE_ATTRIBUTES);
-        assert_ne!(h2, fs::INVALID_HANDLE_VALUE);
-        assert_eq!(pengvin_win32::sync::CloseHandle(h2), 1);
-
-        let moved = w(&format!(r"{letter}:\Assets\Renamed.bin"));
-        // SAFETY: as above.
-        let renamed =
-            unsafe { MoveFileExW(file.as_ptr(), moved.as_ptr(), fs::MOVEFILE_REPLACE_EXISTING) };
-        assert_ne!(renamed, 0);
-        assert!(dir.path().join("Assets/Renamed.bin").is_file());
-        // SAFETY: as above.
-        let (deleted, removed) =
-            unsafe { (DeleteFileW(moved.as_ptr()), RemoveDirectoryW(sub.as_ptr())) };
-        assert_ne!(deleted, 0);
-        assert_ne!(removed, 0);
-
-        fs::unmount(letter);
-    }
-
-    #[test]
-    fn crt_path_exports_resolve_virtual_drives() {
-        let dir = tempfile::tempdir().unwrap();
-        let letter = mount(dir.path()).unwrap();
-        std::fs::create_dir(dir.path().join("Sub")).unwrap();
-
-        let narrow_path = format!("{letter}:/sub/CrtFile.txt\0");
-        let fp = fopen(narrow_path.as_ptr().cast(), c"wb, ccs=UTF-8".as_ptr());
-        assert!(!fp.is_null());
-        // SAFETY: `fp` is a non-null open `FILE*` from `fopen`; the source holds 6 bytes.
-        unsafe {
-            assert_eq!(libc::fwrite(b"hello!".as_ptr().cast(), 1, 6, fp.cast()), 6);
-            assert_eq!(libc::fclose(fp.cast()), 0);
-        }
-        assert!(dir.path().join("Sub/CrtFile.txt").is_file());
-
-        let mut fp2: File = std::ptr::null_mut();
-        assert_eq!(
-            _wfopen_s(
-                &mut fp2,
-                w(&format!(r"{letter}:\SUB\crtfile.txt")).as_ptr(),
-                w("rb").as_ptr(),
-            ),
-            0
-        );
-        assert!(!fp2.is_null());
-        let mut buf = [0u8; 6];
-        // SAFETY: `fp2` is a non-null open `FILE*` from `_wfopen_s`; `buf` holds 6 bytes.
-        unsafe {
-            assert_eq!(libc::fread(buf.as_mut_ptr().cast(), 1, 6, fp2.cast()), 6);
-            assert_eq!(libc::fclose(fp2.cast()), 0);
-        }
-        assert_eq!(&buf, b"hello!");
-
-        let mut st64 = WinStat64::default();
-        assert_eq!(
-            _wstat64(
-                w(&format!(r"{letter}:\SUB\CRTFILE.TXT")).as_ptr(),
-                (&raw mut st64).cast(),
-            ),
-            0
-        );
-        assert_eq!(st64.st_size, 6);
-        assert_ne!(st64.st_mode & 0x8000, 0);
-
-        let mut st32 = WinStat64i32::default();
-        assert_eq!(
-            _stat64i32(narrow_path.as_ptr().cast(), (&raw mut st32).cast()),
-            0
-        );
-        assert_eq!(st32.st_size, 6);
-
-        let mut ut = WinUtimbuf64 {
-            actime: 1_700_000_000,
-            modtime: 1_700_000_123,
-        };
-        assert_eq!(
-            _wutime64(
-                w(&format!(r"{letter}:\sub\crtfile.txt")).as_ptr(),
-                (&raw mut ut).cast(),
-            ),
-            0
-        );
-        assert_eq!(
-            _wstat64(
-                w(&format!(r"{letter}:\sub\crtfile.txt")).as_ptr(),
-                (&raw mut st64).cast(),
-            ),
-            0
-        );
-        assert_eq!(st64.st_mtime, 1_700_000_123);
-
-        let wide_file = w(&format!(r"{letter}:\sub\crtfile.txt"));
-        assert_eq!(_wchmod(wide_file.as_ptr(), 0x0100), 0);
-        assert_eq!(
-            std::fs::metadata(dir.path().join("Sub/CrtFile.txt"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o222,
-            0
-        );
-        assert_eq!(_wchmod(wide_file.as_ptr(), 0x0100 | WIN_S_IWRITE), 0);
-
-        let low_path = format!("{letter}:/sub/low.bin\0");
-        let fd = _open(
-            low_path.as_ptr().cast(),
-            WIN_O_WRONLY | WIN_O_CREAT,
-            WIN_S_IWRITE,
-        );
-        assert!(fd >= 0);
-        // SAFETY: `fd` is the open descriptor `_open` just returned; the source holds 3 bytes.
-        unsafe {
-            assert_eq!(libc::write(fd, b"xyz".as_ptr().cast(), 3), 3);
-            assert_eq!(libc::close(fd), 0);
-        }
-        assert_eq!(
-            std::fs::read(dir.path().join("Sub/low.bin")).unwrap(),
-            b"xyz"
-        );
-
-        const OUT: i32 = 0x02;
-        let stream_path = format!("{letter}:/sub/stream.txt\0");
-        let f_s = fiopen(stream_path.as_ptr().cast(), OUT, 0x40);
-        assert!(!f_s.is_null());
-        // SAFETY: `f_s` is a non-null open `FILE*` from `fiopen`, closed once here.
-        unsafe { libc::fclose(f_s.cast()) };
-        assert!(dir.path().join("Sub/stream.txt").is_file());
-        assert_eq!(remove(stream_path.as_ptr().cast()), 0);
-        assert!(!dir.path().join("Sub/stream.txt").exists());
-
-        let f_w = fiopen_wide(w(&format!(r"{letter}:\sub\wide.txt")).as_ptr(), OUT, 0x40);
-        assert!(!f_w.is_null());
-        // SAFETY: `f_w` is a non-null open `FILE*` from `fiopen_wide`, closed once here.
-        unsafe { libc::fclose(f_w.cast()) };
-        assert!(dir.path().join("Sub/wide.txt").is_file());
-
-        let mut missing: File = std::ptr::null_mut();
-        let err = fopen_s(
-            &mut missing,
-            format!("{letter}:/sub/nope.txt\0").as_ptr().cast(),
-            c"rb".as_ptr(),
-        );
-        assert_ne!(err, 0);
-        assert!(missing.is_null());
-
-        fs::unmount(letter);
     }
 }

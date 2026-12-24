@@ -1,6 +1,7 @@
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
+use std::time::Instant;
 
 use pengvin_linux::{mem, sys};
 
@@ -51,6 +52,9 @@ impl Um {
             {
                 return None;
             }
+            let began = Instant::now();
+            let mem::Large { made, refused } = mem::make_large(cpu..cpu + bytes as usize);
+            tracing::info!(made, refused, ms = began.elapsed().as_millis(), "title heap: gathered into large pages");
             let fd = unsafe { libc::ioctl(device.as_raw_fd(), 0x4018_7542, &raw const create) };
             if fd < 0 {
                 return None;

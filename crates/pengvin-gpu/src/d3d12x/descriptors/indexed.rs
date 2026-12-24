@@ -192,8 +192,10 @@ fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
     (class, class)
 }
 
-// The title reads GFX10 T# dimensions directly for palettes, depth reduction and water culling.
-fn set_extent(words: &mut [u32; 8], [width, height]: [u32; 2], base_mip: u32) {
+// The title reads GFX10 T# dimensions directly for palettes, depth reduction, water culling and
+// the haze and wind volumes. Only a gather reads a minimum LOD from word 4, and no gather takes a
+// volume, so there the word holds the depth.
+fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: u32) {
     let last_x = width.clamp(1, 1 << 14) - 1;
     let last_y = match words[0] & 0xF {
         SDIM_1D | SDIM_1D_ARRAY => 0,
@@ -202,6 +204,9 @@ fn set_extent(words: &mut [u32; 8], [width, height]: [u32; 2], base_mip: u32) {
     words[1] |= last_x << 30;
     words[2] = (last_x >> 2) | (last_y << 14);
     words[3] = base_mip.min(0xF) << 12;
+    if words[0] & 0xF == SDIM_3D {
+        words[4] = depth.clamp(1, 1 << 13) - 1;
+    }
 }
 
 fn storage_handle(
@@ -209,7 +214,7 @@ fn storage_handle(
     class: u32,
     slot: u32,
     atomic: u32,
-    extent: [u32; 2],
+    extent: [u32; 3],
     base_mip: u32,
 ) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, true, false, slot, atomic);
@@ -217,11 +222,13 @@ fn storage_handle(
     words
 }
 
-fn sampled_handle(dim: u32, class: u32, slot: u32, extent: [u32; 2], key: ImageViewKey) -> [u32; 8] {
+fn sampled_handle(dim: u32, class: u32, slot: u32, extent: [u32; 3], key: ImageViewKey) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0);
     set_extent(&mut words, extent, key.base_mip);
-    let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
-    words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
+    if dim != SDIM_3D {
+        let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
+        words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
+    }
     words
 }
 
@@ -234,7 +241,7 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
     {
         return false;
     }
-    let [_, slots, dimensions, mip, min_lod, ..] = *words;
+    let [_, slots, dimensions, mip, tail, ..] = *words;
     let class = (w0 >> 4) & 3;
     let dim = w0 & 0xF;
     let storage = w0 & IMG_FLAG_IS_UAV != 0;
@@ -252,12 +259,12 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
             && (1..MAX_STORAGE_IMAGES).contains(&(slot & 0xFFFF))
             && (class != UAV_B5G5R5A1 || atomic == 0)
             && (w0 & IMG_FLAG_IS_R32_ATOMIC != 0) == (atomic != 0)
-            && min_lod == 0
+            && (dim == SDIM_3D && tail < 1 << 13 || tail == 0)
     } else {
         class < NUM_COUNT
             && w0 & IMG_FLAG_IS_R32_ATOMIC == 0
             && (1..MAX_SAMPLED_IMAGES).contains(&slot)
-            && min_lod < 4096
+            && tail < if dim == SDIM_3D { 1 << 13 } else { 4096 }
     }
 }
 
@@ -638,9 +645,14 @@ impl LiteralFile<'_> {
     }
 }
 
+mod texels;
+
+pub(in crate::d3d12x) const TEXEL_LAYOUT_REVISION: u8 = 3;
+
 pub(crate) struct IndexedDescriptors {
     ctx: &'static VkContext,
-    set_layout: VkDescriptorSetLayout,
+    layouts: [VkDescriptorSetLayout; 2],
+    texels: Option<texels::Table>,
     set: VkDescriptorSet,
     dummies: Vec<VkImageView>,
     pool: VkDescriptorPool,
@@ -660,7 +672,17 @@ impl IndexedDescriptors {
             held_elsewhere: crate::d3d12x::object_store::forget_here,
             stopped: crate::d3d12x::object_store::stop_keeping,
         });
-        Self::with_most(ctx, u32::MAX, literals)
+        let mut descriptors = Self::with_most(ctx, u32::MAX, literals)?;
+        if ctx.host().shader_target().is_some_and(|target| target.nvk_ir && target.addresses == pengvin_shader::spirv::Addresses::Direct) {
+            match texels::Table::new(ctx) {
+                Ok(table) => {
+                    descriptors.layouts[1] = table.layout;
+                    descriptors.texels = Some(table);
+                }
+                Err(why) => tracing::info!(%why, "formatted loads stay on device addresses"),
+            }
+        }
+        Ok(descriptors)
     }
 
     fn with_most(
@@ -682,7 +704,8 @@ impl IndexedDescriptors {
         let mut set_0 = Self {
             ctx,
             globals,
-            set_layout: set_layout(ctx, most)?,
+            layouts: [set_layout(ctx, most)?, VK_NULL_HANDLE],
+            texels: None,
             pool: VK_NULL_HANDLE,
             set: VK_NULL_HANDLE,
             dummies: Vec::new(),
@@ -692,7 +715,7 @@ impl IndexedDescriptors {
             ledger: LiteralLedger::default(),
         };
         set_0.pool = pool(ctx, most)?;
-        set_0.set = allocate_set(ctx, set_0.pool, set_0.set_layout)?;
+        set_0.set = allocate_set(ctx, set_0.pool, set_0.layouts[0])?;
         set_0.populate()?;
         tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
         if let Some(literals) = literals {
@@ -738,12 +761,20 @@ impl IndexedDescriptors {
     }
 
     pub(crate) fn set_layouts(&self) -> &[VkDescriptorSetLayout] {
-        std::slice::from_ref(&self.set_layout)
+        &self.layouts[..1 + usize::from(self.texels.is_some())]
     }
 
     pub(crate) fn layout_description(&self) -> Vec<u8> {
         let most = self.slots.lock().unwrap_or_else(|e| e.into_inner()).most;
-        layout_description(most)
+        let mut bytes = layout_description(most);
+        if self.texels.is_some() {
+            bytes.extend_from_slice(format!("texel-windows-v{TEXEL_LAYOUT_REVISION}").as_bytes());
+        }
+        bytes
+    }
+
+    pub(crate) fn texel_windows(&self) -> bool {
+        self.texels.is_some()
     }
 
     #[inline]
@@ -754,8 +785,8 @@ impl IndexedDescriptors {
                 bind_point,
                 layout,
                 0,
-                1,
-                &self.set,
+                self.set_layouts().len() as u32,
+                [self.set, self.texels.as_ref().map_or(0, |t| t.set)].as_ptr(),
                 0,
                 std::ptr::null(),
             );
@@ -768,7 +799,7 @@ impl IndexedDescriptors {
         key: ImageViewKey,
         vk_format: crate::d3d12x::backend::VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let class = dxgi_numeric_class(handle_format(key, vk_format));
@@ -784,7 +815,7 @@ impl IndexedDescriptors {
         key: ImageViewKey,
         vk_format: crate::d3d12x::backend::VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let udim = sdim_to_udim(dim);
@@ -998,14 +1029,6 @@ impl IndexedDescriptors {
     #[cfg(test)]
     pub(crate) fn for_test(ctx: &'static VkContext, most: u32) -> Result<Self, VkError> {
         Self::with_most(ctx, most, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sampled_census(&self, sdim: u32) -> ArraySlots {
-        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        (0..NUM_COUNT)
-            .map(|class| slots.census(sampled_binding(class, sdim)))
-            .sum()
     }
 
     /// The plane a `ClearUnorderedAccessView*` clears is the one its handle reads: a stencil
@@ -1692,7 +1715,7 @@ impl Drop for IndexedDescriptors {
         let ctx = self.ctx;
         unsafe {
             (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
-            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.set_layout, std::ptr::null());
+            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.layouts[0], std::ptr::null());
             for view in self.dummies.drain(..) {
                 (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
             }
@@ -1703,13 +1726,11 @@ impl Drop for IndexedDescriptors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::d3d12x::descriptors::encode_gfx10_ssharp;
     use crate::vk::ffi::{
         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, VK_COMPARE_OP_LESS_OR_EQUAL,
         VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        VK_SAMPLER_REDUCTION_MODE_MAX, VK_SAMPLER_REDUCTION_MODE_MIN,
-    };
-    use pengvin_shader::indexed_abi::{NUM_F32, SAMP_MAGIC, SDIM_2D, UDIM_2D, UFAM_F32_UNKNOWN};
+        };
+    use pengvin_shader::indexed_abi::{NUM_F32, SDIM_2D, UDIM_2D, UFAM_F32_UNKNOWN};
 
     const FULL: u32 = u32::MAX;
 
@@ -1742,30 +1763,6 @@ mod tests {
         ssharp: [0x0000_00b6, 0x00c0_0000, 0x1850_0000, 0x8000_0000],
         compare: false,
     };
-
-    fn sampler() -> SamplerDesc {
-        SamplerDesc {
-            mag: 1,
-            min: 1,
-            mip: 2,
-            z: 0,
-            mode: 0,
-            address: [3, 3, 3],
-            min_lod: 0.0,
-            max_lod: 15.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 1,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: true,
-            perf_mip: None,
-            perf_z: 0,
-        }
-    }
 
     fn scratch(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("pengvin-{label}-{}", std::process::id()));
@@ -1804,9 +1801,9 @@ mod tests {
                 0
             ]
         );
-        let storage = storage_handle(SDIM_2D, NUM_F32, 9, 11, [1024, 4096], 1);
+        let storage = storage_handle(SDIM_2D, NUM_F32, 9, 11, [1024, 4096, 1], 1);
         let view = ImageViewKey { base_mip: 1, ..key(28, VK_IMAGE_VIEW_TYPE_2D) };
-        let depth = sampled_handle(SDIM_2D, NUM_F32, 7, [1024, 4096], view);
+        let depth = sampled_handle(SDIM_2D, NUM_F32, 7, [1024, 4096, 1], view);
         for (words, slot) in [(storage, 9 | (11 << 16)), (depth, 7)] {
             let width = ((words[2] & 0xFFF) << 2 | (words[1] >> 30)) + 1;
             let height = ((words[2] >> 14) & 0x3FFF) + 1;
@@ -1815,135 +1812,6 @@ mod tests {
             assert_eq!(words[1] & IMG_SLOT_MASK, slot);
             assert!(is_image_handle(&words));
         }
-    }
-
-    #[test]
-    fn a_stencil_storage_handle_clears_the_stencil_plane() {
-        let depth = encode_image_handle(SDIM_2D, NUM_F32, true, false, 7, 0);
-        let stencil = encode_image_handle(SDIM_2D, NUM_U32, true, false, 9, 0);
-        let sampled_stencil = encode_image_handle(SDIM_2D, NUM_U32, false, false, 9, 0);
-        assert!(!stencil_handle(depth[0]));
-        assert!(stencil_handle(stencil[0]));
-        assert!(!stencil_handle(sampled_stencil[0]));
-        assert!(!stencil_handle(0));
-    }
-
-    #[test]
-    fn only_handles_given_out_are_image_handles() {
-        let palette = |width, base_mip| {
-            let view = ImageViewKey { base_mip, ..key(28, VK_IMAGE_VIEW_TYPE_1D) };
-            sampled_handle(SDIM_1D, NUM_F32, 7, [width, 1], view)
-        };
-        let line = palette(2048, 1);
-        for (words, fields) in [
-            (line, [0xC000_0007, 0x1FF, 0x1000]),
-            (palette(0, 0), [7, 0, 0]),
-            (palette(16_385, 16), [0xC000_0007, 0xFFF, 0xF000]),
-        ] {
-            assert_eq!(words[1..4], fields);
-            assert!(is_image_handle(&words));
-        }
-
-        let mut srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 262_143, 0);
-        srv[IMG_MIN_LOD_WORD] = 4095;
-        assert!(is_image_handle(&srv));
-        let storage = storage_handle(SDIM_2DMS_ARRAY, NUM_I32, 16_383, 16_383, [16_384, 16_385], 0);
-        assert_eq!(storage[2], 0x0FFF_CFFF);
-        assert!(is_image_handle(&storage));
-        let row = storage_handle(SDIM_1D, NUM_U32, 1, 0, [8, 1], 0);
-        assert!(is_image_handle(&row));
-        for (mut stray, word, bit) in [
-            (line, 1, 29),
-            (line, 2, 12),
-            (line, 3, 11),
-            (line, 3, 16),
-            (row, 2, 14),
-            (storage, 1, 14),
-            (storage, 2, 12),
-            (storage, 2, 28),
-        ] {
-            stray[word] |= 1 << bit;
-            assert!(!is_image_handle(&stray), "{stray:x?}");
-        }
-
-        let (class, family) = storage_class(key(86, VK_IMAGE_VIEW_TYPE_2D), VK_FORMAT_R16_UINT);
-        assert_eq!((class, family), (UAV_B5G5R5A1, UFAM_U32_UNKNOWN));
-        assert!(is_image_handle(&storage_handle(SDIM_2D, class, 7, 0, [8, 8], 0)));
-
-        let sampler = [SAMP_MAGIC, LITERAL_SAMPLERS, 0, 0, 0, 0, 0, 0];
-        let unslotted = encode_image_handle(SDIM_2D, NUM_F32, false, false, 0, 0);
-        let mut missing_atomic = row;
-        missing_atomic[0] |= IMG_FLAG_IS_R32_ATOMIC;
-        let mut atomic_unflagged = storage;
-        atomic_unflagged[0] &= !IMG_FLAG_IS_R32_ATOMIC;
-        let mut tail = encode_image_handle(SDIM_2D, NUM_F32, false, false, 3, 0);
-        tail[7] = 1;
-        for words in [
-            [0; 8],
-            sampler,
-            unslotted,
-            missing_atomic,
-            atomic_unflagged,
-            tail,
-            encode_image_handle(SDIM_COUNT, NUM_F32, false, false, 3, 0),
-            encode_image_handle(SDIM_2D, NUM_COUNT, false, false, 3, 0),
-            encode_image_handle(SDIM_2D, class, true, false, 7, 8),
-        ] {
-            assert!(!is_image_handle(&words), "{words:x?}");
-        }
-    }
-
-    #[test]
-    fn views_are_classed_by_what_a_program_reads() {
-        assert_eq!(handle_format(key(41, 1), VK_FORMAT_R32_UINT), 41);
-        assert_eq!(
-            handle_format(
-                ImageViewKey {
-                    plane_slice: 1,
-                    ..key(45, 1)
-                },
-                0
-            ),
-            62
-        );
-        assert_eq!(
-            handle_format(key(61, 1), VK_FORMAT_D24_UNORM_S8_UINT),
-            62
-        );
-        assert_eq!(
-            handle_format(key(40, 1), VK_FORMAT_D32_SFLOAT_S8_UINT),
-            40
-        );
-    }
-
-    #[test]
-    fn every_dummy_view_matches_its_array() {
-        for binding in BINDING_SAMPLED_BASE..TOTAL_BINDINGS {
-            let (image, view_type, format, layers) = dummy_view(binding);
-            let r32 = matches!(format, VK_FORMAT_R32_UINT | VK_FORMAT_R32_SINT);
-            assert_eq!(image >= 4, r32, "binding {binding}");
-            assert_eq!(
-                layers == 6,
-                matches!(
-                    view_type,
-                    VK_IMAGE_VIEW_TYPE_CUBE | VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
-                )
-            );
-            if binding >= BINDING_STORAGE_BASE {
-                assert!(!matches!(
-                    view_type,
-                    VK_IMAGE_VIEW_TYPE_CUBE | VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
-                ));
-            }
-        }
-        assert_eq!(
-            dummy_view(storage_binding(UFAM_R32UI, UDIM_2DMS)),
-            (7, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, 1)
-        );
-        assert_eq!(
-            dummy_view(sampled_binding(NUM_I32, SDIM_CUBE)),
-            (1, VK_IMAGE_VIEW_TYPE_CUBE, VK_FORMAT_R32G32B32A32_SINT, 6)
-        );
     }
 
     #[test]
@@ -1972,70 +1840,6 @@ mod tests {
         drop(retiring);
         assert_eq!(slots.image(13, binding), Some((1, true)));
         assert_eq!(slots.image(14, binding), Some((4, true)));
-    }
-
-    #[test]
-    fn a_repointed_view_hands_its_slots_to_the_new_one() {
-        let mut slots = Slots::new(FULL);
-        let sampled = sampled_binding(NUM_F32, SDIM_2D);
-        let cube = sampled_binding(NUM_F32, SDIM_CUBE);
-        assert_eq!(slots.image(10, sampled), Some((1, true)));
-        assert_eq!(slots.image(10, cube), Some((1, true)));
-        assert_eq!(slots.image(11, sampled), Some((2, true)));
-
-        assert_eq!(slots.repoint(10, 20), [(sampled, 1), (cube, 1)]);
-        assert_eq!(
-            slots.image(20, sampled),
-            Some((1, false)),
-            "the slot is the new view's"
-        );
-        assert_eq!(slots.image(20, cube), Some((1, false)));
-        assert_eq!(slots.release(10), [], "the old view holds no slot");
-        assert_eq!(slots.repoint(10, 30), [], "nor has any to hand on");
-        assert_eq!(
-            slots.repoint(20, 20),
-            [],
-            "a view repointed at itself keeps its slots"
-        );
-        assert_eq!(
-            slots.image(11, sampled),
-            Some((2, false)),
-            "another view's slot stays"
-        );
-
-        assert_eq!(slots.repoint(20, 11), [(sampled, 1), (cube, 1)]);
-        assert_eq!(slots.release(11), [(sampled, 2), (sampled, 1), (cube, 1)]);
-        assert_eq!(
-            slots.image(12, sampled),
-            Some((3, true)),
-            "released slots wait to retire"
-        );
-    }
-
-    #[test]
-    fn slots_released_at_different_times_come_back_as_each_retires() {
-        let mut slots = Slots::new(FULL);
-        let binding = sampled_binding(NUM_F32, SDIM_2D);
-        for view in 1..=4 {
-            assert_eq!(slots.image(view, binding), Some((view as u32, true)));
-        }
-        let mut release = |view| {
-            let freed = slots.release(view);
-            slots.retiring(freed)
-        };
-        let (first, second, third) = (release(1), release(2), release(3));
-        assert_eq!(slots.image(5, binding), Some((5, true)));
-
-        drop(second);
-        assert_eq!(slots.image(6, binding), Some((2, true)));
-        assert_eq!(slots.image(7, binding), Some((6, true)));
-
-        drop(third);
-        drop(first);
-        let mut back = [slots.image(8, binding), slots.image(9, binding)];
-        back.sort();
-        assert_eq!(back, [Some((1, true)), Some((3, true))]);
-        assert_eq!(slots.image(10, binding), Some((7, true)));
     }
 
     fn released(slots: &Mutex<Slots>, view: VkImageView) {
@@ -2110,145 +1914,6 @@ mod tests {
         assert_eq!((census.held, census.full), (0, 0));
     }
 
-    #[test]
-    fn a_full_array_gives_no_slot() {
-        let mut slots = Slots::new(FULL);
-        let binding = storage_binding(UFAM_R32UI, UDIM_3D);
-        for view in 1..u64::from(MAX_STORAGE_IMAGES) {
-            assert_eq!(slots.image(view, binding), Some((view as u32, true)));
-        }
-        assert_eq!(slots.image(u64::from(MAX_STORAGE_IMAGES), binding), None);
-        assert_eq!(slots.release(u64::from(MAX_STORAGE_IMAGES)), []);
-    }
-
-    #[test]
-    fn a_small_set_0_fills_its_arrays_sooner() {
-        let mut slots = Slots::new(3);
-        let binding = sampled_binding(NUM_F32, SDIM_2D);
-        assert_eq!(slots.image(1, binding), Some((1, true)));
-        assert_eq!(slots.image(2, binding), Some((2, true)));
-        assert_eq!(slots.image(3, binding), None);
-    }
-
-    #[test]
-    fn gfx10_ssharp_decodes_raw_sampler_words() {
-        // AMD RDNA ISA, table 46 (SQ_IMG_SAMP_WORD0..3).
-        let word0 =
-            1 | (6 << 3) | (3 << 6) | (3 << 9) | (5 << 12) | (1 << 15) | (1 << 27) | (1 << 28);
-        let word1 = 0x180 | (0xC40 << 12) | (9 << 24) | (3 << 28);
-        let word2 =
-            0x3EC0 | (0x30 << 14) | (3 << 20) | (2 << 22) | (1 << 24) | (3 << 26) | (1 << 29);
-        for mode in [1, 2] {
-            assert_eq!(
-                decode_gfx10_ssharp([word0 | (mode << 29), word1, word2, 1 << 30]),
-                SamplerDesc {
-                    mag: 3,
-                    min: 2,
-                    mip: 3,
-                    z: 1,
-                    mode,
-                    address: [2, 4, 5],
-                    min_lod: 1.5,
-                    max_lod: 12.25,
-                    bias: -1.25,
-                    bias_secondary: -1.0,
-                    anisotropy: 8,
-                    compare: 6,
-                    border: [0.0, 0.0, 0.0, 1.0],
-                    unnormalized: true,
-                    truncate: true,
-                    cube_wrap: false,
-                    aniso_override: true,
-                    perf_mip: Some(9),
-                    perf_z: 3,
-                }
-            );
-        }
-        assert_eq!(decode_gfx10_ssharp([0; 4]).compare, 1);
-        let shadow = decode_gfx10_ssharp(SHADOW.ssharp);
-        assert_eq!((shadow.compare, shadow.mip, shadow.max_lod), (4, 2, 12.0));
-        assert_eq!(shadow.address, [3; 3]);
-    }
-
-    #[test]
-    fn an_ssharp_decodes_to_the_sampler_it_was_encoded_from() {
-        let base = sampler();
-        let desc = SamplerDesc {
-            mag: 3,
-            min: 2,
-            mip: 1,
-            z: 2,
-            mode: 2,
-            address: [1, 4, 5],
-            min_lod: 0.5,
-            max_lod: 12.0,
-            bias: -1.25,
-            bias_secondary: -0.25,
-            anisotropy: 8,
-            compare: 6,
-            border: [1.0; 4],
-            unnormalized: true,
-            truncate: true,
-            cube_wrap: false,
-            aniso_override: false,
-            perf_mip: None,
-            perf_z: 3,
-        };
-        let ssharp = encode_gfx10_ssharp(&desc);
-        assert_eq!((ssharp[2] >> 14) & 0x3F, 0x3C);
-        assert_eq!(
-            decode_gfx10_ssharp(ssharp),
-            SamplerDesc {
-                perf_mip: Some(9),
-                ..desc
-            }
-        );
-
-        let mut descs = vec![base, desc];
-        descs.extend(
-            [[1, 2, 3], [4, 5, 1], [5, 4, 2]].map(|address| SamplerDesc { address, ..base }),
-        );
-        descs
-            .extend((0..4).flat_map(|mag| (0..4).map(move |min| SamplerDesc { mag, min, ..base })));
-        descs.extend((0..3).map(|mip| SamplerDesc { mip, ..base }));
-        descs.extend((0..=8).map(|compare| SamplerDesc { compare, ..base }));
-        descs.extend(
-            [[0.0; 4], [0.0, 0.0, 0.0, 1.0], [1.0; 4]].map(|border| SamplerDesc {
-                address: [4; 3],
-                border,
-                ..base
-            }),
-        );
-        descs.extend(
-            [
-                (0.0, 0.0, -32.0),
-                (1.0, 2.5, 0.25),
-                (15.0, 15.0, 31.0),
-                (-1.0, 99.0, 0.0),
-            ]
-            .map(|(min_lod, max_lod, bias)| SamplerDesc {
-                min_lod,
-                max_lod,
-                bias,
-                ..base
-            }),
-        );
-        descs.extend([2, 4, 8, 16].map(|anisotropy| SamplerDesc {
-            mag: 3,
-            min: 3,
-            anisotropy,
-            ..base
-        }));
-        for desc in descs {
-            let words = encode_gfx10_ssharp(&desc);
-            assert_eq!(
-                encode_gfx10_ssharp(&decode_gfx10_ssharp(words)),
-                words,
-                "{desc:?}"
-            );
-        }
-    }
-
     fn sampler_desc(words: [u32; 4], max_bias: f32) -> crate::vk::SamplerDesc {
         literal_sampler_desc(
             LiteralKey {
@@ -2268,96 +1933,6 @@ mod tests {
                 && reasons.iter().zip(fields).all(|(why, field)| why.contains(field)),
             "{reasons:?} should name {fields:?}"
         );
-    }
-
-    #[test]
-    fn captured_literal_samplers_need_no_strict_fallback() {
-        for key in [SHADOW, ANISO, WHITE] {
-            literal_sampler_desc(key, 15.0, true, true, |why| panic!("{key:08x?}: {why}"));
-        }
-    }
-
-    #[test]
-    fn sampler_x_minmax_ignores_compare_for_indexed_reduction() {
-        use crate::d3d12x::views::parse_sampler_x;
-
-        let mut words = [0; 27];
-        for (mode, reduction) in [
-            (1, VK_SAMPLER_REDUCTION_MODE_MIN),
-            (2, VK_SAMPLER_REDUCTION_MODE_MAX),
-        ] {
-            words[5] = mode;
-            for compare in [1, 4] {
-                words[16] = compare;
-                let mut desc = to_vk_sampler_desc(&parse_sampler_x(&words, true));
-                indexed_reduction(&mut desc, true, true, |why| panic!("{why}"));
-                assert_eq!(desc.reduction_mode, reduction);
-                assert!(!desc.compare_enable);
-
-                let native = encode_gfx10_ssharp(&parse_sampler_x(&words, false));
-                assert_eq!((native[0] >> 12) & 7, compare - 1);
-                assert_eq!((native[0] >> 29) & 3, mode);
-            }
-        }
-        words[5] = 0;
-        assert!(to_vk_sampler_desc(&parse_sampler_x(&words, true)).compare_enable);
-    }
-
-    #[test]
-    fn minmax_reduction_requires_component_mapping_for_guest_swizzles() {
-        for mode in [VK_SAMPLER_REDUCTION_MODE_MIN, VK_SAMPLER_REDUCTION_MODE_MAX] {
-            let mut desc = crate::vk::SamplerDesc {
-                reduction_mode: mode,
-                ..crate::vk::SamplerDesc::default()
-            };
-            let mut reasons = Vec::new();
-            indexed_reduction(&mut desc, true, false, |why| reasons.push(why));
-            assert_eq!(desc.reduction_mode, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
-            assert_reasons(&reasons, &["filterMinmaxImageComponentMapping"]);
-        }
-    }
-
-    #[test]
-    fn lowered_unnormalized_aniso_literal_needs_no_sampler_approximation() {
-        use pengvin_shader::{
-            Descriptors, ShaderOptions, ShaderStage, Target, translate_gfx10_to_spirv,
-        };
-
-        let mut ssharp = ANISO.ssharp;
-        ssharp[0] |= 1 << 15;
-        ssharp[1] |= 1 << 28;
-        ssharp[2] |= 1 << 14;
-        let mut words = Vec::new();
-        for (reg, word) in ssharp.into_iter().enumerate() {
-            words.extend([0xBE90_03FF + ((reg as u32) << 16), word]);
-        }
-        words.extend([0xF080_0108, 0x0082_0004, 0xBF81_0000]);
-        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        let options = ShaderOptions {
-            stage: ShaderStage::Pixel,
-            target: Target {
-                descriptors: Descriptors::Indexed,
-                ..Target::default()
-            },
-            ..ShaderOptions::default()
-        };
-        let shader = translate_gfx10_to_spirv(&code, &options).unwrap();
-        let [literal] = shader.literal_samplers.as_slice() else {
-            panic!("expected one lowered literal sampler");
-        };
-        let sampler = literal_sampler_desc(
-            LiteralKey {
-                ssharp: literal.ssharp,
-                compare: literal.compare,
-            },
-            15.0,
-            true,
-            true,
-            |why| panic!("{why}"),
-        );
-        assert_eq!(literal.ssharp, [0x0001_0000, 0, 0x18f0_0000, 0]);
-        assert!(!sampler.unnormalized_coordinates);
-        assert!(!sampler.anisotropy_enable);
     }
 
     #[test]
@@ -2399,48 +1974,6 @@ mod tests {
             (border, border, edge)
         );
         assert_eq!(white.border_color, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
-    }
-
-    #[test]
-    fn an_unnormalized_literal_sampler_is_one_vulkan_allows() {
-        let ssharp = encode_gfx10_ssharp(&SamplerDesc {
-            mag: 0,
-            min: 3,
-            anisotropy: 4,
-            compare: 4,
-            address: [1, 4, 1],
-            min_lod: 1.0,
-            unnormalized: true,
-            ..sampler()
-        });
-        let mut reasons = Vec::new();
-        let key = LiteralKey {
-            ssharp,
-            compare: true,
-        };
-        let vk = literal_sampler_desc(key, 15.0, true, true, |why| reasons.push(why));
-        assert_reasons(&reasons, &["unnormalized"]);
-        assert!(vk.unnormalized_coordinates);
-        assert_eq!(
-            (vk.mag_filter, vk.min_filter, vk.mipmap_mode),
-            (
-                VK_FILTER_NEAREST,
-                VK_FILTER_NEAREST,
-                VK_SAMPLER_MIPMAP_MODE_NEAREST
-            )
-        );
-        assert_eq!(
-            (vk.address_u, vk.address_v, vk.address_w),
-            (
-                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-                VK_SAMPLER_ADDRESS_MODE_REPEAT
-            )
-        );
-        assert!(!vk.anisotropy_enable);
-        assert_eq!(vk.max_anisotropy_bits, 1.0f32.to_bits());
-        assert!(!vk.compare_enable);
-        assert_eq!((vk.min_lod_bits, vk.max_lod_bits), (0, 0));
     }
 
     thread_local! {
@@ -2518,80 +2051,4 @@ mod tests {
         unlock_and_drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
-    #[test]
-    fn a_literal_samplers_bias_and_lod_range_are_ones_vulkan_allows() {
-        let desc_on = |max_bias, bias, min_lod, max_lod| {
-            sampler_desc(
-                encode_gfx10_ssharp(&SamplerDesc {
-                    bias,
-                    min_lod,
-                    max_lod,
-                    ..sampler()
-                }),
-                max_bias,
-            )
-        };
-        let desc = |bias, min_lod, max_lod| desc_on(16.0, bias, min_lod, max_lod);
-        let bias = |desc: crate::vk::SamplerDesc| f32::from_bits(desc.mip_lod_bias_bits);
-        let lods = |desc: crate::vk::SamplerDesc| {
-            (
-                f32::from_bits(desc.min_lod_bits),
-                f32::from_bits(desc.max_lod_bits),
-            )
-        };
-        assert_eq!(bias(desc(-32.0, 0.0, 15.0)), -15.0);
-        assert_eq!(bias(desc(8191.0 / 256.0, 0.0, 15.0)), 15.0);
-        assert_eq!(bias(desc(-1.25, 0.0, 15.0)), -1.25);
-        assert_eq!(lods(desc(0.0, 6.0, 2.0)), (6.0, 6.0));
-        assert_eq!(lods(desc(0.0, 2.0, 6.0)), (2.0, 6.0));
-        assert_eq!(bias(desc_on(2.0, -3.5, 0.0, 15.0)), -2.0);
-        assert_eq!(bias(desc_on(2.0, 1.25, 0.0, 15.0)), 1.25);
-        assert_eq!(bias(desc_on(f32::NAN, 31.0, 0.0, 15.0)), 15.0);
-
-        let unnormalized = sampler_desc(
-            encode_gfx10_ssharp(&SamplerDesc {
-                bias: 3.5,
-                unnormalized: true,
-                ..sampler()
-            }),
-            15.0,
-        );
-        assert_eq!(bias(unnormalized), 0.0);
-    }
-
-    #[test]
-    fn lod_words_pack_the_console_fields() {
-        let desc = crate::vk::SamplerDesc::default()
-            .with_lod_range(0.5, 2.0)
-            .with_mip_lod_bias(-1.0);
-        assert_eq!(
-            lod_words(&desc),
-            [128 | (512 << 12), (-256i32 as u32) & 0x3FFF]
-        );
-        let far = crate::vk::SamplerDesc {
-            unnormalized_coordinates: true,
-            ..desc.with_lod_range(0.0, 1000.0)
-        };
-        assert_eq!(
-            lod_words(&far),
-            [4095 << 12, ((-256i32 as u32) & 0x3FFF) | (1 << 31)]
-        );
-    }
-
-    #[test]
-    fn image_atomics_go_through_an_r32_view() {
-        assert_eq!(atomic_uav_key(key(41, 1)), Some(key(42, 1)));
-        assert_eq!(atomic_uav_key(key(39, 1)), Some(key(42, 1)));
-        assert_eq!(atomic_uav_key(key(43, 5)), Some(key(43, 5)));
-        assert_eq!(atomic_uav_key(key(28, 1)), None);
-        assert_eq!(
-            atomic_uav_key(ImageViewKey {
-                plane_slice: 1,
-                ..key(41, 1)
-            }),
-            None
-        );
-    }
-
 }

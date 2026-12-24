@@ -51,7 +51,7 @@ fn describe(found: &Found) {
             "no"
         }
     );
-    if found.keyboard_joystick {
+    if found.idle_joystick() {
         println!("  left out: the joystick of a device that is also a keyboard, not a pad");
     }
     match &found.hidraw {

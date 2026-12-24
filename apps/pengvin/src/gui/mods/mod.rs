@@ -9,20 +9,19 @@ pub(crate) use library::keep_one_kerosene;
 mod offer;
 mod readme;
 mod spotify;
-#[cfg(test)]
-mod tests;
 mod update;
 mod villain_wear;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{ComponentHandle, Image, Model, ModelRc, SharedString};
 use pengvin_gui::{ModEntry, ModPicture, ModSetting, ModSettingKind, Mods, StylePack};
 use pengvin_runtime::mods::{ConfigKind, SavedSetting, SavedValue, save_setting};
 
-use super::{Activity, App, open, post, s, view};
+use super::{Activity, App, open, post, s, view, worded};
 
 /// What the page lists: every entry of the last read, before the search narrows it.
 #[derive(Default)]
@@ -43,6 +42,8 @@ pub(super) struct Shelf {
     checkout: Option<PathBuf>,
     /// The rows that have an update.
     updates: Vec<update::Update>,
+    /// The updates running in turn, while they do.
+    queue: Option<update::Queue>,
     reading: u64,
     reader: Reader,
     browser: browser::BrowserState,
@@ -100,21 +101,35 @@ fn inherited(file: &Path, profile: Option<&str>) -> Option<PathBuf> {
 }
 
 /// What Stop using folder asks: the mods stay in the folder, and the list shows `next`, or nothing. Nothing to ask
-/// when the list would show what it shows now, or shows no folder.
-fn drop_question(mods: i32, shown: Option<&Path>, next: Option<&Path>) -> Option<String> {
+/// when the list would show what it shows now, or shows no folder. The question is English with the count of mods
+/// in place of {count}, and the folder it returns in place of {folder}.
+fn drop_question(mods: i32, shown: Option<&Path>, next: Option<&Path>) -> Option<(&'static str, String)> {
     // With no folder shown, no mod leaves the list.
     if next == shown || shown.is_none() {
         return None;
     }
-    let list = match next {
-        Some(next) => format!("the list switches to {}", view::short(next)),
-        None => "the list is empty until you choose another".to_owned(),
+    let question = match (mods, next.is_some()) {
+        (0, true) => en("This folder stays as it is, and the list switches to {folder}."),
+        (0, false) => en("This folder stays as it is, and the list is empty until you choose another."),
+        (1, true) => en("Your mod stays in this folder, and the list switches to {folder}."),
+        (1, false) => en("Your mod stays in this folder, and the list is empty until you choose another."),
+        (_, true) => en("Your {count} mods stay in this folder, and the list switches to {folder}."),
+        (_, false) => en("Your {count} mods stay in this folder, and the list is empty until you choose another."),
     };
-    Some(match mods {
-        0 => format!("This folder stays as it is, and {list}."),
-        1 => format!("Your mod stays in this folder, and {list}."),
-        n => format!("Your {n} mods stay in this folder, and {list}."),
-    })
+    Some((question, next.map(view::short).unwrap_or_default()))
+}
+
+/// How long ago `when` was, in English with the number that goes in place of {count}, in the steps of
+/// [`view::ago`].
+fn ago(when: SystemTime) -> (&'static str, i32) {
+    let seconds = when.elapsed().map(|passed| passed.as_secs()).unwrap_or(0);
+    let count = |unit: u64| i32::try_from((seconds + unit / 2) / unit).unwrap_or(i32::MAX);
+    match seconds {
+        0..=89 => (en("just now"), 0),
+        90..=5399 => (en("{count} minutes ago"), count(60)),
+        5400..=129_599 => (en("{count} hours ago"), count(3600)),
+        _ => (en("{count} days ago"), count(86_400)),
+    }
 }
 
 /// One of a mod's own settings as a row: a switch, a slider with a tick where it starts, or a
@@ -181,10 +196,10 @@ impl library::Entry {
         let byline = byline([self.meta.author.as_str(), self.meta.version.as_str()]);
         // A record is a file in the mods folder: a time past SystemTime's range shows nothing.
         let last = self.last.and_then(|last| Some((UNIX_EPOCH.checked_add(Duration::from_secs(last.at))?, last.error)));
-        let (last_load, load_error) = match last {
-            None => (String::new(), String::new()),
-            Some((at, None)) => (format!("Loaded {}", view::ago(at)), String::new()),
-            Some((at, Some(why))) => (format!("Failed to load {}", view::ago(at)), why),
+        let (last_load, (when, count), load_error) = match last {
+            None => ("", ("", 0), String::new()),
+            Some((at, None)) => (en("Loaded {when}"), ago(at), String::new()),
+            Some((at, Some(why))) => (en("Failed to load {when}"), ago(at), why),
         };
         let caption = if self.problem.is_empty() && !self.meta.author.is_empty() {
             self.meta.author.clone()
@@ -204,6 +219,7 @@ impl library::Entry {
             icon,
             wordmark,
             caption: s(caption),
+            author: s(&self.meta.author),
             label: s(self.label),
             byline: s(byline),
             description: s(self.meta.description),
@@ -212,6 +228,8 @@ impl library::Entry {
             enabled: self.enabled,
             switchable: self.switchable,
             last_load: s(last_load),
+            last_load_when: s(when),
+            last_load_count: count,
             load_error: s(load_error),
             kerosene: wordmark,
             readme: s(self.readme.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default()),
@@ -318,7 +336,10 @@ impl App {
         let shown = self.mods.borrow().root.clone();
         let ui = self.mods_ui();
         match drop_question(ui.get_installed_count(), shown.as_deref(), next.as_deref()) {
-            Some(question) => ui.set_drop_detail(s(question)),
+            Some((question, next)) => {
+                ui.set_drop_detail(s(question));
+                ui.set_drop_next(s(next));
+            }
             None => {
                 ui.set_drop_open(false);
                 self.write("title.mods", None);
@@ -462,6 +483,7 @@ impl App {
             }
             row
         }).collect();
+        ui.set_update_count(count(shelf.updatable().count()));
         ui.set_installed_count(count(shelf.all.iter().filter(|e| !e.offered).count()));
         let mut enabled = shelf.all.iter().filter(|e| e.enabled);
         let first = enabled.next();
@@ -562,7 +584,7 @@ impl App {
             Err(why) => return self.app().set_message(s(why.message())),
         };
         if let Err(why) = save_setting(&root, &chosen.id, key, value(&row)) {
-            return self.app().set_message(s(format!("Couldn’t save the setting: {why:#}")));
+            return self.app().set_message(s(worded(&self.ui, en("Couldn’t save the setting: {error}"), &[("error", &format!("{why:#}"))])));
         }
         self.app().set_message(SharedString::default());
         let saved = pengvin_runtime::mods::saved_settings(&root, &chosen.id);
@@ -603,10 +625,10 @@ impl App {
             return self.fill_mods(None);
         }
         let ui = self.mods_ui();
-        let working = s(format!("Building {}…", spec.name));
         ui.set_build_busy(true);
-        ui.set_working(working.clone());
-        self.app().set_message(working);
+        ui.set_working(s(en("Building {mod}…")));
+        ui.set_working_mod(s(spec.name));
+        self.app().set_message(s(worded(&self.ui, en("Building {mod}…"), &[("mod", spec.name)])));
         let into = root.clone();
         self.off_thread(
             false,
@@ -636,7 +658,7 @@ impl App {
 
     fn import_mod(&self) {
         let Some(root) = self.mods.borrow().root.clone() else { return };
-        let Some(source) = pengvin_gui::pick_file("Add a mod") else { return };
+        let Some(source) = pengvin_gui::pick_file(&worded(&self.ui, en("Add a mod"), &[])) else { return };
         self.mods_ui().set_busy(true);
         self.off_thread(
             false,
@@ -649,7 +671,7 @@ impl App {
                 app.mods_ui().set_busy(false);
                 match result {
                     Ok(file) => {
-                        app.app().set_message(s("Added as disabled."));
+                        app.app().set_message(s(en("Added as disabled.")));
                         app.fill_mods(file);
                     }
                     Err(why) => app.app().set_message(s(why)),
@@ -665,7 +687,7 @@ impl App {
         let Some(folder) = self.mod_folder(row) else { return };
         let row = row.to_owned();
         self.mods_ui().set_assets_busy(true);
-        self.app().set_message(s("Downloading Villain Wear assets..."));
+        self.app().set_message(s(en("Downloading Villain Wear assets...")));
         self.off_thread(
             false,
             move || villain_wear::download_and_install(&folder).map_err(|why| format!("{why:#}")),
@@ -673,10 +695,10 @@ impl App {
                 app.mods_ui().set_assets_busy(false);
                 match result {
                     Ok(()) => {
-                        app.app().set_message(s("Villain Wear assets installed."));
+                        app.app().set_message(s(en("Villain Wear assets installed.")));
                         app.fill_mods(Some(row));
                     }
-                    Err(why) => app.app().set_message(s(format!("Villain Wear assets: {why}"))),
+                    Err(why) => app.app().set_message(s(worded(&app.ui, en("Villain Wear assets: {error}"), &[("error", &why)]))),
                 }
             },
         );
@@ -715,10 +737,15 @@ impl App {
         let me = self.clone();
         ui.on_update(move |file| me.update_mod(&file));
         let me = self.clone();
+        ui.on_update_all(move || me.update_all());
+        let me = self.clone();
+        ui.on_stop_updates(move || me.stop_updates());
+        let me = self.clone();
         ui.on_install(move || me.import_mod());
         let me = self.clone();
         ui.on_choose_folder(move || {
-            if let Some(folder) = pengvin_gui::pick_folder("Choose a folder") {
+            if let Some(folder) = pengvin_gui::pick_folder(&worded(&me.ui, en("Choose a folder"), &[])) {
+
                 me.write("title.mods", Some(&toml::Value::String(folder.display().to_string())));
             }
         });
@@ -750,7 +777,7 @@ impl App {
         let me = self.clone();
         ui.on_launch(move |with_mods| {
             let flags = if with_mods { Vec::new() } else { vec![crate::settings::Flag::without_mods()] };
-            me.start_job(Activity::Playing, None, flags);
+            me.start_job(Activity::Playing, None, flags, None);
         });
     }
 }

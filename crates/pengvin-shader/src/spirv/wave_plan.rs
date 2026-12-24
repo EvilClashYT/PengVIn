@@ -71,7 +71,9 @@ const MASK_PAIRS: [u8; 2] = [106, 126];
 const M0: u8 = 124;
 
 /// Whether a 64-lane `program` runs as two plain 32-lane waves (see the module).
-pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSet<usize>) -> bool {
+pub(super) fn can_split(
+    cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSet<usize>, pair_fences: bool,
+) -> bool {
     // The VGPRs past the allocation are shared: lanes n and n + 32 read and write one register,
     // which two separate halves cannot.
     if options.vgprs != 0 && cfg.max_vgpr > options.vgprs {
@@ -85,15 +87,15 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
     }) {
         return false;
     }
-    // A branch on exec is planned only when nothing writes exec, since exec's high word stays
-    // as the wave started (the 32-bit exec masking is not in place), and nothing scalar is
-    // written: no SGPR, SCC or scalar store. Nor may the program loop: a half with no lane takes
-    // every branch on exec the other way from the console, and a loop could hold it.
+    let warp32 = options.nvk_ir();
     let exec_branch = cfg.blocks.iter().any(|b| {
         matches!(b.term, Terminator::Branch { cond_op: Cond::Op(cond_op), .. }
             if cond_op.starts_with("s_cbranch_exec"))
     });
-    if exec_branch {
+    if pair_fences && exec_branch {
+        return false;
+    }
+    if exec_branch && !(warp32 && independent_exits(cfg)) {
         if cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| writes_exec(i) || writes_scalar(i)) {
             return false;
         }
@@ -108,45 +110,19 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
     }
     let insts = || cfg.blocks.iter().flat_map(|b| &b.insts);
 
+    let linear = warp32 && cfg.blocks.iter().all(|block| match block.term {
+        Terminator::End => block.id + 1 == cfg.blocks.len(),
+        Terminator::Jump(next) => next == block.id + 1,
+        _ => block.term.exec_edges().is_some_and(|(live, exit)| {
+            live == block.id + 1 && exit + 1 == cfg.blocks.len() && cfg.blocks[exit].insts.is_empty()
+        }),
+    });
     let mut masks: HashSet<u8> = MASKS.into_iter().collect();
     let mut pairs: HashSet<u8> = MASK_PAIRS.into_iter().collect();
-    // The pairs of SGPRs masks are written to, by their first register, and the SGPRs in them, to
-    // a fixed point: compares and carries, and the mask operations over a mask.
-    loop {
-        let before = masks.len() + pairs.len();
-        for inst in insts() {
-            let name = inst.name().unwrap_or("");
-            match inst.fields(true) {
-                Fields::Valu(v) => {
-                    // A `v_cmpx` writes its destination besides exec unless that is exec or
-                    // `null`.
-                    let compare = match v.dst {
-                        Some(Operand::Scalar {
-                            code: NULL | 126, ..
-                        }) if name.starts_with("v_cmpx") => None,
-                        dst if name.starts_with("v_cmp") => dst,
-                        _ => None,
-                    };
-                    for o in [v.carry, compare].into_iter().flatten() {
-                        add_pair(&mut pairs, &mut masks, o);
-                    }
-                }
-                Fields::Sop {
-                    dst: Some(dst),
-                    src,
-                    ..
-                } if mask_op(name)
-                    && (implicit_exec(name) || src.iter().any(|o| reads(&masks, o))) =>
-                {
-                    add_pair(&mut pairs, &mut masks, dst);
-                }
-                _ => {}
-            }
-        }
-        if masks.len() + pairs.len() == before {
-            break;
-        }
+    if !linear {
+        expand_masks(cfg, &mut masks, &mut pairs);
     }
+
     // An SGPR read as a mask where it may still hold the wave's starting data (a user SGPR): a
     // half would read the low word in place of the high one.
     let (live_in, ..) = cfg.compute_sgpr_liveness(true);
@@ -182,7 +158,7 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
     }
     for inst in insts() {
         let name = inst.name().unwrap_or("");
-        if crosses_by_name(name) {
+        if crosses_by_name(name) && !(warp32 && matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")) {
             return false;
         }
         if matches!(inst.fields(true), Fields::Ds { gds: true, .. }) {
@@ -198,15 +174,18 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
         scc_data |= crate::gfx10::effects::reads_scc(&fields, name);
         match fields {
             Fields::Sop { dst, src, .. } => {
-
                 // A 64-bit select of 0 or -1 writes one mask to the whole wave, as the console
                 // does.
                 let uniform_mask = name == "s_cselect_b64"
                     && src.iter().all(|o| matches!(o, Operand::Const(128 | 193)));
+                let uses_mask = implicit_exec(name) || src.iter().any(|o| reads(&masks, o));
                 if mask_op(name) {
-                    if implicit_exec(name) || src.iter().any(|o| reads(&masks, o)) {
+                    if linear && !uses_mask && !dst.is_some_and(|o| writes(&masks, &o)) {
+                        continue;
+                    }
+                    if uses_mask {
                         mask_scc = true;
-                        mask_branch = true;
+                        mask_branch |= !warp32;
                     }
                     // Every source is a whole mask the plan knows, or 0 or -1: any other SGPR
                     // holds 64 bits of data, which the two halves would read from their own
@@ -215,7 +194,10 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
                     if src.iter().any(|o| !is_mask(&pairs, o)) {
                         return false;
                     }
-                } else if implicit_exec(name) || src.iter().any(|o| reads(&masks, o)) {
+                    if linear && let Some(out) = dst {
+                        add_pair(&mut pairs, &mut masks, out);
+                    }
+                } else if uses_mask {
                     // A 32-bit saveexec reads and writes exec's low word as data.
                     return false;
                 }
@@ -233,9 +215,21 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
                 data,
                 ..
             } => {
-                if [base, soffset].iter().any(|o| reads(&masks, o))
-                    || data.is_some_and(|o| writes(&masks, &o))
+                if [base, soffset].iter().any(|o| reads(&masks, o)) {
+                    return false;
+                }
+                if linear && (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                    && let Some(Operand::Scalar { code, dwords }) = data
                 {
+                    let end = code.saturating_add(dwords).min(106);
+                    for reg in code..end.saturating_sub(1) {
+                        if pairs.remove(&reg) {
+                            masks.remove(&reg);
+                            masks.remove(&(reg + 1));
+                        }
+                    }
+                }
+                if data.is_some_and(|o| writes(&masks, &o)) {
                     return false;
                 }
             }
@@ -298,8 +292,20 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
                 if !name.starts_with("v_cmp") && v.dst.is_some_and(|o| writes(&masks, &o)) {
                     return false;
                 }
+                if linear {
+                    let cmp = v.dst.filter(|_| name.starts_with("v_cmp"));
+                    for out in [v.carry, cmp].into_iter().flatten() {
+                        if name.starts_with("v_cmpx") && matches!(out, Operand::Scalar { code: NULL, .. }) {
+                            continue;
+                        }
+                        add_pair(&mut pairs, &mut masks, out);
+                    }
+                }
             }
             _ => {}
+        }
+        if linear && pairs.iter().any(|r| pairs.contains(&r.saturating_add(1))) {
+            return false;
         }
     }
     // A mask is one pair, read and written whole. Two pairs that share an SGPR leave one mask's
@@ -331,6 +337,73 @@ pub(super) fn can_split(cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSe
     // lowers them cooperatively (`has_nonuniform_barrier`).
     if barrier && super::wave64::has_nonuniform_barrier(cfg) {
         return false;
+    }
+    true
+}
+
+fn expand_masks(cfg: &Cfg, masks: &mut HashSet<u8>, pairs: &mut HashSet<u8>) {
+    // The pairs of SGPRs masks are written to, by their first register, and the SGPRs in them, to
+    // a fixed point: compares and carries, and the mask operations over a mask.
+    loop {
+        let before = masks.len() + pairs.len();
+        for inst in cfg.blocks.iter().flat_map(|b| &b.insts) {
+            let name = inst.name().unwrap_or("");
+            match inst.fields(true) {
+                Fields::Valu(v) => {
+                    // A `v_cmpx` writes its destination besides exec unless that is exec or
+                    // `null`.
+                    let compare = match v.dst {
+                        Some(Operand::Scalar {
+                            code: NULL | 126, ..
+                        }) if name.starts_with("v_cmpx") => None,
+                        dst if name.starts_with("v_cmp") => dst,
+                        _ => None,
+                    };
+                    for o in [v.carry, compare].into_iter().flatten() {
+                        add_pair(pairs, masks, o);
+                    }
+                }
+                Fields::Sop {
+                    dst: Some(dst),
+                    src,
+                    ..
+                } if mask_op(name)
+                    && (implicit_exec(name) || src.iter().any(|o| reads(masks, o))) =>
+                {
+                    add_pair(pairs, masks, dst);
+                }
+                _ => {}
+            }
+        }
+        if masks.len() + pairs.len() == before {
+            break;
+        }
+    }
+}
+
+fn independent_exits(cfg: &Cfg) -> bool {
+    let mut suffix = vec![false; cfg.blocks.len()];
+    for block in &cfg.blocks {
+        if matches!(block.term, Terminator::Branch { cond_op: Cond::Op("s_cbranch_execz" | "s_cbranch_execnz"), .. }) {
+            let Some((live, empty)) = block.term.exec_edges() else { return false };
+            let exit = &cfg.blocks[empty];
+            if !matches!(exit.term, Terminator::End) || !exit.insts.is_empty() {
+                return false;
+            }
+            suffix[live] = true;
+        }
+        if suffix[block.id] && block.insts.iter().any(|inst| {
+            let effect = crate::gfx10::effects::exec(inst, &inst.fields(true), inst.name().unwrap_or(""), true);
+            effect.write && !effect.narrows
+        }) {
+            return false;
+        }
+        for next in cfg.successors(block.id) {
+            if next <= block.id {
+                return false;
+            }
+            suffix[next] |= suffix[block.id];
+        }
     }
     true
 }

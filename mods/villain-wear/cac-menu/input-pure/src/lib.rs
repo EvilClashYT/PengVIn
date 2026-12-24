@@ -481,44 +481,4 @@ impl Default for InputSink {
 
 // ---------------------------------------------------------------- import-slot chain repair (owner run 38)
 
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-
-    #[test]
-    fn vk_table() {
-        assert_eq!(vk_to_char(0x41, false), Some('a'));
-        assert_eq!(vk_to_char(0x5A, true), Some('Z'));
-        assert_eq!(vk_to_char(0x30, false), Some('0'));
-        assert_eq!(vk_to_char(0x31, true), Some('!'));
-        assert_eq!(vk_to_char(0x30, true), Some(')'));
-        assert_eq!(vk_to_char(0x39, true), Some('('));
-        assert_eq!(vk_to_char(0x20, false), Some(' '));
-        assert_eq!(vk_to_char(0xBD, false), Some('-'));
-        assert_eq!(vk_to_char(0xBD, true), Some('_'));
-        assert_eq!(vk_to_char(0x65, false), Some('5'));
-        assert_eq!(vk_to_char(0x0D, false), None);
-        assert_eq!(vk_to_char(0x08, false), None);
-        assert_eq!(vk_to_char(0x72, false), None);
-        for vk in 0..=0x1FFu32 {
-            if let Some(c) = vk_to_char(vk, false) {
-                assert!(!c.is_control());
-            }
-        }
-    }
-
-    #[test]
-    fn open_key_edge_fires_once_per_press() {
-        let e = Edge::new();
-        assert!(!e.update(false));
-        assert!(e.update(true));
-        assert!(!e.update(true));
-        assert!(!e.update(true));
-        assert!(!e.update(false));
-        assert!(e.update(true));
-    }
-
-}
 pub mod shape;

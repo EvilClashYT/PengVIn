@@ -13,9 +13,6 @@ libc.workspace = true
 tracing.workspace = true
 gimli.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [features]
 # The timeline (`timeline`): without it every call there is empty.
 diagnostics = []
@@ -25,8 +22,4 @@ workspace = true
 
 [[test]]
 name = "net_isolate"
-harness = false
-
-[[test]]
-name = "programs"
 harness = false

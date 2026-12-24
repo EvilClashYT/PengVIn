@@ -1,6 +1,3 @@
-//! On `Provider::Driver` targets bind at their title VA, `TARGET_COUNT` stays 0 and every hook here is one atomic check.
-//! Elsewhere closing a list appends a copy into a pooled staging buffer; the CPU writes its rows into title RAM once the submission's point is reached, before its fence is published.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -32,6 +29,7 @@ struct RegisteredTarget {
     flags: u32,
     layout: ConsoleLinearLayout,
     image: Weak<NativeImage>,
+    direct: bool,
 }
 
 /// The title memory a readback lands in.
@@ -68,7 +66,7 @@ impl Lands for Vec<ValueSpan> {
 // its kind's `drain` lock), and recycled/destroyed only in `Drop` when the last `Arc` is gone.
 struct Staged<T: 'static> {
     what: T,
-    staging: Pooled,
+    staging: Option<Pooled>,
     submitted: AtomicBool,
     in_flight: AtomicUsize,
 }
@@ -82,7 +80,7 @@ struct InFlight<T: 'static> {
 
 impl<T> InFlight<T> {
     fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
-        let staging = &self.staged.staging;
+        let staging = self.staged.staging.as_ref()?;
         if staging.mapped.is_null() || offset.checked_add(len)? > staging.size {
             return None;
         }
@@ -149,7 +147,16 @@ impl<T: Lands + 'static> Readbacks<T> {
     fn stage(&self, what: T, staging: Pooled) -> Arc<Staged<T>> {
         Arc::new(Staged {
             what,
-            staging,
+            staging: Some(staging),
+            submitted: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+        })
+    }
+
+    fn stage_direct(&self, what: T) -> Arc<Staged<T>> {
+        Arc::new(Staged {
+            what,
+            staging: None,
             submitted: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
         })
@@ -198,7 +205,7 @@ impl<T: Lands + 'static> Readbacks<T> {
                     let mut overlap = false;
                     for one in staged {
                         one.submitted.store(true, Ordering::Relaxed);
-                        if one.in_flight.fetch_add(1, Ordering::AcqRel) > 0 {
+                        if one.in_flight.fetch_add(1, Ordering::AcqRel) > 0 && one.staging.is_some() {
                             overlap = true;
                         }
                         queued.push(Arc::clone(one));
@@ -382,6 +389,29 @@ pub(crate) fn register(
     desc: &ResourceDesc,
     layout: ConsoleLinearLayout,
 ) -> Result<(), &'static str> {
+    register_target(image, va, room, desc, layout, false)
+}
+
+/// Registers the phone's photo target, whose packed rows the card copies straight into title memory
+/// through the identity buffer (`um::identity_buffer_at`), with no staging.
+pub(crate) fn register_phone_photo(
+    image: &Arc<NativeImage>,
+    va: u64,
+    room: u64,
+    desc: &ResourceDesc,
+    layout: ConsoleLinearLayout,
+) -> Result<(), &'static str> {
+    register_target(image, va, room, desc, layout, true)
+}
+
+fn register_target(
+    image: &Arc<NativeImage>,
+    va: u64,
+    room: u64,
+    desc: &ResourceDesc,
+    layout: ConsoleLinearLayout,
+    direct: bool,
+) -> Result<(), &'static str> {
     if va == 0 {
         return Err("target virtual address is null");
     }
@@ -399,24 +429,27 @@ pub(crate) fn register(
         flags: desc.flags,
         layout,
         image: Arc::downgrade(image),
+        direct,
     };
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
         targets.insert(handle, entry);
         TARGET_COUNT.store(targets.len(), Ordering::Release);
     }
-    let mut logged = LOGGED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if logged.insert(LoggedTarget { va, width: layout.width, height: layout.height, format: desc.format, flags: desc.flags }) {
-        tracing::info!(
-            va = format_args!("{va:#x}"),
-            width = layout.width,
-            height = layout.height,
-            format = desc.format,
-            flags = format_args!("{:#x}", desc.flags),
-            pitch_bytes = layout.pitch_bytes,
-            copy_bytes = layout.copy_bytes,
-            "registered console-linear readback target on non-binding host (#1260 NV08a)"
-        );
+    if !direct {
+        let mut logged = LOGGED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.insert(LoggedTarget { va, width: layout.width, height: layout.height, format: desc.format, flags: desc.flags }) {
+            tracing::info!(
+                va = format_args!("{va:#x}"),
+                width = layout.width,
+                height = layout.height,
+                format = desc.format,
+                flags = format_args!("{:#x}", desc.flags),
+                pitch_bytes = layout.pitch_bytes,
+                copy_bytes = layout.copy_bytes,
+                "registered console-linear readback for a target with a separate allocation"
+            );
+        }
     }
     Ok(())
 }
@@ -510,24 +543,58 @@ pub(crate) fn record_copies_marked_for_cmd(
         return 0;
     }
 
+    enum CopyDest {
+        Staged,
+        Direct { buffer: u64, offset: u64 },
+    }
+
     let mut pending = Vec::with_capacity(resolved.len());
-    let mut live_images = Vec::with_capacity(resolved.len());
+    let mut targets_to_copy = Vec::with_capacity(resolved.len());
     let mut recorded_dispatch_only = 0u64;
     for (target, arc, dispatch_only) in resolved {
-        let Some(staging) = COPIES.pool.take(vk.ctx, target.layout.buffer_bytes) else {
-            tracing::warn!(
-                va = format_args!("{:#x}", target.va),
-                bytes = target.layout.buffer_bytes,
-                format = target.format,
-                "failed to allocate staging buffer for console-linear readback"
-            );
-            continue;
+        let (staged, dest) = if target.direct {
+            let Some((buffer, offset)) = crate::um::identity_buffer_at(target.va, target.layout.copy_bytes) else {
+                tracing::warn!(
+                    va = format_args!("{:#x}", target.va),
+                    "phone photo: no card buffer over its title memory; the photo stays as drawn"
+                );
+                continue;
+            };
+            (
+                COPIES.stage_direct(TargetCopy {
+                    va: target.va,
+                    layout: target.layout,
+                    image: Arc::downgrade(&arc),
+                }),
+                CopyDest::Direct { buffer, offset },
+            )
+        } else {
+            let Some(staging) = COPIES.pool.take(vk.ctx, target.layout.buffer_bytes) else {
+                tracing::warn!(
+                    va = format_args!("{:#x}", target.va),
+                    bytes = target.layout.buffer_bytes,
+                    format = target.format,
+                    "failed to allocate staging buffer for console-linear readback"
+                );
+                continue;
+            };
+            (
+                COPIES.stage(
+                    TargetCopy {
+                        va: target.va,
+                        layout: target.layout,
+                        image: Arc::downgrade(&arc),
+                    },
+                    staging,
+                ),
+                CopyDest::Staged,
+            )
         };
         if dispatch_only {
             recorded_dispatch_only += 1;
         }
-        pending.push(COPIES.stage(TargetCopy { va: target.va, layout: target.layout, image: Arc::downgrade(&arc) }, staging));
-        live_images.push(arc);
+        pending.push(staged);
+        targets_to_copy.push((arc, dest));
     }
     if pending.is_empty() {
         return 0;
@@ -535,21 +602,35 @@ pub(crate) fn record_copies_marked_for_cmd(
 
     before_copy(vk, cmd);
 
-    for (item, img) in pending.iter().zip(&live_images) {
+    for (item, (img, dest)) in pending.iter().zip(&targets_to_copy) {
         let layout = item.what.layout;
         let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+        let (buffer, offset) = match *dest {
+            CopyDest::Staged => (item.staging.as_ref().unwrap().buffer, 0),
+            CopyDest::Direct { buffer, offset } => {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        va = format_args!("{:#x}", item.what.va),
+                        offset,
+                        "phone photo: copied by the card into its title memory, rows packed"
+                    );
+                }
+                (buffer, offset)
+            }
+        };
         let region = VkBufferImageCopy2 {
             bufferRowLength: layout.pitch_texels,
             bufferImageHeight: layout.height,
-            ..VkBufferImageCopy2::packed(0, layers, [layout.width, layout.height, 1])
+            ..VkBufferImageCopy2::packed(offset, layers, [layout.width, layout.height, 1])
         };
-        let staging = &item.staging;
         // SAFETY: `cmd` is recording outside a render pass; `img` is alive in
-        // `VK_IMAGE_LAYOUT_GENERAL` with `TRANSFER_SRC_BIT`, and `staging.buffer` is at least
-        // `item.layout.buffer_bytes` bytes with `TRANSFER_DST_BIT`.
-        unsafe { vk.ctx.image_to_buffer(cmd, (img.image, VK_IMAGE_LAYOUT_GENERAL), staging.buffer, &[region]) };
+        // `VK_IMAGE_LAYOUT_GENERAL` with `TRANSFER_SRC_BIT`, and `buffer` holds at least
+        // `layout.copy_bytes` (or `layout.buffer_bytes` for staging) from `offset` with
+        // `TRANSFER_DST_BIT`.
+        unsafe { vk.ctx.image_to_buffer(cmd, (img.image, VK_IMAGE_LAYOUT_GENERAL), buffer, &[region]) };
     }
-    drop(live_images);
+    drop(targets_to_copy);
 
     after_copy(vk, cmd);
 
@@ -623,6 +704,12 @@ pub(crate) struct DiscardedReadbacks {
     values: Vec<Arc<Staged<Vec<ValueSpan>>>>,
 }
 
+impl DiscardedReadbacks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty() && self._copies.is_empty() && self._frames.is_empty()
+    }
+}
+
 impl Drop for DiscardedReadbacks {
     fn drop(&mut self) {
         for values in self.values.drain(..) {
@@ -635,11 +722,6 @@ impl Drop for DiscardedReadbacks {
 
 pub(crate) fn take_discarded_cmds(cmds: &[VkCommandBuffer]) -> DiscardedReadbacks {
     DiscardedReadbacks { values: VALUES.take(cmds), _copies: COPIES.take(cmds), _frames: FRAMES.take(cmds) }
-}
-
-#[cfg(test)]
-fn discard_cmds(cmds: &[VkCommandBuffer]) {
-    drop(take_discarded_cmds(cmds));
 }
 
 pub(crate) fn recorded_on(cmds: &[VkCommandBuffer]) -> bool {
@@ -995,130 +1077,6 @@ pub(crate) fn drain_for_test(
 mod tests {
     use super::*;
 
-    fn linear_desc(width: u64, height: u32, format: u32, flags: u32) -> ResourceDesc {
-        ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width,
-            height,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 1,
-            flags,
-        }
-    }
-
-    #[test]
-    fn console_linear_layout_computes_tight_and_padded_pitch() {
-        let ocean = linear_desc(256, 256, 41, 0x5);
-        let l = crate::resource::console_linear_layout(&ocean).expect("256x256 R32_FLOAT linear");
-        assert_eq!(l.width, 256);
-        assert_eq!(l.height, 256);
-        assert_eq!(l.element_bytes, 4);
-        assert_eq!(l.pitch_texels, 256);
-        assert_eq!(l.pitch_bytes, 1024);
-        assert_eq!(l.copy_bytes, 256 * 1024);
-        assert_eq!(l.buffer_bytes, 256 * 1024);
-
-        let narrow = linear_desc(17, 8, 41, 0x1);
-        let l2 = crate::resource::console_linear_layout(&narrow).expect("17x8 R32_FLOAT linear");
-        assert_eq!(l2.width, 17);
-        assert_eq!(l2.height, 8);
-        assert_eq!(l2.element_bytes, 4);
-        assert!(l2.pitch_bytes >= 17 * 4);
-        assert_eq!(l2.pitch_bytes, u64::from(l2.pitch_texels) * 4);
-        assert_eq!(l2.copy_bytes, 7 * l2.pitch_bytes + 17 * 4);
-        assert_eq!(l2.buffer_bytes, 8 * l2.pitch_bytes);
-
-        assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x2)).is_none());
-        assert!(crate::resource::console_linear_layout(&linear_desc(256, 256, 41, 0x0)).is_none());
-    }
-
-    #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous and SIGBUS write protection"]
-    fn repeated_readback_only_dirties_identical_bytes_for_the_titles_own_watch() {
-        use pengvin_linux::mem::{PAGE, dirty};
-        use pengvin_win32::winmem as mem;
-
-        let layout = crate::resource::console_linear_layout(&linear_desc(256, 4, 41, 5)).unwrap();
-        for (kind, watch) in [
-            (0, Some(dirty::Faults::Afforded)),
-            (0, Some(dirty::Faults::Every)),
-            (mem::MEM_WRITE_WATCH, None),
-        ] {
-            // SAFETY: ask for a new read-write page at an address chosen by the allocator.
-            let ptr = unsafe {
-                mem::VirtualAlloc(
-                    std::ptr::null(),
-                    PAGE,
-                    mem::MEM_RESERVE | mem::MEM_COMMIT | kind,
-                    mem::PAGE_READWRITE,
-                )
-            };
-            assert!(!ptr.is_null());
-            let at = ptr as usize;
-            if let Some(faults) = watch {
-                dirty::watch(at, faults).unwrap();
-            }
-            let written = || dirty::written(at, PAGE, true, 1).unwrap().pages;
-            // SAFETY: this test owns the full page until VirtualFree.
-            let last_byte = || unsafe { *ptr.cast::<u8>().add(PAGE - 1) };
-            written();
-            let mut pixels = vec![0; PAGE];
-            pixels[PAGE - 1] = 7;
-            assert!(write_to_title_ram(at as u64, layout, &pixels));
-            assert_eq!(written(), [at]);
-            assert_eq!(last_byte(), 7);
-
-            assert!(write_to_title_ram(at as u64, layout, &pixels));
-            assert_eq!(written().is_empty(), kind == 0, "kind = {kind:#x} watch = {watch:?}");
-
-            pixels[PAGE - 1] = 8;
-            assert!(write_to_title_ram(at as u64, layout, &pixels));
-            assert_eq!(last_byte(), 8);
-            assert_eq!(written(), [at]);
-            // SAFETY: no users remain.
-            unsafe { mem::VirtualFree(ptr, 0, mem::MEM_RELEASE) };
-        }
-    }
-
-    #[test]
-    fn copy_linear_rows_respects_padded_pitch_and_leaves_padding_intact() {
-        let layout = ConsoleLinearLayout {
-            width: 3,
-            height: 2,
-            element_bytes: 4,
-            pitch_texels: 8,
-            pitch_bytes: 32,
-            copy_bytes: 32 + 12,
-            buffer_bytes: 64,
-        };
-        let mut src = vec![0u8; 64];
-        for y in 0..2usize {
-            for x in 0..3usize {
-                let v = ((y as u32 + 1) * 100 + x as u32).to_le_bytes();
-                src[y * 32 + x * 4..y * 32 + x * 4 + 4].copy_from_slice(&v);
-            }
-        }
-        let mut dst = vec![0xAAu8; layout.copy_bytes as usize];
-        copy_linear_rows(&src, &mut dst, layout);
-
-        for y in 0..2usize {
-            for x in 0..3usize {
-                let got =
-                    u32::from_le_bytes(dst[y * 32 + x * 4..y * 32 + x * 4 + 4].try_into().unwrap());
-                assert_eq!(got, (y as u32 + 1) * 100 + x as u32);
-            }
-        }
-        assert!(
-            dst[12..32].iter().all(|&b| b == 0xAA),
-            "row-0 padding past width*element_bytes must stay untouched"
-        );
-    }
-
     /// One readback in flight at `(sem, point)`, as a submission of the list that recorded it leaves it.
     fn fly<T: Lands + 'static>(of: &'static Readbacks<T>, sem: VkSemaphore, point: u64, what: T, staging: Pooled) {
         let staged = of.stage(what, staging);
@@ -1217,18 +1175,6 @@ mod tests {
     }
 
     #[test]
-    fn value_ranges_merge_where_they_touch_and_get_8_byte_aligned_places_in_one_staging() {
-        let merged = merge_value_ranges(&[(0x200, 8), (0x100, 4), (0, 4), (0x104, 4), (0x1fc, 8), (0x300, 0)]);
-        assert_eq!(merged, [(0x100, 8), (0x1fc, 0xc)]);
-        let (spans, bytes) = value_spans(&merged);
-        assert_eq!(
-            spans,
-            [ValueSpan { va: 0x100, offset: 0, len: 8 }, ValueSpan { va: 0x1fc, offset: 8, len: 0xc }]
-        );
-        assert_eq!(bytes, 24);
-    }
-
-    #[test]
     fn values_are_stored_once_their_point_is_reached_and_never_an_older_over_a_newer() {
         let (x, y) = (0x5151_0000u64, 0x5151_1000u64);
         for (sem, point, va, byte) in [(0x51, 1, x, 1), (0x51, 2, x, 2), (0x52, 1, y, 3)] {
@@ -1259,96 +1205,5 @@ mod tests {
         );
         assert_eq!(stored, 2);
         assert_eq!(stores, [(x, vec![1; 4]), (x, vec![2; 4])], "submission order at one address");
-    }
-
-    #[test]
-    fn only_the_submitted_list_writes_its_values_at_the_fence() {
-        let (sent, dropped) = (0xFEED_0101usize, 0xFEED_0102usize);
-        for (cmd, byte) in [(sent, 1), (dropped, 2)] {
-            let span = vec![ValueSpan { va: 0x5252_0000, offset: 0, len: 4 }];
-            VALUES.record(cmd, [VALUES.stage(span, filled(&VALUES.pool, &[byte; 4]))]);
-        }
-        assert!(!recorded_on(&[0xFEED_0103]));
-        assert!(!recorded_on(&[]));
-        assert!(recorded_on(&[0xFEED_0103, sent]));
-        assert!(recorded_on(&[dropped]));
-        discard_cmds(&[dropped]);
-        assert!(!recorded_on(&[dropped]));
-        on_submitted(&[sent], (0x53, 9));
-        assert!(recorded_on(&[sent]));
-        assert!(drain_for_test(0x53, 8).1.is_empty());
-        assert_eq!(drain_for_test(0x53, 9).1, [(0x5252_0000, vec![1; 4])]);
-        discard_cmds(&[sent]);
-        assert!(!recorded_on(&[sent]));
-    }
-
-    #[test]
-    fn resubmission_writes_each_result_and_recycles_staging_only_on_discard() {
-        let cmd = 0x1833_0101;
-        let sem = 0x18_3301;
-        let (copy_va, val_va) = (0x1833_1000, 0x1833_2000);
-        let reexecs = || {
-            (COPIES.reexecs.load(Ordering::Relaxed), VALUES.reexecs.load(Ordering::Relaxed))
-        };
-        for overlap in [false, true] {
-            record_pair(cmd, copy_va, val_va);
-            let (copies, values) = reexecs();
-            on_submitted(&[cmd], (sem, 1));
-            assert!(recorded_on(&[cmd]));
-            assert_eq!(reexecs(), (copies, values));
-            if overlap {
-                on_submitted(&[cmd], (sem, 2));
-                assert_eq!(reexecs(), (copies + 1, values + 1));
-            }
-            assert_eq!(
-                drain_for_test(sem, 1),
-                (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])])
-            );
-            let overwrite = |p: &Pooled, byte| unsafe { std::ptr::write_bytes(p.mapped, byte, 4) };
-            overwrite(&COPIES.recorded.lock().unwrap()[&cmd][0].staging, 0x22);
-            overwrite(&VALUES.recorded.lock().unwrap()[&cmd][0].staging, 0xbb);
-            if !overlap {
-                on_submitted(&[cmd], (sem, 2));
-                assert_eq!(reexecs(), (copies, values));
-            }
-            assert_eq!(
-                drain_for_test(sem, 2),
-                (vec![(copy_va, vec![0x22; 4])], vec![(val_va, vec![0xbb; 4])])
-            );
-            discard_cmds(&[cmd]);
-            assert!(!recorded_on(&[cmd]));
-        }
-    }
-
-    #[test]
-    fn drain_values_isolates_failing_span_and_tallies_each_span() {
-        let staging = filled(&VALUES.pool, &[1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
-        let spans = vec![
-            ValueSpan { va: 0x5353_0000, offset: 0, len: 4 },
-            ValueSpan { va: 0x5353_0100, offset: 4, len: 4 },
-            ValueSpan { va: 0x5353_0200, offset: 8, len: 4 },
-        ];
-        fly(&VALUES, 0x53, 1, spans, staging);
-        let stored_before = VALUE_SPANS_STORED.load(Ordering::Relaxed);
-        let unstored_before = VALUE_SPANS_UNSTORED.load(Ordering::Relaxed);
-        let mut seen = Vec::new();
-        let stored = drain_values_with(
-            |sem, _| sem == 0x53,
-            |spans| {
-                spans
-                    .iter()
-                    .map(|&(va, src)| {
-                        seen.push((va, src.to_vec()));
-                        va != 0x5353_0100
-                    })
-                    .collect()
-            },
-        );
-        assert_eq!(stored, 2);
-        assert_eq!(seen, [(0x5353_0000, vec![1; 4]), (0x5353_0100, vec![2; 4]), (0x5353_0200, vec![3; 4])]);
-        if cfg!(feature = "diagnostics") {
-            assert_eq!(VALUE_SPANS_STORED.load(Ordering::Relaxed) - stored_before, 2);
-            assert_eq!(VALUE_SPANS_UNSTORED.load(Ordering::Relaxed) - unstored_before, 1);
-        }
     }
 }

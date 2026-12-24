@@ -4,6 +4,7 @@ use std::sync::{OnceLock, RwLock};
 use pengvin_shader::dependencies::{self, COMMON, UNITS};
 use rusqlite::{Connection, params};
 
+use super::super::objects::warm::keep_binary;
 use super::catalog::{Catalog, Key};
 
 pub(super) const SCHEMA: &str = "
@@ -123,13 +124,16 @@ impl Stages {
         self.retired.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn resolve(&self, input: &Key) -> Key {
+    pub(super) fn verified(&self, input: &Key) -> Option<Key> {
         self.current
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(input)
             .copied()
-            .unwrap_or_else(|| exact(input))
+    }
+
+    pub(super) fn resolve(&self, input: &Key) -> Key {
+        self.verified(input).unwrap_or_else(|| exact(input))
     }
 }
 
@@ -141,6 +145,7 @@ pub(super) struct Receipts {
     id: Key,
     registered: OnceLock<()>,
     valid: RwLock<HashSet<Key>>,
+    previous: OnceLock<HashMap<Key, Key>>,
     pub stages: std::sync::Arc<Stages>,
 }
 
@@ -153,6 +158,7 @@ impl Receipts {
             id,
             registered: OnceLock::new(),
             valid: RwLock::new(valid),
+            previous: OnceLock::new(),
             stages,
         })
     }
@@ -166,6 +172,26 @@ impl Receipts {
 }
 
 impl Catalog {
+    pub(in crate::d3d12x) fn previous_spirv(&self, input: &Key) -> Option<Key> {
+        let previous = self.receipts.previous.get_or_init(|| {
+            let stores = self.previous_stores();
+            self.access(|db| {
+                let valid = self.receipts.valid.read().unwrap_or_else(|e| e.into_inner());
+                let mut previous = HashMap::new();
+                for (path, changed) in stores.into_iter().rev() {
+                    let Some(root) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                    if changed {
+                        let stages = Stages::load(db, root, &valid)?;
+                        previous.extend(stages.current.into_inner().unwrap_or_else(|e| e.into_inner()));
+                    }
+                }
+                Ok(previous)
+            })
+            .unwrap_or_default()
+        });
+        previous.get(input).copied()
+    }
+
     pub(in crate::d3d12x) fn accepts(&self, proof: &Key) -> bool {
         self.receipts.accepts(proof)
     }
@@ -174,47 +200,62 @@ impl Catalog {
         let paths = trace.bytes();
         let receipts = &self.receipts;
         let key = proof(&receipts.id, &paths);
-        if !receipts.accepts(&key) {
-            self.access(|db| {
-                if receipts.registered.get().is_none() {
-                    db.execute(
-                        "INSERT OR REPLACE INTO translators VALUES (?,?,?)",
-                        params![receipts.id, COMMON, UNITS],
-                    )?;
-                    let _ = receipts.registered.set(());
-                }
-                db.prepare_cached("INSERT OR REPLACE INTO traces VALUES (?,?,?)")?
-                    .execute(params![key, receipts.id, paths])
-            })?;
-            receipts
-                .valid
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key);
+        if receipts.accepts(&key) {
+            return Some(key);
+        }
+        let valid = || receipts.valid.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = self.deferred() {
+            if valid().insert(key) {
+                keep_binary(move || {
+                    if catalog.write_trace(&key, &paths).is_none() {
+                        catalog.receipts.valid.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    }
+                });
+            }
+        } else {
+            self.write_trace(&key, &paths)?;
+            valid().insert(key);
         }
         Some(key)
     }
 
+    fn write_trace(&self, key: &Key, paths: &[u8]) -> Option<usize> {
+        let receipts = &self.receipts;
+        self.access(|db| {
+            if receipts.registered.get().is_none() {
+                db.execute(
+                    "INSERT OR REPLACE INTO translators VALUES (?,?,?)",
+                    params![receipts.id, COMMON, UNITS],
+                )?;
+                let _ = receipts.registered.set(());
+            }
+            db.prepare_cached("INSERT OR REPLACE INTO traces VALUES (?,?,?)")?
+                .execute(params![key, receipts.id, paths])
+        })
+    }
+
     pub(in crate::d3d12x) fn associate(&self, input: &Key, proofs: &[Key], content: &Key) {
-        if proofs.is_empty() {
+        if proofs.is_empty() || self.receipts.stages.verified(input).as_ref() == Some(content) {
             return;
         }
         self.receipts.stages.retired().remove(content);
-        let signature = proofs.as_flattened();
-        let digest = seal(&self.root, input, signature, content);
-        if self
-            .access(|db| {
-                db.prepare_cached("INSERT OR REPLACE INTO stages VALUES (?,?,?,?,?)")?
-                    .execute(params![self.root, input, signature, content, digest])
-            })
-            .is_some()
-        {
-            self.receipts
-                .stages
-                .current
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(*input, *content);
+        let current = || self.receipts.stages.current.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = self.deferred() {
+            current().insert(*input, *content);
+            let (input, signature, content) = (*input, proofs.as_flattened().to_vec(), *content);
+            keep_binary(move || {
+                catalog.write_stage(&input, &signature, &content);
+            });
+        } else if self.write_stage(input, proofs.as_flattened(), content).is_some() {
+            current().insert(*input, *content);
         }
+    }
+
+    fn write_stage(&self, input: &Key, signature: &[u8], content: &Key) -> Option<usize> {
+        let digest = seal(&self.root, input, signature, content);
+        self.access(|db| {
+            db.prepare_cached("INSERT OR REPLACE INTO stages VALUES (?,?,?,?,?)")?
+                .execute(params![self.root, input, signature, content, digest])
+        })
     }
 }

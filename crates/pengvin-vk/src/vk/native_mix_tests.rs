@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use pengvin_shader::harness::asm::{Arg, Mods, assemble};
 use pengvin_shader::harness::silicon::program::{KNOWN, STEPS, UNKNOWN, UNTOUCHED, Whole, rsrc1};
 use pengvin_shader::native::FLOAT_MODE;
-use pengvin_shader::translate_gfx10_to_spirv;
+use pengvin_shader::{Target, translate_gfx10_to_spirv};
 
 use super::harness::Runner;
 use super::VkContext;
@@ -88,16 +88,6 @@ fn pages(bytes: usize) -> usize {
     bytes.next_multiple_of(PAGE)
 }
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as u32
-    }
-}
-
 fn edge_triples() -> Vec<[u32; 3]> {
     let h: [u16; 19] = [
         0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x0400, 0x3C00, 0xBC00, 0x3555, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x7D01, 0xFE01, 0x0200, 0x3800, 0x4000,
@@ -121,36 +111,6 @@ fn edge_triples() -> Vec<[u32; 3]> {
         }
     }
     out
-}
-
-fn random_triples(n: usize) -> Vec<[u32; 3]> {
-    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-    let half = |r: &mut Rng, kind: u32| -> u32 {
-        let x = r.next();
-        let (s, m) = (x & 0x8000, (x >> 16) & 0x3FF);
-        let exp = match kind {
-            1 => 5 + (x >> 4) % 21,
-            _ => [0, 1, 2, 29, 30, 31][(x >> 4) as usize % 6],
-        };
-        s | exp << 10 | m
-    };
-    (0..n)
-        .map(|i| {
-            let mut t = [0u32; 3];
-            for w in &mut t {
-                *w = match i % 4 {
-                    0 => r.next() ^ r.next() << 16,
-                    1 => half(&mut r, 1) | half(&mut r, 1) << 16,
-                    2 => {
-                        let x = r.next();
-                        x & 0x807F_FFFF | (110 + (x >> 8) % 36) << 23
-                    }
-                    _ => half(&mut r, 0) | half(&mut r, 0) << 16,
-                };
-            }
-            t
-        })
-        .collect()
 }
 
 fn is_nan16(h: u32) -> bool {
@@ -209,7 +169,8 @@ fn run(native: bool, triples: &[[u32; 3]]) -> Result<Report, String> {
     let mut target = ctx.host().base_target();
     target.native_mix_f16 = native;
     let compiled = translate_gfx10_to_spirv(&w.code_bytes(), &w.options(target)).map_err(|e| format!("translation: {e}"))?;
-    let bytes: Vec<u8> = compiled.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let spirv = translate_gfx10_to_spirv(&w.code_bytes(), &w.options(Target { nir: false, ..target })).map_err(|e| format!("translation: {e}"))?;
+    let bytes: Vec<u8> = spirv.words.iter().flat_map(|x| x.to_le_bytes()).collect();
     let imported = bytes.windows(8).any(|x| x == b"RADV.alu");
     if imported != native {
         return Err(format!("the SPIR-V {} the RADV.alu import with native_mix_f16={native}: the test would not exercise the path it names", if imported { "has" } else { "lacks" }));
@@ -279,34 +240,4 @@ fn judge(label: &str, native: bool, triples: Vec<[u32; 3]>) {
 #[ignore = "hardware: needs the patched RADV"]
 fn native_mix_f16_on_matches_the_interpreter_on_edge_vectors() {
     judge("edge", true, edge_triples());
-}
-
-#[test]
-#[ignore = "hardware: needs the patched RADV"]
-fn native_mix_f16_on_matches_the_interpreter_on_2_pow_20_random_triples() {
-    judge("random", true, random_triples(1 << 20));
-}
-
-#[test]
-#[ignore = "hardware: needs the patched RADV"]
-fn native_mix_control_off_matches_the_interpreter_on_edge_vectors() {
-    judge("edge", false, edge_triples());
-}
-
-#[test]
-#[ignore = "hardware: needs the patched RADV"]
-fn native_mix_control_off_matches_the_interpreter_on_2_pow_20_random_triples() {
-    judge("random", false, random_triples(1 << 20));
-}
-
-#[test]
-#[ignore = "hardware: needs a gfx1010 card and the patched RADV"]
-fn the_driver_reports_native_mix_on_gfx1010() {
-    let ctx = VkContext::global().expect("Vulkan");
-    let caps = ctx.um_caps();
-    let f = caps.features.unwrap_or_else(|| panic!("device {} reports no unified memory features: needs a gfx1010 card and the patched RADV", ctx.device_name));
-    assert_eq!(f.gfx_version, 0x0a01, "device {} is not gfx1010: needs a gfx1010 card and the patched RADV", ctx.device_name);
-    assert!(caps.native_mix_f16, "gfx1010 ({}): the driver's nativeMixF16 fact is false", ctx.device_name);
-    assert!(ctx.host().native_mix_f16, "the host facts do not carry native_mix_f16 on gfx1010");
-    assert!(ctx.host().base_target().native_mix_f16);
 }

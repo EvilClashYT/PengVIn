@@ -400,6 +400,10 @@ impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
         self.b.add_extension("SPV_KHR_ray_query");
+        if self.opts.target.ray_traversal_primitive_culling {
+            self.b.add_capability(CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR);
+            self.b.add_extension("SPV_KHR_ray_traversal_primitive_culling");
+        }
     }
 
     fn rq_enable_position_fetch(&mut self) {
@@ -679,6 +683,13 @@ impl<'a> LoweringCtx<'a> {
                 self.b.bitcast(f32_ty, u)
             }
         };
+        let ray_tmax_f32 = if let Some(cap_bits) = self.opts.rq_tmax_cap {
+            let cap_f32 = self.b.const_f32(f32::from_bits(cap_bits));
+            let safe_cap = self.b.glsl(f32_ty, GLSL_N_MAX, &[cap_f32, tmin_f32]);
+            self.b.glsl(f32_ty, GLSL_N_MIN, &[tmax_f32, safe_cap])
+        } else {
+            tmax_f32
+        };
 
         let cull_mask = match q.instance_mask {
             InstanceMask::Const(m) => self.b.const_u32(u32::from(m)),
@@ -698,6 +709,24 @@ impl<'a> LoweringCtx<'a> {
         // return any hit (RADV on GFX11+ walks the largest box first): a program that reads how far it is needs the
         // nearest.
         let mut const_ray_flags = q.const_ray_flags;
+        if self.opts.target.ray_traversal_primitive_culling {
+            // Lifted ray queries only commit triangle intersections (never OpRayQueryGenerateIntersectionKHR),
+            // so SkipAABBsKHR is semantically identical and lets drivers DCE dead AABB traversal branches.
+            const_ray_flags |= ray_flag::SKIP_AABBS;
+        }
+        let force_opaque = self.opts.rq_force_opaque
+            && !matches!(
+                q.callback.as_ref().map(|cb| cb.commit_decision),
+                Some(CommitDecision::Never)
+            );
+        if force_opaque {
+            // Compile-time constant FORCE_OPAQUE lets drivers constant-fold traversal flags and
+            // dead-code-eliminate candidate alpha-test loops. Never apply to walks whose callback
+            // intentionally commits nothing (CommitDecision::Never).
+            const_ray_flags = (const_ray_flags
+                & !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE))
+                | ray_flag::FORCE_OPAQUE;
+        }
         let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
         if nearest_needed {
             const_ray_flags &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
@@ -719,9 +748,12 @@ impl<'a> LoweringCtx<'a> {
                 (ray_flag::CULL_OPAQUE, ray_flag::CULL_NON_OPAQUE),
                 (ray_flag::CULL_NON_OPAQUE, ray_flag::CULL_OPAQUE),
             ] {
-                if (q.const_ray_flags & set) != 0 {
+                if (const_ray_flags & set) != 0 {
                     dyn_mask &= !conflicting;
                 }
+            }
+            if force_opaque {
+                dyn_mask &= !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE);
             }
             if nearest_needed {
                 dyn_mask &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
@@ -734,7 +766,7 @@ impl<'a> LoweringCtx<'a> {
             const_flags
         };
         let ray = [
-            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
+            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, ray_tmax_f32,
         ];
 
         let mut lane_active = self.exec_active();
@@ -960,8 +992,8 @@ impl<'a> LoweringCtx<'a> {
             });
             if let Some(val) = cb_clobber_val {
                 for &v in &cb_clobber_vgprs {
-                    let var = self.vgpr_var(v);
-                    self.b.assign(var, val);
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
                 }
             }
 
@@ -1209,6 +1241,11 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(post_lbl);
             self.invalidate_cache();
+            if self.sun.is_some()
+                && let Some(walk) = self.rq.sun_walk(qidx)
+            {
+                self.sun_decide(walk, rq_var, commit_var)?;
+            }
             let should_commit = match cb.commit_decision {
                 CommitDecision::Always => c_true,
                 CommitDecision::Never => c_false,
@@ -1253,8 +1290,8 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
             if let Some(val) = cb_clobber_val {
                 for &v in &cb_clobber_vgprs {
-                    let var = self.vgpr_var(v);
-                    self.b.assign(var, val);
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
                 }
             }
             self.b.branch(loop_hdr);

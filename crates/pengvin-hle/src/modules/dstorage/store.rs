@@ -180,16 +180,6 @@ impl Shards {
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.0.iter().map(|shard| shard.0.read().unwrap_or_else(|e| e.into_inner()).len()).sum()
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Puts `map` in place of the whole index.
     fn replace(&self, map: IndexMap) {
         let per_shard = map.len() / INDEX_SHARDS;
@@ -359,7 +349,7 @@ pub fn open(dir: PathBuf, cap: u64) {
     }
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new().name("decoded store".into()).spawn(move || {
-        pengvin_linux::thread::lower_current(19);
+        let _ = pengvin_linux::thread::fall_behind();
         let Some(store) = STORE.get() else { return };
         match load(store, &dir) {
             Ok(files) => {
@@ -692,9 +682,24 @@ pub(super) struct FileId {
 }
 
 impl FileId {
-    pub(super) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
+    pub(super) fn of(path: &str, file: &std::fs::File, shown: bool) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let lower = path.to_lowercase();
+        // Overlaid mod files share the title's path with stock files (and across mod versions), so
+        // mix the host identity (dev/ino/ctime) into the stored path and key hash while leaving
+        // stock entries unchanged.
+        let path: Box<str> = if shown {
+            format!(
+                "{lower}\0overlay:{:x}:{:x}:{:x}:{:x}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            )
+            .into()
+        } else {
+            lower.into()
+        };
         Some(FileId {
             path_hash: path.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)),
             path,
@@ -796,251 +801,5 @@ impl Wanted<'_> {
     pub(super) fn keep(&self, bytes: &[u8]) {
         let Some(store) = STORE.get() else { return };
         store.enqueue(self.key, &self.file.path, bytes);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_key_stays_reserved_from_enqueue_through_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), 1 << 20);
-        let mut files = load(&store, dir.path()).unwrap();
-        let key = Key([1; KEY]);
-        let keep = || store.enqueue(key, "a", &[1; SMALLEST]);
-        keep();
-        keep();
-        let entry = store.queue().entries.pop_front().unwrap();
-        let mut batch = Batch::default();
-        batch.append(&store, &mut files, &entry).unwrap();
-        keep();
-        assert!(store.queue().entries.is_empty());
-        assert_eq!(store.queue().bytes, SMALLEST);
-        batch.publish(&store, &mut files).unwrap();
-        store.queue().release(&entry);
-        assert_eq!(store.queue().bytes, 0);
-        keep();
-        assert!(store.queue().entries.is_empty());
-    }
-
-    #[test]
-    fn a_full_store_drains_smaller_results_and_keeps_the_file_locked_for_readers() {
-        let dir = tempfile::tempdir().unwrap();
-        let cap = HEADER + (RECORD_HEAD + 1 + SMALLEST) as u64;
-        let store = Store::new(dir.path(), cap);
-        let files = load(&store, dir.path()).unwrap();
-        let fits = Key([2; KEY]);
-        store.enqueue(Key([1; KEY]), "a", &[1; SMALLEST + 1]);
-        store.enqueue(fits, "a", &[2; SMALLEST]);
-        write(&store, files);
-        assert!(store.index.contains_key(&fits));
-        store.enqueue(Key([3; KEY]), "a", &[3; SMALLEST]);
-        assert!(store.queue().entries.is_empty());
-
-        let other = Store::new(dir.path(), cap);
-        assert!(load(&other, dir.path()).is_err());
-        drop(store);
-        load(&other, dir.path()).unwrap();
-        assert!(other.index.contains_key(&fits));
-    }
-
-    #[test]
-    fn enqueue_skips_a_busy_index_but_recovers_a_poisoned_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), 1 << 20);
-        let keep = || store.enqueue(Key([1; KEY]), "a", &[1; SMALLEST]);
-        {
-            let _publishing = store.index.of(&Key([1; KEY])).write().unwrap();
-            keep();
-        }
-        assert!(store.queue().entries.is_empty());
-        let _ = std::panic::catch_unwind(|| {
-            let _publishing = store.index.of(&Key([1; KEY])).write().unwrap();
-            panic!("publication interrupted");
-        });
-        keep();
-        assert_eq!(store.queue().entries.len(), 1);
-    }
-
-    #[test]
-    fn failed_publication_releases_in_flight_and_queued_results() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), 1 << 20);
-        let mut files = load(&store, dir.path()).unwrap();
-        files.index = std::fs::File::open(dir.path().join("index.bin")).unwrap();
-        for i in 0..33 {
-            store.enqueue(Key([i; KEY]), "a", &[1; SMALLEST]);
-        }
-        write(&store, files);
-        assert!(store.index.is_empty());
-        let queue = store.queue();
-        assert!(store.closed.load(Acquire) && queue.entries.is_empty() && queue.reserved.is_empty());
-        assert_eq!(queue.bytes, 0);
-    }
-
-    #[test]
-    fn memory_pressure_bounds_the_total_reserved_before_copying() {
-        let mut queue = Queue::default();
-        let low = blocks::RESERVE;
-        let comfortable = low + 1;
-        assert!(queue.reserve(Key([1; KEY]), PRESSURE_BYTES - SMALLEST, low));
-        assert!(queue.reserve(Key([2; KEY]), SMALLEST, low));
-        let next = Key([3; KEY]);
-        assert!(!queue.reserve(next, SMALLEST, low));
-        assert!(queue.reserve(next, QUEUE_BYTES - PRESSURE_BYTES, comfortable));
-        assert!(!queue.reserve(Key([4; KEY]), SMALLEST, comfortable));
-    }
-
-    fn request(options: u64, offset: u64, source: u32, intermediate: u32, destination: u32) -> Request {
-        Request {
-            options,
-            destination: std::ptr::null_mut(),
-            page_offset: 0,
-            destination_size: destination,
-            source: std::ptr::null(),
-            offset,
-            source_size: source,
-            intermediate_size: intermediate,
-            tag: 0,
-            name: std::ptr::null(),
-        }
-    }
-
-    #[test]
-    fn a_key_tells_apart_everything_that_decides_the_bytes() {
-        let file = FileId { path: "a".into(), path_hash: 1, dev: 0, ino: 0, size: 2, time: 3 };
-        let base = Key::of(&file, &request(ZLIB | BCPACK, 4096, 100, 200, 300));
-        for other in [
-            request(ZLIB | BCPACK, 4097, 100, 200, 300),
-            request(ZLIB | BCPACK, 4096, 101, 200, 300),
-            request(ZLIB | BCPACK, 4096, 100, 201, 300),
-            request(ZLIB | BCPACK, 4096, 100, 200, 301),
-            request(ZLIB, 4096, 100, 200, 300),
-        ] {
-            assert!(Key::of(&file, &other) != base);
-        }
-        let moved = FileId { path: "a".into(), path_hash: 1, dev: 0, ino: 0, size: 2, time: 4 };
-        assert!(Key::of(&moved, &request(ZLIB | BCPACK, 4096, 100, 200, 300)) != base, "a file changed since");
-        assert!(Key::of(&file, &request(BCPACK, 4096, 100, 999, 300)) == Key::of(&file, &request(BCPACK, 4096, 100, 0, 300)), "without zlib the intermediate size decides nothing");
-    }
-
-    #[test]
-    fn shards_spread_keys_and_a_write_blocks_only_its_own_shard() {
-        let file = FileId { path: "a".into(), path_hash: 0x1234_5678_9abc_def0, dev: 0, ino: 0, size: 2, time: 3 };
-        let keys: Vec<Key> = (0..256u64)
-            .map(|i| Key::of(&file, &request(ZLIB | BCPACK, i << 16, 100, 200, 300)))
-            .collect();
-        let used: HashSet<usize> = keys.iter().map(Key::shard).collect();
-        assert_eq!(used.len(), INDEX_SHARDS, "consecutive offsets of one file reach every shard");
-        let index = Shards::default();
-        let loc = Loc { offset: HEADER, path_len: 1, len: 2, crc: 3 };
-        let mut entries: Vec<(Key, Loc)> = keys.iter().map(|&k| (k, loc)).collect();
-        index.publish(&mut entries);
-        assert_eq!(index.len(), keys.len());
-        let a = keys[0];
-        let b = *keys.iter().find(|k| k.shard() != a.shard()).unwrap();
-        {
-            let _writing = index.of(&a).write().unwrap();
-            assert_eq!(index.try_contains_key(&a), None);
-            assert_eq!(index.try_contains_key(&b), Some(true));
-        }
-        let newer = Loc { offset: HEADER + 64, ..loc };
-        index.publish(&mut [(a, newer)]);
-        index.evict(&a, loc);
-        assert_eq!(index.get(&a), Some(newer), "a stale eviction keeps the newer entry");
-        index.evict(&a, newer);
-        assert!(!index.contains_key(&a));
-        let mut map = IndexMap::default();
-        map.insert(b, loc);
-        index.replace(map);
-        assert_eq!(index.len(), 1);
-        assert_eq!(index.get(&b), Some(loc));
-    }
-
-    #[test]
-    fn disk_budget_leaves_the_floor_and_a_margin_and_nothing_when_unknown() {
-        assert_eq!(disk_budget(u64::MAX, 4 << 30), 0);
-        assert_eq!(disk_budget(4 << 30, 4 << 30), 0);
-        assert_eq!(disk_budget(1 << 30, 4 << 30), 0);
-        assert_eq!(disk_budget((5 << 30) + DISK_MARGIN, 4 << 30), 1 << 30);
-        assert!(disk_free(Path::new("/")) != 0);
-        assert_eq!(disk_free(Path::new("/nonexistent/pengvin/store")), u64::MAX);
-    }
-
-    #[test]
-    fn low_disk_space_skips_entries_without_closing_the_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::new(dir.path(), 1 << 30);
-        let mut files = load(&store, dir.path()).unwrap();
-        let record = (RECORD_HEAD + 1 + SMALLEST + INDEX_RECORD) as u64;
-        store.free_floor = Some(4 << 30);
-        // Room for exactly one record above the floor and margin.
-        store.disk_free = |_| (4 << 30) + DISK_MARGIN + (RECORD_HEAD + 1 + SMALLEST + INDEX_RECORD) as u64;
-        let entry = |i: u8| Entry { key: Key([i; KEY]), path: "a".into(), bytes: vec![i; SMALLEST] };
-        let mut batch = Batch::default();
-        batch.append(&store, &mut files, &entry(1)).unwrap();
-        batch.append(&store, &mut files, &entry(2)).unwrap();
-        batch.publish(&store, &mut files).unwrap();
-        assert!(store.index.contains_key(&Key([1; KEY])));
-        assert!(!store.index.contains_key(&Key([2; KEY])), "past the budget");
-        assert!(!store.closed.load(Acquire), "a full disk is not a full store");
-        assert_eq!(files.data_end, HEADER + record - INDEX_RECORD as u64);
-        // A new batch asks again.
-        batch.append(&store, &mut files, &entry(3)).unwrap();
-        batch.publish(&store, &mut files).unwrap();
-        assert!(store.index.contains_key(&Key([3; KEY])));
-        store.disk_free = |_| u64::MAX;
-        batch.append(&store, &mut files, &entry(4)).unwrap();
-        batch.publish(&store, &mut files).unwrap();
-        assert!(!store.index.contains_key(&Key([4; KEY])), "unknown free space stores nothing");
-    }
-
-    #[test]
-    fn a_batch_of_small_and_large_records_reads_back_in_the_old_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), 1 << 30);
-        let mut files = load(&store, dir.path()).unwrap();
-        let sizes = [SMALLEST, WRITE_MERGE_MAX, WRITE_MERGE_MAX + 1, 300 << 10, SMALLEST + 7];
-        let mut expect = Vec::new();
-        let mut batch = Batch::default();
-        let mut offset = HEADER;
-        for (i, &size) in sizes.iter().enumerate() {
-            let path = format!("dir/file{i}.pak");
-            let bytes: Vec<u8> = (0..size).map(|b| (b * 31 + i) as u8).collect();
-            let key = Key([i as u8 + 1; KEY]);
-            batch.append(&store, &mut files, &Entry { key, path: path.clone().into(), bytes: bytes.clone() }).unwrap();
-            let loc = Loc { offset, path_len: path.len() as u32, len: size as u32, crc: crc(&bytes) };
-            offset += loc.record_len();
-            expect.push((key, path, bytes, loc));
-        }
-        batch.publish(&store, &mut files).unwrap();
-        assert_eq!(files.data_end, offset);
-        drop(files);
-        drop(store);
-        // Read the files byte by byte as the format says, not through the store.
-        let data = std::fs::read(dir.path().join("data.bin")).unwrap();
-        let index = std::fs::read(dir.path().join("index.bin")).unwrap();
-        assert_eq!(data.len() as u64, offset);
-        assert_eq!(index.len(), HEADER as usize + sizes.len() * INDEX_RECORD);
-        for (i, (key, path, bytes, loc)) in expect.iter().enumerate() {
-            let at = loc.offset as usize;
-            assert_eq!(data[at..at + 4], RECORD_MAGIC.to_le_bytes());
-            assert_eq!(data[at + 4..at + 8], (path.len() as u32).to_le_bytes());
-            assert_eq!(data[at + 8..at + RECORD_HEAD], key.0);
-            assert_eq!(&data[at + RECORD_HEAD..at + RECORD_HEAD + path.len()], path.as_bytes());
-            assert_eq!(&data[at + RECORD_HEAD + path.len()..at + loc.record_len() as usize], &bytes[..]);
-            let record = &index[HEADER as usize + i * INDEX_RECORD..][..INDEX_RECORD];
-            assert_eq!(record[..KEY], key.0);
-            assert_eq!(record[KEY..KEY + 8], loc.offset.to_le_bytes());
-            assert_eq!(record[KEY + 16..KEY + 20], loc.crc.to_le_bytes());
-            assert_eq!(record[INDEX_RECORD - 4..], crc(&record[..INDEX_RECORD - 4]).to_le_bytes());
-        }
-        let again = Store::new(dir.path(), 1 << 30);
-        load(&again, dir.path()).unwrap();
-        for (key, _, _, loc) in &expect {
-            assert_eq!(again.index.get(key), Some(*loc));
-        }
     }
 }

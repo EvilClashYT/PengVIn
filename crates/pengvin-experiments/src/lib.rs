@@ -372,6 +372,24 @@ fn read_patch(path: &Path) -> Result<Vec<u8>> {
     Ok(patch)
 }
 
+const RUSH_HOUR_FILES: [&str; 5] = [
+    "crates/pengvin-runtime/src/route/rush_hour.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/pursuit.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/gear.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/lane.rs",
+    "crates/pengvin-core/src/measurement/rush_hour.rs",
+];
+
+fn rush_hour_digest(file: impl Fn(&str) -> Result<Vec<u8>>) -> Result<String> {
+    let mut route_hash = blake3::Hasher::new();
+    for path in RUSH_HOUR_FILES {
+        let bytes = file(path)
+            .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
+        route_hash.update(blake3::hash(&bytes).as_bytes());
+    }
+    Ok(route_hash.finalize().to_hex().to_string())
+}
+
 impl Spec {
     fn sweep(&mut self, settings: &[String], params: &[String]) -> Result<()> {
         if settings.is_empty() && params.is_empty() {
@@ -537,18 +555,7 @@ impl Spec {
                 None => tree,
             };
             if self.settings.scenario == model::Scenario::RushHour {
-                let mut route_hash = blake3::Hasher::new();
-                for path in [
-                    "crates/pengvin-loader/src/route/rush_hour.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/pursuit.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/gear.rs",
-                    "crates/pengvin-core/src/measurement/rush_hour.rs",
-                ] {
-                    let bytes = sources.file(&tree, path)
-                        .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
-                    route_hash.update(blake3::hash(&bytes).as_bytes());
-                }
-                let digest = route_hash.finalize().to_hex().to_string();
+                let digest = rush_hour_digest(|path| sources.file(&tree, path))?;
                 ensure!(
                     route.get_or_insert_with(|| digest.clone()) == &digest,
                     "Rush hour differs between setups"

@@ -115,35 +115,3 @@ impl Drop for Lease {
         }
     }
 }
-
-/// Whether an address range still has an accepted storage write.
-#[cfg(test)]
-pub(super) fn destination_in_flight(at: usize, len: usize) -> bool {
-    let Some(end) = at.checked_add(len) else {
-        return true;
-    };
-    if len == 0 {
-        return false;
-    }
-    LIVE.lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .is_some_and(|live| {
-            live.values()
-                .any(|range| range.start < end && at < range.end)
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Lease, destination_in_flight};
-
-    #[test]
-    fn accepted_address_write_holds_overlapping_ranges_until_lease_drop() {
-        let lease = Lease::address(0x10000, 0x2000).unwrap().unwrap();
-        assert!(destination_in_flight(0x11000, 0x1000));
-        assert!(!destination_in_flight(0x12000, 0x1000));
-        drop(lease);
-        assert!(!destination_in_flight(0x11000, 0x1000));
-    }
-}

@@ -7,7 +7,6 @@ pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_BAD_LENGTH: u32 = 24;
-pub const ERROR_READ_FAULT: u32 = 30;
 pub const ERROR_GEN_FAILURE: u32 = 31;
 pub const ERROR_SHARING_VIOLATION: u32 = 32;
 pub const ERROR_HANDLE_EOF: u32 = 38;

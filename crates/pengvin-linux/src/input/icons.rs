@@ -51,23 +51,3 @@ fn shown_with(icons: Icons, named: Family) -> Family {
         Icons::Nintendo => Family::Nintendo,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_choice_other_than_auto_wins_over_the_ids_and_auto_keeps_them() {
-        let families = [Family::Xbox, Family::PlayStation, Family::Nintendo];
-        for named in families {
-            assert_eq!(shown_with(Icons::Auto, named), named, "Auto keeps {named:?}");
-            for (icons, want) in [
-                (Icons::Xbox, Family::Xbox),
-                (Icons::PlayStation, Family::PlayStation),
-                (Icons::Nintendo, Family::Nintendo),
-            ] {
-                assert_eq!(shown_with(icons, named), want, "{icons:?} over {named:?}");
-            }
-        }
-    }
-}

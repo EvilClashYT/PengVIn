@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use pengvin_core::config::{Entry, Shape, Source};
-use pengvin_gui::TransferItem;
+use pengvin_gui::locale::en;
+use pengvin_gui::{AppWindow, TransferItem};
 use toml::Value;
 
 use super::view::{self, model, s, short};
-use super::{Activity, App};
+use super::{Activity, App, worded};
 use crate::graphics_ui;
 use crate::settings::layout;
 use crate::settings::transfer;
@@ -59,30 +60,38 @@ impl<'a> Known<'a> {
 
     /// The value as the Settings page names it.
     fn label(&self, key: &str, value: Option<&Value>) -> String {
-        let Some(value) = value else { return "Default".to_owned() };
+        let Some(value) = value else { return en("Default").to_owned() };
         if let Some(Shape::Choice { options, .. }) = self.by_key.get(key).map(|entry| &entry.shape)
             && let Some(option) = options.iter().find(|option| graphics_ui::same(&option.value, value))
         {
             return option.label.to_string();
         }
         match value {
-            Value::Boolean(true) => "On".to_owned(),
-            Value::Boolean(false) => "Off".to_owned(),
+            Value::Boolean(true) => en("On").to_owned(),
+            Value::Boolean(false) => en("Off").to_owned(),
             // The list offers its steps and the value set now, so another value is shown as the list shows one.
             Value::Integer(degrees) if key.starts_with("display.fov_") => format!("{degrees}°"),
-            Value::Table(_) if key == "input.key_binds" => "Custom bindings".to_owned(),
-            Value::String(text) if key == "input.key_binds" && text == "built-in" => "Built-in bindings".to_owned(),
+            Value::Table(_) if key == "input.key_binds" => en("Custom bindings").to_owned(),
+            Value::String(text) if key == "input.key_binds" && text == "built-in" => en("Built-in bindings").to_owned(),
             other => view::plain(other),
         }
     }
 }
 
-fn plural(count: usize, one: &str) -> String {
-    if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") }
+/// One of two English sentences by the count, the second with the count in its `{count}`, in the window's language.
+fn counted(ui: &AppWindow, count: usize, one: &str, many: &str, values: &[(&str, &str)]) -> String {
+    let count = count.to_string();
+    let mut all = vec![("count", count.as_str())];
+    all.extend_from_slice(values);
+    worded(ui, if count == "1" { one } else { many }, &all)
 }
 
-fn profile_name(profile: Option<&str>) -> String {
-    profile.map_or_else(|| "the default profile".to_owned(), |name| format!("profile {name}"))
+/// A sentence about a profile, in one English wording for the default profile and one naming the profile in its
+/// `{name}`, so each translates whole.
+fn about_profile(ui: &AppWindow, profile: Option<&str>, default: &str, named: &str, values: &[(&str, &str)]) -> String {
+    let mut all = vec![("name", profile.unwrap_or_default())];
+    all.extend_from_slice(values);
+    worded(ui, if profile.is_some() { named } else { default }, &all)
 }
 
 fn sorted(mut picks: Vec<Pick>) -> Vec<Pick> {
@@ -101,7 +110,7 @@ impl Dialog {
         groups
     }
 
-    fn items(&self) -> Vec<TransferItem> {
+    fn items(&self, ui: &AppWindow) -> Vec<TransferItem> {
         let mut items = Vec::new();
         for group in self.groups() {
             let members: Vec<&Pick> = self.picks.iter().filter(|pick| pick.group == group).collect();
@@ -111,7 +120,11 @@ impl Dialog {
                 group: s(group),
                 key: s(""),
                 title: s(group),
-                detail: s(if on == members.len() { plural(on, "setting") } else { format!("{on} of {}", plural(members.len(), "setting")) }),
+                detail: s(if on == members.len() {
+                    counted(ui, on, en("1 setting"), en("{count} settings"), &[])
+                } else {
+                    counted(ui, members.len(), en("{on} of 1 setting"), en("{on} of {count} settings"), &[("on", &on.to_string())])
+                }),
                 heading: true,
                 on: on == members.len(),
                 some: on > 0 && on < members.len(),
@@ -163,9 +176,9 @@ impl App {
             Err(failure) => return self.app().set_message(s(failure.message())),
         };
         let Some(game) = resolved.settings.game.clone() else {
-            return self.app().set_message(s("Choose the title folder first."));
+            return self.app().set_message(s(en("Choose the title folder first.")));
         };
-        let Some(from) = pengvin_gui::pick_folder("Import saves") else { return };
+        let Some(from) = pengvin_gui::pick_folder(&worded(&self.ui, en("Import saves"), &[])) else { return };
         let saves = resolved.settings.paths.saves.to_path_buf();
         let stamp = crate::run::clock::compact(crate::run::clock::now());
         match pengvin_hle::modules::import_saves(&game, &saves, &from, &stamp) {
@@ -173,7 +186,7 @@ impl App {
                 Ok(text) => self.success(text),
                 Err(text) => self.app().set_message(s(text)),
             },
-            Err(error) => self.app().set_message(s(format!("Couldn’t import saves: {error}"))),
+            Err(error) => self.app().set_message(s(worded(&self.ui, en("Couldn’t import saves: {error}"), &[("error", &error.to_string())]))),
         }
         self.refresh();
     }
@@ -232,7 +245,12 @@ impl App {
             picks.push(Pick {
                 group: known.group(&key),
                 title: known.title(&key),
-                detail: format!("{} → {}", known.label(&key, now), known.label(&key, value.as_ref())),
+                // Two values, not a sentence: each is translated on its own.
+                detail: format!(
+                    "{} → {}",
+                    worded(&self.ui, &known.label(&key, now), &[]),
+                    worded(&self.ui, &known.label(&key, value.as_ref()), &[]),
+                ),
                 on: given || (preset && key.starts_with("graphics.")),
                 key,
                 value,
@@ -240,20 +258,33 @@ impl App {
         }
         let mut notes = Vec::new();
         if same > 0 {
-            notes.push(format!("{} already {} the file.", plural(same, "setting"), if same == 1 { "matches" } else { "match" }));
+            notes.push(counted(&self.ui, same, en("1 setting already matches the file."), en("{count} settings already match the file."), &[]));
         }
         if !import.refused.is_empty() {
-            notes.push(format!("Left out, as this version refuses the value: {}.", import.refused.join(", ")));
+            let keys = import.refused.join(", ");
+            notes.push(worded(&self.ui, en("Left out, as this version refuses the value: {keys}."), &[("keys", &keys)]));
         }
         if import.unknown > 0 {
-            notes.push(format!("{} not in this version {} skipped.", plural(import.unknown, "setting"), if import.unknown == 1 { "is" } else { "are" }));
+            notes.push(counted(
+                &self.ui,
+                import.unknown,
+                en("1 setting not in this version is skipped."),
+                en("{count} settings not in this version are skipped."),
+                &[],
+            ));
         }
         let note = notes.join(" ");
         if picks.is_empty() && import.refused.is_empty() {
-            return self.success(format!("Nothing to import: {} has these settings already.", profile_name(resolved.profile.as_deref())));
+            return self.success(about_profile(
+                &self.ui,
+                resolved.profile.as_deref(),
+                en("Nothing to import: the default profile has these settings already."),
+                en("Nothing to import: profile {name} has these settings already."),
+                &[],
+            ));
         }
         if picks.is_empty() {
-            return self.app().set_message(s(format!("Nothing to import. {note}")));
+            return self.app().set_message(s(worded(&self.ui, en("Nothing to import. {note}"), &[("note", &note)])));
         }
         self.show_dialog(Dialog { from: Some(file.to_owned()), profile: resolved.profile, picks: sorted(picks), open: BTreeSet::new(), note, refused: None });
     }
@@ -272,22 +303,25 @@ impl App {
             app.set_transfer_items(Default::default());
             return;
         };
-        let profile = profile_name(dialog.profile.as_deref());
+        let profile = dialog.profile.as_deref();
         app.set_transfer_import(dialog.from.is_some());
         app.set_transfer_title(s(match dialog.from {
-            Some(_) => "Import settings".to_owned(),
-            None => "Export settings".to_owned(),
+            Some(_) => en("Import settings"),
+            None => en("Export settings"),
         }));
         app.set_transfer_source(s(match &dialog.from {
-            Some(file) => format!("From {} into {profile}", file.file_name().unwrap_or_default().to_string_lossy()),
-            None => format!("From {profile}"),
+            Some(file) => {
+                let file = file.file_name().unwrap_or_default().to_string_lossy();
+                about_profile(&self.ui, profile, en("From {file} into the default profile"), en("From {file} into profile {name}"), &[("file", &file)])
+            }
+            None => about_profile(&self.ui, profile, en("From the default profile"), en("From profile {name}"), &[]),
         }));
         app.set_transfer_note(s(match dialog.refused {
-            Some(why) if dialog.note.is_empty() => why.to_owned(),
-            Some(why) => format!("{why}\n{}", dialog.note),
+            Some(why) if dialog.note.is_empty() => worded(&self.ui, why, &[]),
+            Some(why) => format!("{}\n{}", worded(&self.ui, why, &[]), dialog.note),
             None => dialog.note.clone(),
         }));
-        app.set_transfer_items(model(dialog.items()));
+        app.set_transfer_items(model(dialog.items(&self.ui)));
         app.set_transfer_picked(i32::try_from(dialog.picked().len()).unwrap_or(i32::MAX));
         app.set_transfer_open(true);
     }
@@ -299,7 +333,7 @@ impl App {
             *self.transfer.borrow_mut() = Some(dialog);
             return;
         }
-        let profile = profile_name(dialog.profile.as_deref());
+        let profile = dialog.profile.clone();
         if dialog.from.is_some() {
             let file = {
                 let state = self.state.borrow();
@@ -307,9 +341,9 @@ impl App {
                 match (state.activity, snapshot) {
                     _ if state.profile != dialog.profile => Err(None),
                     (Activity::Idle, Some(snapshot)) => Ok(snapshot.file()),
-                    (Activity::Idle, None) => Err(Some("Not imported: the profile was still loading. Try again.")),
-                    (Activity::Playing, _) => Err(Some("Not imported: the title was running. Try again after it closes.")),
-                    _ => Err(Some("Not imported: the launcher was busy. Try again when it is done.")),
+                    (Activity::Idle, None) => Err(Some(en("Not imported: the profile was still loading. Try again."))),
+                    (Activity::Playing, _) => Err(Some(en("Not imported: the title was running. Try again after it closes."))),
+                    _ => Err(Some(en("Not imported: the launcher was busy. Try again when it is done."))),
                 }
             };
             let file = match file {
@@ -321,7 +355,7 @@ impl App {
                 }
                 Err(None) => {
                     self.show_transfer();
-                    return self.app().set_message(s("Settings not imported. Reopen the profile and try again."));
+                    return self.app().set_message(s(en("Settings not imported. Reopen the profile and try again.")));
                 }
             };
             let changes: Vec<(&str, Option<&Value>)> = picked.iter().map(|(key, value)| (key.as_str(), value.as_ref())).collect();
@@ -330,7 +364,14 @@ impl App {
             let ok = result.is_ok();
             self.wrote(result);
             if ok {
-                self.success(format!("{} imported into {profile}.", plural(picked.len(), "setting")));
+                let count = picked.len().to_string();
+                let said = match (picked.len(), profile.is_some()) {
+                    (1, false) => en("1 setting imported into the default profile."),
+                    (_, false) => en("{count} settings imported into the default profile."),
+                    (1, true) => en("1 setting imported into profile {name}."),
+                    (_, true) => en("{count} settings imported into profile {name}."),
+                };
+                self.success(worded(&self.ui, said, &[("count", &count), ("name", profile.as_deref().unwrap_or_default())]));
             }
             return;
         }
@@ -339,15 +380,15 @@ impl App {
             Some(profile) => format!("pengvin-{profile}.toml"),
             None => "pengvin-settings.toml".to_owned(),
         };
-        let Some(destination) = pengvin_gui::pick_save_file("Export settings", &name) else {
+        let Some(destination) = pengvin_gui::pick_save_file(&worded(&self.ui, en("Export settings"), &[]), &name) else {
             *self.transfer.borrow_mut() = Some(dialog);
             return;
         };
         let written = transfer::export(&values).and_then(|text| std::fs::write(&destination, text).map_err(|error| error.to_string()));
         self.show_transfer();
         match written {
-            Ok(()) => self.success(format!("{} saved to {}", plural(values.len(), "setting"), short(&destination))),
-            Err(why) => self.app().set_message(s(format!("Couldn’t export settings: {why}"))),
+            Ok(()) => self.success(counted(&self.ui, values.len(), en("1 setting saved to {path}"), en("{count} settings saved to {path}"), &[("path", &short(&destination))])),
+            Err(why) => self.app().set_message(s(worded(&self.ui, en("Couldn’t export settings: {error}"), &[("error", &why)]))),
         }
     }
 

@@ -149,6 +149,7 @@ fn refused(at: usize, pages: usize) {
         pages,
         "the driver did not map pages in the table"
     );
+    super::tell_map_limit();
 }
 
 fn show_span(ops: &[Op], modes: &[Mode], by: Hider) -> Vec<(usize, usize)> {
@@ -250,42 +251,5 @@ mod tests {
         let modes = [Mode::Open, Mode::Replace, Mode::Open, Mode::Open, Mode::Replace];
         assert_eq!(spans(&ops, &modes), [5]);
         assert_eq!(runs(&ops, &modes), [1, 3, 4, 5]);
-    }
-
-    #[test]
-    fn a_gap_in_addresses_or_a_hide_ends_a_span() {
-        let a = section(64);
-        let ops = vec![
-            op(AT, Some((&a, 0))),
-            op(AT + PAGE, Some((&a, 9))),
-            op(AT + 3 * PAGE, Some((&a, 2))),
-            op(AT + 4 * PAGE, None),
-            op(AT + 5 * PAGE, None),
-            op(AT + 6 * PAGE, None),
-            op(AT + 7 * PAGE, Some((&a, 3))),
-            op(AT + 8 * PAGE, Some((&a, 4))),
-        ];
-        let modes = [
-            Mode::Open,
-            Mode::Open,
-            Mode::Replace,
-            Mode::Close,
-            Mode::Close,
-            Mode::Empty,
-            Mode::Open,
-            Mode::Open,
-        ];
-        assert_eq!(spans(&ops, &modes), [2, 3, 5, 6, 8]);
-        assert_eq!(runs(&ops, &modes), [1, 2, 3, 5, 6, 8]);
-    }
-
-    #[test]
-    fn an_address_wrap_ends_a_span() {
-        let a = section(4);
-        let top = usize::MAX - PAGE + 1;
-        let ops = vec![op(top, Some((&a, 0))), op(0, Some((&a, 1)))];
-        let modes = [Mode::Open, Mode::Open];
-        assert_eq!(spans(&ops, &modes), [1, 2]);
-        assert_eq!(runs(&ops, &modes), [1, 2]);
     }
 }

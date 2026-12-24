@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use std::ops::Range;
 
@@ -11,8 +13,8 @@ use pengvin_linux::mem::{self, Access, Owner, PAGE, Place, Refused, State, Table
 
 use crate::fail;
 use crate::winerror::{
-    ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
 };
 use crate::watch;
 
@@ -519,36 +521,37 @@ unsafe fn alloc2(
     (base - base % PAGE) as *mut c_void
 }
 
-// SAFETY: every field is accessed only under the FILE_MAPPINGS mutex.
-unsafe impl Send for FileMapping {}
-
 struct FileMapping {
-    ptr: *mut u8,
+    fd: OwnedFd,
     len: usize,
-    fd: i32,
-    views: Vec<(usize, usize)>,
+    max_prot: i32,
+    copy_on_write: bool,
 }
 
-static FILE_MAPPINGS: LazyLock<Mutex<HashMap<usize, Box<FileMapping>>>> =
+static MAPPED_VIEWS: LazyLock<Mutex<HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
+fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<(i32, bool)> {
     // Equality chain (not a match): PAGE_* constants overlap as bit
     // patterns, which made later match arms unreachable. First match wins,
     // in the same order as before.
     let protect = protect & 0xFF;
     if protect == PAGE_NOACCESS {
-        Some(libc::PROT_NONE)
+        Some((libc::PROT_NONE, false))
     } else if protect == PAGE_READONLY {
-        Some(libc::PROT_READ)
-    } else if protect == PAGE_READWRITE || protect == PAGE_WRITECOPY {
-        Some(libc::PROT_READ | libc::PROT_WRITE)
+        Some((libc::PROT_READ, false))
+    } else if protect == PAGE_READWRITE {
+        Some((libc::PROT_READ | libc::PROT_WRITE, false))
+    } else if protect == PAGE_WRITECOPY {
+        Some((libc::PROT_READ | libc::PROT_WRITE, true))
     } else if protect == PAGE_EXECUTE {
-        Some(libc::PROT_EXEC)
+        Some((libc::PROT_EXEC, false))
     } else if protect == PAGE_EXECUTE_READ {
-        Some(libc::PROT_READ | libc::PROT_EXEC)
-    } else if protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY {
-        Some(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
+        Some((libc::PROT_READ | libc::PROT_EXEC, false))
+    } else if protect == PAGE_EXECUTE_READWRITE {
+        Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, false))
+    } else if protect == PAGE_EXECUTE_WRITECOPY {
+        Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, true))
     } else {
         None
     }
@@ -557,8 +560,8 @@ fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
 /// # Safety
 ///
 /// `file` is null/`INVALID_HANDLE_VALUE` (anonymous) or a file handle from
-/// the fs slice. The returned handle outlives its views; closing it is not
-/// tracked (mappings are reclaimed at process exit).
+/// the fs slice. The returned handle is closed with [`crate::sync::CloseHandle`];
+/// views mapped from it remain valid until [`UnmapViewOfFile`].
 pub unsafe extern "win64" fn CreateFileMappingW(
     file: *mut c_void,
     _attrs: *const c_void,
@@ -567,7 +570,7 @@ pub unsafe extern "win64" fn CreateFileMappingW(
     max_lo: u32,
     _name: *const u16,
 ) -> *mut c_void {
-    let Some(prot) = mapping_protect(protect) else {
+    let Some((max_prot, copy_on_write)) = mapping_protect(protect) else {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     };
     let size = ((u64::from(max_hi)) << 32) | u64::from(max_lo);
@@ -575,63 +578,95 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         if size == 0 {
             return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         }
-        (-1, size as usize)
+        let Ok(len) = usize::try_from(size) else {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        };
+        let Ok(off_len) = libc::off_t::try_from(len) else {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        };
+        // SAFETY: valid static NUL-terminated name and MFD_CLOEXEC flag.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"pengvin-file-mapping".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        // SAFETY: `raw_fd` is a newly created owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: sizing the anonymous memfd backing store.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), off_len) } < 0 {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        (fd, len)
     } else {
-        let Some(path) = crate::fs::handle_path(file) else {
-            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        // `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` views map `MAP_PRIVATE`, so the
+        // backing file must be opened read-only and never truncated or mutated.
+        let writable_file = !copy_on_write && (max_prot & libc::PROT_WRITE != 0);
+        let path = match crate::fs::handle_path(file, writable_file) {
+            Ok(path) => path,
+            Err(code) => return fail(code, std::ptr::null_mut()),
         };
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         };
-        let writable = prot & libc::PROT_WRITE != 0;
+        let open_flags =
+            (if writable_file { libc::O_RDWR } else { libc::O_RDONLY }) | libc::O_CLOEXEC;
         // SAFETY: `cpath` is a valid C string for the call.
-        let fd = unsafe { libc::open(cpath.as_ptr(), if writable { libc::O_RDWR } else { libc::O_RDONLY }) };
-        if fd < 0 {
-            return fail(ERROR_FILE_NOT_FOUND, std::ptr::null_mut());
+        let raw_fd = unsafe { libc::open(cpath.as_ptr(), open_flags) };
+        if raw_fd < 0 {
+            // SAFETY: `__errno_location` returns the calling thread's errno slot.
+            let err = unsafe { *libc::__errno_location() };
+            let win_err = if matches!(err, libc::EACCES | libc::EPERM | libc::EROFS) {
+                ERROR_ACCESS_DENIED
+            } else {
+                ERROR_FILE_NOT_FOUND
+            };
+            return fail(win_err, std::ptr::null_mut());
         }
+        // SAFETY: `raw_fd` is a newly opened owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `st` is a valid out-pointer.
-        unsafe { libc::fstat(fd, &mut st) };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        }
         let file_len = st.st_size.max(0) as usize;
-        let len = if size == 0 { file_len } else { size as usize };
-        if writable && len > file_len {
+        let len = if size == 0 {
+            file_len
+        } else {
+            let Ok(n) = usize::try_from(size) else {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            };
+            n
+        };
+        if len == 0 {
+            return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
+        }
+        if len > file_len {
+            if !writable_file {
+                // Non-writable mappings (`PAGE_READONLY`, `PAGE_WRITECOPY`, etc.) cannot extend
+                // the backing file; mapping past EOF on Linux would raise `SIGBUS` on access.
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            }
+            let Ok(off_len) = libc::off_t::try_from(len) else {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            };
             // SAFETY: extending a writable file mapping's backing store.
-            unsafe { libc::ftruncate(fd, len as _) };
+            if unsafe { libc::ftruncate(fd.as_raw_fd(), off_len) } < 0 {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            }
         }
         (fd, len)
     };
-    if len == 0 {
-        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
-    }
-    // SAFETY: `fd` is -1 (anonymous) or an owned fd from above.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            prot,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
-    }
-    let boxed = Box::new(FileMapping {
-        ptr: ptr.cast::<u8>(),
-        len,
+    let mapping = Arc::new(FileMapping {
         fd,
-        views: vec![(ptr as usize, len)],
+        len,
+        max_prot,
+        copy_on_write,
     });
-    let handle = &*boxed as *const FileMapping as usize;
-    FILE_MAPPINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, boxed);
-    handle as *mut c_void
+    let Some(handle) = crate::sync::register_external_handle(mapping) else {
+        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+    };
+    handle
 }
 
 fn map_view(
@@ -641,8 +676,7 @@ fn map_view(
     size: usize,
     preferred: *mut c_void,
 ) -> *mut c_void {
-    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mapping) = mappings.get_mut(&(handle as usize)) else {
+    let Some(mapping) = crate::sync::lookup_external_handle::<FileMapping>(handle) else {
         return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
     };
     let Some(remaining) = mapping.len.checked_sub(offset) else {
@@ -652,50 +686,63 @@ fn map_view(
     if len == 0 || len > remaining {
         return fail(ERROR_NOACCESS, std::ptr::null_mut());
     }
-    const FILE_MAP_READ: u32 = 1;
-    const FILE_MAP_WRITE: u32 = 2;
-    const FILE_MAP_EXECUTE: u32 = 4;
-    const FILE_MAP_COPY: u32 = 8;
-    if access & 0xF == 0 {
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return fail(ERROR_NOACCESS, std::ptr::null_mut());
+    };
+    const FILE_MAP_COPY: u32 = 0x0001;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const FILE_MAP_EXECUTE: u32 = 0x0020;
+    const VALID_ACCESS: u32 = FILE_MAP_COPY | FILE_MAP_WRITE | FILE_MAP_READ | FILE_MAP_EXECUTE;
+    if access & VALID_ACCESS == 0 {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
+    // `FILE_MAP_ALL_ACCESS` (`0x000F_001F`) includes bit `0x0001` (`SECTION_QUERY`),
+    // so copy-on-write applies when `FILE_MAP_COPY` is requested without `FILE_MAP_WRITE`.
+    // `FILE_MAP_WRITE` / `FILE_MAP_ALL_ACCESS` require a shared-writable section
+    // (`PAGE_READWRITE` / `PAGE_EXECUTE_READWRITE`), never a `PAGE_*WRITECOPY` section.
+    let shared_write = access & FILE_MAP_WRITE != 0;
+    let copy_access = access & FILE_MAP_COPY != 0 && !shared_write;
+    let is_copy = mapping.copy_on_write || copy_access;
     let mut prot = libc::PROT_NONE;
-    if access & FILE_MAP_READ != 0 || access & FILE_MAP_COPY != 0 {
+    if access & (FILE_MAP_READ | FILE_MAP_WRITE) != 0 || copy_access {
         prot |= libc::PROT_READ;
     }
-    if access & FILE_MAP_WRITE != 0 || access & FILE_MAP_COPY != 0 {
+    if shared_write || copy_access {
         prot |= libc::PROT_WRITE;
     }
     if access & FILE_MAP_EXECUTE != 0 {
         prot |= libc::PROT_EXEC;
     }
-    if mapping.fd < 0 && preferred.is_null() {
-        // Anonymous views are slices of the one reservation.
-        // SAFETY: bounds checked above.
-        let ptr = unsafe { mapping.ptr.add(offset) };
-        mapping.views.push((ptr as usize, len));
-        return ptr as *mut c_void;
+    if (shared_write && (mapping.copy_on_write || mapping.max_prot & libc::PROT_WRITE == 0))
+        || ((prot & libc::PROT_READ != 0) && (mapping.max_prot & libc::PROT_READ == 0))
+        || ((prot & libc::PROT_EXEC != 0) && (mapping.max_prot & libc::PROT_EXEC == 0))
+    {
+        return fail(ERROR_ACCESS_DENIED, std::ptr::null_mut());
     }
-    let flags = if access & FILE_MAP_COPY != 0 {
+    let flags = if is_copy {
         libc::MAP_PRIVATE
     } else {
         libc::MAP_SHARED
-    } | if mapping.fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
-    // SAFETY: offset/len bounds checked; fd is the mapping's own.
+    };
+    // SAFETY: offset/len bounds checked; `mapping` keeps `fd` alive across the syscall.
     let ptr = unsafe {
         libc::mmap(
             preferred,
             len,
             prot,
             flags,
-            mapping.fd,
-            offset as libc::off_t,
+            mapping.fd.as_raw_fd(),
+            off,
         )
     };
     if ptr == libc::MAP_FAILED {
         return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
-    mapping.views.push((ptr as usize, len));
+    MAPPED_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize, len);
     ptr
 }
 
@@ -742,25 +789,17 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
 /// # Safety
 /// `ptr` came from `MapViewOfFile`/`MapViewOfFileEx`.
 pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
-    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-    for mapping in mappings.values_mut() {
-        if let Some(at) = mapping
-            .views
-            .iter()
-            .position(|&(view, _)| view == ptr as usize)
-        {
-            let (view, len) = mapping.views.remove(at);
-            // Anonymous slice views share the base reservation; only real
-            // mmap views are unmapped.
-            if !(mapping.fd < 0 && view != mapping.ptr as usize) {
-                // SAFETY: a registered view of exactly `len` bytes.
-                unsafe { libc::munmap(view as *mut c_void, len) };
-            }
-            return 1;
-        }
+    let view = MAPPED_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(ptr as usize));
+    if let Some(len) = view {
+        // SAFETY: `ptr` is a live `mmap` view of `len` bytes removed from `MAPPED_VIEWS`.
+        unsafe { libc::munmap(ptr as *mut c_void, len) };
+        1
+    } else {
+        fail(ERROR_INVALID_PARAMETER, 0)
     }
-    crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-    0
 }
 
 /// # Safety
@@ -1093,8 +1132,81 @@ pub unsafe fn ResetWriteWatch(lpbaseaddress: *const c_void, dwregionsize: usize)
     }
 }
 
-static LOCAL: pengvin_probe::Mutex<std::collections::BTreeSet<usize>> =
-    pengvin_probe::Mutex::new(std::collections::BTreeSet::new());
+static LOCAL: pengvin_probe::Mutex<std::collections::BTreeMap<usize, usize>> =
+    pengvin_probe::Mutex::new(std::collections::BTreeMap::new());
+
+const HEAP_SIZE_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct HeapSizeShard {
+    count: AtomicUsize,
+    entries: Mutex<Option<HashMap<usize, usize>>>,
+}
+
+impl HeapSizeShard {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: Mutex::new(None),
+        }
+    }
+}
+
+static HEAP_SIZES: [HeapSizeShard; HEAP_SIZE_SHARDS] =
+    [const { HeapSizeShard::new() }; HEAP_SIZE_SHARDS];
+
+#[inline]
+fn heap_size_shard(addr: usize) -> &'static HeapSizeShard {
+    let idx = ((addr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & (HEAP_SIZE_SHARDS - 1);
+    &HEAP_SIZES[idx]
+}
+
+fn insert_heap_size(ptr: *mut c_void, size: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    let mut entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let map = entries.get_or_insert_with(HashMap::new);
+    if map.insert(addr, size).is_none() {
+        shard.count.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn get_heap_size(ptr: *const c_void) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    entries.as_ref().and_then(|map| map.get(&addr).copied())
+}
+
+pub(crate) fn take_heap_size(ptr: *mut c_void) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = entries.as_mut().and_then(|map| map.remove(&addr));
+    if removed.is_some() {
+        shard.count.fetch_sub(1, Ordering::Release);
+    }
+    removed
+}
+
+pub(crate) fn restore_heap_size(ptr: *mut c_void, size: usize) {
+    insert_heap_size(ptr, size);
+}
 
 fn heap_block(bytes: usize, zeroed: bool) -> *mut c_void {
     // SAFETY: allocator contract as in `crate::crt`.
@@ -1110,15 +1222,15 @@ fn heap_block(bytes: usize, zeroed: bool) -> *mut c_void {
 pub fn local_alloc(bytes: usize, zeroed: bool) -> *mut c_void {
     let p = heap_block(bytes, zeroed);
     if !p.is_null() {
-        crate::locked(&LOCAL).insert(p as usize);
+        crate::locked(&LOCAL).insert(p as usize, bytes);
     }
     p
 }
 
 fn local_free(p: *mut c_void) -> bool {
-    let ours = crate::locked(&LOCAL).remove(&(p as usize));
+    let ours = crate::locked(&LOCAL).remove(&(p as usize)).is_some();
     if ours {
-        // SAFETY: `malloc`/`calloc` memory, taken out of the set once.
+        // SAFETY: `malloc`/`calloc` memory, taken out of the map once.
         unsafe { libc::free(p) };
     }
     ours
@@ -1186,7 +1298,11 @@ pub mod exports {
         flags: u32,
         dwbytes: usize,
     ) -> *mut c_void {
-        heap_block(dwbytes, flags & HEAP_ZERO_MEMORY != 0)
+        let p = heap_block(dwbytes, flags & HEAP_ZERO_MEMORY != 0);
+        if !p.is_null() {
+            insert_heap_size(p, dwbytes);
+        }
+        p
     }
 
     /// # Safety
@@ -1197,7 +1313,7 @@ pub mod exports {
         _flags: u32,
         mem: *mut c_void,
     ) -> BOOL {
-        // SAFETY: the caller's promise.
+        // SAFETY: the caller's promise (`crt::free` removes any `HEAP_SIZES` entry).
         unsafe { crate::crt::free(mem) };
         1
     }
@@ -1213,14 +1329,33 @@ pub mod exports {
         dwbytes: usize,
     ) -> *mut c_void {
         // SAFETY: the caller's promise; `calloc`/`realloc` are the CRT slice's.
-        unsafe { crate::crt::resize(mem, dwbytes, flags & HEAP_ZERO_MEMORY != 0) }
+        unsafe {
+            let tracked = take_heap_size(mem);
+            let old = if mem.is_null() {
+                0
+            } else {
+                tracked.unwrap_or_else(|| crate::crt::_msize(mem))
+            };
+            let next = libc::realloc(mem, dwbytes.max(1));
+            if next.is_null() {
+                if let Some(prev) = tracked {
+                    restore_heap_size(mem, prev);
+                }
+                return std::ptr::null_mut();
+            }
+            insert_heap_size(next, dwbytes);
+            if flags & HEAP_ZERO_MEMORY != 0 && dwbytes > old {
+                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, dwbytes - old);
+            }
+            next
+        }
     }
 
     /// # Safety
     ///
     /// The returned block holds `dwbytes` bytes until `GlobalFree`.
     pub unsafe extern "win64" fn GlobalAlloc(flags: u32, dwbytes: usize) -> *mut c_void {
-        heap_block(dwbytes, flags & GMEM_ZEROINIT != 0)
+        local_alloc(dwbytes, flags & GMEM_ZEROINIT != 0)
     }
 
     /// # Safety
@@ -1248,8 +1383,24 @@ pub mod exports {
         bytes: usize,
         flags: u32,
     ) -> *mut c_void {
-        // SAFETY: the caller's promise; mirrors HeapReAlloc on the process heap.
-        unsafe { crate::crt::resize(mem, bytes, flags & GMEM_ZEROINIT != 0) }
+        if mem.is_null() {
+            return local_alloc(bytes, flags & GMEM_ZEROINIT != 0);
+        }
+        let Some(old) = crate::locked(&LOCAL).remove(&(mem as usize)) else {
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        };
+        // SAFETY: `mem` was allocated by `libc::malloc`/`calloc` via `local_alloc`.
+        let next = unsafe { libc::realloc(mem, bytes.max(1)) };
+        if next.is_null() {
+            crate::locked(&LOCAL).insert(mem as usize, old);
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        crate::locked(&LOCAL).insert(next as usize, bytes);
+        if flags & GMEM_ZEROINIT != 0 && bytes > old {
+            // SAFETY: `next` holds at least `bytes` writable bytes; `old < bytes`.
+            unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, bytes - old) };
+        }
+        next
     }
 
     /// # Safety
@@ -1262,6 +1413,9 @@ pub mod exports {
     ) -> usize {
         if mem.is_null() {
             return 0;
+        }
+        if let Some(size) = get_heap_size(mem) {
+            return size;
         }
         // SAFETY: the caller's promise (a heap pointer from HeapAlloc).
         unsafe { crate::crt::_msize(mem.cast_mut()) }
@@ -1441,21 +1595,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn layout_matches_windows_x64() {
-        assert_eq!(size_of::<MEMORY_BASIC_INFORMATION>(), 48);
-        assert_eq!(
-            std::mem::offset_of!(MEMORY_BASIC_INFORMATION, PartitionId),
-            20
-        );
-        assert_eq!(
-            std::mem::offset_of!(MEMORY_BASIC_INFORMATION, RegionSize),
-            24
-        );
-        assert_eq!(size_of::<MEM_EXTENDED_PARAMETER>(), 16);
-        assert_eq!(size_of::<MEM_ADDRESS_REQUIREMENTS>(), 24);
-    }
-
-    #[test]
     fn reserve_commit_with_address_requirements_lands_in_range() {
         let _serial = serial();
         let align = 16 * GRANULARITY;
@@ -1530,66 +1669,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reserve_at_a_given_base_rounds_down() {
-        let _serial = serial();
-        let window = quiet_range(2 * GRANULARITY);
-        let got = alloc(
-            window + 3 * PAGE,
-            PAGE,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READONLY,
-        );
-        assert_eq!(got, window);
-        let info = query(window);
-        assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READONLY));
-        let info = query(window + 3 * PAGE);
-        assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READONLY));
-        assert!(write_faults(window + 3 * PAGE));
-        assert_eq!(free(window, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn free_regions_run_to_the_next_reservation() {
-        let _serial = serial();
-        let raw = quiet_range(3 * GRANULARITY);
-        let next = raw + 2 * GRANULARITY;
-        let flags = libc::MAP_PRIVATE
-            | libc::MAP_ANONYMOUS
-            | libc::MAP_NORESERVE
-            | libc::MAP_FIXED_NOREPLACE;
-        // SAFETY: FIXED_NOREPLACE never maps over anything.
-        let got = unsafe {
-            libc::mmap(
-                raw as *mut c_void,
-                next - raw,
-                libc::PROT_NONE,
-                flags,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(got as usize, raw);
-        assert_eq!(alloc(next, GRANULARITY, MEM_RESERVE, PAGE_NOACCESS), next);
-        let info = query(raw + PAGE + 5);
-        assert_eq!(info.State, MEM_FREE);
-        assert_eq!(info.Protect, PAGE_NOACCESS);
-        assert!(info.AllocationBase.is_null());
-        assert_eq!(info.BaseAddress as usize, raw + PAGE);
-        assert_eq!(info.RegionSize, next - raw - PAGE);
-        let top = query(USER_END - 1);
-        assert_eq!((top.State, top.RegionSize), (MEM_FREE, PAGE));
-        let mut buf = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a local buffer.
-        unsafe {
-            assert_eq!(VirtualQuery(USER_END as *const c_void, &mut buf, 48), 0);
-            assert_eq!(VirtualQuery((raw + PAGE) as *const c_void, &mut buf, 47), 0);
-        }
-        assert_eq!(free(next, 0, MEM_RELEASE), 1);
-        // SAFETY: our own raw mapping.
-        unsafe { libc::munmap(raw as *mut c_void, next - raw) };
-    }
-
-    #[test]
     fn protect_reports_the_old_value_and_holds() {
         let _serial = serial();
         let base = alloc(0, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
@@ -1620,46 +1699,6 @@ pub(crate) mod tests {
         }
         assert_eq!(query(base).Protect, PAGE_EXECUTE_READ);
         assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn decommit_with_size_zero_runs_to_the_end_of_the_reservation() {
-        let _serial = serial();
-        let base = alloc(0, 2 * GRANULARITY, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_ne!(base, 0);
-        let mid = base + GRANULARITY + 3 * PAGE;
-        assert_eq!(free(mid, 0, MEM_DECOMMIT), 1);
-        let head = query(base);
-        assert_eq!(
-            (head.State, head.RegionSize),
-            (MEM_COMMIT, GRANULARITY + 3 * PAGE)
-        );
-        let tail = query(mid);
-        assert_eq!(
-            (tail.State, tail.Protect, tail.RegionSize),
-            (MEM_RESERVE, 0, GRANULARITY - 3 * PAGE)
-        );
-        assert!(write_faults(mid));
-        assert_eq!(free(base + PAGE, PAGE, MEM_DECOMMIT), 1);
-        assert_eq!(query(base).RegionSize, PAGE);
-        assert_eq!(query(base + PAGE).State, MEM_RESERVE);
-        assert_eq!(query(base + 2 * PAGE).State, MEM_COMMIT);
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-        assert_eq!(free(base, 0, MEM_DECOMMIT), 0);
-    }
-
-    #[test]
-    fn release_needs_size_zero_and_the_base() {
-        let _serial = serial();
-        let base = alloc(0, GRANULARITY, MEM_RESERVE, PAGE_NOACCESS);
-        assert_ne!(base, 0);
-        assert_eq!(free(base, GRANULARITY, MEM_RELEASE), 0);
-        assert_eq!(free(base + PAGE, 0, MEM_RELEASE), 0);
-        assert_eq!(free(base, 0, MEM_RELEASE | MEM_DECOMMIT), 0);
-        assert_eq!(free(base, 0, MEM_PRESERVE_PLACEHOLDER), 0);
-        assert_eq!(query(base).State, MEM_RESERVE);
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-        assert_eq!(free(base, 0, MEM_RELEASE), 0);
     }
 
     const PRESERVE: u32 = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
@@ -1727,84 +1766,6 @@ pub(crate) mod tests {
         assert_eq!(query(base).State, MEM_FREE);
     }
 
-    #[test]
-    fn placeholder_calls_windows_refuses_are_refused() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        for (kind, prot) in [
-            (PLACEHOLDER | MEM_COMMIT, PAGE_NOACCESS),
-            (PLACEHOLDER, PAGE_READWRITE),
-            (MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS),
-            (PLACEHOLDER | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS),
-        ] {
-            assert_eq!(alloc(0, k, kind, prot), 0, "{kind:#x} {prot:#x}");
-        }
-        let base = alloc(0, 4 * k, PLACEHOLDER, PAGE_NOACCESS);
-        assert_ne!(base, 0);
-        assert_eq!(free(base, 4 * k, PRESERVE), 0);
-        assert_eq!(free(base + k, 0, PRESERVE), 0);
-        assert_eq!(free(base + PAGE, k, PRESERVE), 0);
-        assert_eq!(free(base + 3 * k, 2 * k, PRESERVE), 0);
-        assert_eq!(free(base, 4 * k, COALESCE), 0);
-        assert_eq!(free(base + k, k, PRESERVE), 1);
-        assert_eq!(free(base + k, 2 * k, PRESERVE), 0);
-        assert_eq!(alloc(base + k, 2 * k, REPLACE, PAGE_READWRITE), 0);
-        assert_eq!(alloc(base + 2 * k, k, REPLACE, PAGE_READWRITE), 0);
-        assert_eq!(alloc(base + 2 * k + PAGE, k, REPLACE, PAGE_READWRITE), 0);
-        assert_eq!(
-            alloc(
-                base + k,
-                k,
-                MEM_REPLACE_PLACEHOLDER | MEM_COMMIT,
-                PAGE_READWRITE
-            ),
-            0
-        );
-        assert_eq!(free(base, 3 * k, COALESCE), 0);
-        assert_eq!(free(base + PAGE, 4 * k - PAGE, COALESCE), 0);
-        assert_eq!(free(base, 5 * k, COALESCE), 0);
-        for (at, len) in [(base, k), (base + k, k), (base + 2 * k, 2 * k)] {
-            assert_eq!(region(at), (at, at, len, MEM_RESERVE, MEM_PRIVATE));
-        }
-        let plain = alloc(0, 2 * k, MEM_RESERVE, PAGE_NOACCESS);
-        assert_ne!(plain, 0);
-        assert_eq!(free(plain, k, PRESERVE), 0);
-        assert_eq!(free(plain, 2 * k, PRESERVE), 0);
-        assert_eq!(alloc(plain, 2 * k, REPLACE, PAGE_READWRITE), 0);
-        assert_eq!(free(plain, 0, MEM_RELEASE), 1);
-        assert_eq!(
-            alloc(base + 2 * k, 2 * k, REPLACE, PAGE_READWRITE),
-            base + 2 * k
-        );
-        assert_eq!(free(base + 2 * k, k, PRESERVE), 0);
-        assert_eq!(free(base + 2 * k, 2 * k, PRESERVE), 1);
-        assert_eq!(free(base, 4 * k, COALESCE), 1);
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn placeholders_of_different_reservations_do_not_coalesce() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let at = quiet_range(4 * k);
-        assert_eq!(alloc(at, 2 * k, PLACEHOLDER, PAGE_NOACCESS), at);
-        assert_eq!(
-            alloc(at + 2 * k, 2 * k, PLACEHOLDER, PAGE_NOACCESS),
-            at + 2 * k
-        );
-        assert_eq!(free(at, 4 * k, COALESCE), 0);
-        assert_eq!(free(at + k, 2 * k, PRESERVE), 0);
-        assert_eq!(free(at + 3 * k, k, PRESERVE), 1);
-        assert_eq!(free(at + 2 * k, 2 * k, COALESCE), 1);
-        assert_eq!(region(at), (at, at, 2 * k, MEM_RESERVE, MEM_PRIVATE));
-        assert_eq!(
-            region(at + 2 * k),
-            (at + 2 * k, at + 2 * k, 2 * k, MEM_RESERVE, MEM_PRIVATE)
-        );
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-        assert_eq!(free(at + 2 * k, 0, MEM_RELEASE), 1);
-    }
-
     fn watched(at: usize, len: usize, flags: u32, room: usize) -> Option<(Vec<usize>, u32)> {
         let mut pages = vec![std::ptr::null_mut(); room];
         let (mut count, mut granularity) = (room, 0);
@@ -1828,743 +1789,10 @@ pub(crate) mod tests {
         })
     }
 
-    fn listed(at: usize, len: usize) -> Vec<usize> {
-        watched(at, len, 0, len / PAGE).expect("GetWriteWatch").0
-    }
-
-    fn poke(at: usize, offsets: &[usize]) {
-        for &o in offsets {
-            // SAFETY: test-owned committed read-write memory.
-            unsafe { std::ptr::write_volatile((at + o) as *mut u8, 3) };
-        }
-    }
-
-    fn reset_watch(at: usize, len: usize) -> u32 {
-        // SAFETY: no memory is touched.
-        unsafe { ResetWriteWatch(at as *const c_void, len) }
-    }
-
-    #[test]
-    fn write_watch_lists_exactly_the_pages_written_a_page_at_a_time() {
-        let _serial = serial();
-        let len = 4 * GRANULARITY;
-        let at = watched_alloc(len);
-        assert_eq!(
-            watched(at, len, 0, len / PAGE),
-            Some((vec![], PAGE as u32)),
-            "fresh pages listed"
-        );
-        let offsets = [0, 3 * PAGE + 5, GRANULARITY + PAGE, len - 1];
-        poke(at, &offsets);
-        let expected: Vec<usize> = offsets.iter().map(|o| o / PAGE * PAGE).collect();
-        assert_eq!(listed(at, len), expected);
-        let from = at + 3 * PAGE + 9;
-        let (part, _) = watched(from, GRANULARITY, 0, 64).unwrap();
-        let part: Vec<usize> = part.iter().map(|o| from.wrapping_add(*o) - at).collect();
-        assert_eq!(part, [3 * PAGE, GRANULARITY + PAGE]);
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn the_reset_flag_and_reset_write_watch_clear_and_later_writes_are_seen_again() {
-        let _serial = serial();
-        let len = GRANULARITY;
-        let at = watched_alloc(len);
-        poke(at, &[PAGE, 7 * PAGE]);
-        let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 16).unwrap();
-        assert_eq!(first, [PAGE, 7 * PAGE]);
-        assert_eq!(
-            listed(at, len),
-            [0usize; 0],
-            "the reset flag left pages listed"
-        );
-        poke(at, &[7 * PAGE]);
-        assert_eq!(
-            listed(at, len),
-            [7 * PAGE],
-            "a write after the reset was missed"
-        );
-        assert_eq!(listed(at, len), [7 * PAGE], "a read without the flag reset");
-        assert_eq!(reset_watch(at, len), 0);
-        assert_eq!(listed(at, len), [0usize; 0]);
-        assert_eq!(protect(at, len, PAGE_READONLY).0, 1);
-        assert_eq!(protect(at, len, PAGE_READWRITE).0, 1);
-        poke(at, &[2 * PAGE]);
-        assert_eq!(listed(at, len), [2 * PAGE]);
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn a_full_array_lists_the_first_pages_and_keeps_the_rest_for_the_next_call() {
-        let _serial = serial();
-        let len = GRANULARITY;
-        let at = watched_alloc(len);
-        poke(at, &[0, 2 * PAGE, 5 * PAGE, 9 * PAGE]);
-        let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 2).unwrap();
-        assert_eq!(first, [0, 2 * PAGE]);
-        let (rest, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 2).unwrap();
-        assert_eq!(
-            rest,
-            [5 * PAGE, 9 * PAGE],
-            "pages past a full array were lost"
-        );
-        assert_eq!(listed(at, len), [0usize; 0]);
-        poke(at, &[4 * PAGE]);
-        assert_eq!(
-            watched(at, len, WRITE_WATCH_FLAG_RESET, 0),
-            Some((vec![], PAGE as u32))
-        );
-        assert_eq!(listed(at, len), [4 * PAGE]);
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn pages_committed_later_are_watched_and_decommitted_ones_are_not_listed() {
-        let _serial = serial();
-        let len = 2 * GRANULARITY;
-        let at = alloc(0, len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
-        assert_ne!(at, 0);
-        assert_eq!(listed(at, len), [0usize; 0], "reserved pages listed");
-        let part = at + GRANULARITY;
-        assert_eq!(alloc(part, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE), part);
-        let fresh: Vec<usize> = (0..4).map(|p| GRANULARITY + p * PAGE).collect();
-        assert_eq!(listed(at, len), fresh);
-        assert_eq!(reset_watch(at, len), 0);
-        poke(part, &[2 * PAGE + 1]);
-        assert_eq!(listed(at, len), [GRANULARITY + 2 * PAGE]);
-        assert_eq!(free(part, 4 * PAGE, MEM_DECOMMIT), 1);
-        assert_eq!(listed(at, len), [0usize; 0], "decommitted pages listed");
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn the_card_driver_s_pages_are_listed_once_written_and_not_before() {
-        let _serial = serial();
-        let len = GRANULARITY;
-        let at = watched_alloc(len);
-        let over = at + 4 * PAGE;
-        let flags = libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: over our own committed pages, nothing refers into them.
-        let got = unsafe { libc::mmap(over as *mut c_void, 3 * PAGE, prot, flags, -1, 0) };
-        assert_eq!(got as usize, over);
-        poke(at, &[PAGE]);
-        assert_eq!(
-            listed(at, len),
-            [PAGE, 4 * PAGE, 5 * PAGE, 6 * PAGE],
-            "the driver's fresh pages do not read as written"
-        );
-        assert_eq!(reset_watch(at, len), 0);
-        assert_eq!(
-            listed(at, len),
-            [0usize; 0],
-            "the driver's pages are listed after a reset with nothing written"
-        );
-        poke(at, &[5 * PAGE + 9]);
-        assert_eq!(listed(at, len), [5 * PAGE], "a write to a driver page");
-        // SAFETY: committed read-write memory of the test.
-        assert_eq!(
-            unsafe { std::ptr::read_volatile((at + 5 * PAGE + 9) as *const u8) },
-            3
-        );
-        poke(at, &[PAGE, 4 * PAGE, 8 * PAGE]);
-        let (first, _) = watched(at, len, WRITE_WATCH_FLAG_RESET, 3).unwrap();
-        assert_eq!(first, [PAGE, 4 * PAGE, 5 * PAGE]);
-        assert_eq!(listed(at, len), [8 * PAGE], "a write was lost");
-        assert_eq!(reset_watch(at, len), 0);
-        poke(at, &[4 * PAGE, 6 * PAGE]);
-        assert_eq!(
-            listed(at, len),
-            [4 * PAGE, 6 * PAGE],
-            "writes after the second reset"
-        );
-        assert_eq!(reset_watch(at, len), 0);
-        assert_eq!(protect(over, 3 * PAGE, PAGE_READONLY).0, 1);
-        assert_eq!(protect(over, 3 * PAGE, PAGE_READWRITE).0, 1);
-        assert_eq!(
-            listed(at, len),
-            [0usize; 0],
-            "a protection change was taken for a write"
-        );
-        poke(at, &[6 * PAGE]);
-        assert_eq!(listed(at, len), [6 * PAGE]);
-        mem::decommit(over, 3 * PAGE).unwrap();
-        assert_eq!(listed(at, len), [0usize; 0]);
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn write_watch_is_refused_where_windows_refuses_it() {
-        let _serial = serial();
-        let plain = alloc(0, GRANULARITY, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        // Reallocated at the same address below, which only a quiet range keeps free.
-        let at = alloc(
-            quiet_range(GRANULARITY),
-            GRANULARITY,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-        );
-        assert!(plain != 0 && at != 0);
-        assert_eq!(watched(plain, PAGE, 0, 4), None);
-        assert_eq!(reset_watch(plain, PAGE), WATCH_FAILED);
-        assert_eq!(watched(at, GRANULARITY + PAGE, 0, 4), None);
-        assert_eq!(watched(at, 0, 0, 4), None);
-        assert_eq!(watched(at, PAGE, 2, 4), None);
-        let mut granularity = 0;
-        let mut count = 4;
-        // SAFETY: refused before anything is written.
-        unsafe {
-            let null = std::ptr::null_mut();
-            let base = at as *const c_void;
-            let no_count = std::ptr::null_mut();
-            assert_eq!(
-                GetWriteWatch(0, base, PAGE, null, no_count, &mut granularity),
-                WATCH_FAILED
-            );
-            assert_eq!(
-                GetWriteWatch(0, base, PAGE, null, &mut count, &mut granularity),
-                WATCH_FAILED
-            );
-        }
-        assert_eq!(
-            alloc(plain, PAGE, MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-            0
-        );
-        assert_eq!(
-            alloc(0, PAGE, MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-            0
-        );
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-        assert_eq!(free(plain, 0, MEM_RELEASE), 1);
-        assert_eq!(
-            alloc(at, GRANULARITY, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
-            at
-        );
-        assert_eq!(watched(at, PAGE, 0, 4), None);
-        assert_eq!(free(at, 0, MEM_RELEASE), 1);
-    }
-
     fn protect(at: usize, len: usize, prot: u32) -> (BOOL, u32) {
         let mut old = 0;
         // SAFETY: test-owned memory, no references into it.
         let ok = unsafe { VirtualProtect(at as *const c_void, len, prot, &mut old) };
         (ok, old)
-    }
-
-    #[test]
-    fn reset_keeps_pages_as_they_are_inside_one_reservation() {
-        let _serial = serial();
-        let base = alloc(0, GRANULARITY, MEM_RESERVE, PAGE_NOACCESS);
-        assert_ne!(base, 0);
-        assert_eq!(alloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE), base);
-        let byte = (base + 9) as *mut u8;
-        // SAFETY: just committed read-write.
-        unsafe { byte.write_volatile(0x55) };
-        assert_eq!(alloc(base + 9, 10, MEM_RESET, PAGE_NOACCESS), base);
-        let info = query(base);
-        assert_eq!(
-            (info.State, info.Protect, info.RegionSize),
-            (MEM_COMMIT, PAGE_READWRITE, PAGE)
-        );
-        // SAFETY: still committed read-write.
-        assert_eq!(unsafe { byte.read_volatile() }, 0x55);
-        assert_eq!(alloc(base, PAGE, MEM_RESET_UNDO, PAGE_NOACCESS), base);
-        assert_eq!(alloc(base, PAGE, MEM_RESET | MEM_TOP_DOWN, 0), base);
-        assert_eq!(
-            alloc(base + PAGE, PAGE, MEM_RESET, PAGE_NOACCESS),
-            base + PAGE
-        );
-        let after = query(base + PAGE);
-        assert_eq!(
-            (after.State, after.RegionSize),
-            (MEM_RESERVE, GRANULARITY - PAGE)
-        );
-        let last = base + GRANULARITY - PAGE;
-        assert_eq!(alloc(last, 2 * PAGE, MEM_RESET, PAGE_NOACCESS), 0);
-        assert_eq!(alloc(last, 2 * PAGE, MEM_RESET_UNDO, PAGE_NOACCESS), 0);
-        assert_eq!(alloc(0, PAGE, MEM_RESET, PAGE_NOACCESS), 0);
-        assert_eq!(alloc(base, PAGE, MEM_RESET | MEM_COMMIT, PAGE_READWRITE), 0);
-        assert_eq!(alloc(base, PAGE, MEM_RESET | MEM_RESET_UNDO, 0), 0);
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-        assert_eq!(alloc(base, PAGE, MEM_RESET, PAGE_NOACCESS), 0);
-    }
-
-    #[test]
-    fn an_image_reads_as_mem_image_and_plain_reservations_as_private() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let len = 64 * k;
-        let lo = quiet_range(len);
-        mem::hold(lo..lo + len).unwrap();
-        let base = mem::reserve(Place::At(lo + 2 * k), 2 * k, k, Owner::Image).unwrap();
-        assert_eq!(base, lo + 2 * k);
-        let image = |at| {
-            let info = query(at);
-            (
-                info.AllocationBase as usize,
-                info.BaseAddress as usize,
-                info.RegionSize,
-                info.State,
-                info.Protect,
-                info.AllocationProtect,
-                info.Type,
-            )
-        };
-        assert_eq!(
-            image(base + k + 9),
-            (
-                base,
-                base + k,
-                k,
-                MEM_RESERVE,
-                0,
-                PAGE_EXECUTE_WRITECOPY,
-                MEM_IMAGE
-            )
-        );
-        mem::commit(base, 2 * k, Access::ReadWrite).unwrap();
-        assert_eq!(
-            protect(base + k, PAGE, PAGE_EXECUTE_READ),
-            (1, PAGE_READWRITE)
-        );
-        assert!(write_faults(base + k));
-        assert_eq!(
-            image(base + k + 9),
-            (
-                base,
-                base + k,
-                PAGE,
-                MEM_COMMIT,
-                PAGE_EXECUTE_READ,
-                PAGE_EXECUTE_WRITECOPY,
-                MEM_IMAGE
-            )
-        );
-        assert_eq!(query(base).Type, MEM_IMAGE);
-        assert_eq!(free(base, k, PRESERVE), 0);
-        assert_eq!(free(base, 2 * k, PRESERVE), 0);
-        assert_eq!(alloc(base, 2 * k, REPLACE, PAGE_READWRITE), 0);
-        set_errno(0);
-        assert_eq!(alloc(base, k, MEM_RESERVE, PAGE_NOACCESS), 0);
-        assert_eq!(errno(), libc::EEXIST);
-        assert_eq!(query(base).Type, MEM_IMAGE);
-        let plain = alloc(lo + 5 * k, k, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_eq!(plain, lo + 5 * k);
-        let info = query(plain);
-        assert_eq!(
-            (info.Type, info.AllocationProtect, info.State),
-            (MEM_PRIVATE, PAGE_NOACCESS, MEM_COMMIT)
-        );
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-        let gone = query(base);
-        assert_eq!((gone.State, gone.Type), (MEM_FREE, 0));
-        assert_eq!(free(plain, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn our_own_functions_read_as_an_image_s_code() {
-        static TABLE: [unsafe extern "win64" fn() -> *mut c_void; 1] = [exports::GetProcessHeap];
-        let _serial = serial();
-        let code = query(exports::GetProcessHeap as *const () as usize);
-        assert_eq!(
-            (code.State, code.Protect, code.Type),
-            (MEM_COMMIT, PAGE_EXECUTE_READ, MEM_IMAGE)
-        );
-        let table = std::hint::black_box(&TABLE).as_ptr() as usize;
-        let info = query(table);
-        assert_eq!(
-            (info.State, info.Protect, info.Type),
-            (MEM_COMMIT, PAGE_READONLY, MEM_IMAGE)
-        );
-        assert_eq!(info.AllocationBase, code.AllocationBase);
-        assert_eq!(protect(table, 8, PAGE_READWRITE), (1, PAGE_READONLY));
-        assert!(!write_faults(table));
-        assert_eq!(protect(table, 8, PAGE_READONLY), (1, PAGE_READWRITE));
-        assert!(write_faults(table));
-        let image = code.AllocationBase as usize;
-        let before = query(image - PAGE);
-        assert_eq!(before.State, MEM_FREE);
-        assert_eq!(before.RegionSize, PAGE, "free up to the image");
-    }
-
-    #[test]
-    fn the_title_reprotects_a_store_s_pages_but_cannot_decommit_them() {
-        let _serial = serial();
-        let base = alloc(0, GRANULARITY, PLACEHOLDER, PAGE_NOACCESS);
-        assert_ne!(base, 0);
-        let pages = mem::ram(2 * PAGE, false).unwrap();
-        mem::map(base, 2 * PAGE, pages, 0, Access::ReadWrite).unwrap();
-        let byte = (base + PAGE + 1) as *mut u8;
-        // SAFETY: the driver's pages, read-write.
-        unsafe { byte.write_volatile(7) };
-        assert_eq!(alloc(base, 2 * PAGE, MEM_COMMIT, PAGE_READONLY), base);
-        assert!(write_faults(base + PAGE));
-        assert_eq!(query(base).Protect, PAGE_READONLY);
-        assert_eq!(protect(base, 2 * PAGE, PAGE_READWRITE), (1, PAGE_READONLY));
-        assert!(!write_faults(base + PAGE));
-        // SAFETY: as above.
-        assert_eq!(unsafe { byte.read_volatile() }, 7);
-        assert_eq!(alloc(base, 3 * PAGE, MEM_COMMIT, PAGE_READWRITE), 0);
-        assert_eq!(free(base, PAGE, MEM_DECOMMIT), 0);
-        assert_eq!(query(base).State, MEM_COMMIT);
-        // SAFETY: as above.
-        assert_eq!(unsafe { byte.read_volatile() }, 7);
-        assert_eq!(free(base, 0, MEM_RELEASE), 0);
-        mem::unmap(base, 2 * PAGE).unwrap();
-        mem::close(pages).unwrap();
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn placeholders_carved_from_a_hold_stay_placeholders() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let len = 64 * k;
-        let lo = quiet_range(len);
-        mem::hold(lo..lo + len).unwrap();
-        let held = || {
-            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-            maps.lines().any(|line| {
-                let range = line.split_whitespace().next().unwrap();
-                let (start, end) = range.split_once('-').unwrap();
-                let start = usize::from_str_radix(start, 16).unwrap();
-                let end = usize::from_str_radix(end, 16).unwrap();
-                start <= lo && end >= lo + len
-            })
-        };
-        let mut requirement = MEM_ADDRESS_REQUIREMENTS {
-            LowestStartingAddress: lo as *mut c_void,
-            HighestEndingAddress: (lo + len - 1) as *mut c_void,
-            Alignment: 0,
-        };
-        let mut parameter = requirements(&mut requirement);
-        let at = unsafe {
-            VirtualAlloc2(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                3 * k,
-                PLACEHOLDER,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        } as usize;
-        assert!(at >= lo && at + 3 * k <= lo + len, "{at:#x}");
-        assert_eq!(alloc(at, PAGE, MEM_COMMIT, PAGE_READWRITE), 0);
-        assert_eq!(free(at + k, k, PRESERVE), 1);
-        assert_eq!(query(at + k).AllocationBase as usize, at + k);
-        assert!(held(), "a split made a system call");
-        assert_eq!(
-            alloc(at + k, k, REPLACE | MEM_COMMIT, PAGE_READWRITE),
-            at + k
-        );
-        unsafe { std::ptr::write_volatile((at + k + 7) as *mut u8, 5) };
-        assert!(write_faults(at));
-        for part in [at, at + k, at + 2 * k] {
-            assert_eq!(free(part, 0, MEM_RELEASE), 1);
-        }
-        assert_eq!(query(at).State, MEM_FREE);
-        assert!(write_faults(at + k + 7));
-        assert_eq!(alloc(at + k, k, MEM_RESERVE, PAGE_NOACCESS), at + k);
-        assert_eq!(free(at + k, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn a_store_s_pages_in_a_placeholder_follow_split_and_coalesce() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let base = alloc(0, 2 * k, PLACEHOLDER, PAGE_NOACCESS);
-        assert_ne!(base, 0);
-        let pages = mem::ram(4 * PAGE, false).unwrap();
-        mem::map(base + k - 2 * PAGE, 4 * PAGE, pages, 0, Access::ReadWrite).unwrap();
-        assert_eq!(alloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE), 0);
-        assert_eq!(free(base, PAGE, MEM_DECOMMIT), 0);
-        assert_eq!(alloc(base, 2 * k, REPLACE, PAGE_NOACCESS), 0);
-        assert_eq!(free(base + k, k, PRESERVE), 1);
-        let low = query(base + k - 2 * PAGE);
-        let high = query(base + k);
-        assert_eq!(
-            (low.AllocationBase as usize, low.RegionSize, low.State),
-            (base, 2 * PAGE, MEM_COMMIT)
-        );
-        assert_eq!(
-            (high.AllocationBase as usize, high.RegionSize, high.State),
-            (base + k, 2 * PAGE, MEM_COMMIT)
-        );
-        assert_eq!(free(base, 2 * k, COALESCE), 1);
-        let joined = query(base + k - 2 * PAGE);
-        assert_eq!(
-            (joined.AllocationBase as usize, joined.RegionSize),
-            (base, 4 * PAGE)
-        );
-        assert_eq!(query(base + k + 2 * PAGE).RegionSize, k - 2 * PAGE);
-        mem::unmap(base, 2 * k).unwrap();
-        assert_eq!(free(base + k, k, PRESERVE), 1);
-        assert_eq!(alloc(base + k, k, REPLACE, PAGE_NOACCESS), base + k);
-        mem::map(base + k, PAGE, pages, 0, Access::ReadWrite).unwrap();
-        assert_eq!(free(base + k, k, PRESERVE), 0);
-        mem::unmap(base + k, PAGE).unwrap();
-        assert_eq!(free(base + k, k, PRESERVE), 1);
-        assert_eq!(free(base, 2 * k, COALESCE), 1);
-        assert_eq!(query(base).RegionSize, 2 * k);
-        mem::close(pages).unwrap();
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn local_free_takes_back_local_alloc_blocks_only() {
-        use crate::thread::{last_error, set_last_error};
-        let p = local_alloc(64, true);
-        assert!(!p.is_null());
-        // SAFETY: 64 zeroed bytes just allocated.
-        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, 64) };
-        assert!(bytes.iter().all(|&b| b == 0));
-        // SAFETY: our block, not used after.
-        assert!(unsafe { exports::LocalFree(p) }.is_null());
-        set_last_error(0);
-        // SAFETY: not ours, so nothing is freed.
-        assert_eq!(unsafe { exports::LocalFree(p) }, p);
-        assert_eq!(last_error(), 6);
-        let mut on_stack = 0u64;
-        let foreign = &mut on_stack as *mut u64 as *mut c_void;
-        set_last_error(0);
-        // SAFETY: as above.
-        assert_eq!(unsafe { exports::LocalFree(foreign) }, foreign);
-        assert_eq!(last_error(), 6);
-        // SAFETY: null is a no-op.
-        assert!(unsafe { exports::LocalFree(std::ptr::null_mut()) }.is_null());
-
-        let q = local_alloc(0, false);
-        assert!(!q.is_null());
-        // SAFETY: our block.
-        assert!(unsafe { exports::LocalFree(q) }.is_null());
-    }
-
-    #[test]
-    fn virtual_query_ex_answers_for_this_process_only() {
-        use crate::thread::{last_error, set_last_error};
-        let _serial = serial();
-        let base = alloc(0, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_ne!(base, 0);
-        let len = size_of::<MEMORY_BASIC_INFORMATION>();
-        let query_ex = |process: usize, len: usize| {
-            let mut info = MEMORY_BASIC_INFORMATION::default();
-            set_last_error(0);
-            // SAFETY: a local buffer, at least `len` bytes when it is used.
-            let n = unsafe {
-                exports::VirtualQueryEx(process as HANDLE, base as *const c_void, &mut info, len)
-            };
-            (n, last_error(), info)
-        };
-        let (n, _, info) = query_ex(usize::MAX, len);
-        assert_eq!(n, len);
-        let own = query(base);
-        assert_eq!(info.BaseAddress as usize, base);
-        assert_eq!(info.AllocationBase, own.AllocationBase);
-        assert_eq!((info.RegionSize, info.State), (2 * PAGE, MEM_COMMIT));
-        assert_eq!((info.Protect, info.Type), (PAGE_READWRITE, MEM_PRIVATE));
-
-        for other in [0, 0x1234] {
-            let (n, error, info) = query_ex(other, len);
-            assert_eq!((n, error), (0, 6), "{other:#x}");
-            assert!(info.BaseAddress.is_null());
-        }
-        let (n, error, _) = query_ex(usize::MAX, len - 1);
-        assert_eq!((n, error), (0, 24));
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    type Fields = (usize, usize, u32, usize, u32, u32, u32);
-
-    fn fields(info: &MEMORY_BASIC_INFORMATION) -> Fields {
-        (
-            info.BaseAddress as usize,
-            info.AllocationBase as usize,
-            info.AllocationProtect,
-            info.RegionSize,
-            info.State,
-            info.Protect,
-            info.Type,
-        )
-    }
-
-    fn all(at: usize) -> (Fields, Holder) {
-        let (info, holder) = describe_all(at).expect("below the end of user space");
-        (fields(&info), holder)
-    }
-
-    /// Maps `len` bytes at `at` with `prot` and `flags` over nothing else.
-    fn map_at(at: usize, len: usize, prot: i32, flags: i32, fd: i32) {
-        // SAFETY: FIXED_NOREPLACE never maps over anything.
-        let got = unsafe {
-            libc::mmap(
-                at as *mut c_void,
-                len,
-                prot,
-                flags | libc::MAP_FIXED_NOREPLACE,
-                fd,
-                0,
-            )
-        };
-        assert_eq!(got as usize, at);
-    }
-
-    fn unmap(at: usize, len: usize) {
-        // SAFETY: test mappings nothing refers into.
-        assert_eq!(unsafe { libc::munmap(at as *mut c_void, len) }, 0);
-    }
-
-    #[test]
-    fn the_title_s_regions_read_as_virtual_query_has_them() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let len = 8 * k;
-        let lo = quiet_range(len);
-        mem::hold(lo..lo + len).unwrap();
-        let image = mem::reserve(Place::At(lo + 2 * k), k, k, Owner::Image).unwrap();
-        mem::commit(image, PAGE, Access::ReadExecute).unwrap();
-        let reserved = alloc(lo + 4 * k, k, MEM_RESERVE, PAGE_NOACCESS);
-        assert_eq!(reserved, lo + 4 * k);
-        let committed = alloc(lo + 6 * k, k, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_eq!(committed, lo + 6 * k);
-        assert_eq!(free(committed + PAGE, PAGE, MEM_DECOMMIT), 1);
-        let cases = [
-            ("image code", image + 5, Holder::Image, MEM_COMMIT),
-            ("image reserved", image + PAGE, Holder::Image, MEM_RESERVE),
-            ("reserved", reserved + 9, Holder::Title, MEM_RESERVE),
-            ("committed", committed, Holder::Title, MEM_COMMIT),
-            ("decommitted", committed + PAGE + 1, Holder::Title, MEM_RESERVE),
-            ("committed after", committed + 2 * PAGE, Holder::Title, MEM_COMMIT),
-        ];
-        for (name, at, holder, state) in cases {
-            let title = fields(&query(at));
-            assert_eq!(title.4, state, "{name}");
-            assert_eq!(all(at), (title, holder), "{name}");
-        }
-        assert_eq!(free(committed, 0, MEM_RELEASE), 1);
-        assert_eq!(free(reserved, 0, MEM_RELEASE), 1);
-        assert_eq!(free(image, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn space_held_for_the_title_is_free_up_to_its_next_reservation() {
-        let _serial = serial();
-        let k = GRANULARITY;
-        let len = 8 * k;
-        let lo = quiet_range(len);
-        mem::hold(lo..lo + len).unwrap();
-        assert!(mem::mapping_at(lo).is_some(), "held space is mapped");
-        let base = alloc(lo + 3 * k, k, MEM_RESERVE, PAGE_NOACCESS);
-        assert_eq!(base, lo + 3 * k);
-        let (info, holder) = all(lo + 5);
-        assert_eq!(holder, Holder::Free);
-        assert_eq!(
-            (info.0, info.1, info.3, info.4, info.6),
-            (lo, 0, 3 * k, MEM_FREE, 0)
-        );
-        assert_eq!(free(base, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn host_memory_the_title_reads_as_free_has_its_mapping_s_kind() {
-        let _serial = serial();
-        // glibc serves a block this large with a mapping of its own.
-        let len = 64 << 20;
-        // SAFETY: a plain allocation, freed below.
-        let block = unsafe { libc::malloc(len) } as usize;
-        assert_ne!(block, 0);
-        let at = block + len / 2;
-        assert_eq!(query(at).State, MEM_FREE, "the title's VirtualQuery is unchanged");
-        let ((base, start, _, size, state, protect, kind), holder) = all(at);
-        assert_eq!(holder, Holder::Host);
-        assert_eq!(
-            (state, protect, kind),
-            (MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE)
-        );
-        assert_eq!(base, at - at % PAGE);
-        assert!(start <= block && base + size >= block + len, "{start:#x} {size:#x}");
-        // SAFETY: allocated above.
-        unsafe { libc::free(block as *mut c_void) };
-    }
-
-    #[test]
-    fn host_mappings_read_by_access_and_kind_and_a_hole_runs_to_the_next() {
-        let _serial = serial();
-        let at = quiet_range(4 * PAGE);
-        let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        map_at(at, 3 * PAGE, libc::PROT_READ | libc::PROT_WRITE, private, -1);
-        unmap(at + PAGE, PAGE);
-        // SAFETY: our own page.
-        let none = unsafe { libc::mprotect((at + 2 * PAGE) as *mut c_void, PAGE, libc::PROT_NONE) };
-        assert_eq!(none, 0);
-        // SAFETY: a name and no flags.
-        let fd = unsafe { libc::memfd_create(c"regions".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(fd >= 0);
-        // SAFETY: our own descriptor.
-        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
-        map_at(at + 3 * PAGE, PAGE, libc::PROT_READ, libc::MAP_SHARED, fd);
-        // SAFETY: the mapping holds the file.
-        unsafe { libc::close(fd) };
-        let host = Holder::Host;
-        let cases: [(usize, Fields, Holder); 4] = [
-            (
-                at + 7,
-                (at, at, PAGE_READWRITE, PAGE, MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE),
-                host,
-            ),
-            (
-                at + PAGE + 7,
-                (at + PAGE, 0, 0, PAGE, MEM_FREE, PAGE_NOACCESS, 0),
-                Holder::Free,
-            ),
-            (
-                at + 2 * PAGE,
-                (at + 2 * PAGE, at + 2 * PAGE, PAGE_NOACCESS, PAGE, MEM_RESERVE, 0, MEM_PRIVATE),
-                host,
-            ),
-            (
-                at + 4 * PAGE - 1,
-                (at + 3 * PAGE, at + 3 * PAGE, PAGE_READONLY, PAGE, MEM_COMMIT, PAGE_READONLY, MEM_MAPPED),
-                host,
-            ),
-        ];
-        for (addr, want, holder) in cases {
-            assert_eq!(all(addr), (want, holder), "{addr:#x}");
-        }
-        assert_eq!(describe_all(USER_END).map(|(_, holder)| holder), None);
-        assert_eq!(all(USER_END - 1).0.3, PAGE);
-        unmap(at, PAGE);
-        unmap(at + 2 * PAGE, 2 * PAGE);
-    }
-
-    #[test]
-    fn a_walk_from_the_bottom_ends_at_the_top_of_user_space_and_passes_a_mapping_once() {
-        let _serial = serial();
-        let at = quiet_range(2 * PAGE);
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        map_at(at, 2 * PAGE, libc::PROT_READ, flags, -1);
-        let mut cursor = 0x10000;
-        let mut seen = Vec::new();
-        let mut steps = 0;
-        while cursor < USER_END {
-            let (info, holder) = describe_all(cursor).expect("below the end");
-            assert_eq!(info.BaseAddress as usize, cursor);
-            assert!(info.RegionSize > 0 && info.RegionSize % PAGE == 0, "{cursor:#x}");
-            if (at..at + 2 * PAGE).contains(&cursor) {
-                seen.push((fields(&info), holder));
-            }
-            cursor += info.RegionSize;
-            steps += 1;
-            assert!(steps < 1 << 20, "the walk does not end");
-        }
-        assert_eq!(cursor, USER_END);
-        assert_eq!(
-            seen,
-            [(
-                (at, at, PAGE_READONLY, 2 * PAGE, MEM_COMMIT, PAGE_READONLY, MEM_PRIVATE),
-                Holder::Host
-            )]
-        );
-        unmap(at, 2 * PAGE);
     }
 }

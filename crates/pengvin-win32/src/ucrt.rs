@@ -354,6 +354,13 @@ pub struct Timeb64 {
     dstflag: i16,
 }
 
+/// `_timeb`'s `timezone` and `dstflag` for a clock `ahead` seconds ahead of UTC: the zone is its
+/// standard time's, in minutes west, and the flag alone tells of the hour summer time adds.
+fn zone_and_summer(ahead: i64, summer: bool) -> (i16, i16) {
+    let standard = if summer { ahead - 3600 } else { ahead };
+    ((-standard / 60) as i16, i16::from(summer))
+}
+
 pub(crate) unsafe extern "win64" fn _ftime64(out: *mut Timeb64) {
     if out.is_null() {
         invalid_parameter();
@@ -366,13 +373,14 @@ pub(crate) unsafe extern "win64" fn _ftime64(out: *mut Timeb64) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let secs = now.as_secs() as libc::time_t;
     unsafe { libc::localtime_r(&secs, &mut tm) };
+    let (timezone, dstflag) = zone_and_summer(tm.tm_gmtoff, tm.tm_isdst > 0);
     // SAFETY: the caller's struct.
     unsafe {
         *out = Timeb64 {
             time: now.as_secs() as i64,
             millitm: now.subsec_millis() as u16,
-            timezone: (-tm.tm_gmtoff / 60) as i16,
-            dstflag: (tm.tm_isdst > 0) as i16,
+            timezone,
+            dstflag,
         };
     }
 }

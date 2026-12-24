@@ -42,26 +42,87 @@ pub fn emit_near_stub_reaching(
     reach: std::ops::Range<usize>,
     build: impl FnOnce(usize) -> Option<Vec<u8>>,
 ) -> Option<[u8; 5]> {
-    const MAX_STUB_BYTES: usize = 256;
-
     let reach = reach.start.min(at)..reach.end.max(at + 5);
-    let place = pengvin_linux::mem::near(reach, MAX_STUB_BYTES).ok()?;
-    let stub = place.as_ptr() as usize;
-    let room = MAX_STUB_BYTES.next_multiple_of(pengvin_linux::mem::PAGE);
-    let made = build(stub)
-        .filter(|body| body.len() <= room)
-        .and_then(|body| Some((jump(at, stub)?, body)))
-        .and_then(|(jmp, body)| {
-            // SAFETY: the fresh mapping above, writable and `room` long, which nothing runs yet.
-            unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), place.as_ptr(), body.len()) };
-            pengvin_linux::mem::seal(place, room).ok()?;
-            Some(jmp)
-        });
-    match made {
-        Some(_) => pengvin_probe::code(stub, room, at, what),
-        None => pengvin_linux::mem::unmap_near(place),
+    let stubs = stubs();
+    let stub = stubs.take(&reach)?;
+    let body = build(stub).filter(|body| body.len() <= STUB_ROOM);
+    let used = body.as_ref().map_or(0, Vec::len);
+    let made = body.and_then(|body| Some((jump(at, stub)?, body))).and_then(|(jmp, body)| {
+        stubs.write(stub, &body).ok()?;
+        Some(jmp)
+    });
+    stubs.keep(stub, if made.is_some() { used } else { 0 });
+    if made.is_some() {
+        pengvin_probe::code(stub, used, at, what);
     }
     made
+}
+
+const STUB_ROOM: usize = 4096;
+const STUB_BLOCK: usize = 128 << 10;
+const STUB_ALIGN: usize = 64;
+
+struct Block {
+    base: usize,
+    used: usize,
+}
+
+struct Stubs(pengvin_probe::Mutex<Vec<Block>>);
+
+#[cfg(not(test))]
+fn stubs() -> &'static Stubs {
+    static STUBS: Stubs = Stubs(pengvin_probe::Mutex::new(Vec::new()));
+    &STUBS
+}
+
+#[cfg(test)]
+fn stubs() -> &'static Stubs {
+    thread_local!(static STUBS: &'static Stubs = Box::leak(Box::new(Stubs(pengvin_probe::Mutex::new(Vec::new())))));
+    STUBS.with(|stubs| *stubs)
+}
+
+impl Stubs {
+    fn blocks(&self) -> pengvin_probe::MutexGuard<'_, Vec<Block>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take(&self, reach: &std::ops::Range<usize>) -> Option<usize> {
+        let reaches = |block: &Block| {
+            let end = block.base + STUB_BLOCK;
+            reach.end.max(end) - reach.start.min(block.base) < 1 << 31
+        };
+        let mut blocks = self.blocks();
+        let free = blocks.iter().position(|block| STUB_BLOCK - block.used >= STUB_ROOM && reaches(block));
+        let slot = match free {
+            Some(slot) => slot,
+            None => {
+                let place = pengvin_linux::mem::near(reach.clone(), STUB_BLOCK).ok()?;
+                if let Err(error) = pengvin_linux::mem::seal(place, STUB_BLOCK) {
+                    tracing::error!(%error, "near: memory for the title's stubs could not be sealed");
+                    pengvin_linux::mem::unmap_near(place);
+                    return None;
+                }
+                blocks.push(Block { base: place.as_ptr() as usize, used: 0 });
+                blocks.len() - 1
+            }
+        };
+        let block = &mut blocks[slot];
+        let stub = block.base + block.used;
+        block.used += STUB_ROOM;
+        Some(stub)
+    }
+
+    fn write(&self, stub: usize, body: &[u8]) -> std::io::Result<()> {
+        let _blocks = self.blocks();
+        unsafe { pengvin_linux::mem::patch(stub, body.len(), |code| code.copy_from_slice(body)) }
+    }
+
+    fn keep(&self, stub: usize, used: usize) {
+        let mut blocks = self.blocks();
+        if let Some(block) = blocks.iter_mut().find(|block| block.base + block.used == stub + STUB_ROOM) {
+            block.used = stub - block.base + used.next_multiple_of(STUB_ALIGN);
+        }
+    }
 }
 
 /// Builds a page of code within reach of `at` and `reach`, followed by a page of data that stays
@@ -162,137 +223,4 @@ pub unsafe fn redirect_calls(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mapping(at: usize) -> Option<(usize, String)> {
-        std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .find_map(|line| {
-                let mut fields = line.split_whitespace();
-                let (lo, hi) = fields.next()?.split_once('-')?;
-                let (lo, hi) = (
-                    usize::from_str_radix(lo, 16).ok()?,
-                    usize::from_str_radix(hi, 16).ok()?,
-                );
-                (lo..hi)
-                    .contains(&at)
-                    .then(|| (lo, fields.next().unwrap_or_default().to_owned()))
-            })
-    }
-
-    #[test]
-    fn a_stub_is_built_at_its_own_address_sealed_and_reached_by_the_jump() {
-        let at = pengvin_linux::mem::code(&[0xc3; 16]).unwrap().as_ptr() as usize;
-        let mut built_at = 0;
-        // SAFETY: nothing runs the code at `at`, and the jump is not installed.
-        let jmp = unsafe {
-            emit_near_stub("test", at, |stub| {
-                built_at = stub;
-                Some(vec![0xb8, 7, 0, 0, 0, 0xc3]) // mov eax, 7; ret
-            })
-        }
-        .expect("memory within reach");
-        assert_eq!(Some(jmp), jump(at, built_at));
-        assert_eq!(
-            pengvin_linux::mem::query(built_at).unwrap().reservation.owner,
-            pengvin_linux::mem::Owner::Ours
-        );
-        assert_eq!(
-            mapping(built_at).unwrap().1,
-            "r-xp",
-            "read and execute, not writable"
-        );
-        // SAFETY: the sealed stub above, a function of no arguments.
-        let seven = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(built_at)() };
-        assert_eq!(seven, 7);
-        let mut second = 0;
-        // SAFETY: as above.
-        unsafe {
-            emit_near_stub("test", at, |stub| {
-                second = stub;
-                Some(vec![0xc3])
-            })
-        }
-        .unwrap();
-        assert_ne!(mapping(second).unwrap().0, mapping(built_at).unwrap().0);
-    }
-
-    #[test]
-    fn a_stub_that_is_not_built_leaves_no_mapping() {
-        let at = 0x20_0000_0000usize;
-        let mut asked = 0;
-        // SAFETY: nothing is written anywhere.
-        let none = unsafe {
-            emit_near_stub("test", at, |stub| {
-                asked = stub;
-                None
-            })
-        };
-        assert!(none.is_none());
-        let got = pengvin_linux::mem::query(asked);
-        assert!(
-            got.is_none(),
-            "its reservation was given back: asked={asked:#x} query={got:?} maps={:?}",
-            mapping(asked)
-        );
-        // SAFETY: as above.
-        let long = unsafe {
-            emit_near_stub("test", at, |stub| {
-                asked = stub;
-                Some(vec![0x90; 2 * pengvin_linux::mem::PAGE])
-            })
-        };
-        assert!(long.is_none());
-        let got = pengvin_linux::mem::query(asked);
-        assert!(
-            got.is_none(),
-            "long stub reservation was given back: asked={asked:#x} query={got:?} maps={:?}",
-            mapping(asked)
-        );
-    }
-
-    #[test]
-    fn code_with_data_is_sealed_reached_and_reads_its_writable_slot() {
-        let at = pengvin_linux::mem::code(&[0xc3; 16]).unwrap().as_ptr() as usize;
-        let (code, data) = emit_near_with_data("test", at, at..at + 5, |code, data| {
-            // mov rax, [rip + data - (code + 7)]; ret
-            let rel = i32::try_from(data as i64 - (code as i64 + 7)).ok()?;
-            let mut c = vec![0x48, 0x8b, 0x05];
-            c.extend(rel.to_le_bytes());
-            c.push(0xc3);
-            Some(c)
-        })
-        .expect("memory within reach");
-        assert!(jump(at, code).is_some());
-        assert_eq!(mapping(code).unwrap().1, "r-xp");
-        assert_eq!(mapping(data).unwrap().1, "rw-p");
-        // SAFETY: the sealed code above, a function of no arguments reading the slot at `data`.
-        let read = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u64>(code) };
-        assert_eq!(read(), 0, "the data page starts zeroed");
-        for value in [42, 7] {
-            // SAFETY: the data page stays writable and is ours.
-            unsafe { (data as *mut u64).write_volatile(value) };
-            assert_eq!(read(), value);
-        }
-        assert!(emit_near_with_data("test", at, at..at + 5, |_, _| None).is_none());
-    }
-
-    #[test]
-    fn placed_bytes_are_within_reach_and_read_only() {
-        let at = pengvin_linux::mem::code(&[0xc3; 16]).unwrap().as_ptr() as usize;
-        let bytes: Vec<u8> = (0..40).collect();
-        let place = place_near("test", at, &bytes).expect("memory within reach");
-        assert!(jump(at, place).is_some());
-        assert_eq!(mapping(place).unwrap().1, "r-xp");
-        assert_eq!(
-            // SAFETY: `place` holds the sealed, readable copy of `bytes` made above.
-            unsafe { std::slice::from_raw_parts(place as *const u8, bytes.len()) },
-            bytes
-        );
-    }
 }

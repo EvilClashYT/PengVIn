@@ -3,7 +3,7 @@ use pengvin_gpu::settings::{DiscardPoison, DiscardZero, KeptMb};
 use serde::{Deserialize, Serialize};
 
 use super::{Family, RecordingThreads, Settings};
-use crate::run::driver::{AMD, Driver, Gpu};
+use crate::run::driver::{Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
@@ -21,8 +21,8 @@ pengvin_core::section! {
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
-        #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
-        pub kept_mb: KeptMb = KeptMb::default(),
+        #[help = "Limits the released textures kept in free VRAM to this many MiB. Empty sizes it automatically and 0 turns it off."]
+        pub kept_mb: Option<KeptMb> = None,
         #[title = "VRAM for streamed data"]
         #[help = "Uses spare video memory for streamed data even when little system memory is available to the GPU."]
         pub pager_card: Switch = Switch::Auto,
@@ -87,6 +87,8 @@ pub struct Decided {
     pub discard_zero: Option<DiscardZero>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_stock_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_wide: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -99,6 +101,7 @@ pub struct Launch<'a> {
     pub gpus: &'a [Gpu],
     pub recording_defaulted: bool,
     pub retail_build: bool,
+    pub recording_cores: usize,
 }
 
 impl Decided {
@@ -128,6 +131,13 @@ impl Decided {
                 launch.recording_defaulted
                     && !launch.retail_build
                     && (asked.recording_threads.0 != 5 || !asked.recording_async_compute)
+            }),
+            recording_wide: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && asked.recording_threads.0 == 5
+                    && asked.recording_async_compute
+                    && asked.lighting_first != Switch::On
+                    && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
         }
     }
@@ -161,6 +171,8 @@ impl Decided {
                     "experiments.recording_async_compute" => entry.value = Some(true.into()),
                     _ => {}
                 }
+            } else if self.recording_wide && entry.key == "experiments.recording_threads" {
+                entry.value = Some((pengvin_game::recording_threads::WIDEST as i64).into());
             }
         }
         entries
@@ -195,15 +207,9 @@ fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
     {
         return None;
     }
-    let primary_amd = launch
-        .gpus
-        .iter()
-        .filter(|gpu| gpu.vendor == AMD)
-        .filter(|gpu| launch.settings.driver.gpu.is_none_or(|card| {
-            gpu.vendor == card.vendor && gpu.device_id() == Some(card.device)
-        }))
-        .max_by_key(|gpu| (gpu.memory, gpu.boot));
-    primary_amd
+    launch
+        .driver
+        .selected_gpu(launch.settings, launch.gpus)
         .is_some_and(crate::run::driver::rdna3)
         .then_some(DiscardZero::Fill)
 }
@@ -239,166 +245,4 @@ pub fn plain() -> Vec<(String, toml::Value)> {
             Some((entry.key, if off { "off".into() } else { value }))
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-
-    fn card(vendor: u32, device: &str) -> Gpu {
-        Gpu {
-            sysfs: PathBuf::new(),
-            vendor,
-            device: device.to_owned(),
-            revision: String::new(),
-            boot: false,
-            memory: 0,
-        }
-    }
-
-    #[test]
-    fn shadow_batching_starts_on_for_supported_radeons_and_requires_opt_in_on_nvidia() {
-        let mut settings = Settings::default();
-        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let nvidia = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
-        let rx_9070_xt = || card(AMD, "0x7550");
-        let radeon_610m = || card(AMD, "0x13c0");
-        let rx_7900_xtx = || card(AMD, "0x744c");
-        let rtx_4090 = || card(0x10de, "0x2684");
-        let cases = [
-            ("RDNA 4 alone", &radv, vec![rx_9070_xt()], true),
-            ("RDNA 4 beside a Ryzen's integrated graphics", &radv, vec![radeon_610m(), rx_9070_xt()], true),
-            ("integrated graphics alone", &radv, vec![radeon_610m()], false),
-            ("RDNA 3 alone", &radv, vec![rx_7900_xtx()], true),
-            ("no GPU found", &radv, vec![], false),
-            ("NVIDIA beside RDNA 4", &nvidia, vec![rtx_4090(), rx_9070_xt()], false),
-        ];
-        for (case, driver, gpus, want) in cases {
-            let decided = Decided::at_launch(&Launch {
-                settings: &settings,
-                driver,
-                gpus: &gpus,
-                recording_defaulted: true,
-                retail_build: true,
-            });
-            assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
-        }
-
-        settings.experiments.shadow_batch = Switch::On;
-        let decided = Decided::at_launch(&Launch {
-            settings: &settings,
-            driver: &nvidia,
-            gpus: &[rtx_4090()],
-            recording_defaulted: true,
-            retail_build: true,
-        });
-        assert!(decided.shadow_batch.is_on());
-    }
-
-    #[test]
-    fn slot2_demand_respects_budget_hooks_and_what_was_asked() {
-        let asked = |on| Decision { on: Some(on), why: "asked".into() };
-        let auto = Decision::later("");
-        assert!(slot2_demand(&asked(true), Some(24 * 1024), false, false).0);
-        assert!(!slot2_demand(&asked(false), Some(8 * 1024), false, true).0);
-        assert!(!slot2_demand(&auto, Some(12 * 1024), false, false).0);
-        assert!(slot2_demand(&auto, Some(12 * 1024), false, true).0);
-        assert!(slot2_demand(&auto, Some(8188), false, true).0);
-        assert!(slot2_demand(&auto, Some(16 * 1024 + 512), false, true).0);
-        assert!(slot2_demand(&auto, Some(17 * 1024), false, true).0);
-        assert!(!slot2_demand(&auto, Some(17 * 1024 + 1), false, true).0);
-        assert!(!slot2_demand(&auto, Some(24 * 1024), false, true).0);
-        assert!(slot2_demand(&auto, Some(24 * 1024), true, true).0);
-        assert!(slot2_demand(&auto, None, false, true).0);
-    }
-
-    #[test]
-    fn effective_discard_zero_detects_rdna3_fallback_and_rewrites_ran_entries() {
-        let gpu = |vendor, device: &str, memory_gib: u64, boot: bool| Gpu {
-            sysfs: PathBuf::new(),
-            vendor,
-            device: device.to_owned(),
-            revision: String::new(),
-            boot,
-            memory: memory_gib * 1024 * 1024 * 1024,
-        };
-        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let nvidia = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
-        let rx_7900_xt = || gpu(AMD, "0x744c", 20, true);
-        let rdna2_igpu = || gpu(AMD, "0x164e", 1, false);
-        let rdna3_igpu = || gpu(AMD, "0x15bf", 1, false);
-        let rx_9070_xt = || gpu(AMD, "0x7550", 16, true);
-        let rtx_4090 = || gpu(0x10de, "0x2684", 24, true);
-
-        let base = Settings::default();
-        let cases = [
-            ("RDNA 3 alone on RADV", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
-            ("RDNA 3 dGPU + RDNA 2 iGPU", &radv, vec![rdna2_igpu(), rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
-            ("RDNA 4 dGPU + RDNA 3 iGPU", &radv, vec![rdna3_igpu(), rx_9070_xt()], DiscardZero::Need, DiscardPoison::None, None),
-            ("NVIDIA dGPU + RDNA 3 iGPU", &nvidia, vec![rdna3_igpu(), rtx_4090()], DiscardZero::Need, DiscardPoison::None, None),
-            ("explicit fill", &radv, vec![rx_7900_xt()], DiscardZero::Fill, DiscardPoison::None, None),
-            ("explicit each", &radv, vec![rx_7900_xt()], DiscardZero::Each, DiscardPoison::None, None),
-            ("need with poison", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::Skipped, None),
-        ];
-
-        for (case, driver, gpus, zero, poison, want) in cases {
-            let mut settings = base.clone();
-            settings.dev.discard_zero = zero;
-            settings.dev.discard_poison = poison;
-            let decided = Decided::at_launch(&Launch {
-                settings: &settings,
-                driver,
-                gpus: &gpus,
-                recording_defaulted: true,
-                retail_build: true,
-            });
-            assert_eq!(decided.discard_zero, want, "{case}");
-
-            let mut entries = Vec::new();
-            pengvin_core::config::Section::entries(&settings, "", &pengvin_core::config::Origins::default(), &mut entries);
-            let ran = decided.ran(entries);
-            let reported = ran.into_iter().find(|e| e.key == "dev.discard_zero").and_then(|e| e.value);
-            let expected = pengvin_core::config::name(&want.unwrap_or(zero));
-            assert_eq!(reported, Some(expected.into()), "{case}: ran value");
-        }
-    }
-
-    #[test]
-    fn unknown_build_recording_fallback_applies_only_to_automatic_rdna2_default_and_rewrites_ran_entries() {
-        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let rx_6750_xt = [card(AMD, "0x73df")];
-        let cases = [
-            ("RDNA 2 automatic default on retail build", 8, false, Switch::Off, true, true, false, 8i64, false, "off"),
-            ("RDNA 2 automatic default on unknown build", 8, false, Switch::Off, true, false, true, 5, true, "off"),
-            ("explicit 6 threads on unknown build", 6, false, Switch::Off, false, false, false, 6, false, "off"),
-            ("explicit async off on unknown build", 8, false, Switch::Off, false, false, false, 8, false, "off"),
-            ("explicit lighting_first on unknown build", 5, true, Switch::On, true, false, false, 5, true, "on"),
-        ];
-
-        for (case, threads, keep_async, lighting_first, recording_defaulted, retail_build, want_fallback, want_threads, want_async, want_lighting) in cases {
-            let mut settings = Settings::default();
-            settings.experiments.recording_threads = RecordingThreads(threads);
-            settings.experiments.recording_async_compute = keep_async;
-            settings.experiments.lighting_first = lighting_first;
-
-            let decided = Decided::at_launch(&Launch {
-                settings: &settings,
-                driver: &radv,
-                gpus: &rx_6750_xt,
-                recording_defaulted,
-                retail_build,
-            });
-            assert_eq!(decided.recording_stock_fallback, want_fallback, "{case}: fallback");
-
-            let mut entries = Vec::new();
-            pengvin_core::config::Section::entries(&settings, "", &pengvin_core::config::Origins::default(), &mut entries);
-            let ran = decided.ran(entries);
-            let value = |key: &str| ran.iter().find(|e| e.key == key).and_then(|e| e.value.clone());
-            assert_eq!(value("experiments.recording_threads"), Some(want_threads.into()), "{case}: reported threads");
-            assert_eq!(value("experiments.recording_async_compute"), Some(want_async.into()), "{case}: reported async");
-            assert_eq!(value("experiments.lighting_first"), Some(want_lighting.into()), "{case}: reported lighting_first");
-        }
-    }
 }

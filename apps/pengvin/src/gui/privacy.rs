@@ -1,25 +1,31 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{ComponentHandle, TimerMode};
 use pengvin_gui::{DataRow, FieldRow, LocalFile, Permission, Privacy, Record, Tone};
 use pengvin_link::Access;
 
 use super::reports::Told;
-use super::{App, open, post, s, short, view};
+use super::{App, open, post, s, said, short, view, worded};
 use crate::diagnostics::{self, Consent, Delivery, Entry, Evidence, Field, Snapshot};
 use crate::run::clock;
 
-const PERMISSIONS: [(&str, &str, &str); 2] = [
+const PERMISSIONS: [(&str, &str, &str); 3] = [
     (
         "performance",
-        "Performance",
-        "Frame rates, stutters and system details.",
+        en("Performance"),
+        en("Frame rates, stutters and system details."),
     ),
     (
         "stability",
-        "Stability",
-        "Failures and system details, without memory dumps.",
+        en("Stability"),
+        en("Failures and system details, without memory dumps."),
+    ),
+    (
+        "mods",
+        en("Mod names"),
+        en("Names and versions of your mods, in stability reports."),
     ),
 ];
 
@@ -50,7 +56,9 @@ impl Read {
     }
 }
 
-pub(super) fn stamp(at: u64) -> String {
+/// When something happened, in English for the window to translate: today and yesterday with the time it also
+/// returns in place of {time}; an earlier day as its date and time, which need no translating.
+pub(super) fn stamp(at: u64) -> (String, String) {
     let at = at as libc::time_t;
     let now = clock::now();
     let day = clock::date(at);
@@ -59,12 +67,18 @@ pub(super) fn stamp(at: u64) -> String {
         .unwrap_or_default()
         .to_owned();
     if day == clock::date(now) {
-        format!("Today, {time}")
+        (en("Today, {time}").to_owned(), time)
     } else if day == clock::date(now - 86_400) {
-        format!("Yesterday, {time}")
+        (en("Yesterday, {time}").to_owned(), time)
     } else {
-        format!("{day}, {time}")
+        (format!("{day}, {time}"), String::new())
     }
+}
+
+/// [`stamp`] as one text in the window's language, for a place that takes no value beside its text.
+pub(super) fn stamped(at: u64) -> String {
+    let (when, time) = stamp(at);
+    said(&when, &[("time", &time)])
 }
 
 pub(super) fn day(at: u64) -> String {
@@ -72,9 +86,9 @@ pub(super) fn day(at: u64) -> String {
     let now = clock::now();
     let day = clock::date(at);
     if day == clock::date(now) {
-        "Today".to_owned()
+        en("Today").to_owned()
     } else if day == clock::date(now - 86_400) {
-        "Yesterday".to_owned()
+        en("Yesterday").to_owned()
     } else {
         day
     }
@@ -92,28 +106,28 @@ pub(super) fn size(bytes: u64) -> String {
 
 pub(super) fn status(status: &str) -> (&str, Tone) {
     match status {
-        "recording" => ("Recording", Tone::Quiet),
-        "local" => ("On this PC", Tone::Quiet),
-        "unconfirmed" => ("Delivery unconfirmed", Tone::Warn),
-        "queued" => ("Waiting to send", Tone::Quiet),
-        "sent" => ("Sent", Tone::Ok),
-        "deleting" => ("Deleting", Tone::Quiet),
-        "failed" => ("Couldn’t send", Tone::Warn),
-        "received" => ("Received", Tone::Ok),
-        "investigating" => ("Investigating", Tone::Accent),
-        "needs_info" => ("Needs details", Tone::Warn),
-        "fix_in_progress" => ("Fix in progress", Tone::Accent),
-        "fixed" => ("Fixed", Tone::Ok),
-        "closed" => ("Closed", Tone::Quiet),
+        "recording" => (en("Recording"), Tone::Quiet),
+        "local" => (en("On this PC"), Tone::Quiet),
+        "unconfirmed" => (en("Delivery unconfirmed"), Tone::Warn),
+        "queued" => (en("Waiting to send"), Tone::Quiet),
+        "sent" => (en("Sent"), Tone::Ok),
+        "deleting" => (en("Deleting"), Tone::Quiet),
+        "failed" => (en("Couldn’t send"), Tone::Warn),
+        "received" => (en("Received"), Tone::Ok),
+        "investigating" => (en("Investigating"), Tone::Accent),
+        "needs_info" => (en("Needs details"), Tone::Warn),
+        "fix_in_progress" => (en("Fix in progress"), Tone::Accent),
+        "fixed" => (en("Fixed"), Tone::Ok),
+        "closed" => (en("Closed"), Tone::Quiet),
         other => (other, Tone::Quiet),
     }
 }
 
 fn kind(kind: &str) -> &str {
     match kind {
-        "performance" => "Performance statistics",
-        "stability" => "Stability report",
-        "bug" => "Problem report",
+        "performance" => en("Performance statistics"),
+        "stability" => en("Stability report"),
+        "bug" => en("Problem report"),
         other => other,
     }
 }
@@ -135,23 +149,25 @@ pub(super) fn is_dump(path: &Path) -> bool {
 
 pub(super) fn evidence_kind(item: &Evidence) -> &'static str {
     match item.kind.as_str() {
-        "screenshot" => "Screenshot",
-        "capture" => "Performance capture",
-        "controls" => "Controls capture",
-        "prompts" => "Prompts after resuming",
-        "mods" => "Mod versions",
-        "crash" if is_dump(&item.path) => "Crash dump",
-        "crash" => "Crash report",
-        _ => "Marked moment",
+        "screenshot" => en("Screenshot"),
+        "capture" => en("Performance capture"),
+        "controls" => en("Controls capture"),
+        "prompts" => en("Prompts after resuming"),
+        "mods" => en("Mod versions"),
+        "crash" if is_dump(&item.path) => en("Crash dump"),
+        "crash" => en("Crash report"),
+        _ => en("Marked moment"),
     }
 }
 
 pub(super) fn local_file(item: &Evidence) -> LocalFile {
+    let (when, time) = stamp(item.created);
     LocalFile {
         path: s(item.path.to_string_lossy()),
         name: s(item.path.file_name().unwrap_or_default().to_string_lossy()),
         kind: s(evidence_kind(item)),
-        when: s(stamp(item.created)),
+        when: s(&when),
+        when_time: s(time),
         size: s(size(item.bytes)),
         image: is_image(&item.path),
         sensitive: item.kind == "crash" || is_dump(&item.path),
@@ -161,27 +177,29 @@ pub(super) fn local_file(item: &Evidence) -> LocalFile {
 
 pub(super) fn failure(entry: &Entry) -> &'static str {
     match entry.failure.as_str() {
-        "expired" => "The attachments expired before delivery finished.",
-        "expired_report" => "The report expired before delivery was confirmed.",
-        "unreadable" => "PengVIn couldn’t read the saved report.",
-        "refused" => "The server rejected this report.",
-        "file_refused" => "The server rejected an attachment.",
-        "file_changed" => "A saved attachment is missing or damaged.",
-        "busy" => "The server is busy. PengVIn will try again.",
-        "unreachable" => "Couldn’t reach the server. PengVIn will try again.",
-        "interrupted" => "The transfer stopped. PengVIn will try again.",
-        "note" => "The server hasn’t accepted your follow-up yet.",
-        _ if entry.status == "failed" => "The server didn’t accept this delivery.",
+        "expired" => en("The attachments expired before delivery finished."),
+        "expired_report" => en("The report expired before delivery was confirmed."),
+        "unreadable" => en("PengVIn couldn’t read the saved report."),
+        "refused" => en("The server rejected this report."),
+        "file_refused" => en("The server rejected an attachment."),
+        "file_changed" => en("A saved attachment is missing or damaged."),
+        "busy" => en("The server is busy. PengVIn will try again."),
+        "unreachable" => en("Couldn’t reach the server. PengVIn will try again."),
+        "interrupted" => en("The transfer stopped. PengVIn will try again."),
+        "note" => en("The server hasn’t accepted your follow-up yet."),
+        _ if entry.status == "failed" => en("The server didn’t accept this delivery."),
         _ => "",
     }
 }
 
 pub(super) fn record(entry: &Entry) -> Record {
     let (label, tone) = status(&entry.status);
+    let (when, time) = stamp(entry.created);
     Record {
         id: s(&entry.id),
         title: s(kind(&entry.kind)),
-        when: s(stamp(entry.created)),
+        when: s(when),
+        when_time: s(time),
         size: s(size(entry.bytes)),
         failure: s(failure(entry)),
         can_retry: entry.can_retry,
@@ -312,45 +330,45 @@ pub(super) fn system_rows(
     rows.retain(|row| !row.empty);
     for row in &mut rows {
         let label = match row.label.as_str() {
-            "cpu" => "Processor",
-            "gpu" => "Graphics card",
-            "gpu_arch" => "Graphics architecture",
-            "architecture" => "Processor architecture",
-            "cores" => "Processor cores",
-            "threads" => "Processor threads",
-            "driver" => "Graphics driver",
-            "kernel" => "Linux kernel",
-            "device" => "Graphics device ID",
-            "vendor" => "Graphics vendor ID",
-            "integrated" => "Integrated graphics",
-            "ram_gib" => "Memory in GiB",
-            "vram_mib" => "Video memory in MiB",
-            "memory_limit_mib" => "Memory limit in MiB",
-            "version" => "PengVIn version",
-            "channel" => "Update channel",
-            "build" => "Build type",
-            "revision" => "Source revision",
-            "dirty" => "Modified build",
-            "mods" => "Number of mods",
-            "preset" => "Graphics preset",
-            "pcie_lanes" => "PCIe lanes",
-            "rebar" => "Resizable BAR",
-            "refresh_hz" => "Refresh rate in Hz",
-            "render" => "Render resolution",
-            "output" => "Display resolution",
+            "cpu" => en("Processor"),
+            "gpu" => en("Graphics card"),
+            "gpu_arch" => en("Graphics architecture"),
+            "architecture" => en("Processor architecture"),
+            "cores" => en("Processor cores"),
+            "threads" => en("Processor threads"),
+            "driver" => en("Graphics driver"),
+            "kernel" => en("Linux kernel"),
+            "device" => en("Graphics device ID"),
+            "vendor" => en("Graphics vendor ID"),
+            "integrated" => en("Integrated graphics"),
+            "ram_gib" => en("Memory in GiB"),
+            "vram_mib" => en("Video memory in MiB"),
+            "memory_limit_mib" => en("Memory limit in MiB"),
+            "version" => en("PengVIn version"),
+            "channel" => en("Update channel"),
+            "build" => en("Build type"),
+            "revision" => en("Source revision"),
+            "dirty" => en("Modified build"),
+            "mods" => en("Number of mods"),
+            "preset" => en("Graphics preset"),
+            "pcie_lanes" => en("PCIe lanes"),
+            "rebar" => en("Resizable BAR"),
+            "refresh_hz" => en("Refresh rate in Hz"),
+            "render" => en("Render resolution"),
+            "output" => en("Display resolution"),
             "hdr" => "HDR",
             "vsync" => "VSync",
-            "upscaler" => "Upscaler",
-            "frame_generation" => "Frame generation",
-            "ray_tracing" => "Ray tracing",
-            "window_system" => "Window system",
-            "shader_cache" => "Shader cache",
+            "upscaler" => en("Upscaler"),
+            "frame_generation" => en("Frame generation"),
+            "ray_tracing" => en("Ray tracing"),
+            "window_system" => en("Window system"),
+            "shader_cache" => en("Shader cache"),
             other => other,
         };
         if matches!(row.label.as_str(), "render" | "output") {
             row.value = s(row.value.replace(", ", " × "));
         } else if matches!(row.value.as_str(), "true" | "false") {
-            row.value = s(if row.value == "true" { "Yes" } else { "No" });
+            row.value = s(if row.value == "true" { en("Yes") } else { en("No") });
         }
         row.label = s(label);
     }
@@ -383,7 +401,7 @@ impl App {
     pub(super) fn save_access(&self, access: Access) -> Access {
         if let Err(error) = access.save() {
             self.app()
-                .set_message(s(format!("Couldn’t save your choice: {error}")));
+                .set_message(s(worded(&self.ui, en("Couldn’t save your choice: {error}"), &[("error", &error.to_string())])));
         }
         self.read_access()
     }
@@ -484,7 +502,7 @@ impl App {
                         Err(error) => {
                             tracing::warn!("Reading diagnostics: {error:#}");
                             app.privacy()
-                                .set_error(s("Couldn’t refresh reports and privacy settings."));
+                                .set_error(s(en("Couldn’t refresh reports and privacy settings.")));
                         }
                     }
                 }
@@ -503,6 +521,7 @@ impl App {
         let allowed = |key: &str| match key {
             "performance" => snapshot.consent.performance,
             "stability" => snapshot.consent.stability,
+            "mods" => snapshot.consent.mods,
             _ => false,
         };
         let added = |key: &str| {
@@ -611,7 +630,7 @@ impl App {
         };
         self.open_record(&entry);
         if entry.status == "deleting" {
-            return self.privacy().set_open_error(s("Deletion requested."));
+            return self.privacy().set_open_error(s(en("Deletion requested.")));
         }
         let id = id.to_owned();
         std::thread::spawn(move || {
@@ -630,7 +649,7 @@ impl App {
                 privacy.set_open_rows(view::model(rows));
                 privacy.set_open_json(s(json));
             }
-            Err(error) => privacy.set_open_error(s(format!("Couldn’t read this record: {error}"))),
+            Err(error) => privacy.set_open_error(s(worded(&self.ui, en("Couldn’t read this record: {error}"), &[("error", &error)]))),
         }
     }
 
@@ -665,30 +684,32 @@ impl App {
             entry.kind,
             entry.id.get(..8).unwrap_or(&entry.id)
         );
-        let Some(path) = pengvin_gui::pick_save_file("Export record", &name) else {
+        let Some(path) = pengvin_gui::pick_save_file(&worded(&self.ui, en("Export record"), &[]), &name) else {
             return;
         };
         std::thread::spawn(move || {
             let result = diagnostics::export(&entry.id, &path);
             post(move |app| match result {
-                Ok(()) => app.success(format!("Record saved to {}", short(&path))),
+                Ok(()) => app.success(worded(&app.ui, en("Record saved to {file}"), &[("file", &short(&path))])),
                 Err(error) => app
                     .app()
-                    .set_message(s(format!("Couldn’t export the record: {error}"))),
+                    .set_message(s(worded(&app.ui, en("Couldn’t export the record: {error}"), &[("error", &error)]))),
             });
         });
     }
 
+    /// Makes `change` off the UI thread; a failure says `what`, English with the error in place of {error}.
     fn changed_diagnostics(
         &self,
         what: &'static str,
+
         change: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
         std::thread::spawn(move || {
             let result = change();
             post(move |app| {
                 if let Err(error) = result {
-                    app.app().set_message(s(format!("{what}: {error}")));
+                    app.app().set_message(s(worded(&app.ui, what, &[("error", &error)])));
                 }
                 app.read_diagnostics(true);
             });
@@ -700,7 +721,7 @@ impl App {
             self.close_record();
         }
         let id = id.to_owned();
-        self.changed_diagnostics("Couldn’t delete the record", move || {
+        self.changed_diagnostics(en("Couldn’t delete the record: {error}"), move || {
             diagnostics::erase(&id)
         });
     }
@@ -711,10 +732,11 @@ impl App {
         match key {
             "performance" => consent.performance = on,
             "stability" => consent.stability = on,
+            "mods" => consent.mods = on,
             "dumps" => consent.dumps = on,
             _ => return,
         }
-        self.changed_diagnostics("Couldn’t save the choice", move || {
+        self.changed_diagnostics(en("Couldn’t save the choice: {error}"), move || {
             diagnostics::save(consent, epoch)
         });
     }
@@ -741,7 +763,7 @@ impl App {
         privacy.on_allow(move |key, on| me.allow(&key, on));
         let me = self.clone();
         privacy.on_dismiss(move || {
-            me.changed_diagnostics("Couldn’t save the choice", diagnostics::dismiss)
+            me.changed_diagnostics(en("Couldn’t save the choice: {error}"), diagnostics::dismiss)
         });
         let me = self.clone();
         privacy.on_inspect(move |id| me.inspect_record(&id));
@@ -756,12 +778,12 @@ impl App {
         let me = self.clone();
         privacy.on_erase_all(move || {
             me.close_record();
-            me.changed_diagnostics("Couldn’t delete everything", diagnostics::erase_all);
+            me.changed_diagnostics(en("Couldn’t delete everything: {error}"), diagnostics::erase_all);
         });
         let me = self.clone();
         privacy.on_erase_file(move |path| {
             let path = std::path::PathBuf::from(path.as_str());
-            me.changed_diagnostics("Couldn’t delete the file", move || {
+            me.changed_diagnostics(en("Couldn’t delete the file: {error}"), move || {
                 diagnostics::erase_evidence(&path)
             });
         });

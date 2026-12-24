@@ -351,6 +351,7 @@ pub struct Pager<H: Host> {
     base: usize,
     pages: u32,
     space: Space,
+    ranges: Kind,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class ([`Kind::class`]) and longest free run (1 to 16)
@@ -377,6 +378,7 @@ impl<H: Host> Pager<H> {
             base,
             pages,
             space: Space::plain(pages),
+            ranges: Kind::Gpu,
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -389,13 +391,14 @@ impl<H: Host> Pager<H> {
     }
 
     /// Keeps the three kinds of hand-out in 2 MiB regions of their own from now on
-    /// (card memory): ranges are handed out as [`Kind::Range`]. Only before the first
+    /// (card memory): ranges are handed out as `ranges`. Only before the first
     /// hand-out; false (nothing changed) after it.
-    pub fn segregate(&mut self) -> bool {
+    pub fn segregate(&mut self, ranges: Kind) -> bool {
         if !self.blocks.is_empty() || !self.small.is_empty() || !self.resting.is_empty() {
             return false;
         }
         self.space = Space::split(self.pages);
+        self.ranges = ranges;
         true
     }
 
@@ -406,7 +409,7 @@ impl<H: Host> Pager<H> {
 
     /// The kind a range of the GPU sub-allocator is handed out and given back as.
     pub fn range_kind(&self) -> Kind {
-        if self.segregated() { Kind::Range } else { Kind::Gpu }
+        self.ranges
     }
 
     /// 2 MiB regions held in part now, by kind (CPU, GPU, range; kinds kept apart only).

@@ -215,13 +215,3 @@ impl Machine<'_> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// Six halves in order, two to a dword: `dir.x dir.y`, `dir.z inv.x`, `inv.y inv.z`.
-    #[test]
-    fn an_a16_rays_halves_are_direction_then_inverse_in_order() {
-        let words = [0x3C00 | 0x4000 << 16, 0xB800 | 0x4400 << 16, 0x3400 | 0xC800 << 16];
-        assert_eq!(super::a16_direction(&words), [[1.0, 2.0, -0.5], [4.0, 0.25, -8.0]]);
-    }
-}

@@ -1,13 +1,18 @@
+mod stood;
+
 use std::collections::HashSet;
-use std::path::Path;
 
 use pengvin_core::diagnostics::gpu::{
     Amd, Attribution, Client, Coredump, Hub, KERNEL_EVENTS, PageFault, Reset, ResetScope, Ring,
     RingTimeout,
 };
 
+use pengvin_linux::mem::SPACE;
+
 use super::{after, attribution, number};
 use crate::run::record;
+
+pub(super) use stood::stood;
 
 struct Fault {
     hub: Hub,
@@ -70,7 +75,12 @@ fn process(line: &str) -> Option<u32> {
     u32::try_from(pid).ok()
 }
 
-fn settle(amd: &mut Amd, pages: &mut HashSet<u64>, fault: Option<Fault>) {
+fn settle(
+    amd: &mut Amd,
+    pages: &mut HashSet<u64>,
+    reached: &mut Option<(u64, bool)>,
+    fault: Option<Fault>,
+) {
     let Some(fault) = fault else {
         return;
     };
@@ -81,6 +91,9 @@ fn settle(amd: &mut Amd, pages: &mut HashSet<u64>, fault: Option<Fault>) {
     amd.page_faults = amd.page_faults.saturating_add(1);
     if let Some(page) = fault.page {
         pages.insert(page);
+        if fault.attribution == Attribution::Title {
+            reached.get_or_insert((page, fault.decoded.is_some_and(|decoded| decoded.write)));
+        }
     }
     if amd.page_fault.is_none()
         && let Some(decoded) = fault.decoded
@@ -127,9 +140,33 @@ fn gpu_reset(amd: &mut Amd, succeeded: Option<bool>) {
     }
 }
 
-pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
+#[derive(Default)]
+pub(super) struct Scan {
+    pub amd: Amd,
+    pub refused_last: bool,
+    pub reached: Option<String>,
+}
+
+const NULL_PAGES: u64 = 1 << 16;
+const DRIVER: u64 = 1 << 47;
+
+fn place(page: u64) -> &'static str {
+    if page < NULL_PAGES {
+        "a null pointer"
+    } else if SPACE.contains(&(page as usize)) {
+        "the title's memory"
+    } else if page >= DRIVER {
+        "the driver's half"
+    } else {
+        "outside the title's memory"
+    }
+}
+
+pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Scan {
     let mut amd = Amd::default();
+    let mut refused_last = false;
     let mut pages = HashSet::new();
+    let mut reached = None;
     let mut fault: Option<Fault> = None;
     let mut subject = Subject::None;
     for line in text.lines() {
@@ -142,7 +179,7 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
             continue;
         }
         if let Some((head, _)) = line.split_once("page fault (src_id") {
-            settle(&mut amd, &mut pages, fault.take());
+            settle(&mut amd, &mut pages, &mut reached, fault.take());
             let hub = if head.contains("gfxhub") {
                 Hub::Graphics
             } else if head.contains("mmhub") {
@@ -187,6 +224,7 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
             && !name.contains(' ')
         {
             let soft_recovered = tail.contains("soft recovered");
+            refused_last &= soft_recovered;
             let pending = after(tail, "emitted seq=")
                 .and_then(number)
                 .zip(after(tail, "signaled seq=").and_then(number))
@@ -226,6 +264,7 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
                 ring_reset(&mut amd, ring(name), succeeded);
             }
         } else if line.contains("GPU reset begin") {
+            refused_last = false;
             gpu_reset(&mut amd, None);
         } else if line.contains("GPU reset(") && line.contains("succeeded") {
             gpu_reset(&mut amd, Some(true));
@@ -243,11 +282,20 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
             amd.vram_lost = true;
         } else if line.contains("Not enough memory for command submission") {
             amd.submissions_refused = amd.submissions_refused.saturating_add(1);
+            refused_last = true;
         }
     }
-    settle(&mut amd, &mut pages, fault);
+    settle(&mut amd, &mut pages, &mut reached, fault);
     amd.pages = pages.len().min(u32::MAX as usize) as u32;
-    amd
+    let reached = reached.map(|(page, write)| {
+        let verb = if write { "writing" } else { "reading" };
+        format!("GPU fault {verb} {page:#x}: {}", place(page))
+    });
+    Scan {
+        amd,
+        refused_last,
+        reached,
+    }
 }
 
 fn detail(line: &str, decoded: &mut PageFault) -> bool {
@@ -270,12 +318,11 @@ fn detail(line: &str, decoded: &mut PageFault) -> bool {
     true
 }
 
-pub(super) fn coredump(path: &Path, title: Option<u32>) -> Option<Coredump> {
-    let bytes = std::fs::read(path).ok()?;
+pub(super) fn coredump(text: &str, title: Option<u32>) -> Coredump {
     let mut dump = Coredump::default();
     let mut vmid = None;
     let mut fault_hub = None;
-    for line in String::from_utf8_lossy(&bytes).lines() {
+    for line in text.lines() {
         if let Some(rest) = line.strip_prefix("vmid:") {
             vmid = number(rest);
         } else if let Some(rest) = line.strip_prefix("process_name:") {
@@ -302,5 +349,5 @@ pub(super) fn coredump(path: &Path, title: Option<u32>) -> Option<Coredump> {
             dump.vram_lost = true;
         }
     }
-    Some(dump)
+    dump
 }

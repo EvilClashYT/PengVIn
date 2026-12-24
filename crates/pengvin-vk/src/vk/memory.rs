@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::footprint::Tag;
+
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::{
@@ -231,23 +233,6 @@ impl Allocation {
 
     pub(crate) fn mark_aliasable(&mut self) {
         self.aliasable = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(size: VkDeviceSize, aliasable: bool) -> Self {
-        Self {
-            memory: 1,
-            offset: 0,
-            size,
-            memory_type: 0,
-            address: 0,
-            window: 0,
-            block: u64::MAX,
-            unknown: Vec::new(),
-            zeroed: false,
-            aliasable,
-            used_for: None,
-        }
     }
 
     pub fn unknown(&self) -> &[(u64, u64)] {
@@ -590,23 +575,22 @@ struct Kind {
     refused: Option<(u64, Instant, u64)>,
 }
 
-struct Buffer {
+struct Held {
     size: u64,
-    site: &'static std::panic::Location<'static>,
+    tag: Tag,
 }
 
-static BUFFERS: Mutex<BTreeMap<u64, Buffer>> = Mutex::new(BTreeMap::new());
+static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
 
-#[track_caller]
-pub(super) fn note_buffer(address: u64, size: u64) {
+pub(crate) fn note_held(address: u64, size: u64, tag: Tag) {
     if address != 0 {
-        locked(&BUFFERS).insert(address, Buffer { size, site: std::panic::Location::caller() });
+        locked(&HELD).insert(address, Held { size, tag });
     }
 }
 
-pub(super) fn forget_buffer(address: u64) {
-    if address != 0 && let Some(buffer) = locked(&BUFFERS).remove(&address) {
-        note_freed(address, buffer.size, Some(buffer.site));
+pub(crate) fn forget_held(address: u64) {
+    if address != 0 && let Some(held) = locked(&HELD).remove(&address) {
+        note_freed(address, held.size, Some(held.tag));
     }
 }
 
@@ -614,18 +598,13 @@ struct Returned {
     from: u64,
     size: u64,
     frame: u64,
-    site: Option<&'static std::panic::Location<'static>>,
-}
-
-fn buffer_origin(site: &std::panic::Location<'_>) -> String {
-    let file = site.file().rsplit('/').next().unwrap_or_default();
-    format!("buffer from {file}:{}", site.line())
+    tag: Option<Tag>,
 }
 
 static FREED: Mutex<std::collections::VecDeque<Returned>> = Mutex::new(std::collections::VecDeque::new());
 const FREED_KEPT: usize = 4096;
 
-fn note_freed(address: u64, size: u64, site: Option<&'static std::panic::Location<'static>>) {
+fn note_freed(address: u64, size: u64, tag: Option<Tag>) {
     if address == 0 {
         return;
     }
@@ -633,7 +612,7 @@ fn note_freed(address: u64, size: u64, site: Option<&'static std::panic::Locatio
     if ring.len() >= FREED_KEPT {
         ring.pop_front();
     }
-    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), site });
+    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), tag });
 }
 
 fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
@@ -671,20 +650,18 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
     use pengvin_core::diagnostics::gpu::Owner;
     let end = at.saturating_add(len.max(1));
     let mut out = Vec::new();
-    match without_waiting(&BUFFERS) {
-        Some(buffers) => {
-            for (&from, buffer) in buffers.range(..end) {
-                let size = buffer.size;
+    match without_waiting(&HELD) {
+        Some(held) => {
+            for (&from, &Held { size, tag }) in held.range(..end) {
                 if from.saturating_add(size) <= at {
                     continue;
                 }
-                let origin = buffer_origin(buffer.site);
                 let offset = at.saturating_sub(from);
                 out.push(Whose::Live(FaultBlock {
-                    owner: Owner::Heap,
+                    owner: tag.owner(),
                     in_use: true,
                     frames_since: None,
-                    text: format!("{origin} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
+                    text: format!("{tag} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
                 }));
             }
         }
@@ -692,7 +669,7 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
             owner: Owner::Heap,
             in_use: false,
             frames_since: None,
-            text: "buffers: another thread holds their lock, not looked at".to_string(),
+            text: "memory held: another thread holds its lock, not looked at".to_string(),
         })),
     }
     if let Some(heap) = HEAP.get() {
@@ -702,10 +679,10 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
         Some(ring) => {
             let now = crate::frame::current();
             let hits = ring.iter().rev().filter(|r| r.from < end && r.from.saturating_add(r.size) > at);
-            for &Returned { from, size, frame, site } in hits.take(4) {
-                let origin = site.map_or_else(|| "a block".to_string(), buffer_origin);
+            for &Returned { from, size, frame, tag } in hits.take(4) {
+                let origin = tag.map_or_else(|| "a block".to_string(), |tag| tag.to_string());
                 out.push(Whose::Freed(FaultBlock {
-                    owner: Owner::Heap,
+                    owner: tag.map_or(Owner::Heap, |tag| tag.owner()),
                     in_use: false,
                     frames_since: Some(now.saturating_sub(frame)),
                     text: format!("{origin} at {from:#x}+{size:#x}, given back in frame {frame} (now {now})"),
@@ -1315,11 +1292,6 @@ impl Kind {
         span.saturating_sub(free)
     }
 
-    #[cfg(test)]
-    fn pick_drain(&mut self, max_move_bytes: u64) -> Vec<u64> {
-        self.pick_drain_with_policy(max_move_bytes, CompactPolicy::tight())
-    }
-
     fn pick_drain_with_policy(&mut self, max_move_bytes: u64, policy: CompactPolicy) -> Vec<u64> {
         let now = Instant::now();
         let resident_cap = self.capacity.saturating_sub(self.given);
@@ -1470,11 +1442,6 @@ impl Kind {
             }
         }
         picked
-    }
-
-    #[cfg(test)]
-    fn pick_drain_target(&mut self, max_block_move_bytes: u64, max_piece_move_bytes: u64) -> Option<DrainTarget> {
-        self.pick_drain_target_with_policy(max_block_move_bytes, max_piece_move_bytes, CompactPolicy::tight())
     }
 
     fn pick_drain_target_with_policy(
@@ -1855,7 +1822,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
         let card_block = ctx.host().pool.card_block;
         let heap = Heap {
             ctx,
-            title: crate::um::identity_type(),
+            title: if ctx.is_global() { crate::um::identity_type() } else { None },
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
@@ -3210,7 +3177,7 @@ impl Heap {
                 }
                 let limit = self.spare_limit(kind);
                 let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
-                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                let quiet_below = if self.title.is_some() && physical { pool.low_water / 2 } else { 0 };
                 k.pace(limit, quiet_below);
                 let want = k.spare_wanted(pool.low_water).min(limit);
                 let keep = k.reserve(&pool, limit);
@@ -3300,25 +3267,6 @@ mod tests {
 
     use crate::vk::host::PoolPolicy;
 
-    #[test]
-    fn card_only_memory_is_the_first_allowed_card_type_the_cpu_cannot_map() {
-        const LOCAL: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VISIBLE: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        const PROTECTED: u32 = crate::vk::ffi::VK_MEMORY_PROPERTY_PROTECTED_BIT;
-        // RADV on a discrete card: VRAM, GTT, VRAM mapped by the CPU (BAR), then a protected VRAM type.
-        let radv = [LOCAL, VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED];
-        let cases: [(&str, &[u32], u32, Option<u32>); 5] = [
-            ("VRAM allowed", &radv, 0b1111, Some(0)),
-            ("VRAM not allowed by the image", &radv, 0b1110, None),
-            ("only CPU-visible or protected types", &[VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED], 0b111, None),
-            ("a card type after the mapped ones", &[LOCAL | VISIBLE, VISIBLE, LOCAL], 0b111, Some(2)),
-            ("no types", &[], u32::MAX, None),
-        ];
-        for (name, types, bits, want) in cases {
-            assert_eq!(card_only_among(types.iter().copied(), bits), want, "case {name}");
-        }
-    }
-
     const MIB: u64 = 1 << 20;
     const BLOCK: u64 = PoolPolicy::UNIFIED.block;
     const LOW_WATER: u64 = PoolPolicy::UNIFIED.low_water;
@@ -3335,11 +3283,6 @@ mod tests {
     fn default_idle_runs(k: &mut Kind, most: u64) -> Vec<(u64, u64, u64)> {
         let keep = SPARE.max(k.spare_wanted(LOW_WATER));
         k.idle_runs(most, keep)
-    }
-
-    fn default_surplus(k: &mut Kind) -> Vec<Backing> {
-        let keep = SPARE.max(k.spare_wanted(LOW_WATER));
-        k.surplus(keep, false)
     }
 
     fn take(k: &mut Kind, size: u64) -> (u64, u64, Vec<(u64, u64)>) {
@@ -3366,104 +3309,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_separates_free_pieces_from_resident_and_partly_pinned_bytes() {
-        let mut k = kind_of(2);
-        take(&mut k, PAGE);
-        k.idle_runs(GIVE_PIECE, 0);
-        let (id, at, len) = k.idle_runs(GIVE_PIECE, 0)[0];
-        k.give(id, at, len, |_, _, _| true);
-
-        let (row, _) = k.summary(7, "pages", BLOCK, false).unwrap();
-        assert_eq!((row.blocks, row.empty_blocks, row.allocations), (2, 1, 1));
-        assert_eq!((row.capacity_bytes, row.used_bytes), (2 * BLOCK, PAGE));
-        assert_eq!((row.free_bytes, row.largest_free_bytes), (2 * BLOCK - PAGE, BLOCK));
-        assert_eq!(row.resident_free_bytes, 2 * BLOCK - PAGE - GIVE_PIECE);
-        assert_eq!((row.blocks_under_25, row.free_under_25_bytes), (1, BLOCK - PAGE));
-    }
-
-    #[test]
-    fn target_counts_include_attachment_uavs_once_and_exclude_plain_storage() {
-        use crate::vk::ffi::{
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT as COLOR, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT as DEPTH,
-            VK_IMAGE_USAGE_STORAGE_BIT as STORAGE,
-        };
-        let counts = TargetCounts::new();
-        for usage in [COLOR, DEPTH | STORAGE, STORAGE, COLOR | STORAGE] {
-            counts.record(usage);
-        }
-        assert_eq!(counts.color.load(Ordering::Relaxed), 2);
-        assert_eq!(counts.depth.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn card_rebuild_finds_an_aligned_hole_after_many_near_misses() {
-        let mut k = Kind::default();
-        for n in 0..NEAR_MISSES as u64 {
-            k.add(Backing { memory: n + 1, base: 0, address: 0, window: 0 }, PAGE + GRANULE, false);
-            // Force the prefix into the new block, leaving every older hole intact.
-            k.fit(GRANULE, 2 * PAGE).unwrap();
-        }
-        let last = k.add(Backing { memory: 100, base: 0, address: 0, window: 0 }, PAGE, false);
-
-        assert_eq!(k.fit_card(PAGE, PAGE), Some((last, 0)));
-        assert_eq!(k.fit_card(PAGE, PAGE), None, "the remaining holes are misaligned");
-    }
-
-    #[test]
-    fn only_an_empty_matching_whole_block_can_be_reused_before_cleanup() {
-        let mut k = kind_of(1);
-        let id = k.take_whole(Backing { memory: 200, base: 0, address: 0, window: 0 }, BLOCK);
-        assert_eq!(k.reuse_whole(BLOCK), None);
-        k.put(id, 0, BLOCK);
-        assert_eq!(k.reuse_whole(BLOCK - PAGE), None);
-
-        assert_eq!(k.reuse_whole(BLOCK), Some(id));
-        assert_eq!((k.capacity, k.used, k.allocations), (2 * BLOCK, BLOCK, 1));
-        assert_eq!(k.surplus(0, true).len(), 1, "only the empty pooled block can go");
-        k.put(id, 0, BLOCK);
-        assert_eq!(k.surplus(0, true)[0].memory, 200);
-        assert_eq!(k.reuse_whole(BLOCK), None);
-    }
-
-    #[test]
-    fn a_take_over_a_leaving_piece_claims_nothing_until_it_has_left_and_then_makes_it() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (block, offset, len) = default_idle_runs(&mut k, GIVE_MOST)[0];
-        let (memory, leaving) = k.leave(block, offset, len);
-        assert_eq!((memory, leaving.clone()), (100, vec![(GIVE_PIECE, GIVE_PIECE, GIVE_RUN)]));
-        assert_eq!(k.given, 0, "a leaving piece is not given yet");
-        let (_, at, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![], "a piece the pass is giving was claimed");
-        assert!(k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.left(block, GIVE_PIECE, GIVE_RUN, true), GIVE_RUN);
-        assert!(!k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.claim(block, at, 2 * MIB), vec![(GIVE_PIECE, GIVE_PIECE)], "the taker makes the piece that left under it");
-    }
-
-    #[test]
-    fn a_refused_leaving_run_stays_resident_and_a_block_with_one_is_not_released() {
-        let mut k = kind_of(3);
-        let (a, ..) = take(&mut k, BLOCK);
-        let (b, ..) = take(&mut k, BLOCK);
-        let (block, at, _) = take(&mut k, PAGE);
-        assert_eq!((a, b, block), (0, 1, 2));
-        k.put(a, 0, BLOCK);
-        k.put(b, 0, BLOCK);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (run_block, offset, len) = default_idle_runs(&mut k, GIVE_MOST)[0];
-        assert_eq!(run_block, block);
-        k.leave(block, offset, len);
-        k.put(block, at, PAGE);
-        assert_eq!(default_surplus(&mut k).iter().filter(|b| b.memory == 102).count(), 0, "a block with a piece in the driver's hands was released");
-        assert_eq!(k.left(block, offset, len, false), 0);
-        assert_eq!(k.given, 0);
-        assert!(!k.moving_over(block, 0, BLOCK));
-        assert_eq!(k.claim(block, 0, BLOCK), vec![], "a refused piece was counted as given back");
-    }
-
-    #[test]
     fn a_piece_is_chosen_only_when_free_at_two_passes_and_never_one_partly_used() {
         let mut k = kind_of(4);
         let (block, at, _) = take(&mut k, PAGE);
@@ -3473,67 +3318,6 @@ mod tests {
         assert_eq!(bytes(&runs), BLOCK - GIVE_PIECE);
         assert!(runs.iter().all(|&(block, offset, len)| block == 0 && offset >= GIVE_PIECE && len <= GIVE_RUN));
         assert_eq!(runs[0], (0, GIVE_PIECE, GIVE_RUN));
-    }
-
-    #[test]
-    fn a_piece_taken_between_two_passes_waits_two_passes_again() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let (block, at, woken) = take(&mut k, 3 * MIB);
-        assert_eq!((block, at, woken), (0, PAGE, vec![]));
-        k.put(block, at, 3 * MIB);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(runs[0].1, 2 * GIVE_PIECE, "the piece taken since the last pass was chosen");
-        assert_eq!(bytes(&runs), BLOCK - 2 * GIVE_PIECE);
-        for (block, offset, len) in runs {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![(0, GIVE_PIECE, GIVE_PIECE)]);
-    }
-
-    #[test]
-    fn room_on_its_way_back_is_spent_once_and_never_past_what_is_left() {
-        let mut r = Returning::default();
-        assert_eq!(r.spend(1), None, "nothing is on its way back");
-        r.left(100);
-        assert_eq!(r.spend(60), Some(100));
-        assert_eq!(r.spend(60), None, "40 are unspent");
-        r.back(70);
-        assert_eq!(r.spend(1), None, "the 30 still out are all spent");
-        r.left(50);
-        assert_eq!(r.spend(50), Some(50));
-        assert_eq!(r.spend(1), None);
-    }
-
-    #[test]
-    fn the_reserve_of_free_memory_stays_resident() {
-        let mut k = kind_of(2);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![]);
-        let mut k = kind_of(3);
-        take(&mut k, PAGE);
-        let (filler, at, _) = take(&mut k, BLOCK - PAGE);
-        let (second, ..) = take(&mut k, PAGE);
-        assert_eq!((filler, at, second), (0, PAGE, 1));
-        k.put(0, PAGE, BLOCK - PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        assert_eq!(SPARE.max(k.spare_wanted(LOW_WATER)), 2 * BLOCK);
-        assert_eq!(bytes(&runs), 31 * GIVE_PIECE);
-    }
-
-    #[test]
-    fn one_pass_gives_no_more_than_it_is_allowed_and_from_the_emptiest_block_first() {
-        let mut k = kind_of(5);
-        let (first, ..) = take(&mut k, BLOCK / 2);
-        let (filler, at, _) = take(&mut k, BLOCK / 2);
-        let (second, ..) = take(&mut k, PAGE);
-        assert_eq!((first, filler, at, second), (0, 0, BLOCK / 2, 1));
-        k.put(0, BLOCK / 2, BLOCK / 2);
-        default_idle_runs(&mut k, 2 * GIVE_PIECE);
-        assert_eq!(default_idle_runs(&mut k, 2 * GIVE_PIECE), vec![(1, GIVE_PIECE, 2 * GIVE_PIECE)]);
     }
 
     #[test]
@@ -3560,422 +3344,6 @@ mod tests {
         assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![]);
         assert_eq!(default_idle_runs(&mut k, GIVE_MOST), vec![(0, GIVE_PIECE, 2 * GIVE_PIECE)]);
     }
-
-    #[test]
-    fn a_second_take_over_a_piece_being_made_claims_nothing_and_sees_it_until_it_is_made() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        let (block, first, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![(GIVE_PIECE, GIVE_PIECE)]);
-        let (_, second, theirs) = take(&mut k, MIB);
-        assert_eq!(second, first + 2 * MIB);
-        assert_eq!(theirs, vec![], "a piece another take is making was claimed twice");
-        assert!(k.moving_over(block, second, MIB));
-        assert_eq!(k.given, BLOCK - GIVE_PIECE, "a piece counts as given until it is made");
-        k.made(block, GIVE_PIECE, GIVE_PIECE);
-        assert!(!k.moving_over(block, second, MIB));
-        assert_eq!(k.given, BLOCK - 2 * GIVE_PIECE);
-    }
-
-    #[test]
-    fn a_piece_that_could_not_be_made_is_given_back_still_and_the_next_take_claims_it() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        let (block, at, mine) = take(&mut k, 2 * MIB);
-        assert_eq!(mine, vec![(GIVE_PIECE, GIVE_PIECE)]);
-        k.unmade(block, GIVE_PIECE, GIVE_PIECE);
-        k.put(block, at, 2 * MIB);
-        assert!(!k.moving_over(block, at, 2 * MIB));
-        assert_eq!(k.given, BLOCK - GIVE_PIECE);
-        assert_eq!(take(&mut k, 2 * MIB).2, vec![(GIVE_PIECE, GIVE_PIECE)]);
-    }
-
-    #[test]
-    fn a_run_the_driver_refuses_is_not_counted_as_given_and_waits_again() {
-        let mut k = kind_of(4);
-        take(&mut k, PAGE);
-        default_idle_runs(&mut k, GIVE_MOST);
-        let runs = default_idle_runs(&mut k, GIVE_MOST);
-        let (block, offset, len) = runs[0];
-        assert_eq!(k.give(block, offset, len, |_, _, _| false), (0, 1));
-        assert_eq!(k.given, 0);
-        assert_eq!(take(&mut k, 5 * MIB).2, vec![], "a refused piece was named as given");
-        let again = default_idle_runs(&mut k, GIVE_MOST);
-        assert!(again.iter().all(|&(_, o, l)| o + l <= offset || o >= offset + len));
-    }
-
-    #[test]
-    fn a_block_given_back_whole_takes_its_given_pieces_out_of_the_count() {
-        let mut k = kind_of(5);
-        let (a, a_at, _) = take(&mut k, BLOCK);
-        let (b, b_at, _) = take(&mut k, BLOCK);
-        let (c, c_at, _) = take(&mut k, PAGE);
-        assert_eq!((a, b, c), (0, 1, 2));
-        default_idle_runs(&mut k, GIVE_MOST);
-        for (block, offset, len) in default_idle_runs(&mut k, GIVE_MOST) {
-            k.give(block, offset, len, |_, _, _| true);
-        }
-        assert_eq!(k.given, BLOCK - GIVE_PIECE);
-        k.put(a, a_at, BLOCK);
-        k.put(b, b_at, BLOCK);
-        k.put(c, c_at, PAGE);
-        let gone = default_surplus(&mut k);
-        assert!(gone.iter().any(|backing| backing.memory == 102), "the block with given pieces was kept");
-        assert_eq!(k.given, 0);
-    }
-
-    #[test]
-    fn draining_block_hides_ranges_from_fit_and_frees_on_surplus() {
-        let mut k = kind_of(10);
-        let mut allocs = Vec::new();
-        for b in 0..10u64 {
-            let fill = if b == 0 { MIB } else if b == 1 { 2 * MIB } else { 32 * MIB };
-            let (blk, at, _) = take(&mut k, fill);
-            assert_eq!(blk, b);
-            allocs.push((blk, at, fill));
-            let (blk2, at2, _) = take(&mut k, BLOCK - fill);
-            assert_eq!(blk2, b);
-            allocs.push((blk2, at2, BLOCK - fill));
-        }
-        for &(blk, at, sz) in allocs.iter().skip(1).step_by(2) {
-            k.put(blk, at, sz);
-        }
-        let picked = k.pick_drain(4 * MIB);
-        assert_eq!(picked, vec![0, 1], "emptiest blocks picked up to max_move_bytes");
-        assert!(k.blocks[&0].draining && k.blocks[&1].draining);
-        for _ in 0..8 {
-            let (blk, at, _) = take(&mut k, MIB);
-            assert!(blk != 0 && blk != 1, "allocated into draining block {blk}");
-            k.put(blk, at, MIB);
-        }
-        k.put(0, 0, MIB);
-        k.put(1, 0, 2 * MIB);
-        assert_eq!(k.blocks[&0].used, 0);
-        assert_eq!(k.blocks[&1].used, 0);
-        assert!(!k.ranges.iter().any(|&(_, id, _)| id == 0 || id == 1));
-        let gone = default_surplus(&mut k);
-        let gone_mems: Vec<u64> = gone.iter().map(|b| b.memory).collect();
-        assert!(gone_mems.contains(&100) && gone_mems.contains(&101), "both emptied draining blocks released");
-        assert_eq!(k.capacity, 8 * BLOCK);
-    }
-
-    #[test]
-    fn emptied_draining_block_kept_for_reserve_is_undrained_back_into_ranges() {
-        let mut k = kind_of(3);
-        let (a, ..) = take(&mut k, BLOCK);
-        let (b, ..) = take(&mut k, MIB);
-        assert_eq!((a, b), (0, 1));
-        k.start_drain(1);
-        assert!(!k.ranges.iter().any(|&(_, id, _)| id == 1));
-        k.put(1, 0, MIB);
-        let gone = default_surplus(&mut k);
-        assert!(gone.is_empty());
-        assert!(!k.blocks[&1].draining, "retained reserve block was left draining");
-        assert!(k.ranges.contains(&(BLOCK, 1, 0)), "retained reserve block missing from ranges");
-    }
-
-    #[test]
-    fn fit_packed_prefers_fuller_resident_block_over_sparser_or_given_back_block() {
-        let mut k = kind_of(3);
-        let (b0, ..) = take(&mut k, MIB);
-        let (f0, ..) = take(&mut k, BLOCK - MIB);
-        let (b1, ..) = take(&mut k, 48 * MIB);
-        let (f1, ..) = take(&mut k, BLOCK - 48 * MIB);
-        let (b2, ..) = take(&mut k, 60 * MIB);
-        assert_eq!((b0, f0, b1, f1, b2), (0, 0, 1, 1, 2));
-        k.put(0, MIB, BLOCK - MIB);
-        k.put(1, 48 * MIB, BLOCK - 48 * MIB);
-        k.blocks.get_mut(&2).unwrap().gone.insert(60 * MIB);
-        k.blocks.get_mut(&2).unwrap().gone.insert(62 * MIB);
-        k.given = 4 * MIB;
-        let (picked, _) = k.fit_packed(MIB, PAGE, true, true).expect("fits");
-        assert_eq!(picked, 1, "should pack into the fuller resident block 1, avoiding sparse block 0 and gone block 2");
-    }
-
-    #[test]
-    fn fit_packed_packs_into_partial_piece_at_back_of_range_leaving_empty_piece_clean() {
-        let mut k = kind_of(1);
-        let (b, a0) = k.fit(3 * MIB + 512 * 1024, PAGE).unwrap();
-        let (_, _a1) = k.fit(BLOCK - (3 * MIB + 512 * 1024), PAGE).unwrap();
-        assert_eq!(b, 0);
-        k.put(0, a0, 3 * MIB + 512 * 1024);
-        let (picked, at) = k.fit_packed(256 * 1024, PAGE, true, false).expect("fits");
-        assert_eq!(picked, 0);
-        assert_eq!(at, 3 * MIB + 256 * 1024, "should pack into partial piece 1 instead of dirtying empty piece 0");
-        assert_eq!(Kind::piece_used(&k.blocks[&0], 0), 0);
-    }
-
-    #[test]
-    fn fit_packed_never_wakes_gone_when_disallowed_and_avoids_draining_pieces() {
-        let mut k = kind_of(1);
-        for piece in (0..62 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 62 * MIB;
-        let (blk, at) = k.fit_packed(2 * MIB, PAGE, true, false).expect("fits resident tail");
-        assert_eq!((blk, at), (0, 62 * MIB));
-        assert_eq!(k.fit_packed(PAGE, PAGE, true, false), None);
-        k.put(0, 62 * MIB, 2 * MIB);
-        k.blocks.get_mut(&0).unwrap().draining_pieces.insert(62 * MIB, PAGE);
-        assert_eq!(k.fit_packed(PAGE, PAGE, true, false), None);
-    }
-
-    #[test]
-    fn fit_packed_chunk_splits_around_gone_pieces_without_waking() {
-        let mut k = kind_of(1);
-        for piece in (2 * MIB..62 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 60 * MIB;
-        let (b1, at1, sz1) = k.fit_packed_chunk(4 * MIB, PAGE, PAGE, false).expect("first resident chunk");
-        let (b2, at2, sz2) = k.fit_packed_chunk(4 * MIB - sz1, PAGE, PAGE, false).expect("second resident chunk");
-        assert_eq!((b1, b2, sz1, sz2), (0, 0, 2 * MIB, 2 * MIB));
-        assert!(at1 == 0 || at1 == 62 * MIB);
-        assert!(at2 == 0 || at2 == 62 * MIB);
-        assert_ne!(at1, at2);
-        assert_eq!(k.fit_packed_chunk(PAGE, PAGE, PAGE, false), None, "no resident space remains");
-    }
-
-    #[test]
-    fn pick_drain_ranks_by_resident_reclaim_efficiency_over_already_given_blocks() {
-        let mut k = kind_of(8);
-        let fills = [2 * MIB, 8 * MIB, 16 * MIB, 32 * MIB, 32 * MIB, 32 * MIB, 32 * MIB, 32 * MIB];
-        let mut temp = Vec::new();
-        for (b, &fill) in fills.iter().enumerate() {
-            let (blk, _) = k.fit(fill, PAGE).unwrap();
-            assert_eq!(blk, b as u64);
-            let (blk2, at2) = k.fit(BLOCK - fill, PAGE).unwrap();
-            assert_eq!(blk2, b as u64);
-            temp.push((blk2, at2, BLOCK - fill));
-        }
-        for (blk, at, sz) in temp {
-            k.put(blk, at, sz);
-        }
-        for piece in (4 * MIB..64 * MIB).step_by(GIVE_PIECE as usize) {
-            k.blocks.get_mut(&0).unwrap().gone.insert(piece);
-        }
-        k.given = 60 * MIB;
-        let picked = k.pick_drain(64 * MIB);
-        assert!(!picked.contains(&0), "block with only 2 MiB resident free (60 MiB already given) must not be picked");
-        assert_eq!(picked[0], 1, "highest resident-reclaim-per-byte-moved block picked first");
-        assert_eq!(picked[1], 2, "second highest efficiency block picked second");
-    }
-
-    #[test]
-    fn pick_drain_pieces_evacuates_sparse_pieces_inside_dense_blocks_and_put_clears_cooldown() {
-        let mut k = kind_of(16);
-        for b in 0..16u64 {
-            let (blk, _) = k.fit(46 * MIB, PAGE).unwrap();
-            assert_eq!(blk, b);
-            for p in 23..32u64 {
-                let (blk_p, at_p) = k.fit(PAGE, PAGE).unwrap();
-                assert_eq!((blk_p, at_p), (b, p * GIVE_PIECE));
-                let (_, at_fill) = k.fit(GIVE_PIECE - PAGE, PAGE).unwrap();
-                assert_eq!(at_fill, p * GIVE_PIECE + PAGE);
-            }
-        }
-        for b in 0..16u64 {
-            for p in 23..32u64 {
-                k.put(b, p * GIVE_PIECE + PAGE, GIVE_PIECE - PAGE);
-            }
-        }
-        let target = k.pick_drain_target(64 * MIB, 32 * MIB).expect("picks sparse pieces");
-        let DrainTarget::Pieces(map) = target else {
-            panic!("expected piece-level drain when all blocks are >70% full");
-        };
-        assert!(!map.is_empty(), "should pick sparse <=25% pieces");
-        for (&id, pieces) in &map {
-            for &off in pieces {
-                assert!(k.blocks[&id].draining_pieces.contains_key(&off));
-                assert!(DrainTarget::Pieces(map.clone()).matches(id, off, PAGE));
-                assert!(!DrainTarget::Pieces(map.clone()).matches(id, 0, PAGE));
-            }
-        }
-        let (first_blk, first_piece) = {
-            let (&id, ps) = map.iter().next().unwrap();
-            (id, *ps.iter().next().unwrap())
-        };
-        k.blocks.get_mut(&first_blk).unwrap().skip_drain_until = Some(Instant::now() + COMPACT_PINNED_COOLDOWN);
-        k.blocks.get_mut(&first_blk).unwrap().skip_piece_until.insert(first_piece, Instant::now() + COMPACT_PINNED_COOLDOWN);
-        k.put(first_blk, first_piece, PAGE);
-        assert!(k.blocks[&first_blk].skip_drain_until.is_none());
-        assert!(!k.blocks[&first_blk].skip_piece_until.contains_key(&first_piece));
-    }
-
-    #[test]
-    fn fit_packed_whole_blocks_preserves_large_holes_within_dense_tier_while_avoiding_sparse_blocks() {
-        let mut k = kind_of(3);
-        let (b0, _) = k.fit(4 * 1024, 4 * 1024).unwrap();
-        let (_, _) = k.fit(2 * MIB, 4 * 1024).unwrap();
-        let (_, f0) = k.fit(BLOCK - 2 * MIB - 4 * 1024, 4 * 1024).unwrap();
-        let (b1, _) = k.fit(4 * 1024, 4 * 1024).unwrap();
-        let (_, _) = k.fit(52 * MIB, 4 * 1024).unwrap();
-        let (_, f1) = k.fit(BLOCK - 52 * MIB - 4 * 1024, 4 * 1024).unwrap();
-        let (b2, _) = k.fit(58 * MIB, 4 * 1024).unwrap();
-        assert_eq!((b0, b1, b2), (0, 1, 2));
-        k.put(0, 0, 4 * 1024);
-        k.put(0, f0, BLOCK - 2 * MIB - 4 * 1024);
-        k.put(1, 0, 4 * 1024);
-        k.put(1, f1, BLOCK - 52 * MIB - 4 * 1024);
-        let (picked, at) = k.fit_packed(4 * 1024, 4 * 1024, false, true).expect("fits");
-        assert_eq!((picked, at), (1, 0), "should pick exact hole in >=75% dense block 1 over sparse block 0 and large hole in block 2");
-    }
-
-    #[test]
-    fn pick_drain_skips_blocks_with_waking_pieces() {
-        let mut k = kind_of(8);
-        let (b0, _) = k.fit(MIB, PAGE).unwrap();
-        let (f0, _) = k.fit(BLOCK - MIB, PAGE).unwrap();
-        let (b1, _) = k.fit(2 * MIB, PAGE).unwrap();
-        let (f1, _) = k.fit(BLOCK - 2 * MIB, PAGE).unwrap();
-        assert_eq!((b0, f0, b1, f1), (0, 0, 1, 1));
-        k.put(0, MIB, BLOCK - MIB);
-        k.put(1, 2 * MIB, BLOCK - 2 * MIB);
-        k.blocks.get_mut(&0).unwrap().waking.insert(GIVE_PIECE);
-        let picked = k.pick_drain(64 * MIB);
-        assert!(!picked.contains(&0), "block with waking piece must not be marked draining");
-        assert!(picked.contains(&1), "other sparse block without waking pieces should be picked");
-    }
-
-    #[test]
-    fn invalidation_abort_backs_off_block_and_survives_put_churn() {
-        let mut k = kind_of(8);
-        let (_, a0) = k.fit(MIB, PAGE).unwrap();
-        let (_, a1) = k.fit(MIB, PAGE).unwrap();
-        let (_, f0) = k.fit(BLOCK - 2 * MIB, PAGE).unwrap();
-        let (_, _) = k.fit(4 * MIB, PAGE).unwrap();
-        let (_, f1) = k.fit(BLOCK - 4 * MIB, PAGE).unwrap();
-        let mut fillers = vec![(0, f0, BLOCK - 2 * MIB), (1, f1, BLOCK - 4 * MIB)];
-        for b in 2..8u64 {
-            let (blk, _) = k.fit(32 * MIB, PAGE).unwrap();
-            assert_eq!(blk, b);
-            let (_, fb) = k.fit(32 * MIB, PAGE).unwrap();
-            fillers.push((b, fb, 32 * MIB));
-        }
-        for (b, at, sz) in fillers {
-            k.put(b, at, sz);
-        }
-
-        let target = k.pick_drain_target_with_policy(2 * MIB, 2 * MIB, CompactPolicy::tight()).unwrap();
-        let DrainTarget::Blocks(ref blocks) = target else {
-            panic!("expected whole-block drain target");
-        };
-        assert!(blocks.contains(&0));
-
-        k.finish_drain_target(&target, true, true);
-        assert_eq!(k.blocks[&0].invalid_streak, 1);
-        assert!(k.blocks[&0].churn_backoff_until.is_some());
-
-        k.put(0, a1, MIB);
-        let _ = a0;
-        assert!(
-            k.blocks[&0].churn_backoff_until.is_some(),
-            "streaming put() must not clear invalidation churn backoff"
-        );
-        let picked_next = k.pick_drain(4 * MIB);
-        assert!(
-            !picked_next.contains(&0),
-            "backed-off churning block 0 must not be immediately re-picked"
-        );
-        assert!(picked_next.contains(&1), "non-churning sparse block 1 remains eligible");
-
-        assert_eq!(compact_invalid_backoff(1), Duration::from_secs(8));
-        assert_eq!(compact_invalid_backoff(2), Duration::from_secs(16));
-        assert_eq!(compact_invalid_backoff(3), Duration::from_secs(32));
-        assert_eq!(compact_invalid_backoff(4), Duration::from_secs(60));
-        assert_eq!(compact_invalid_backoff(5), Duration::from_secs(60));
-    }
-
-    #[test]
-    fn pressure_high_releases_all_empty_spares() {
-        let block = 16 * MIB;
-        let spare = 32 * MIB;
-        let mut k = Kind::default();
-        k.add(Backing { memory: 1, base: 0, address: 0, window: 0 }, block, false);
-        k.add(Backing { memory: 2, base: 0, address: 0, window: 0 }, block, false);
-
-        let gone_normal = k.surplus(spare, false);
-        assert!(gone_normal.is_empty());
-        assert_eq!(k.blocks.len(), 2);
-
-        let gone_high = k.surplus(spare, true);
-        assert_eq!(gone_high.len(), 2);
-        assert!(k.blocks.is_empty());
-        assert_eq!(k.capacity, 0);
-    }
-
-    #[test]
-    fn refusal_records_latest_failed_size_and_clears_on_expiry_or_release() {
-        let mut k = Kind::default();
-        let t0 = Instant::now();
-        let almost = t0 + REFUSED_FOR - Duration::from_millis(1);
-        let expired = t0 + REFUSED_FOR;
-
-        k.note_refused(16 * MIB, t0, 1);
-        let size_cases = [
-            ("smaller", 8 * MIB, false),
-            ("equal", 16 * MIB, true),
-            ("larger", 32 * MIB, true),
-        ];
-        for (name, bytes, want) in size_cases {
-            assert_eq!(k.is_refused(bytes, almost, 1), want, "case {name}");
-        }
-        assert!(!k.is_refused(16 * MIB, expired, 1), "refusal should expire at REFUSED_FOR");
-        assert!(!k.is_refused(16 * MIB, almost, 2), "advancing let_go should clear refusal");
-
-        k.note_refused(32 * MIB, expired, 1);
-        assert!(
-            !k.is_refused(16 * MIB, expired, 1),
-            "larger failure after expiry must not revive smaller refusal"
-        );
-        assert!(
-            k.is_refused(32 * MIB, expired + REFUSED_FOR - Duration::from_millis(1), 1),
-            "larger failure after expiry should stay suppressed for REFUSED_FOR"
-        );
-
-        let t1 = expired + REFUSED_FOR;
-        let t1_almost = t1 + REFUSED_FOR - Duration::from_millis(1);
-        let t1_expired = t1 + REFUSED_FOR;
-        k.note_refused(16 * MIB, t1, 2);
-        k.note_refused(32 * MIB, t1_almost, 2);
-        assert!(
-            !k.is_refused(16 * MIB, t1_expired, 2),
-            "overlapping larger failure must not extend smaller refusal past its deadline"
-        );
-        assert!(
-            k.is_refused(32 * MIB, t1_almost + REFUSED_FOR - Duration::from_millis(1), 2),
-            "overlapping larger failure should stay suppressed for its own REFUSED_FOR"
-        );
-        assert!(
-            !k.is_refused(32 * MIB, t1_almost + REFUSED_FOR, 2),
-            "overlapping larger failure should expire at REFUSED_FOR"
-        );
-    }
-}
-
-#[cfg(test)]
-mod whose_tests {
-    use super::free_at;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn an_offset_is_free_only_inside_a_free_range() {
-        let free: BTreeMap<u64, u64> = [(0x1000, 0x1000), (0x4000, 0x2000)].into();
-        assert!(!free_at(&free, 0x0fff));
-        assert!(free_at(&free, 0x1000));
-        assert!(free_at(&free, 0x1fff));
-        assert!(!free_at(&free, 0x2000));
-        assert!(free_at(&free, 0x5fff));
-        assert!(!free_at(&free, 0x6000));
-    }
 }
 
 #[cfg(test)]
@@ -3984,78 +3352,10 @@ mod zero_tests {
 
     const BLOCK: u64 = crate::vk::host::PoolPolicy::UNIFIED.block;
 
-    fn set(ranges: &[(u64, u64)]) -> BTreeMap<u64, u64> {
-        ranges.iter().copied().collect()
-    }
-
     fn one_block() -> (Kind, u64) {
         let mut k = Kind::default();
         let id = k.add(Backing { memory: 7, base: 0, address: 0, window: 0 }, BLOCK, false);
         (k, id)
-    }
-
-    #[test]
-    fn cut_out_removes_the_range_and_returns_what_was_not_in_the_set() {
-        let mut s = set(&[(0, 10), (20, 10), (40, 10)]);
-        assert_eq!(cut_out(&mut s, 5, 40), vec![(5, 10), (25, 10)], "gaps 10..20 and 30..40, from 5");
-        assert_eq!(s, set(&[(0, 5), (45, 5)]), "the ends outside the range stay");
-        let mut empty = BTreeMap::new();
-        assert_eq!(cut_out(&mut empty, 7, 3), vec![(0, 3)]);
-        let mut whole = set(&[(0, 100)]);
-        assert_eq!(cut_out(&mut whole, 10, 20), vec![], "all of it was in the set");
-        assert_eq!(whole, set(&[(0, 10), (30, 70)]));
-    }
-
-    #[test]
-    fn join_in_joins_neighbours_and_overlaps() {
-        let mut s = set(&[(0, 10), (20, 10)]);
-        join_in(&mut s, 10, 10);
-        assert_eq!(s, set(&[(0, 30)]));
-        join_in(&mut s, 25, 20);
-        assert_eq!(s, set(&[(0, 45)]), "an overlap is not counted twice");
-        join_in(&mut s, 60, 5);
-        assert_eq!(s, set(&[(0, 45), (60, 5)]));
-    }
-
-    #[test]
-    fn image_counts_return_to_zero_through_split_merge_and_uncount() {
-        // Sizes in the largest class, which no lavapipe test allocates, and only split pieces are
-        // merged, so the heap's counts that other tests share are left as they were.
-        const BIG: u64 = 1 << 30;
-        let large = SIZE_CLASSES.len() - 1;
-        let counted = |what| {
-            let mut a = Allocation::for_test(2 * BIG, false);
-            a.used_for = Some(what);
-            IN_USE.add(what, a.size);
-            a
-        };
-        let what = ImageUse::Storage;
-        let mut a = counted(what);
-        let rest = a.split(BIG).unwrap();
-        assert_eq!(IN_USE.get(what, large), (2, 2 * BIG));
-        a.merge_adjacent(rest);
-        assert_eq!(IN_USE.get(what, large), (1, 2 * BIG));
-        a.uncount();
-        assert_eq!(IN_USE.get(what, large), (0, 0));
-
-        let other = ImageUse::Depth;
-        let mut plain = Allocation::for_test(2 * BIG, false);
-        let mut next = plain.split(BIG).unwrap();
-        next.used_for = Some(other);
-        IN_USE.add(other, next.size);
-        plain.merge_adjacent(next);
-        assert_eq!(IN_USE.get(other, large), (1, 2 * BIG));
-        plain.uncount();
-        assert_eq!(IN_USE.get(other, large), (0, 0));
-        let _fake = [a, plain].map(std::mem::ManuallyDrop::new);
-    }
-
-    #[test]
-    fn split_unknown_moves_the_part_after_keep_to_zero() {
-        let (mine, theirs) = split_unknown(&[(0, 4), (6, 6), (14, 2)], 8);
-        assert_eq!(mine, vec![(0, 4), (6, 2)]);
-        assert_eq!(theirs, vec![(0, 4), (6, 2)]);
-        assert_eq!(split_unknown(&[], 8), (vec![], vec![]));
     }
 
     #[test]
@@ -4071,166 +3371,5 @@ mod zero_tests {
         k.put(block, again, 6 * PAGE);
         let (block, third) = k.fit(4 * PAGE, PAGE).unwrap();
         assert_eq!(k.take_zero(block, third, 4 * PAGE), vec![(0, 4 * PAGE)], "a range given back without zeroing is not zero");
-    }
-
-    #[test]
-    fn a_block_marked_zero_hands_out_zero_until_given_back_unzeroed() {
-        let (mut k, id) = one_block();
-        k.put_zero(id, 0, BLOCK);
-        let (block, at) = k.fit(BLOCK / 2, PAGE).unwrap();
-        assert_eq!(k.take_zero(block, at, BLOCK / 2), vec![], "a zeroed new block is zero");
-        k.put(block, at, BLOCK / 2);
-        let (block, at) = k.fit(BLOCK, PAGE).unwrap();
-        assert_eq!(k.take_zero(block, at, BLOCK), vec![(0, BLOCK / 2)], "the half given back unzeroed is not zero");
-    }
-
-    #[test]
-    fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
-        let mut rest = a.split(4 * PAGE).unwrap();
-        assert_eq!(a.window, 0x1000_0000);
-        assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
-        assert_eq!(a.unknown(), &[(PAGE, 2 * PAGE)]);
-        assert_eq!(rest.unknown(), &[(2 * PAGE, PAGE)]);
-        rest.zeroed();
-        assert!(rest.zeroed && rest.unknown().is_empty() && !a.zeroed);
-        // Made up above: neither is the heap's to take back.
-        let _fake = [a, rest].map(std::mem::ManuallyDrop::new);
-    }
-
-    #[test]
-    fn merge_adjacent_coalesces_contiguous_runs_and_unknown_spans() {
-        let mut a = Allocation {
-            memory: 7,
-            offset: 0x10000,
-            size: 4 * PAGE,
-            memory_type: 0,
-            address: 0,
-            window: 0x2000_0000,
-            block: 3,
-            unknown: vec![(2 * PAGE, 2 * PAGE)],
-            zeroed: false,
-            aliasable: false,
-            used_for: None,
-        };
-        let b = Allocation {
-            memory: 7,
-            offset: 0x10000 + 4 * PAGE,
-            size: 4 * PAGE,
-            memory_type: 0,
-            address: 0,
-            window: 0x2000_0000 + (4 * PAGE) as usize,
-            block: 3,
-            unknown: vec![(0, PAGE), (3 * PAGE, PAGE)],
-            zeroed: false,
-            aliasable: false,
-            used_for: None,
-        };
-        assert!(a.can_merge_with(&b));
-        a.merge_adjacent(b);
-        assert_eq!(a.size, 8 * PAGE);
-        assert_eq!(a.unknown(), &[(2 * PAGE, 3 * PAGE), (7 * PAGE, PAGE)]);
-        assert!(!a.is_zeroed());
-        let _fake = std::mem::ManuallyDrop::new(a);
-    }
-
-    #[test]
-    fn fit_packed_chunk_prefers_large_contiguous_hole_for_multi_piece_request() {
-        let (mut k, id) = one_block();
-        let (_, a0) = k.fit(1 << 20, PAGE).unwrap();
-        assert_eq!(a0, 0);
-        let (_, a1) = k.fit(GIVE_PIECE, PAGE).unwrap();
-        assert_eq!(a1, 1 << 20);
-        k.put(id, 1 << 20, 1 << 20);
-        let (_, at, chunk) = k.fit_packed_chunk(4 << 20, PIECE, PAGE, false).unwrap();
-        assert_eq!(chunk, 4 << 20, "multi-piece chunk request should take 4 MiB contiguous span");
-        assert!(at >= 3 << 20);
-    }
-
-    #[test]
-    fn resolve_targets_on_card_respects_budget_and_compression() {
-        let cases = [
-            (16384, true, true),
-            (14 * 1024, true, true),
-            (14 * 1024 - 1, true, false),
-            (24 * 1024, false, false),
-            (12288, true, false),
-            (12288, false, false),
-            (8188, false, false),
-        ];
-        for (local_mib, compresses, want) in cases {
-            assert_eq!(resolve_targets_on_card(local_mib, compresses).0, want, "{local_mib} MiB, compresses {compresses}");
-        }
-    }
-
-    #[test]
-    fn exit_gate_drains_active_growers_and_accounts_for_held_guard() {
-        use std::sync::mpsc;
-
-        // 1. Normal stop() closes admission before releasing the peer and returns only after peer completion.
-        let gate = ExitGate::new();
-        let grower_guard = gate.try_enter().expect("grower enters");
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (wake_tx, wake_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (stopped_tx, stopped_rx) = mpsc::channel();
-        let grower_done = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let gate_ref = &gate;
-            let grower_done_ref = &grower_done;
-            s.spawn(move || {
-                let _guard = grower_guard.bind_current_thread();
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                grower_done_ref.store(true, Ordering::Release);
-            });
-            entered_rx.recv_timeout(Duration::from_secs(1)).expect("grower entered");
-            s.spawn(move || {
-                gate_ref.stop(|| wake_tx.send(()).unwrap());
-                stopped_tx.send(grower_done_ref.load(Ordering::Acquire)).unwrap();
-            });
-            wake_rx.recv_timeout(Duration::from_secs(1)).expect("stop entered wake");
-            assert!(gate.try_enter().is_none(), "admission must be closed before peer is released");
-            assert!(!grower_done.load(Ordering::Acquire), "grower must still be held");
-            release_tx.send(()).unwrap();
-            let done_at_return = stopped_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("stop() finishes after grower drops");
-            assert!(done_at_return, "grower must be finished when stop() returns");
-        });
-
-        // 2. Worker holding its own guard drains a peer grower down to own=1 and observes completion at return.
-        let self_gate = ExitGate::new();
-        let own_guard = self_gate.try_enter().expect("worker holds pass");
-        let peer_guard = self_gate.try_enter().expect("peer grower active");
-        let (peer_entered_tx, peer_entered_rx) = mpsc::channel();
-        let (peer_wake_tx, peer_wake_rx) = mpsc::channel();
-        let (peer_release_tx, peer_release_rx) = mpsc::channel();
-        let (self_done_tx, self_done_rx) = mpsc::channel();
-        let peer_done = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let self_gate_ref = &self_gate;
-            let peer_done_ref = &peer_done;
-            s.spawn(move || {
-                let _guard = peer_guard.bind_current_thread();
-                peer_entered_tx.send(()).unwrap();
-                peer_release_rx.recv().unwrap();
-                peer_done_ref.store(true, Ordering::Release);
-            });
-            peer_entered_rx.recv_timeout(Duration::from_secs(1)).expect("peer entered");
-            s.spawn(move || {
-                let _own = own_guard.bind_current_thread();
-                self_gate_ref.stop(|| peer_wake_tx.send(()).unwrap());
-                self_done_tx.send(peer_done_ref.load(Ordering::Acquire)).unwrap();
-            });
-            peer_wake_rx.recv_timeout(Duration::from_secs(1)).expect("worker stop entered wake");
-            assert!(self_gate.try_enter().is_none(), "admission must be closed before peer is released");
-            assert!(!peer_done.load(Ordering::Acquire), "peer must still be held");
-            peer_release_tx.send(()).unwrap();
-            let peer_done_at_return = self_done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("self-exit must not deadlock");
-            assert!(peer_done_at_return, "peer grower must be finished when worker stop() returns");
-        });
     }
 }

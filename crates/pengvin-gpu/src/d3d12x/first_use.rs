@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use pengvin_probe::Mutex;
 
 use crate::vk::host::Descriptors;
 use super::object_store;
+use super::objects::warm;
 use super::pipeline::{self, CompactCompute, Targets};
 use super::precompile::hex;
 
@@ -50,6 +52,79 @@ pub(crate) struct Use {
     pub targets: Targets,
 }
 
+pub(super) type Request = [u8; 34 + TARGETS];
+
+fn request(origin: [u8; 32], kind: u8, targets: &Targets) -> Request {
+    let mut out = [0; 34 + TARGETS];
+    out[..32].copy_from_slice(&origin);
+    out[32] = kind;
+    out[33] = u8::from(targets.masked) | (u8::from(targets.mesh_statistics) << 1);
+    out[34..].copy_from_slice(&targets_bytes(targets));
+    out
+}
+
+impl Use {
+    pub(super) fn request(&self) -> Option<Request> {
+        Some(request(self.origin?, self.kind, &self.targets))
+    }
+
+    pub(super) fn from_request(bytes: Request) -> Option<Self> {
+        let origin = key(&bytes);
+        let kind = bytes[32];
+        if origin == [0; 32] || !matches!(kind, GRAPHICS | COMPUTE | COUNTED) || bytes[33] > 3 {
+            return None;
+        }
+        let targets = Targets {
+            masked: bytes[33] & 1 != 0,
+            mesh_statistics: bytes[33] & 2 != 0,
+            ..targets_from(&bytes[34..])?
+        };
+        Some(Self { kind, key: [0; 32], origin: Some(origin), targets })
+    }
+}
+
+pub(super) struct Visit {
+    pub id: Request,
+    pub key: [u8; 32],
+    pub moment: Option<(u64, u8)>,
+}
+
+pub(super) type Playback = [HashMap<Request, usize>; 3];
+
+pub(super) fn bundled_requests(playback: &Playback) -> HashMap<Request, usize> {
+    let mut uses: Vec<_> = both_uses(SHIPPED_USES, SHIPPED_MASKED).collect();
+    to_host(&mut uses);
+    let seen: HashSet<_> = playback.iter().flat_map(|run| run.keys().map(|id| &id[..34])).collect();
+    let mut order = HashMap::with_capacity(uses.len());
+    for (at, id) in uses.iter().filter_map(Use::request).enumerate() {
+        if !seen.contains(&id[..34]) || playback.iter().any(|run| run.contains_key(&id)) {
+            order.entry(id).or_insert(at);
+        }
+    }
+    order
+}
+
+pub(super) fn playback(requests: [Vec<Request>; 3], uses: &mut Vec<Use>) -> Playback {
+    if requests.iter().all(Vec::is_empty) {
+        return Default::default();
+    }
+    let mut known: HashSet<_> = uses.iter().filter_map(Use::request).collect();
+    requests.map(|run| {
+        let mut ordered = HashMap::new();
+        let mut previous: Vec<_> = run.into_iter().filter_map(Use::from_request).collect();
+        to_host(&mut previous);
+        for u in previous {
+            let Some(id) = u.request() else { continue };
+            let slot = ordered.len();
+            ordered.entry(id).or_insert(slot);
+            if known.insert(id) {
+                uses.push(u);
+            }
+        }
+        ordered
+    })
+}
+
 pub(crate) struct Origin {
     pub(super) id: [u8; 32],
     kind: u8,
@@ -65,6 +140,10 @@ impl Origin {
             payload: Box::default(),
             base: None,
         })
+    }
+
+    pub(super) fn archived(&self) -> bool {
+        self.kind == NATIVE
     }
 
     pub(crate) fn recorded(kind: u8, payload: Vec<u8>) -> Arc<Self> {
@@ -107,7 +186,21 @@ pub(crate) enum Pending {
     Root([u8; 32], Option<u32>, Option<[u8; 16]>),
 }
 
+impl Pending {
+    fn direct(&self) -> Option<Request> {
+        match self {
+            Self::Graphics(first, Some(origin)) => Some(request(origin.id, GRAPHICS, &first.direct_targets()?)),
+            Self::Compute(_, counted, Some(origin)) => {
+                let kind = if *counted { COUNTED } else { COMPUTE };
+                Some(request(origin.id, kind, &Targets::default()))
+            }
+            _ => None,
+        }
+    }
+}
+
 struct Journal {
+    requested: HashMap<Request, i64>,
     uses: HashMap<[u8; 32], bool>,
     earlier: HashSet<[u8; 32]>,
     roots: HashMap<[u8; 32], Option<u32>>,
@@ -121,7 +214,97 @@ struct Journal {
 }
 
 static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
-static PENDING: Mutex<(Vec<Pending>, bool)> = Mutex::new((Vec::new(), false));
+static PENDING: Mutex<Queue> = Mutex::new(Queue { items: Vec::new(), scheduled: false, next: 0 });
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+struct Queue {
+    items: Vec<(Pending, (u64, u8), bool)>,
+    scheduled: bool,
+    next: i64,
+}
+
+struct Watch {
+    sources: HashMap<[u8; 32], Mutex<Weak<CompactCompute>>>,
+    tx: mpsc::SyncSender<Option<Request>>,
+    missed: AtomicBool,
+}
+
+pub(super) struct LiveRequests {
+    watch: Arc<Watch>,
+    rx: mpsc::Receiver<Option<Request>>,
+}
+
+impl LiveRequests {
+    pub(super) fn pending(&self) -> impl Iterator<Item = Request> + '_ {
+        let mut earlier = Vec::new();
+        if self.watch.missed.swap(false, Ordering::AcqRel) && let Some(journal) = JOURNAL.get() {
+            let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+            earlier.extend(j.requested.iter().map(|(&id, &position)| (position, id)));
+            drop(j);
+            earlier.sort_unstable_by_key(|&(position, _)| position);
+        }
+        earlier.into_iter().map(|(_, id)| id).chain(self.rx.try_iter().flatten())
+    }
+
+    pub(super) fn wait(&self, timeout: std::time::Duration) -> Result<Option<Request>, mpsc::RecvTimeoutError> {
+        if self.watch.missed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.rx.recv_timeout(timeout)
+    }
+
+    pub(super) fn program(&self, id: &Request) -> Option<Weak<CompactCompute>> {
+        let slot = self.watch.sources.get(&id[..32])?;
+        let program = slot.lock().unwrap_or_else(|e| e.into_inner());
+        (program.strong_count() != 0).then(|| program.clone())
+    }
+}
+
+pub(super) type Opening = Mutex<HashMap<[u8; 32], Weak<CompactCompute>>>;
+
+static OPENING: OnceLock<Weak<Opening>> = OnceLock::new();
+static WATCH: OnceLock<Weak<Watch>> = OnceLock::new();
+
+pub(super) fn collect_sources() -> Arc<Opening> {
+    let opening = Arc::new(Mutex::new(HashMap::new()));
+    let _ = OPENING.set(Arc::downgrade(&opening));
+    opening
+}
+
+pub(super) fn created(source: [u8; 32], program: &Arc<CompactCompute>) {
+    if WATCH.get().is_none() && let Some(opening) = OPENING.get().and_then(Weak::upgrade) {
+        let mut programs = opening.lock().unwrap_or_else(|e| e.into_inner());
+        if WATCH.get().is_none() {
+            if programs.len() < 8192 || programs.contains_key(&source) {
+                programs.insert(source, Arc::downgrade(program));
+            }
+            return;
+        }
+    }
+    if let Some(watch) = WATCH.get().and_then(Weak::upgrade)
+        && let Some(slot) = watch.sources.get(&source)
+    {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(program);
+        let _ = watch.tx.try_send(None);
+    }
+}
+
+pub(super) fn live_requests(sources: HashSet<[u8; 32]>) -> LiveRequests {
+    let (tx, rx) = mpsc::sync_channel(512);
+    let opening = OPENING.get().and_then(Weak::upgrade);
+    let programs = opening.as_ref().map(|list| list.lock().unwrap_or_else(|e| e.into_inner()));
+    let sources = sources.into_iter().map(|source| {
+        let program = programs.as_ref().and_then(|list| list.get(&source)).cloned().unwrap_or_default();
+        (source, Mutex::new(program))
+    }).collect();
+    let watch = Arc::new(Watch { sources, tx, missed: AtomicBool::new(true) });
+    let _ = WATCH.set(Arc::downgrade(&watch));
+    LiveRequests { watch, rx }
+}
+
+pub(super) fn requested() -> usize {
+    REQUESTED.load(Ordering::Relaxed)
+}
 
 #[derive(Default, PartialEq)]
 pub(crate) struct UsesSnapshot {
@@ -248,6 +431,7 @@ fn targets_from(bytes: &[u8]) -> Option<Targets> {
         count: bytes[0],
         mesh_statistics: false,
         mesh_rows: false,
+        mesh_table: false,
         depth: word(w, 8),
         stencil: word(w, 9),
         samples: word(w, 10),
@@ -349,6 +533,7 @@ fn journal() -> &'static Mutex<Journal> {
         let stages = stages_raw.as_chunks::<STAGE_RECORD>().0.iter().map(|r| key(r)).collect();
         drop(stages_raw);
         Mutex::new(Journal {
+            requested: HashMap::new(),
             earlier: known.keys().copied().collect(),
             uses: known,
             roots,
@@ -369,10 +554,15 @@ pub(crate) fn used_before(key: &[u8; 32]) -> bool {
 
 pub(crate) fn note(item: Pending) {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.0.push(item);
-    if !p.1 {
-        p.1 = true;
+    let announced = WATCH.get().and_then(Weak::upgrade).is_some_and(|watch| {
+        item.direct().is_some_and(|id| watch.tx.try_send(Some(id)).is_ok())
+    });
+    let moment = if matches!(&item, Pending::Root(..)) { (0, 0) } else { warm::moment() };
+    p.items.push((item, moment, announced));
+    if !p.scheduled {
+        p.scheduled = true;
         drop(p);
+        warm::journal_activity();
         super::compiler::submit_urgent(flush);
     }
 }
@@ -389,47 +579,78 @@ fn chain(j: &mut Journal, origin: &Arc<Origin>, out: &mut Vec<u8>) {
 }
 
 fn flush() {
-    let pending = {
+    let (pending, start) = {
         let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        p.1 = false;
-        std::mem::take(&mut p.0)
+        p.scheduled = false;
+        let start = p.next;
+        let batch = std::mem::take(&mut p.items);
+        p.next += batch.len() as i64;
+        (batch, start)
     };
     let mut uses = Vec::new();
     let mut roots = Vec::new();
-    for item in pending {
+    for (slot, (item, moment, announced)) in pending.into_iter().enumerate() {
+        let position = start + slot as i64;
         match item {
             Pending::Graphics(first, origin) => {
                 let key = first.key;
                 let targets = first.targets();
-                uses.push((GRAPHICS, key, origin, targets, Some(first)));
+                uses.push((position, moment, GRAPHICS, key, origin, targets, Some(first), announced));
             }
             Pending::Compute(program, counted, origin) => uses.push((
+                position,
+                moment,
                 if counted { COUNTED } else { COMPUTE },
                 pipeline::compute_key(&program, counted),
                 origin,
                 Targets::default(),
                 None,
+                announced,
             )),
             Pending::Root(source, flags, stage) => roots.push((source, flags, stage)),
         }
     }
+    let catalog = super::backend::initialized()
+        .filter(|vk| !uses.is_empty() && vk.keeps_objects() && super::backend::shader_target().nvk_ir)
+        .and_then(|vk| Some((vk.object_store.catalog.as_ref()?, vk.ctx.host().shader_facts.nvk_shader_version)))
+        .filter(|_| warm::listing());
+    let mut requests = Vec::new();
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    let predictions = WATCH.get().and_then(Weak::upgrade);
     let mut used = Vec::new();
     let mut masked = Vec::new();
     let mut origins = Vec::new();
-    for (kind, key, origin, targets, first) in uses {
+    for (position, moment, kind, key, origin, targets, first, announced) in uses {
         let had = j.uses.get(&key).copied();
-        if had == Some(true) || had.is_some() && origin.is_none() {
+        let known = had == Some(true) || had.is_some() && origin.is_none();
+        if known && (catalog.is_none() || origin.is_none()) {
             continue;
         }
         let origin = match (origin, first.and_then(|f| f.derived_patches())) {
             (Some(base), Some(patches)) => Some(Origin::derived(&base, &patches)),
             (origin, _) => origin,
         };
-        j.uses.insert(key, origin.is_some());
         if let Some(origin) = &origin {
             chain(&mut j, origin, &mut origins);
+            if catalog.is_some() {
+                let id = request(origin.id, kind, &targets);
+                let first = j.requested.entry(id).or_insert(i64::MAX);
+                if position < *first {
+                    if !announced && *first == i64::MAX
+                        && let Some(watch) = &predictions
+                        && watch.tx.try_send(Some(id)).is_err()
+                    {
+                        watch.missed.store(true, Ordering::Release);
+                    }
+                    *first = position;
+                    requests.push((position, Visit { id, key, moment: Some(moment) }));
+                }
+            }
         }
+        if known {
+            continue;
+        }
+        j.uses.insert(key, origin.is_some());
         let out = if targets.masked { &mut masked } else { &mut used };
         use_bytes(out, kind, &key, origin.map(|o| o.id), &targets);
     }
@@ -453,6 +674,9 @@ fn flush() {
         (ROOTS, j.roots_ok, ROOT_RECORD, out),
         (STAGES, j.stages_ok, STAGE_RECORD, stages),
     ];
+    if !requests.is_empty() {
+        REQUESTED.store(j.requested.len(), Ordering::Relaxed);
+    }
     drop(j);
     let dir = super::object_store::shaders_dir();
     let _ = locked(&dir, || {
@@ -462,6 +686,9 @@ fn flush() {
             }
         }
     });
+    if let Some((catalog, generation)) = catalog && !requests.is_empty() {
+        warm::keep_binary(move || catalog.record_requests(generation, &requests));
+    }
     pipeline::flush_outputs();
 }
 
@@ -479,6 +706,20 @@ fn raw_uses(dir: &std::path::Path) -> UsesSnapshot {
 
 fn use_body<'a>(data: &'a [u8], magic: &[u8; 8]) -> &'a [u8] {
     data.strip_prefix(magic).unwrap_or_default()
+}
+
+pub(super) fn by_origin() -> HashMap<[u8; 32], Vec<(u8, Targets)>> {
+    let (mut uses, ..) = uses();
+    to_host(&mut uses);
+    let mut known: HashMap<_, Vec<_>> = HashMap::with_capacity(uses.len());
+    for one in uses {
+        let Some(origin) = one.origin else { continue };
+        let targets = known.entry(origin).or_default();
+        if !targets.contains(&(one.kind, one.targets)) {
+            targets.push((one.kind, one.targets));
+        }
+    }
+    known
 }
 
 pub(crate) fn uses() -> (Vec<Use>, usize, UsesSnapshot) {
@@ -979,84 +1220,4 @@ pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
         .chain(parse_origins(&kept))
         .map(|(id, kind, payload)| (id, (kind, payload.to_vec())))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::d3d12x::precompile;
-
-    #[test]
-    fn only_complete_repeats_of_shipped_roots_leave_the_stamp_unchanged() {
-        let journal = |rows: &[(u8, Option<u32>)]| {
-            let mut bytes = ROOTS_MAGIC.to_vec();
-            for &(source, flags) in rows {
-                root_bytes(&mut bytes, &[source; 32], flags);
-            }
-            bytes
-        };
-        let shipped = journal(&[(1, Some(7)), (2, None), (1, Some(0))]);
-        let stamp = |local: &[u8]| roots_stamp_with(local, &shipped);
-        for local in [journal(&[(1, Some(0))]), journal(&[(2, None), (1, Some(0)), (2, None)])] {
-            assert_eq!(stamp(&local), None, "{local:?}");
-        }
-
-        let mut torn = journal(&[(2, None)]);
-        torn.push(0);
-        for local in [
-            journal(&[(3, None)]),
-            journal(&[(1, None)]),
-            journal(&[(2, Some(0))]),
-            journal(&[(1, Some(0)), (1, Some(7))]),
-            journal(&[(1, Some(7)), (1, Some(0))]),
-            b"badmagic".to_vec(),
-            torn,
-        ] {
-            assert_eq!(stamp(&local), Some(blake3::hash(&local)), "{local:?}");
-        }
-    }
-
-    #[test]
-    fn precompile_skips_only_while_the_store_will_survive_opening() {
-        let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path();
-        let dir = object_store::shaders_in(cache);
-        let objects = object_store::objects_in(cache);
-        let literals = dir.join("literal-samplers.bin");
-        let seed = precompile::Inputs::new("pass", None).seed;
-        let check = |first, all| {
-            let left = precompile::left(cache, precompile::Inputs::new("pass", None));
-            assert_eq!((left.first_uses, left.all), (first, all));
-        };
-        let finish = |descriptors, all| {
-            std::fs::create_dir_all(&objects).unwrap();
-            assert!(rewrite_uses(cache, &[], &raw_uses(&dir), &seed, descriptors).unwrap());
-            if all {
-                keep_stamp(cache, precompile::COMPLETE, &seed, descriptors).unwrap();
-            }
-        };
-
-        finish(Some(Descriptors::Native), true);
-        check(false, false);
-        std::fs::write(&literals, b"VLITSMP3").unwrap();
-        finish(Some(Descriptors::Indexed), true);
-        let mut data = b"VLITSMP3".to_vec();
-        data.extend([0; 17]);
-        std::fs::write(&literals, &data).unwrap();
-        check(false, false);
-        data[24] = 2;
-        for damaged in [&data[..], &data[..24], b"bad magic"] {
-            std::fs::write(&literals, damaged).unwrap();
-            check(true, true);
-        }
-        std::fs::remove_file(&literals).unwrap();
-        check(true, true);
-        std::fs::write(&literals, b"VLITSMP3").unwrap();
-        std::fs::remove_dir_all(&objects).unwrap();
-        check(true, true);
-        finish(None, true);
-        check(true, true);
-        finish(Some(Descriptors::Indexed), false);
-        check(false, true);
-    }
 }

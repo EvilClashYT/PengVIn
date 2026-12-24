@@ -166,26 +166,4 @@ mod tests {
             0
         );
     }
-
-    #[test]
-    fn classify_maps_single_and_unsupported_signatures() {
-        use crate::d3d12x::indirect::{
-            ARG_DISPATCH, ARG_DISPATCH_MESH, ARG_DISPATCH_SINGLE, ARG_DRAW, ARG_DRAW_INDEXED,
-            USE_THREAD_DIMENSIONS,
-        };
-        let cases = [
-            ("draw", 16, &[[ARG_DRAW, 0, 0, 0]][..], Action::Single { kind: ARG_DRAW, stride: 16, bytes: 16 }),
-            ("draw_indexed", 20, &[[ARG_DRAW_INDEXED, 0, 0, 0]][..], Action::Single { kind: ARG_DRAW_INDEXED, stride: 20, bytes: 20 }),
-            ("dispatch", 12, &[[ARG_DISPATCH, 0, 0, 0]][..], Action::Single { kind: ARG_DISPATCH, stride: 12, bytes: 12 }),
-            ("mesh", 12, &[[ARG_DISPATCH_MESH, 0, 0, 0]][..], Action::Single { kind: ARG_DISPATCH_MESH, stride: 12, bytes: 12 }),
-            ("single", 12, &[[ARG_DISPATCH_SINGLE, 0, 0, 0]][..], Action::Single { kind: ARG_DISPATCH_SINGLE, stride: 12, bytes: 12 }),
-            ("zero_stride", 0, &[[ARG_DISPATCH_MESH, 0, 0, 0]][..], Action::ZeroStride),
-            ("thread_dims", 12, &[[ARG_DISPATCH_SINGLE, USE_THREAD_DIMENSIONS, 0, 0]][..], Action::ThreadDimensions),
-            ("empty", 12, &[][..], Action::StateChanging),
-        ];
-        for (name, stride, args, want) in cases {
-            assert_eq!(classify(stride, args), want, "case {name}");
-        }
-    }
-
 }

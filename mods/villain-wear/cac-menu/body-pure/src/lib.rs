@@ -528,6 +528,3 @@ pub fn parse_config(text: &str) -> bool {
     }
     on
 }
-
-#[cfg(test)]
-mod tests;

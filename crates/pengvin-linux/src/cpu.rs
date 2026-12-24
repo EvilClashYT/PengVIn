@@ -161,8 +161,8 @@ pub struct Cpu {
     pub l3: Option<usize>,
     pub kind: Kind,
     pub base_khz: Option<u64>,
-    /// `acpi_cppc/highest_perf`. Kept for the log only: AMD's preferred-core ranking gives it a
-    /// different value per core on parts whose cores are all alike, so it does not decide a kind.
+    /// `acpi_cppc/highest_perf`. AMD's preferred-core ranking gives it a different value per core
+    /// on parts whose cores are all alike, so it orders the cores and does not decide a kind.
     pub highest_perf: Option<u64>,
 }
 
@@ -184,13 +184,20 @@ impl Topology {
     }
 
     pub fn cores_in(&self, set: &CpuSet) -> usize {
-        let mut seen: Vec<CpuSet> = Vec::new();
-        for cpu in self.cpus.iter().filter(|c| set.contains(c.id)) {
-            if !seen.contains(&cpu.siblings) {
-                seen.push(cpu.siblings);
-            }
-        }
-        seen.len()
+        self.cores(set).len()
+    }
+
+    pub fn cores(&self, set: &CpuSet) -> Vec<CpuSet> {
+        let mut cores: Vec<_> = self
+            .cpus
+            .iter()
+            .filter_map(|cpu| {
+                let core = cpu.siblings.and(set);
+                (core.first() == Some(cpu.id)).then_some((cpu.highest_perf, core))
+            })
+            .collect();
+        cores.sort_by_key(|&(perf, _)| std::cmp::Reverse(perf));
+        cores.into_iter().map(|(_, core)| core).collect()
     }
 
     fn of_kind(&self, kind: Kind) -> CpuSet {
@@ -476,6 +483,21 @@ pub fn pin_current(cpus: &CpuSet) -> std::io::Result<()> {
 
 pub fn unpin_current() -> std::io::Result<()> {
     pin_current(&host().1.all())
+}
+
+const COUNTS_GROUP_THREADS: (u32, u32) = (7, 3);
+const GROUP_WEIGHT: u32 = 100;
+
+fn weight_on(kernel: (u32, u32), cores: usize) -> Option<u32> {
+    (kernel < COUNTS_GROUP_THREADS).then(|| GROUP_WEIGHT * cores.clamp(1, 8) as u32)
+}
+
+pub fn title_weight() -> Option<u32> {
+    let (topology, placement) = host();
+    weight_on(
+        crate::sys::kernel_version()?,
+        topology.cores_in(&placement.all()),
+    )
 }
 
 pub fn host() -> &'static (Topology, Placement) {

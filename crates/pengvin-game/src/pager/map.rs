@@ -7,15 +7,24 @@ use super::{BIG, Counters, Host, Kind, PAGE, Pager, SLOT, round64k, slots_for};
 pub struct Chunk {
     pub size: u64,
     pub physical: Option<Kind>,
+    kind: Kind,
 }
 
 impl Chunk {
     pub fn new(size: u64, physical: Option<Kind>) -> Self {
-        Self { size, physical }
+        Self { size, physical, kind: physical.unwrap_or(Kind::Cpu) }
+    }
+
+    pub fn virtual_for_card(size: u64) -> Self {
+        Self { size, physical: None, kind: Kind::Gpu }
+    }
+
+    pub fn resized(self, size: u64) -> Self {
+        Self { size, ..self }
     }
 
     pub fn kind(self) -> Kind {
-        self.physical.unwrap_or(Kind::Cpu)
+        self.kind
     }
 }
 

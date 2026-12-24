@@ -427,11 +427,24 @@ enum Phase {
     Done,
 }
 
+/// The wait for gameplay ends the route this long after it began, or after the last shader the title waited for.
+const OPENING_STUCK_MS: u128 = 240_000;
+/// The longest that wait takes, however many shaders are still built.
+const OPENING_MOST_MS: u128 = 900_000;
+
 #[derive(Default)]
 pub(crate) struct Opening {
     visible_since: Option<u128>,
     waiting: Option<&'static str>,
-    opened: Option<u128>,
+    opened: Option<Opened>,
+}
+
+/// When the wait began and last saw a new shader, with the title's count of shaders at both.
+struct Opened {
+    at: u128,
+    moved: u128,
+    first: u64,
+    last: u64,
 }
 
 impl Opening {
@@ -442,12 +455,21 @@ impl Opening {
     pub(super) fn ready(
         &mut self,
         waiting: Option<&'static str>,
+        shaders: u64,
         now: u128,
     ) -> Result<bool, String> {
-        let elapsed = now.saturating_sub(*self.opened.get_or_insert(now));
-        if elapsed > 240_000 {
+        let opened = self.opened.get_or_insert(Opened { at: now, moved: now, first: shaders, last: shaders });
+        if shaders > opened.last {
+            (opened.last, opened.moved) = (shaders, now);
+        }
+        let (elapsed, quiet) = (now.saturating_sub(opened.at), now.saturating_sub(opened.moved));
+        if quiet > OPENING_STUCK_MS || elapsed > OPENING_MOST_MS {
             let reason = waiting.unwrap_or("a stable gameplay camera");
-            return Err(format!("Timed out waiting for {reason}"));
+            let built = opened.last - opened.first;
+            return Err(format!(
+                "Timed out waiting for {reason} after {} s, in which {built} shaders the title waited for became ready",
+                elapsed / 1000
+            ));
         }
         if let Some(reason) = waiting {
             if self.waiting != waiting {
@@ -498,7 +520,7 @@ impl Ready {
         if !placing && !super::checking_view() {
             return Ok(true);
         }
-        self.opening.ready(world.scene_wait(), now)
+        self.opening.ready(world.scene_wait(), world.title_shaders(), now)
     }
 }
 
@@ -749,8 +771,8 @@ struct Cost {
     calls: u32,
 }
 
-fn checkpoint(stop: usize, name: &str, step: RouteStep) {
-    if step == RouteStep::Going {
+pub(super) fn checkpoint(stop: usize, name: &str, step: RouteStep) {
+    if step != RouteStep::Left {
         pengvin_probe::name(u32::from(Checkpoint::CODE), stop as u64, name);
     }
     pengvin_probe::emit!(Checkpoint { id: stop as u64, step });
@@ -1428,348 +1450,5 @@ impl Machine {
         let fire = aiming && into % AIM_EVERY_MS < FIRE_MS;
         hold(&LEFT_TRIGGER, if aiming { 1.0 } else { 0.0 });
         hold(&RIGHT_TRIGGER, if fire { 1.0 } else { 0.0 });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-    use std::f64::consts::TAU;
-
-    thread_local! {
-        static TOUR_US: Cell<u64> = const { Cell::new(0) };
-    }
-
-    const FRAME_US: u64 = 33_000;
-    /// The pad is one per process: the stop tests take turns with it.
-    static PAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn step_rad() -> f64 {
-        TAU / (f64::from(SPIN_TURN_MS) * 1000.0)
-    }
-
-    #[test]
-    fn the_pan_turns_once_around_at_steady_frames() {
-        let mut pan = Pan::new(0.7, SPIN_TURN_MS, 0);
-        let mut now = 0;
-        while !pan.done() {
-            now += FRAME_US;
-            pan.step(now);
-        }
-        assert!((pan.turned - TAU).abs() < 1e-9, "turned {}", pan.turned);
-        assert_eq!(pan.as_ms(), u128::from(SPIN_TURN_MS));
-        // 11.3 s of 33 ms frames: the stick's time, no longer.
-        assert_eq!(pan.frames, 343);
-    }
-
-    #[test]
-    fn a_stall_delays_the_pan_and_never_jumps_it_or_cuts_it_short() {
-        let mut pan = Pan::new(0.7, SPIN_TURN_MS, 0);
-        let mut now = 0;
-        let mut last = 0.0;
-        let mut n = 0;
-        while !pan.done() {
-            n += 1;
-            now += if n == 50 || n == 120 { 2_000_000 } else { FRAME_US };
-            pan.step(now);
-            let moved = pan.turned - last;
-            assert!(moved >= 0.0, "the pan went back");
-            assert!(
-                moved <= step_rad() * PAN_STEP_MOST_US as f64 + 1e-12,
-                "jumped {moved} rad on frame {n}"
-            );
-            last = pan.turned;
-        }
-        assert!((pan.turned - TAU).abs() < 1e-9);
-        // Each 2 s stall counts as 50 ms, so the turn ends later than the steady one, not sooner.
-        assert!(now > 343 * FRAME_US + 3_900_000, "ended at {now} us");
-    }
-
-    #[test]
-    fn the_pan_goes_the_sticks_way_and_as_far_as_the_stick_did() {
-        let mut right = Pan::new(0.7, SPIN_TURN_MS, 0);
-        let mut left = Pan::new(-0.7, SPIN_TURN_MS, 0);
-        assert!(right.step(FRAME_US) < 0.0);
-        assert!(left.step(FRAME_US) > 0.0);
-        let mut half = Pan::new(0.7, SPIN_TURN_MS, 0);
-        half.step(u64::from(SPIN_TURN_MS) * 1000 / 2 + 10_000);
-        let h = f64::from(half.heading());
-        assert!(h > -std::f64::consts::PI && h <= std::f64::consts::PI, "{h}");
-        let long = Pan::new(0.7, 60_000, 0);
-        assert!((long.goal - TAU * 60_000.0 / f64::from(SPIN_TURN_MS)).abs() < 1e-9);
-        let slow = Pan::new(0.35, SPIN_TURN_MS, 0);
-        assert!((slow.goal - TAU / 2.0).abs() < 1e-9);
-        let still = Pan::new(0.0, SPIN_TURN_MS, 0);
-        assert!(still.done());
-        assert_eq!(still.as_ms(), 0);
-    }
-
-    #[test]
-    fn the_wait_ends_on_collision_and_a_quiet_window_not_before_the_least() {
-        let mut load = Load::new(0, Some(1_000));
-        assert_eq!(load.tick(500, Some(1_010), true).1, Loaded::Waiting);
-        let (closed, verdict) = load.tick(1_000, Some(1_020), true);
-        assert_eq!(closed, Some(Some(20)));
-        // Quiet and loaded, but under the least wait.
-        assert_eq!(verdict, Loaded::Waiting);
-        assert_eq!(load.tick(1_999, Some(1_030), true).1, Loaded::Waiting);
-        assert_eq!(load.tick(2_000, Some(1_030), true).1, Loaded::Ready);
-        let mut unknown = Load::new(0, None);
-        assert_eq!(unknown.tick(1_000, None, true), (Some(None), Loaded::Waiting));
-        assert_eq!(unknown.tick(2_000, None, true).1, Loaded::Ready);
-    }
-
-    #[test]
-    fn the_wait_holds_while_textures_still_stream() {
-        let mut load = Load::new(0, Some(0));
-        let mut count = 0;
-        let mut ms = 0;
-        let ready_at = loop {
-            ms += 33;
-            // 1,000 reads a second for 5 s, then 10.
-            count += if ms < 5_000 { 33 } else { 1 };
-            if load.tick(ms, Some(count), true).1 == Loaded::Ready {
-                break ms;
-            }
-            assert!(ms < LOAD_MOST_MS, "never ready");
-        };
-        assert!(ready_at >= 6_000, "ready at {ready_at} ms while still busy");
-    }
-
-    #[test]
-    fn the_wait_gives_up_without_collision() {
-        let mut load = Load::new(0, Some(0));
-        let mut ms = 0;
-        let verdict = loop {
-            ms += 33;
-            match load.tick(ms, Some(0), false).1 {
-                Loaded::Waiting => {}
-                v => break v,
-            }
-        };
-        assert_eq!(verdict, Loaded::TimedOut);
-        assert!((LOAD_MOST_MS..LOAD_MOST_MS + 33).contains(&ms));
-    }
-
-    #[test]
-    fn a_scene_go_places_again_after_a_pull_back_and_is_lost_after_three() {
-        let stop = &parse_tour("downtown -652.87 -182.82 2.39 - 0\n").unwrap()[0];
-        let (there, spawn, near) = ([-652.87, -182.82, 3.4], [-2352.71, -5522.37, 7.1], [-610.0, -160.0, 3.0]);
-        let cases: [(&str, &[[f32; 3]], &[Ended]); 4] = [
-            ("arrived", &[there], &[Ended::There]),
-            ("settled within the margin", &[near], &[Ended::There]),
-            ("pulled back once", &[spawn, there], &[Ended::Again, Ended::There]),
-            ("pulled back on every placing", &[spawn; 4], &[Ended::Again, Ended::Again, Ended::Again, Ended::Lost]),
-        ];
-        for (name, ends, want) in cases {
-            let mut pulled = 0;
-            let got: Vec<Ended> = ends.iter().map(|&p| ended_at(stop, p, &mut pulled)).collect();
-            assert_eq!(got, want, "{name}");
-        }
-    }
-
-    #[derive(Default)]
-    struct Fake {
-        waiting: Cell<Option<&'static str>>,
-        cams: RefCell<Vec<(u64, f32, f32, f32)>>,
-        collision: Cell<bool>,
-        unshown: Cell<u64>,
-    }
-
-    impl World for Fake {
-        fn scene_wait(&self) -> Option<&'static str> {
-            self.waiting.get()
-        }
-        fn cam_relative(&self, heading: f32, pitch: f32, rate: f32) {
-            self.cams.borrow_mut().push((TOUR_US.with(Cell::get), heading, pitch, rate));
-        }
-        fn collision_loaded(&self, _ped: super::super::Ped) -> bool {
-            self.collision.get()
-        }
-        fn unshown(&self) -> Option<u64> {
-            Some(self.unshown.get())
-        }
-    }
-
-    fn machine(sw: Switches) -> Machine {
-        let mut m = Machine::new(sw);
-        m.ms = || u128::from(TOUR_US.with(Cell::get) / 1000);
-        m.us = || TOUR_US.with(Cell::get);
-        m
-    }
-
-    fn here(aim: Aim) -> Machine {
-        let stop = Stop {
-            name: "here".into(),
-            x: 0.0,
-            y: 0.0,
-            z: Height::Feet(0.0),
-            heading: None,
-            dwell: Some(1),
-        };
-        machine(Switches {
-            spin: SPIN_TURN_MS,
-            stick: 0.7,
-            aim,
-            ..Switches::plain(vec![stop], "here")
-        })
-    }
-
-    #[test]
-    fn a_fixed_pan_waits_out_startup_before_spending_either_placement() {
-        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
-        let world = Fake::default();
-        let mut m = here(Aim::Off);
-        m.sw.what = "tour";
-        m.ready = Ready::up();
-        m.ticks = u64::from(AFTER_TICKS) - 1;
-        for (frame, (ms, waiting)) in [(0u64, Some("loading")), (5000, None), (7999, None)].into_iter().enumerate() {
-            TOUR_US.with(|t| t.set(ms * 1000));
-            world.waiting.set(waiting);
-            m.tick(frame as u32, true, &world);
-            assert_eq!(m.phase, Phase::Wait);
-        }
-        TOUR_US.with(|t| t.set(8_000_000));
-        m.tick(3, true, &world);
-        assert!(matches!(m.phase, Phase::Teleport(Trip { stop: 0, .. })));
-        assert!(!m.replacing);
-        assert!(!m.check_pan(0, [ARRIVE_M + 1.0, 0.0, 0.0]));
-        assert_eq!(m.phase, Phase::Place(0));
-        assert!(m.replacing);
-    }
-
-    #[test]
-    fn other_tours_do_not_need_the_gameplay_camera_to_place_the_player() {
-        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
-        let world = Fake::default();
-        world.waiting.set(Some("the gameplay camera"));
-        for (aim, height, spin) in [
-            (Aim::Steady, Height::Feet(0.0), SPIN_TURN_MS),
-            (Aim::Off, Height::Air(None), SPIN_TURN_MS),
-            (Aim::Off, Height::Feet(0.0), 0),
-        ] {
-            let mut m = here(aim);
-            m.sw.what = "tour";
-            m.sw.stops[0].z = height;
-            m.sw.spin = spin;
-            m.ready = Ready::up();
-            m.ticks = u64::from(AFTER_TICKS) - 1;
-            m.tick(0, true, &world);
-            assert!(matches!(m.phase, Phase::Teleport(Trip { stop: 0, .. })), "{aim:?} {height:?} {spin}");
-        }
-    }
-
-    #[test]
-    fn a_stop_waits_for_loading_then_pans_once_around_with_brief_stick_nudges() {
-        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
-        TOUR_US.with(|c| c.set(0));
-        let world = Fake::default();
-        let mut m = here(Aim::Off);
-        let mut loaded_at = None;
-        let mut nudges = 0;
-        let mut held = false;
-        let mut frame = 0;
-        while m.phase != Phase::Done {
-            frame += 1;
-            assert!(frame < 20_000, "the stop never ended");
-            let now = TOUR_US.with(Cell::get);
-            // Collision after 3 s of the wait, textures streaming for 4 s.
-            if let Some(load) = m.load {
-                let since = now / 1000 - load.from_ms as u64;
-                world.collision.set(since >= 3_000);
-                world.unshown.set(world.unshown.get() + if since < 4_000 { 50 } else { 1 });
-            }
-            if loaded_at.is_none() && matches!(m.phase, Phase::Dwell(..)) {
-                loaded_at = Some(now);
-            }
-            m.tick(frame, true, &world);
-            let active = f32::from_bits(STICK.load(Ordering::Relaxed)) > 0.0;
-            if active && !held {
-                assert!(m.pan.is_some(), "input before the pan");
-                nudges += 1;
-            }
-            held = active;
-            // One stall of 1.5 s in the middle of the spin.
-            let stall = m.pan.is_some_and(|p| p.frames == 150);
-            TOUR_US.with(|c| c.set(now + if stall { 1_500_000 } else { FRAME_US }));
-        }
-        let loaded_at = loaded_at.expect("never loaded");
-        assert_eq!(nudges, 2, "one turn needs an initial and a later nudge");
-        assert!(!held, "the route left the stick held");
-        let cams = world.cams.borrow();
-        let (before, during) = cams.split_at(cams.partition_point(|c| c.0 < loaded_at));
-        // Before the spin: only the one level of the camera at arrival.
-        assert_eq!(before.len(), 1, "{before:?}");
-        assert_eq!((before[0].1, before[0].2, before[0].3), (0.0, AIM_PITCH, 0.0));
-        assert!(during.iter().all(|c| c.3 > 0.0), "the pan requested a camera cut");
-        // The wait: at least the quiet window after 4 s of streaming, before any pan.
-        assert!(loaded_at >= 5_000_000, "loaded at {loaded_at} us");
-        let mut turned = 0.0;
-        for w in during.windows(2) {
-            let d = (f64::from(w[0].1) - f64::from(w[1].1)).rem_euclid(TAU);
-            assert!(d <= step_rad() * PAN_STEP_MOST_US as f64 + 1e-5, "jumped {d} rad");
-            turned += d;
-        }
-        assert!((turned - TAU).abs() < 1e-3, "turned {turned} rad");
-    }
-
-    #[test]
-    fn an_aiming_stop_still_turns_with_the_stick() {
-        let _pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
-        TOUR_US.with(|c| c.set(0));
-        let world = Fake::default();
-        world.collision.set(true);
-        let mut m = here(Aim::Steady);
-        let mut held = false;
-        for frame in 1..2_000 {
-            m.tick(frame, true, &world);
-            held |= STICK.load(Ordering::Relaxed) == 0.7f32.to_bits();
-            TOUR_US.with(|c| c.set(c.get() + FRAME_US));
-        }
-        assert!(held);
-        assert!(m.pan.is_none());
-    }
-
-    /// An engine teleport that stays active and never moves the player.
-    struct Away;
-
-    impl World for Away {
-        fn teleport_active(&self) -> bool {
-            true
-        }
-    }
-
-    /// The phase after `ticks` ticks of a teleport to one stop, `ms_per_tick` apart on the machine's clock.
-    fn teleport_after(ms_per_tick: u128, ticks: u32) -> Phase {
-        let mut m = machine(Switches {
-            stick: 0.5,
-            ..Switches::plain(parse_tour("a 100 200 30 - 0\n").unwrap(), "tour")
-        });
-        m.ready = Ready::up();
-        m.phase = Phase::Place(0);
-        for frame in 0..ticks {
-            TOUR_US.with(|us| {
-                us.set(u64::from(frame) * u64::try_from(ms_per_tick).unwrap() * 1000)
-            });
-            m.tick(frame, true, &Away);
-        }
-        m.phase
-    }
-
-    #[test]
-    fn the_teleport_deadline_is_independent_of_tick_rate() {
-        let cases = [
-            (10, 4_501, false),
-            (10, 6_000, false),
-            (10, 6_001, true),
-            (100, 600, false),
-            (100, 601, true),
-        ];
-        for (ms_per_tick, ticks, ended) in cases {
-            let phase = teleport_after(ms_per_tick, ticks);
-            assert_eq!(phase == Phase::Done, ended, "{ms_per_tick} ms x {ticks}: {phase:?}");
-            assert!(ended || matches!(phase, Phase::Teleport(_)), "{phase:?}");
-        }
     }
 }

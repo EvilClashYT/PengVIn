@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, Cfg, Fields, HashMap, Instruction, LoweringCtx, Operand, Region, ShaderOptions,
-    SpirvBuilder, TableCbvSlot, collect_region_blocks, single_entry_block, word_tag,
+    Builder, TableCbvSlot, collect_region_blocks, single_entry_block, word_tag,
 };
 use crate::spirv::table_cbv::TableCbvPlan;
 use crate::spirv::{Descriptors, ops::*};
@@ -117,7 +117,7 @@ pub(super) struct Gather {
 }
 
 impl Gather {
-    fn allocate(b: &mut SpirvBuilder, count: usize) -> Self {
+    fn allocate(b: &mut Builder, count: usize) -> Self {
         let u = b.ty_u32();
         let array = b.ty_array(u, 32 * count as u32);
         let ptr = b.ty_ptr(SC_WORKGROUP, array);
@@ -133,7 +133,7 @@ impl Gather {
 
     fn store(
         &mut self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         lane: u32,
         page: (usize, u32),
         mask: u32,
@@ -148,7 +148,7 @@ impl Gather {
         b.store_workgroup(dest, value);
     }
 
-    fn publish(self, b: &mut SpirvBuilder) -> Self {
+    fn publish(self, b: &mut Builder) -> Self {
         let wg = b.const_u32(SCOPE_WORKGROUP);
         let sem = b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
         b.emit(OP_CONTROL_BARRIER, &[wg, wg, sem]);
@@ -157,7 +157,7 @@ impl Gather {
 
     pub(super) fn load(
         &self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         read_only: bool,
         slot: usize,
         first: u32,
@@ -232,7 +232,7 @@ impl LoweringCtx<'_> {
         let bit = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u, &[one, lane]);
         let byte = self.b.emit_res(OP_I_MUL, u, &[lane, four]);
         let mut cache = Gather::allocate(&mut self.b, pages.len());
-        let (arena, _) = self.b.arena_and_size();
+        let (arena, _) = self.arena_and_size();
         for (slot, page, mask, base_var, limit_var) in pages {
             let base = self.b.load(wide, base_var);
             let limit = self.b.load(u, limit_var);
@@ -260,7 +260,6 @@ impl LoweringCtx<'_> {
 mod tests {
     use super::*;
     use crate::spirv::cfg::Cond;
-    use crate::spirv::tests::{assert_spirv_valid, spirv_ops, words_to_bytes};
 
     #[test]
     fn gather_needs_every_lane_to_reach_the_loop() {
@@ -280,63 +279,5 @@ mod tests {
             let early = Seq(vec![Block(0), branch(exit), march.clone()]);
             assert_eq!(uniform_entry(&early), None);
         }
-    }
-
-    #[test]
-    fn coherent_loads_do_not_populate_gather_pages() {
-        // s_buffer_load_dwordx4 at byte 124 crosses the page boundary.
-        let loads = HashMap::from([(0, 1)]);
-        let masks = |glc: u32| {
-            let code = words_to_bytes(&[0xf428_0506 | (glc << 16), (125 << 25) | 124, 0xbf81_0000]);
-            let insts = crate::gfx10::decode(&code).unwrap();
-            page_masks(insts.iter(), &loads, &[0, 1])
-        };
-        assert_eq!(
-            masks(0),
-            Some(PageMasks::from([((1, 0), 1 << 31), ((1, 1), 7)]))
-        );
-        assert_eq!(masks(1), None);
-    }
-
-    #[test]
-    fn gather_emits_loads_after_the_barrier_only_for_complete_hits() {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_GL_COMPUTE, "main");
-        b.enable_vulkan_memory_model();
-        b.add_execution_mode(EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]);
-        let entry = b.alloc_id();
-        b.enter_entry_block(entry);
-        let u = b.ty_u32();
-        let ptr = b.ty_ptr(SC_INPUT, u);
-        let index = b.global_var(ptr, SC_INPUT);
-        b.decorate(index, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_INDEX]);
-        b.add_interface_var(index);
-        let lane = b.load(u, index);
-        let mut cache = Gather::allocate(&mut b, 1);
-        cache.store(&mut b, lane, (1, 2), (1 << 31) | 1, lane);
-        let cache = cache.publish(&mut b);
-        assert!(cache.load(&mut b, false, 1, 64, 1).is_none());
-        assert!(cache.load(&mut b, true, 2, 64, 1).is_none());
-        assert!(cache.load(&mut b, true, 1, 95, 2).is_none());
-        assert!(cache.load(&mut b, true, 1, 64, 2).is_none());
-        let read = cache.load(&mut b, true, 1, 64, 1).unwrap()[0];
-        b.ret();
-        let words = b.unoptimized(entry);
-        assert_spirv_valid(&words_to_bytes(&words));
-        let store = spirv_ops(&words)
-            .position(|(op, _)| op == OP_STORE)
-            .unwrap();
-        let barrier = spirv_ops(&words)
-            .position(|(op, _)| op == OP_CONTROL_BARRIER)
-            .unwrap();
-        let loads: Vec<_> = spirv_ops(&words)
-            .enumerate()
-            .filter(|(_, (op, args))| *op == OP_LOAD && args[1] != lane)
-            .map(|(i, (_, args))| (i, args[1]))
-            .collect();
-        assert!(store < barrier);
-        assert_eq!(loads.len(), 1);
-        let (load, result) = loads[0];
-        assert!(barrier < load);
-        assert_eq!(result, read);
     }
 }

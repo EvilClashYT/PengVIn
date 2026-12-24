@@ -1,7 +1,7 @@
 // The title's text-entry dialog (`pengvin ask`, #1624): the title's own heading and description, a field
 // with its default text, and OK / Cancel. Enter accepts, Esc cancels; OK waits while the text is over the limit.
 // `count` is Rust's: characters, as the title's side cuts them, not Slint's grapheme clusters.
-import { Ink, Action, ActionKind, TextField, SectionTitle, Caption } from "kit.slint";
+import { Ink, Locale, Action, ActionKind, TextField, SectionTitle, Caption } from "kit.slint";
 
 export component AskWindow inherits Window {
     in property <string> heading;
@@ -41,8 +41,8 @@ export component AskWindow inherits Window {
                     color: root.fits ? Ink.muted : Ink.warn-text;
                     font-size: Ink.caption-size; vertical-alignment: center; horizontal-stretch: 1;
                 }
-                Action { label: "Cancel"; activate => { root.cancel(); } }
-                Action { label: "OK"; kind: ActionKind.primary; enabled: root.fits; activate => { root.ok(root.text); } }
+                Action { label: Locale.t("Cancel"); activate => { root.cancel(); } }
+                Action { label: Locale.t("OK"); kind: ActionKind.primary; enabled: root.fits; activate => { root.ok(root.text); } }
             }
         }
     }

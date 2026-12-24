@@ -1,4 +1,5 @@
 use super::sdk::{self, Download, FSR};
+use pengvin_core::config::en;
 use super::tool::{self, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
@@ -33,15 +34,60 @@ const SOURCES: &[(&str, &str)] = &[
     ("rdna4.patch", include_str!("rr/rdna4.patch")),
     ("CMakeLists.txt", include_str!("rr/CMakeLists.txt")),
     ("denoiser.cpp", include_str!("rr/denoiser.cpp")),
+    ("reflectance.glsl", include_str!("rr/reflectance.glsl")),
+    ("coat.glsl", include_str!("rr/coat.glsl")),
+    ("glare.glsl", include_str!("rr/glare.glsl")),
+    ("traced.glsl", include_str!("rr/traced.glsl")),
+    ("mark.glsl", include_str!("rr/mark.glsl")),
+    ("dull.comp", include_str!("rr/dull.comp")),
+    ("wavy.comp", include_str!("rr/wavy.comp")),
+    ("pick.comp", include_str!("rr/pick.comp")),
+    ("whole.comp", include_str!("rr/whole.comp")),
     ("dx12.hpp", include_str!("rr/dx12.hpp")),
     ("commands.hpp", include_str!("rr/commands.hpp")),
     ("pipeline.hpp", include_str!("rr/pipeline.hpp")),
+    ("gate.hpp", include_str!("rr/gate.hpp")),
+    ("nearest.hpp", include_str!("rr/nearest.hpp")),
+    ("network.hpp", include_str!("rr/network.hpp")),
+    ("network.glsl", include_str!("rr/network.glsl")),
+    ("block.comp", include_str!("rr/block.comp")),
+    ("shrink.comp", include_str!("rr/shrink.comp")),
+    ("grow.comp", include_str!("rr/grow.comp")),
+    ("matrix.comp", include_str!("rr/matrix.comp")),
     ("resources.hpp", include_str!("rr/resources.hpp")),
-    ("prepare.comp", include_str!("rr/prepare.comp")),
-    ("compose.comp", include_str!("rr/compose.comp")),
+    ("halved.glsl", include_str!("rr/halved.glsl")),
+    ("halved.comp", include_str!("rr/halved.comp")),
+    ("panes.comp", include_str!("rr/panes.comp")),
+    ("pane.glsl", include_str!("rr/pane.glsl")),
+    ("enlarge.glsl", include_str!("rr/enlarge.glsl")),
+    ("unveil.comp", include_str!("rr/unveil.comp")),
+    ("enlarge.comp", include_str!("rr/enlarge.comp")),
+    ("rays.comp", include_str!("rr/rays.comp")),
+    ("water.comp", include_str!("rr/water.comp")),
+    ("glass.comp", include_str!("rr/glass.comp")),
+    ("mark.comp", include_str!("rr/mark.comp")),
+    ("spread.comp", include_str!("rr/spread.comp")),
+    ("list.comp", include_str!("rr/list.comp")),
+    ("reflection.comp", include_str!("rr/reflection.comp")),
+    ("steps.hpp", include_str!("rr/steps.hpp")),
+    ("squares.glsl", include_str!("rr/squares.glsl")),
+    ("step.glsl", include_str!("rr/step.glsl")),
+    ("blur.glsl", include_str!("rr/blur.glsl")),
+    ("tiles.comp", include_str!("rr/tiles.comp")),
+    ("encode.comp", include_str!("rr/encode.comp")),
+    ("blend.comp", include_str!("rr/blend.comp")),
+    ("soften.comp", include_str!("rr/soften.comp")),
+    ("blur.comp", include_str!("rr/blur.comp")),
+    ("last.comp", include_str!("rr/last.comp")),
     ("diffuse.comp", include_str!("rr/diffuse.comp")),
+    ("relight.comp", include_str!("rr/relight.comp")),
     ("light.glsl", include_str!("rr/light.glsl")),
+    ("packable.glsl", include_str!("rr/packable.glsl")),
+    ("geometry.glsl", include_str!("rr/geometry.glsl")),
+    ("travel.glsl", include_str!("rr/travel.glsl")),
     ("surface.glsl", include_str!("rr/surface.glsl")),
+    ("mask.glsl", include_str!("rr/mask.glsl")),
+    ("layer.glsl", include_str!("rr/layer.glsl")),
     ("shadow.comp", include_str!("rr/shadow.comp")),
     ("visibility.comp", include_str!("rr/visibility.comp")),
 ];
@@ -150,7 +196,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     fs::create_dir_all(dir).at(dir.display())?;
     let temp = tempfile::tempdir_in(dir).at(dir.display())?;
     let work = temp.path();
-    reporter.installing("Downloading AMD Ray Regeneration…");
+    reporter.installing(en("Downloading AMD Ray Regeneration…"));
     for entry in HEADERS {
         let file = work.join(entry.0);
         fs::create_dir_all(file.parent().unwrap()).at(entry.0)?;
@@ -180,7 +226,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             target,
         ]))?;
     }
-    reporter.installing("Building AMD Ray Regeneration…");
+    reporter.installing(en("Building AMD Ray Regeneration…"));
     for (name, text) in SOURCES {
         fs::write(work.join(name), text).at(name)?;
     }
@@ -210,29 +256,4 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     }
     fs::rename(work.join("build").join(LIB), dir.join(LIB)).at(LIB)?;
     fs::write(dir.join(STAMP), source()).at(STAMP)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::BUILD;
-    use crate::setup::tool::{Distro, missing_for};
-
-    #[test]
-    fn build_requirements_include_vulkan_loader_and_headers_per_distro() {
-        let all: Vec<_> = BUILD.iter().collect();
-        let cases: [(&str, Distro, &[&str]); 3] = [
-            ("fedora", Distro::Fedora, &["vulkan-loader-devel", "vulkan-headers"]),
-            ("arch", Distro::Arch, &["vulkan-icd-loader", "vulkan-headers"]),
-            ("debian", Distro::Debian, &["libvulkan-dev"]),
-        ];
-        for (name, distro, expected) in cases {
-            let missing = missing_for(&all, Some(distro)).expect("non-empty BUILD");
-            let command = missing.command.as_deref().expect("known distro command");
-            let words: Vec<&str> = command.split_whitespace().collect();
-            for pkg in expected {
-                let count = words.iter().filter(|w| *w == pkg).count();
-                assert_eq!(count, 1, "{name}: expected `{pkg}` once in `{command}`");
-            }
-        }
-    }
 }

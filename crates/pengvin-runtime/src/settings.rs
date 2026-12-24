@@ -35,6 +35,7 @@ pub fn install(settings: Settings, title: pengvin_game::settings::Settings) {
         access_fault: pengvin_game::access_fault,
         watchdog: pengvin_game::watchdog::reason,
         script_state: crate::script_hook::at_fault,
+        froze: pengvin_gpu::d3d12x::title_froze,
     });
     SETTINGS.install(settings);
 }

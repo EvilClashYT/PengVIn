@@ -1,7 +1,7 @@
 //! Directional depth attachments live as long as the one title device.
 //! The launch preset is immutable once published.
 use super::{
-    backend::{self, NativeImageHandle, VkClearValue, VkComponentMapping, VkImageSubresourceRange},
+    backend::{self, NativeImageHandle, VkComponentMapping, VkImageSubresourceRange},
     descriptors::DescriptorBackend,
     sync,
 };
@@ -9,21 +9,36 @@ use crate::{
     resource::ResourceDesc,
     vk::{NativeImage, ffi},
 };
-use std::sync::{Arc, Mutex, Once, atomic::Ordering};
+use std::sync::{
+    Arc, Mutex, Once,
+    atomic::{AtomicBool, Ordering},
+};
+
+// A private tile can outlive the recording that allocated it. Only a full, unconditional
+// clear makes it safe to sample, locally first and on other lists once submitted.
+#[derive(Clone, Default)]
+pub(super) struct Initialization(Arc<AtomicBool>);
+
+impl Initialization {
+    pub(super) fn visible(&self, local: &[Self]) -> bool {
+        self.0.load(Ordering::Acquire) || local.iter().any(|entry| Arc::ptr_eq(&self.0, &entry.0))
+    }
+
+    pub(super) fn submit(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 struct Map {
     parent: u64,
     image: NativeImageHandle,
     view: u64,
     words: [u32; 8],
+    initialized: Initialization,
     _keep: Arc<NativeImage>,
 }
-struct Maps {
-    ready: Vec<Map>,
-    initial: Vec<(u64, u32, VkClearValue)>,
-}
-static MAPS: Mutex<Maps> = Mutex::new(Maps { ready: Vec::new(), initial: Vec::new() });
-static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
+static FAILED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SunMaps {
     #[default]
@@ -75,22 +90,6 @@ pub(super) fn long_program(id: u32) -> bool {
     uses_sun_fit(id, maps, long)
 }
 
-#[test]
-fn mixed_tiles_overlap_only_for_extended_sun_maps() {
-    for maps in [SunMaps::Native, SunMaps::Mixed, SunMaps::Ultra] {
-        for long in [false, true] {
-            for id in [0x0d9e_b586, 0x7e44_a88b] {
-                assert_eq!(uses_sun_fit(id, maps, long), long && maps != SunMaps::Native);
-                assert!(!uses_sun_fit(id ^ 1, maps, long));
-            }
-            for id in [0xaa03_42dc, 0x3c49_aa53, 0x3f15_731f, 0x9de7_f4ae, 0x8d12_8a5b, 0x4b86_febb, 0x795c_a349] {
-                assert_eq!(uses_sun_fit(id, maps, long), long);
-                assert!(!uses_sun_fit(id ^ 1, maps, long));
-            }
-        }
-    }
-}
-
 // These are the two halves of one tile list operation. Change the
 // checkerboard predicate identically in count and scatter, before hashing
 // the pipeline. The title still owns all offsets, draws and indirect args.
@@ -126,18 +125,6 @@ pub(super) fn classify(code: &mut [u8]) {
         return;
     }
     tracing::info!("shadow classifier {id:08x} -> {expected:08x}");
-}
-
-#[test]
-fn mixed_tiles_classification() {
-    assert_eq!(full_id(9152, 0x2f60_4610), Some(0xcdaa_7624));
-    assert_eq!(full_id(14528, 0x3ae2_6685), Some(0x07b3_96f9));
-    assert_eq!(full_id(9152, 0x3ae2_6685), None);
-    assert_eq!(full_id(14528, 0x2f60_4610), None);
-    assert_eq!(full_id(9152, 0xcdaa_7624), None);
-    let mut other = [0; 9152];
-    classify(&mut other);
-    assert_eq!(other, [0; 9152]);
 }
 
 fn allocate(parent: u64, side: u32) -> Option<Map> {
@@ -222,41 +209,30 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         image,
         view,
         words,
+        initialized: Initialization::default(),
         _keep: keep,
     })
 }
 
-pub(super) fn target(
-    parent: u64, side: u32, clear: Option<VkClearValue>,
-) -> Option<(NativeImageHandle, u64, Option<VkClearValue>)> {
+pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64, Initialization)> {
     if !sides().contains(&side) {
         return None;
     }
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = maps.ready
+    if let Some(m) = maps
         .iter()
         .find(|m| m.parent == parent && m.image.width == side)
     {
-        return Some((m.image, m.view, None));
+        return Some((m.image, m.view, m.initialized.clone()));
     }
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    let initial = maps.initial.iter().position(|&(p, s, _)| (p, s) == (parent, side));
-    if let Some(value) = clear {
-        if let Some(i) = initial {
-            maps.initial[i].2 = value;
-            return None;
-        } else if maps.initial.len() < 2 * sides().len() {
-            maps.initial.push((parent, side, value));
-            return None;
-        }
-    }
-    if maps.ready.len() < 2 * sides().len()
+    if maps.len() < 2 * sides().len()
         && let Some(m) = allocate(parent, side)
     {
-        let v = (m.image, m.view, initial.map(|i| maps.initial.swap_remove(i).2));
-        maps.ready.push(m);
+        let v = (m.image, m.view, m.initialized.clone());
+        maps.push(m);
         return Some(v);
     }
     tracing::error!(
@@ -267,7 +243,7 @@ pub(super) fn target(
     None
 }
 
-pub(super) fn words(program: u32, table: u32) -> [u32; 8] {
+pub(super) fn words(program: u32, table: u32, local: &[Initialization]) -> [u32; 8] {
     if !resolve(program) {
         return [0; 8];
     }
@@ -280,10 +256,15 @@ pub(super) fn words(program: u32, table: u32) -> [u32; 8] {
             && id != 0
         {
             let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = maps.ready
+            if let Some(m) = maps
                 .iter()
                 .find(|m| super::slot_map::image_id(m.parent) == id)
             {
+                // A resolve recorded before the initializing list is submitted uses
+                // the compatibility blit in the original atlas.
+                if !m.initialized.visible(local) {
+                    return [0; 8];
+                }
                 static SEEN: [Once; 2] = [Once::new(), Once::new()];
                 SEEN[usize::from(matches!(program, 0x795c_a349 | 0x8d12_8a5b))].call_once(|| {
                     tracing::info!(

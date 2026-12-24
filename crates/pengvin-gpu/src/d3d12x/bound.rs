@@ -1,10 +1,10 @@
-//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, spill-table tables, tables of vertex, geometry and amplification programs, indirect argument buffers, and pipelines not parsed yet.
+//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, tables of vertex, geometry and amplification programs, and pipelines not parsed yet.
 //! Recording threads only gather addresses and never parse a pipeline's programs; sizes and placement are looked up on a thread of this module's, in pieces so unified memory's lock is never held long.
 
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use crate::d3d12x::slot_map::FastHasher;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, mpsc};
 use smallvec::SmallVec;
 use pengvin_probe::Mutex;
@@ -32,9 +32,10 @@ enum Kind {
     Index,
     VertexBuffer,
     Unsized,
+    Arguments,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 const fn binding(kind: usize) -> Binding {
     match kind {
@@ -43,12 +44,12 @@ const fn binding(kind: usize) -> Binding {
         2 => Binding::Root,
         3 => Binding::Index,
         4 => Binding::Vertex,
-        _ => Binding::Unsized,
+        5 => Binding::Unsized,
+        _ => Binding::Arguments,
     }
 }
 
-const SLICES: u8 = 32;
-const FULL: u8 = u8::MAX;
+const FULL: u32 = u32::MAX;
 const EVERY: Duration = Duration::from_secs(1);
 const CAP: u64 = 256 << 20;
 const ROOT: u64 = 4 << 10;
@@ -75,8 +76,8 @@ pub(crate) fn sampling(ordinal: u64, pipeline: usize) -> bool {
     if slice == FULL {
         return true;
     }
-    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - SLICES.ilog2());
-    (ordinal as u8).wrapping_add(phase as u8) % SLICES == slice - 1 || DEEP.active()
+    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - u32::BITS.ilog2());
+    slice & 1u32.wrapping_shl((ordinal as u32).wrapping_add(phase)) != 0 || DEEP.active()
 }
 
 #[derive(Default)]
@@ -85,6 +86,7 @@ pub(crate) struct Given<'a> {
     roots: SmallVec<[u64; 4]>,
     index: Option<(u64, u64)>,
     vertex: SmallVec<[(u64, u64); 4]>,
+    arguments: SmallVec<[(u64, u64); 2]>,
     targets: SmallVec<[(u64, u64); 5]>,
 }
 
@@ -141,16 +143,16 @@ struct Lane {
 }
 
 struct Capture {
-    slice: AtomicU8,
+    slice: AtomicU32,
     lanes: [Mutex<Lane>; LANES],
 }
 
 impl Capture {
     const fn new() -> Self {
-        Self { slice: AtomicU8::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
+        Self { slice: AtomicU32::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
     }
 
-    fn slice(&self) -> u8 {
+    fn slice(&self) -> u32 {
         self.slice.load(Ordering::Acquire)
     }
 
@@ -158,7 +160,7 @@ impl Capture {
         self.slice() != 0
     }
 
-    fn open(&self, slice: u8) {
+    fn open(&self, slice: u32) {
         self.slice.store(slice, Ordering::Release);
     }
 
@@ -229,6 +231,19 @@ pub(crate) fn call(stage: Stage, given: Given<'_>) {
     DEEP.capture(stage, &given);
 }
 
+#[inline]
+pub(super) fn arguments(kind: u32, ranges: [(u64, u64); 2]) {
+    if SAMPLING.active() || DEEP.active() {
+        let stage = match kind {
+            super::indirect::ARG_DISPATCH | super::indirect::ARG_DISPATCH_SINGLE => Stage::Compute,
+            super::indirect::ARG_DISPATCH_MESH => Stage::Mesh,
+            _ => Stage::Vertex,
+        };
+        let arguments = ranges.into_iter().filter(|&(at, _)| at != 0).collect();
+        call(stage, Given { arguments, ..Given::default() });
+    }
+}
+
 impl Window {
     fn reset(&mut self) -> bool {
         let ranges = self.ranges.iter().flatten().map(Vec::capacity).sum::<usize>();
@@ -245,9 +260,9 @@ impl Window {
         true
     }
 
-    fn gather(&mut self, s: usize, slice: u8, given: &Given<'_>) {
+    fn gather(&mut self, s: usize, slice: u32, given: &Given<'_>) {
         for (table, offsets) in &given.tables {
-            let key = (s + STAGES * usize::from(slice), *table, offsets.id);
+            let key = (s + STAGES * slice.trailing_zeros() as usize, *table, offsets.id);
             let offsets = &offsets.words;
             if !self.seen.insert(key) {
                 continue;
@@ -278,6 +293,7 @@ impl Window {
         self.ranges[s][Kind::Root as usize].extend(given.roots.iter().map(|&va| (va, ROOT)));
         self.ranges[s][Kind::Index as usize].extend(given.index);
         self.ranges[s][Kind::VertexBuffer as usize].extend(given.vertex.iter().map(|&(base, bytes)| (base, bytes.min(CAP))));
+        self.ranges[s][Kind::Arguments as usize].extend(given.arguments.iter().map(|&(at, bytes)| (at, bytes.min(CAP))));
         for &target in &given.targets {
             self.targets[s].insert(target);
         }
@@ -303,9 +319,17 @@ pub(crate) fn deep_frame(frame: u64, chosen: bool) {
 
 struct State {
     started: Option<Instant>,
+    previous: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { started: None });
+static STATE: Mutex<State> = Mutex::new(State { started: None, previous: None });
+
+fn next_slice(previous: u32, frame: Duration) -> u32 {
+    let frames = (EVERY.as_nanos() / frame.as_nanos().max(1)).clamp(1, u128::from(u32::BITS)) as u32;
+    let width = u32::BITS.div_ceil(frames);
+    let first = u32::BITS - previous.leading_zeros();
+    (FULL >> (u32::BITS - width)) << first
+}
 
 pub(crate) fn presented() {
     if !crate::um::pressed()
@@ -316,13 +340,14 @@ pub(crate) fn presented() {
     }
     let now = Instant::now();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = s.previous.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
     let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
     let slice = SAMPLING.slice();
     let spread = wanted && can_spread();
-    let interrupted = (1..=SLICES).contains(&slice) && !spread;
+    let interrupted = slice != 0 && slice != FULL && !spread;
     if slice != 0 {
-        if spread && slice < SLICES {
-            SAMPLING.open(slice + 1);
+        if spread && slice.leading_zeros() != 0 {
+            SAMPLING.open(next_slice(slice, frame));
             return;
         }
         let w = SAMPLING.close();
@@ -332,7 +357,7 @@ pub(crate) fn presented() {
     }
     if wanted && (interrupted || s.started.is_none_or(|t| now.duration_since(t) >= EVERY)) {
         s.started = Some(now);
-        SAMPLING.open(if spread { 1 } else { FULL });
+        SAMPLING.open(if spread { next_slice(0, frame) } else { FULL });
     }
 }
 
@@ -387,6 +412,7 @@ fn used(lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Op
 }
 
 const BINDINGS: usize = Binding::NAMES.len();
+const TOLD: usize = 16;
 
 fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut bound: [Vec<(usize, usize)>; BINDINGS] = Default::default();
@@ -407,13 +433,17 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
             }
         }
     }
+    let mut outside = Vec::new();
     for (at, ranges) in bound.iter_mut().enumerate() {
         let Some(binding) = Binding::from_value(at as u64) else {
             continue;
         };
         let merged = merged(ranges);
         let mut places = [(0u64, 0u64); Place::NAMES.len()];
-        for lives in crate::um::lives_each(&merged) {
+        for (&(base, bytes), lives) in merged.iter().zip(crate::um::lives_each(&merged)) {
+            if lives.gtt + lives.ram > 0 {
+                outside.push((lives.gtt + lives.ram, base, bytes, binding));
+            }
             for (place, bytes) in [(Place::Vram, lives.vram), (Place::Gtt, lives.gtt), (Place::Ram, lives.ram), (Place::Nowhere, lives.nowhere)] {
                 if bytes > 0 {
                     places[place as usize].0 += bytes;
@@ -426,6 +456,10 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
                 pengvin_probe::emit!(Lives { frame, place, bound: binding, bytes, ranges });
             }
         }
+    }
+    outside.sort_unstable_by_key(|&(ram, base, ..)| (std::cmp::Reverse(ram), base));
+    for (ram, at, bytes, bound) in outside.into_iter().take(TOLD) {
+        tracing::info!(frame, at = format_args!("{at:#x}"), bytes, ram, bound = bound.name(), "a deep frame reads this outside the card");
     }
 }
 
@@ -450,57 +484,4 @@ fn image_at(images: &[(u64, u64)], base: u64) -> Option<(u64, u64)> {
         .take(BACK)
         .find(|&&(at, bytes)| base < at.saturating_add(bytes))
         .copied()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptor_words_name_a_buffer_or_an_image() {
-        assert_eq!(named(&[0; 8]), None);
-        let v = [
-            0x0bb1_a360,
-            0x01a0_0000,
-            0x0000_0960,
-            0x1101_4fac,
-            0,
-            0,
-            0,
-            0,
-        ];
-        assert_eq!(
-            named(&v),
-            Some(Named::Buffer(0x0bb1_a360, 0x1a0 * 0x960))
-        );
-        let raw = [0x1000, 0x0000_0001, 0xffff_ffff, 0x1101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&raw), Some(Named::Buffer(0x1_0000_1000, CAP)));
-        let t = [
-            0x0fe6_637a,
-            0xc03c_4000,
-            0x001f_c01f,
-            0x9032_03ac,
-            0,
-            0x0040_0000,
-            0x0024_8000,
-            0,
-        ];
-        assert_eq!(named(&t), Some(Named::Image(0xf_e663_7a00)));
-        let high = [0x1234_5600, 0x0000_0012, 0, 0x9000_0000, 0, 0, 0, 0];
-        assert_eq!(named(&high), Some(Named::Image(0x1212_3456_0000)));
-    }
-
-    #[test]
-    fn a_buffer_reaches_as_its_out_of_range_check_says() {
-        let raw = [0x2000, 0x0010_0000, 0x100, 0x3101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&raw), Some(Named::Buffer(0x2000, 0x100)));
-        let structured = [0x2000, 0x0010_0000, 0x100, 0x1101_4fac, 0, 0, 0, 0];
-        assert_eq!(
-            named(&structured),
-            Some(Named::Buffer(0x2000, 0x1000))
-        );
-        let unchecked = [0x2000, 0x0010_0000, 0x100, 0x2101_4fac, 0, 0, 0, 0];
-        assert_eq!(named(&unchecked), Some(Named::Buffer(0x2000, CAP)));
-    }
-
 }

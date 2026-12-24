@@ -2,19 +2,80 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
+use pengvin_gpu::vk::dlssg::Mode;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
-use crate::settings::{Family, Settings, Vulkan};
+use super::nvidia_cache;
+use crate::settings::{Family, FrameGeneration, Settings, Vulkan};
 
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 // System directories the Vulkan loader searches, in its order. Distros differ in where they put the
 // proprietary manifest and what they call it, so it is found by the library it loads.
 const ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
+pub(crate) const NVIDIA_CACHE_COMPATIBILITY: &str = "__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY";
+const WIDE_CACHE_RELEASE: u32 = 580;
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
+use pengvin_core::mesa::Driver as MesaDriver;
+use pengvin_game::resolution::Upscaler;
+
+fn shares_ram(gpu: &Gpu) -> bool {
+    gpu.sysfs
+        .file_name()
+        .and_then(|slot| slot.to_str())
+        .and_then(pengvin_linux::drm::amdgpu_shares_ram_at_pci)
+        .unwrap_or_else(|| pengvin_core::gpu::shares_ram(&gpu.sysfs))
+}
+
+fn gpu_rank(gpu: &Gpu) -> (bool, u64, bool) {
+    (!shares_ram(gpu), gpu.memory, gpu.boot)
+}
+
+/// The kernel driver that holds a card, such as `amdgpu`, or `vfio-pci` for one kept for a virtual machine.
+fn kernel_driver(gpu: &Gpu) -> Option<String> {
+    let link = gpu.sysfs.join("driver").read_link().ok()?;
+    Some(link.file_name()?.to_str()?.to_owned())
+}
+
+fn runnable(gpu: &Gpu) -> bool {
+    let driver = kernel_driver(gpu);
+    matches!((gpu.vendor, driver.as_deref()), (AMD, Some("amdgpu")) | (NVIDIA, Some("nvidia" | "nouveau")))
+}
+
+/// The cards to pick from: those with a kernel driver the title can use, or all of them if none has one.
+pub(crate) fn candidates<'a>(gpus: &'a [Gpu], wanted: impl Fn(&Gpu) -> bool) -> Vec<&'a Gpu> {
+    let mut cards: Vec<&Gpu> = gpus.iter().filter(|gpu| wanted(gpu)).collect();
+    if cards.iter().any(|gpu| runnable(gpu)) {
+        cards.retain(|gpu| runnable(gpu));
+    }
+    cards
+}
+
+fn pick_gpu<'a>(settings: &Settings, gpus: &'a [Gpu], vendor: u32) -> Option<&'a Gpu> {
+    let named = |gpu: &Gpu| {
+        settings.driver.gpu.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
+    };
+    candidates(gpus, |gpu| gpu.vendor == vendor && named(gpu)).into_iter().max_by_key(|gpu| gpu_rank(gpu))
+}
+
+/// Names the card Auto would have picked by size alone, if it left it out for its kernel driver.
+fn skipped<'a>(picked: &[&Gpu], supported: impl Iterator<Item = &'a Gpu>) -> Option<String> {
+    let first = supported.filter(|gpu| gpu.memory > 0).max_by_key(|gpu| gpu_rank(gpu))?;
+    if picked.iter().any(|gpu| gpu.sysfs == first.sysfs) {
+        return None;
+    }
+    let vendor = if first.vendor == NVIDIA { "NVIDIA" } else { "AMD" };
+    let slot = first.sysfs.file_name().unwrap_or_default().display();
+    Some(match kernel_driver(first) {
+        Some(driver) => format!("skipped the {vendor} GPU at {slot}, which is held by {driver}"),
+        None => format!("skipped the {vendor} GPU at {slot}, which has no kernel driver loaded"),
+    })
+}
+
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
     gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
 }
@@ -31,6 +92,10 @@ pub(crate) fn rdna3(gpu: &Gpu) -> bool {
 
 pub(crate) fn nvidia_version_text() -> Option<String> {
     std::fs::read_to_string(NVIDIA_VERSION).ok()
+}
+
+fn nvidia_release() -> Option<u32> {
+    std::fs::read_to_string("/sys/module/nvidia/version").ok()?.split('.').next()?.parse().ok()
 }
 
 fn nvidia_version() -> Option<String> {
@@ -50,17 +115,20 @@ pub struct Driver {
 }
 
 struct Ngx {
-    driver: u32,
+    /// `None` on NVK, whose version says nothing about NGX.
+    driver: Option<u32>,
     core: bool,
     cards: Vec<(u32, bool)>,
 }
 
 impl Ngx {
-    fn probe(gpus: &[Gpu]) -> Self {
-        let driver = std::fs::read_to_string("/sys/module/nvidia/version").ok()
-            .and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or_default();
+    fn probe(gpus: &[Gpu], nvk: bool) -> Self {
+        let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
         let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
             let device = gpu.device_id()?;
+            if nvk {
+                return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
+            }
             let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
             let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
                 text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
@@ -72,7 +140,7 @@ impl Ngx {
 
     fn supports(&self, wanted: Option<Card>) -> bool {
         // SR 310.9.16 requires driver 470.0. Without a pin, any visible NVIDIA card may be selected.
-        self.core && self.driver >= 470 && match wanted {
+        self.core && self.driver.is_none_or(|version| version >= 470) && match wanted {
             Some(card) => card.vendor == NVIDIA && self.cards.contains(&(card.device, true)),
             None => !self.cards.is_empty() && self.cards.iter().all(|&(_, rtx)| rtx),
         }
@@ -84,8 +152,7 @@ impl Driver {
         if settings.driver.gpu.is_some_and(|card| card.vendor != NVIDIA) {
             return false;
         }
-        let nvidia = |path: &Path| icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY));
-        let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| nvidia(&path));
+        let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| is_nvidia_icd(&path));
         let override_paths = |name: &str| settings.driver.env.iter().find_map(|(key, value)| (key.as_str() == name).then_some(value));
         if override_paths("VK_ADD_DRIVER_FILES").is_some_and(|paths| !all_nvidia(paths)) {
             return false;
@@ -95,21 +162,73 @@ impl Driver {
             return all_nvidia(paths);
         }
         if let Some(path) = &self.icd {
-            return nvidia(path);
+            return is_nvidia_icd(path);
         }
         override_paths("VK_ICD_FILENAMES").is_some_and(|paths| all_nvidia(paths))
     }
 
     pub fn dlss_files(&self, settings: &Settings, gpus: &[Gpu]) -> pengvin_gpu::external::dlss::Files {
-        static NGX: OnceLock<Ngx> = OnceLock::new();
+        static NGX: [OnceLock<Ngx>; 2] = [const { OnceLock::new() }; 2];
+        let nvk = self.nvk_offers_nvx(settings);
         let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
-            && self.is_proprietary_nvidia(settings)
-            && NGX.get_or_init(|| Ngx::probe(gpus)).supports(settings.driver.gpu);
-        settings.dlss_files(native)
+            && (nvk || self.is_proprietary_nvidia(settings))
+            && NGX[usize::from(nvk)].get_or_init(|| Ngx::probe(gpus, nvk)).supports(settings.driver.gpu);
+        let mut files = settings.dlss_files(native);
+        files.nvml = native && nvk;
+        files
     }
 
-    pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
-        self.family == Family::Radv && gpus.iter().any(rdna4)
+    /// How DLSS Frame Generation reaches the card: `Some(true)` through nvxrt, `None` not at all.
+    pub fn dlssg_through_nvxrt(&self, settings: &Settings) -> Option<bool> {
+        let display = &settings.display;
+        settings.prepare_dlssg().then(|| {
+            let kernels = self.nvk_runs_kernels(settings);
+            dlssg_route(self.is_proprietary_nvidia(settings), kernels, display.upscaler, display.frame_generation.dlssg())
+        })?
+    }
+
+    /// NVK runs NVIDIA's compiled kernels itself, unless nvxrt stands in front of it.
+    fn nvk_offers_nvx(&self, settings: &Settings) -> bool {
+        self.nvk_runs_kernels(settings) && self.dlssg_through_nvxrt(settings).is_none()
+    }
+
+    /// NVIDIA's libraries bring kernels for RTX 50 as PTX only, which NVK can't compile.
+    fn nvk_runs_kernels(&self, settings: &Settings) -> bool {
+        self.mesa(settings) == Some(MesaDriver::Nvk) && {
+            let device = match settings.driver.gpu {
+                Some(card) => Some(card.device),
+                None => pick_gpu(settings, &gpus(), NVIDIA).and_then(Gpu::device_id),
+            };
+            !device.is_some_and(MenuFacts::nvidia_blackwell)
+        }
+    }
+
+    fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
+        if let Some(card) = settings.driver.gpu {
+            return Some((card.vendor, card.device));
+        }
+        let gpu = self.selected_gpu(settings, gpus)?;
+        Some((gpu.vendor, gpu.device_id()?))
+    }
+
+    pub fn dlss_arithmetic(&self, settings: &Settings, gpus: &[Gpu]) -> Vec<Arithmetic> {
+        let Some((vendor, device)) = self.card(settings, gpus) else {
+            return Arithmetic::ALL.to_vec();
+        };
+        match MenuFacts::resolve(vendor, device, "").rdna {
+            Rdna::Rdna2 => vec![Arithmetic::Dot2],
+            Rdna::Rdna3 => vec![Arithmetic::Half],
+            Rdna::Rdna4 => vec![Arithmetic::Fp8, Arithmetic::Half],
+            Rdna::None if vendor == AMD => Arithmetic::ALL.to_vec(),
+            Rdna::None => vec![Arithmetic::Fp8, Arithmetic::Half],
+        }
+    }
+
+    pub fn supports_ray_regeneration(&self, settings: &Settings, gpus: &[Gpu]) -> bool {
+        self.family == Family::Radv
+            && self
+                .card(settings, gpus)
+                .is_some_and(|(vendor, device)| MenuFacts::resolve(vendor, device, "").rdna != Rdna::None)
     }
 
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
@@ -123,8 +242,7 @@ impl Driver {
             return preferred;
         }
         let bound = gpus.iter().any(|gpu| {
-            gpu.vendor == NVIDIA
-                && gpu.sysfs.join("driver").read_link().is_ok_and(|path| path.ends_with("nvidia"))
+            gpu.vendor == NVIDIA && kernel_driver(gpu).as_deref() == Some("nvidia")
         });
         let fallback = Self::nvidia("patched RADV missing, NVIDIA driver available");
         if bound && fallback.icd.is_some() { fallback } else { preferred }
@@ -136,6 +254,31 @@ impl Driver {
             icd: nvidia_icd(&ICD_DIRS.map(Path::new)),
             reason: reason.to_owned(),
         }
+    }
+
+    pub fn mesa(&self, settings: &Settings) -> Option<MesaDriver> {
+        let icd = self.icd.as_ref()?;
+        match self.family {
+            Family::Radv if *icd == settings.paths.radv_icd() => Some(MesaDriver::Radv),
+            Family::Nvidia if *icd == settings.paths.nvk_icd() => Some(MesaDriver::Nvk),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(&self, settings: &Settings) -> &'static str {
+        match self.family {
+            Family::Radv => "radv",
+            Family::Nvidia if self.mesa(settings) == Some(MesaDriver::Nvk) => "nvk",
+            Family::Nvidia => "nvidia",
+        }
+    }
+
+    pub(crate) fn selected_gpu<'a>(&self, settings: &Settings, gpus: &'a [Gpu]) -> Option<&'a Gpu> {
+        let vendor = match self.family {
+            Family::Radv => AMD,
+            Family::Nvidia => NVIDIA,
+        };
+        pick_gpu(settings, gpus, vendor)
     }
 
     pub(crate) fn radv(settings: &Settings) -> Self {
@@ -150,6 +293,14 @@ impl Driver {
         };
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
+        let nvidia = |reason: &str| {
+            let selected = pick_gpu(settings, gpus, NVIDIA);
+            if selected.and_then(kernel_driver).as_deref() == Some("nouveau") {
+                named(Family::Nvidia, Some(settings.paths.nvk_icd()), reason)
+            } else {
+                Self::nvidia(reason)
+            }
+        };
         match &settings.driver.vulkan {
             Vulkan::Radv => Self::radv(settings),
             Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
@@ -157,24 +308,34 @@ impl Driver {
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
                 match settings.driver.gpu.map(|card| card.vendor) {
-                    Some(NVIDIA) => return Self::nvidia("driver.gpu"),
+                    Some(NVIDIA) => return nvidia("driver.gpu"),
                     Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
                     _ => {}
                 }
-                let boot = gpus.iter().find(|gpu| gpu.boot).map(|gpu| gpu.vendor);
-                let largest = gpus
+                let supported = |gpu: &Gpu| matches!(gpu.vendor, AMD | NVIDIA);
+                let cards = candidates(gpus, supported);
+                let largest = cards
                     .iter()
                     .filter(|gpu| gpu.memory > 0)
-                    .max_by_key(|gpu| gpu.memory)
+                    .max_by_key(|gpu| gpu_rank(gpu))
                     .map(|gpu| gpu.vendor);
-                match (boot, largest) {
-                    (Some(NVIDIA), _) => Self::nvidia("primary NVIDIA GPU"),
-                    (Some(AMD), _) => named(Family::Radv, patched, "primary AMD GPU"),
-                    (_, Some(NVIDIA)) => Self::nvidia("largest GPU is NVIDIA"),
-                    (_, Some(AMD)) => named(Family::Radv, patched, "largest GPU is AMD"),
-                    _ if has_nvidia() => Self::nvidia("NVIDIA GPU detected"),
+                let boot = cards
+                    .iter()
+                    .filter(|gpu| gpu.boot)
+                    .max_by_key(|gpu| gpu_rank(gpu))
+                    .map(|gpu| gpu.vendor);
+                let mut driver = match (largest, boot) {
+                    (Some(NVIDIA), _) => nvidia("largest GPU is NVIDIA"),
+                    (Some(AMD), _) => named(Family::Radv, patched, "largest GPU is AMD"),
+                    (_, Some(NVIDIA)) => nvidia("primary NVIDIA GPU"),
+                    (_, Some(AMD)) => named(Family::Radv, patched, "primary AMD GPU"),
+                    _ if has_nvidia() => nvidia("NVIDIA GPU detected"),
                     _ => named(Family::Radv, patched, "no NVIDIA GPU detected"),
+                };
+                if let Some(skipped) = skipped(&cards, gpus.iter().filter(|gpu| supported(gpu))) {
+                    driver.reason = format!("{}; {skipped}", driver.reason);
                 }
+                driver
             }
         }
     }
@@ -186,6 +347,7 @@ impl Driver {
         }
         Some(match (&settings.driver.vulkan, self.family) {
             (Vulkan::Manifest { .. }, _) => format!("no Vulkan driver manifest at {}", icd.display()),
+            (_, Family::Nvidia) if self.mesa(settings).is_some() => format!("pengvin setup builds the missing NVK driver at {}", icd.display()),
             (_, Family::Radv) => format!("no patched RADV at {}: pengvin setup builds it", icd.display()),
             _ => format!("no Vulkan driver manifest at {}", icd.display()),
         })
@@ -199,13 +361,25 @@ impl Driver {
         if let Some(icd) = &self.icd {
             set("VK_DRIVER_FILES", icd.to_string_lossy().into_owned());
         }
+        let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
+        if self.family == Family::Radv || nvk {
+            set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
+            set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
+        }
         match self.family {
             Family::Radv => {
-                set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
-                set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
                 set("RADV_EXPERIMENTAL", "transfer_queue".to_owned());
                 set("radv_gfx12_hiz_wa", "partial".to_owned());
                 set("RADV_PERFTEST", "localbos".to_owned());
+                // Only RDNA 3 acts on it: AMD's frame generation network is FP8, which that hardware lacks.
+                if settings.display.frame_generation == FrameGeneration::Fsr {
+                    set("radv_fp8_emulation", "1".to_owned());
+                }
+            }
+            Family::Nvidia if nvk => {
+                if self.nvk_offers_nvx(settings) {
+                    set("NVK_EXPERIMENTAL", "dlss".to_owned());
+                }
             }
             Family::Nvidia => {
                 let cache = settings.paths.nvidia_cache().to_string_lossy().into_owned();
@@ -219,18 +393,43 @@ impl Driver {
         for (key, value) in &settings.driver.env {
             set(key.as_str(), value.clone());
         }
+        if self.family == Family::Nvidia
+            && !nvk
+            && !env.contains_key(NVIDIA_CACHE_COMPATIBILITY)
+            && env.get("__GL_SHADER_DISK_CACHE_PATH").is_some_and(|cache| nvidia_cache::takes_wide_index(Path::new(cache)))
+        {
+            env.insert(NVIDIA_CACHE_COMPATIBILITY.to_owned(), "0".to_owned());
+        }
         env
+    }
+
+    pub(crate) fn widen_cache(&self, settings: &Settings) {
+        let cache = settings.paths.nvidia_cache();
+        if self.cache(settings) != cache || nvidia_release().is_none_or(|release| release < WIDE_CACHE_RELEASE) {
+            return;
+        }
+        match nvidia_cache::widen(&cache) {
+            Ok(None) => {}
+            Ok(Some(widened)) => tracing::info!(?widened, "NVIDIA's shader cache passed 4 GiB and has a 64-bit index now"),
+            Err(why) => tracing::warn!(%why, "NVIDIA's shader cache keeps its 32-bit index: shaders past 4 GiB are not found again"),
+        }
     }
 
     pub fn cache(&self, settings: &Settings) -> PathBuf {
         match self.family {
             Family::Radv => settings.paths.mesa_cache(),
+            Family::Nvidia if self.mesa(settings).is_some() => settings.paths.mesa_cache(),
             Family::Nvidia => settings.paths.nvidia_cache(),
         }
     }
 
+    pub(crate) fn uses_nvrm(&self) -> bool {
+        self.family == Family::Nvidia
+            && self.icd.as_deref().is_none_or(is_nvidia_icd)
+    }
+
     pub fn identity(&self, gpus: &[Gpu]) -> std::io::Result<String> {
-        if self.family == Family::Nvidia
+        if self.uses_nvrm()
             && let Some(version) = nvidia_version()
         {
             let devices: Vec<String> = gpus
@@ -254,6 +453,19 @@ impl Driver {
     }
 }
 
+fn dlssg_route(proprietary: bool, nvk_kernels: bool, upscaler: Upscaler, mode: Mode) -> Option<bool> {
+    if proprietary {
+        return Some(false);
+    }
+    // nvxrt would also run native DLSS's kernels, and they come out black. NVK has only some of frame generation's.
+    let native_dlss = nvk_kernels && upscaler == Upscaler::Dlss && mode == Mode::Off;
+    (!native_dlss).then_some(true)
+}
+
+fn is_nvidia_icd(path: &Path) -> bool {
+    icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY))
+}
+
 fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
     dirs.iter().find_map(|dir| {
         let mut manifests: Vec<_> = std::fs::read_dir(dir).ok()?
@@ -262,7 +474,7 @@ fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
             .collect();
         manifests.sort();
         manifests.into_iter().find(|path| {
-            icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY)) && runs_here(path)
+            is_nvidia_icd(path) && runs_here(path)
         })
     })
 }
@@ -343,19 +555,155 @@ mod tests {
     }
 
     #[test]
-    fn native_dlss_requires_a_supported_driver_core_and_selected_rtx() {
-        let rtx = Card { vendor: NVIDIA, device: 0x2684 };
-        let gtx = Card { vendor: NVIDIA, device: 0x1f82 };
-        let mut ngx = Ngx { driver: 470, core: true, cards: vec![(rtx.device, true)] };
-        assert!(ngx.supports(None));
-        ngx.cards.push((gtx.device, false));
-        assert!(!ngx.supports(None));
-        assert!(!ngx.supports(Some(gtx)));
-        assert!(ngx.supports(Some(rtx)));
-        ngx.core = false;
-        assert!(!ngx.supports(Some(rtx)));
-        ngx.core = true;
-        ngx.driver = 469;
-        assert!(!ngx.supports(Some(rtx)));
+    fn auto_driver_prefers_larger_supported_gpu_over_boot_vga_igpu() {
+        use pengvin_core::gpu::INTEL;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let apu_dir = tempfile::tempdir().unwrap();
+        let apu_resource = "0x000000fc10000000 0x000000fc1fffffff 0x000000000014220c\n";
+        std::fs::write(apu_dir.path().join("resource"), apu_resource).unwrap();
+        std::fs::write(apu_dir.path().join("mem_info_vram_total"), format!("{}\n", 512 * MIB)).unwrap();
+        std::fs::write(apu_dir.path().join("mem_info_vis_vram_total"), format!("{}\n", 512 * MIB)).unwrap();
+        std::os::unix::fs::symlink("../drivers/amdgpu", apu_dir.path().join("driver")).unwrap();
+
+        let on = |driver: &str, gpu: Gpu| {
+            std::os::unix::fs::symlink(Path::new("../drivers").join(driver), gpu.sysfs.join("driver")).unwrap();
+            gpu
+        };
+        // Not a PCI address, which would read a card of the PC that runs the test.
+        let slots = tempfile::tempdir().unwrap();
+        let card = |vendor, device: &str, boot, memory| {
+            let sysfs = slots.path().join(format!("slot-{}", std::fs::read_dir(slots.path()).unwrap().count()));
+            std::fs::create_dir(&sysfs).unwrap();
+            Gpu { sysfs, vendor, device: device.to_owned(), revision: String::new(), boot, memory }
+        };
+        let apu = |device: &str, boot| Gpu {
+            sysfs: apu_dir.path().to_path_buf(),
+            vendor: AMD,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot,
+            memory: 512 * MIB,
+        };
+        let settings = Settings::default();
+        let cases = [
+            (
+                "AMD boot iGPU + NVIDIA discrete GPU",
+                vec![apu("0x1638", true), on("nvidia", card(NVIDIA, "0x249c", false, 16 * GIB))],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "desktop AMD iGPU (512 MiB) + NVIDIA boot dGPU without ReBAR (256 MiB)",
+                vec![apu("0x164e", false), on("nvidia", card(NVIDIA, "0x2206", true, 256 * MIB))],
+                Family::Nvidia,
+                Some("0x2206"),
+            ),
+            (
+                "laptop AMD boot iGPU (512 MiB) + NVIDIA dGPU without ReBAR (256 MiB)",
+                vec![apu("0x1638", true), on("nvidia", card(NVIDIA, "0x249c", false, 256 * MIB))],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "AMD boot iGPU + AMD discrete GPU",
+                vec![apu("0x1638", true), on("amdgpu", card(AMD, "0x7550", false, 16 * GIB))],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "Intel boot iGPU + NVIDIA discrete GPU",
+                vec![
+                    on("i915", card(INTEL, "0x46a6", true, 256 * MIB)),
+                    on("nvidia", card(NVIDIA, "0x249c", false, 8 * GIB)),
+                ],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "larger Intel card does not hide supported AMD card",
+                vec![
+                    on("i915", card(INTEL, "0x56a0", false, 16 * GIB)),
+                    on("amdgpu", card(AMD, "0x744c", true, 8 * GIB)),
+                ],
+                Family::Radv,
+                Some("0x744c"),
+            ),
+            (
+                "equal memory breaks tie by boot GPU",
+                vec![
+                    on("amdgpu", card(AMD, "0x7550", true, 16 * GIB)),
+                    on("nvidia", card(NVIDIA, "0x249c", false, 16 * GIB)),
+                ],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "unknown memory falls back to boot GPU",
+                vec![on("amdgpu", card(AMD, "0x1638", false, 0)), on("nvidia", card(NVIDIA, "0x249c", true, 0))],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "larger NVIDIA GPU kept for a virtual machine + AMD boot GPU",
+                vec![
+                    on("amdgpu", card(AMD, "0x7550", true, 16 * GIB)),
+                    on("vfio-pci", card(NVIDIA, "0x2684", false, 32 * GIB)),
+                ],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "larger NVIDIA GPU without a kernel driver + AMD boot GPU",
+                vec![on("amdgpu", card(AMD, "0x7550", true, 16 * GIB)), card(NVIDIA, "0x2684", false, 32 * GIB)],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "two NVIDIA GPUs, the larger one kept for a virtual machine",
+                vec![
+                    on("vfio-pci", card(NVIDIA, "0x2684", true, 32 * GIB)),
+                    on("nouveau", card(NVIDIA, "0x2709", false, 16 * GIB)),
+                ],
+                Family::Nvidia,
+                Some("0x2709"),
+            ),
+            (
+                "no GPU with a kernel driver the title can use",
+                vec![
+                    on("vfio-pci", card(NVIDIA, "0x2684", false, 32 * GIB)),
+                    card(AMD, "0x7550", true, 16 * GIB),
+                ],
+                Family::Nvidia,
+                Some("0x2684"),
+            ),
+        ];
+        for (case, gpus, want_family, want_device) in cases {
+            let driver = Driver::preferred(&settings, &gpus);
+            assert_eq!(driver.family, want_family, "{case}");
+            assert_eq!(
+                driver.selected_gpu(&settings, &gpus).map(|gpu| gpu.device.as_str()),
+                want_device,
+                "{case}"
+            );
+            let sized = driver.card(&settings, &gpus).map(|(_, device)| format!("{device:#06x}"));
+            assert_eq!(sized.as_deref(), want_device, "{case}");
+        }
+
+        let kept = on("vfio-pci", card(NVIDIA, "0x2684", false, 32 * GIB));
+        let unbound = card(NVIDIA, "0x2684", false, 32 * GIB);
+        let boot = on("amdgpu", card(AMD, "0x7550", true, 16 * GIB));
+        for (left_out, why) in [(&kept, "which is held by vfio-pci"), (&unbound, "which has no kernel driver loaded")] {
+            let slot = left_out.sysfs.file_name().unwrap().display();
+            let want = format!("largest GPU is AMD; skipped the NVIDIA GPU at {slot}, {why}");
+            assert_eq!(Driver::preferred(&settings, &[boot.clone(), left_out.clone()]).reason, want);
+        }
+        let mut named = Settings::default();
+        named.driver.gpu = Some(Card { vendor: NVIDIA, device: 0x2684 });
+        let gpus = [boot, kept];
+        let driver = Driver::preferred(&named, &gpus);
+        assert_eq!((driver.family, driver.reason.as_str()), (Family::Nvidia, "driver.gpu"));
+        assert_eq!(driver.selected_gpu(&named, &gpus).map(|gpu| gpu.device.as_str()), Some("0x2684"));
     }
 }

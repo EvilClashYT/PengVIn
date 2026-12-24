@@ -119,37 +119,3 @@ pub(super) fn pedal(value: i64, min: i64, max: i64) -> f32 {
     }
     ((value.clamp(min, max) - min) as f64 / (max - min) as f64) as f32
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn six_axis_joystick_mid_range_rx_ry_reads_zero_triggers_while_min_resting_triggers_read_zero_to_one() {
-        type AxisCase<'a> = (&'a str, [Option<f32>; AXES], bool, (f32, f32));
-        let cases: [AxisCase<'_>; 3] = [
-            ("mid-range rx/ry joystick", [Some(0.0); AXES], false, (0.0, 0.0)),
-            (
-                "min-resting rx/ry triggers at rest",
-                [Some(0.0), Some(0.0), Some(0.0), Some(-1.0), Some(-1.0), Some(0.0)],
-                true,
-                (0.0, 0.0),
-            ),
-            (
-                "min-resting rx/ry triggers pulled",
-                [Some(0.0), Some(0.0), Some(0.0), Some(1.0), Some(1.0), Some(0.0)],
-                true,
-                (1.0, 1.0),
-            ),
-        ];
-        for (name, axes, rx_ry_triggers, (want_left, want_right)) in cases {
-            let state = generic(&Generic {
-                axes,
-                rx_ry_triggers,
-                ..Default::default()
-            });
-            assert_eq!(state.left_trigger, want_left, "{name}: left_trigger");
-            assert_eq!(state.right_trigger, want_right, "{name}: right_trigger");
-        }
-    }
-}

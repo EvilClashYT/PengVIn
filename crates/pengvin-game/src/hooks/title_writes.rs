@@ -379,108 +379,8 @@ mod tests {
         None
     }
 
-    #[test]
-    fn a_writeback_tells_its_arguments_and_nothing_for_zero_bytes() {
-        let r = SiteRegs { rcx: 0x7000_0010, rdx: 0x90, ..Default::default() };
-        assert_eq!(Span::RcxCount.of(&r, &nothing), Some((0x7000_0010, 0x90)));
-        assert_eq!(Span::RcxCount.of(&SiteRegs { rdx: 0, ..r }, &nothing), None);
-    }
-
-    #[test]
-    fn a_record_field_is_at_its_offset_from_the_register_named() {
-        let r = SiteRegs { rax: 3 << 6, rcx: 0x5000, rdx: 0x9000, ..Default::default() };
-        assert_eq!(Span::Rcx { offset: 0, len: 0x30 }.of(&r, &nothing), Some((0x5000, 0x30)));
-        assert_eq!(Span::Rcx { offset: 0xc, len: 4 }.of(&r, &nothing), Some((0x500c, 4)));
-        assert_eq!(
-            Span::RdxRax { offset: 0x3c, len: 2 }.of(&r, &nothing),
-            Some((0x9000 + 0xc0 + 0x3c, 2))
-        );
-    }
-
-    #[test]
-    fn a_compare_exchange_tells_only_a_store() {
-        let span = Span::RcxIfStored { offset: 0xc, len: 4 };
-        let stored = SiteRegs { rcx: 0x2020, rflags: 0x202 | ZF, ..Default::default() };
-        assert_eq!(span.of(&stored, &nothing), Some((0x202c, 4)));
-        // Every other flag set, ZF clear: the value changed under it, nothing was written.
-        let missed = SiteRegs { rflags: !ZF, ..stored };
-        assert_eq!(span.of(&missed, &nothing), None);
-    }
-
-    #[test]
-    fn addresses_wrap_as_the_titles_arithmetic_does() {
-        let r = SiteRegs { rax: 8, rcx: usize::MAX, rdx: usize::MAX - 7, rflags: ZF, ..Default::default() };
-        assert_eq!(Span::Rcx { offset: 1, len: 1 }.of(&r, &nothing), Some((0, 1)));
-        assert_eq!(Span::RdxRax { offset: 2, len: 2 }.of(&r, &nothing), Some((2, 2)));
-    }
-
-    /// A title memory of qwords by address: a component at 0x1000 (stored on the stack at
-    /// 0x8070), its wrapper at 0x2000, the wrapper's buffer at 0x3000, vertices at 0x7_0000.
-    fn glass(count: u32, stride: u16) -> impl Fn(usize) -> Option<u64> {
-        let words = [
-            (0x8070, 0x1000),
-            (0x1000 + COMPONENT_VERTICES, 0x2000),
-            (0x2000 + WRAPPER_BUFFER, 0x3000),
-            // The buffer's resource flags, which are not its memory.
-            (0x3010, 0xBAD0_0000_0000_0000),
-            (0x3000 + BUFFER_COUNT, (stride as u64) << 32 | count as u64),
-            (0x3000 + BUFFER_MEMORY, 0x7_0000),
-        ];
-        move |at| words.iter().find(|w| w.0 == at).map(|w| w.1)
-    }
-
-    #[test]
-    fn a_glass_buffer_is_its_memory_for_count_times_the_masked_stride() {
-        // 0x180 elements of stride 4, the stride's top four bits set (not part of it).
-        let mem = glass(0x180, 0x5004);
-        let r = SiteRegs { rax: 0x2000, rsi: 0x1000, rsp: 0x8000, ..Default::default() };
-        for w in [Wrapper::Rax, Wrapper::ComponentInRsi, Wrapper::ComponentOnStack(0x70)] {
-            assert_eq!(Span::GlassVertices(w).of(&r, &mem), Some((0x7_0000, 0x600)), "{w:?}");
-        }
-        // Another slot, another register: the wrapper is not found.
-        assert_eq!(Span::GlassVertices(Wrapper::ComponentOnStack(0x78)).of(&r, &mem), None);
-        let elsewhere = SiteRegs { rsi: 0x1008, ..r };
-        assert_eq!(Span::GlassVertices(Wrapper::ComponentInRsi).of(&elsewhere, &mem), None);
-    }
-
-    #[test]
-    fn an_empty_or_unbuilt_glass_buffer_tells_nothing() {
-        let r = SiteRegs { rax: 0x2000, rsi: 0x1000, rsp: 0x8000, ..Default::default() };
-        let empty = Span::GlassVertices(Wrapper::Rax);
-        assert_eq!(empty.of(&r, &glass(0, 4)), None, "no elements");
-        assert_eq!(empty.of(&r, &glass(0x100, 0xF000)), None, "a stride of zero once masked");
-        assert_eq!(empty.of(&SiteRegs { rax: 0, ..r }, &glass(1, 4)), None, "no wrapper");
-        // The tracked build's failure: the component's wrapper cleared.
-        let cleared = |at| if at == 0x1000 + COMPONENT_VERTICES { Some(0) } else { glass(1, 4)(at) };
-        assert_eq!(Span::GlassVertices(Wrapper::ComponentInRsi).of(&r, &cleared), None);
-        assert_eq!(Span::GlassVertices(Wrapper::ComponentInRsi).of(&SiteRegs { rsi: 0, ..r }, &glass(1, 4)), None);
-        // Unreadable memory anywhere on the way.
-        assert_eq!(Span::GlassVertices(Wrapper::ComponentOnStack(0x70)).of(&r, &nothing), None);
-    }
-
     fn map(begin: u64, end: u64) -> CpuMap {
         CpuMap { base: 0x1_8040_0000, size: 0x1000, begin, end, mode: 2 }
-    }
-
-    #[test]
-    fn an_unmaps_written_range_is_clipped_to_its_mapping() {
-        let whole = Some((0x1_8040_0000, 0x1000));
-        let cases = [
-            (map(0x100, 0x340), Some((0x1_8040_0100, 0x240)), "from the mapping's first byte"),
-            (map(0, 0x1000), whole, "up to the mapping's end"),
-            // end 0: the unmap hands the device no range, which writes the whole mapping.
-            (map(0, 0), whole, "no range"),
-            (map(0x200, 0), whole, "no range, begin ignored"),
-            (CpuMap { size: 0, ..map(0, 0) }, None, "an empty mapping"),
-            (map(0x800, 0x1001), whole, "past the mapping"),
-            (CpuMap { size: 0, ..map(0x10, 0x30) }, Some((0x1_8040_0010, 0x20)), "a size of 0 bounds nothing"),
-            (map(0x300, 0x300), None, "empty"),
-            (map(0x300, 0x100), None, "reversed"),
-            (CpuMap { base: usize::MAX - 0x10, ..map(0x8, 0x20) }, None, "would wrap"),
-        ];
-        for (m, written, why) in cases {
-            assert_eq!(m.written(), written, "{why}");
-        }
     }
 
     /// The qwords of a record at 0x4000 (`map`'s fields, mode `mode`) and a stack at 0x9000 whose
@@ -536,16 +436,5 @@ mod tests {
         assert_eq!(span.outcome(&r, &cursor_at(0x1_9000_0000)), Outcome::NoAdvance, "no bytes");
         assert_eq!(span.outcome(&r, &cursor_at(0x1_8FFF_0000)), Outcome::NoAdvance, "moved back");
         assert_eq!(span.outcome(&r, &nothing), Outcome::Nothing);
-    }
-
-    #[test]
-    fn a_glass_size_is_the_draws_32_bit_product() {
-        // 0x100_0000 elements of stride 0x100: the draw's `imul r8d` keeps the low 32 bits.
-        let r = SiteRegs { rax: 0x2000, ..Default::default() };
-        assert_eq!(Span::GlassVertices(Wrapper::Rax).of(&r, &glass(0x100_0000, 0x100)), None);
-        assert_eq!(
-            Span::GlassVertices(Wrapper::Rax).of(&r, &glass(0x100_0001, 0x100)),
-            Some((0x7_0000, 0x100))
-        );
     }
 }

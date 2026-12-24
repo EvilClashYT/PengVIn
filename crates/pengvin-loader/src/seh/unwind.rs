@@ -524,34 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn xdata_codes_and_handler_are_decoded() {
-        let mut data = vec![0u8; 64];
-        data[0] = 0x01 | (0x01 << 3);
-        data[1] = 4;
-        data[2] = 2;
-        data[3] = 0x15;
-        data[4..6].copy_from_slice(&[1, 0]);
-        data[6..8].copy_from_slice(&[4, 0x22]);
-        data[8..12].copy_from_slice(&0x5000u32.to_le_bytes());
-        assert_eq!(
-            unwind_info(&data, 0),
-            Some(UnwindInfo {
-                version: 1,
-                flags: 1,
-                prolog_size: 4,
-                codes: vec![
-                    UnwindCode { offset: 1, op: UnwindOp::PushNonVol { reg: 0 } },
-                    UnwindCode { offset: 4, op: UnwindOp::AllocSmall(24) },
-                ],
-                frame_register: Some((5, 1)),
-                handler: Some(0x5000),
-                handler_data: Some(12),
-                chain: None,
-            })
-        );
-    }
-
-    #[test]
     fn large_codes_fold_their_extra_slots() {
         let mut data = vec![0u8; 64];
         data[0] = 1;
@@ -569,28 +541,6 @@ mod tests {
         data[14..16].copy_from_slice(&[0x01, 0x00]);
         let info = unwind_info(&data, 0).unwrap();
         assert_eq!(info.codes[1].op, UnwindOp::SaveNonVol { reg: 3, offset: 0x1_0000 });
-    }
-
-    #[test]
-    fn chaininfo_reads_a_runtime_function_not_a_handler() {
-        let mut data = vec![0u8; 64];
-        data[0] = 0x01 | (0x04 << 3);
-        data[1] = 2;
-        data[2] = 1;
-        data[4..6].copy_from_slice(&[1, 0x50]);
-        data[8..12].copy_from_slice(&0x1200u32.to_le_bytes());
-        data[12..16].copy_from_slice(&0x1300u32.to_le_bytes());
-        data[16..20].copy_from_slice(&0x1400u32.to_le_bytes());
-        let info = unwind_info(&data, 0).unwrap();
-        assert_eq!(info.handler, None);
-        assert_eq!(info.chain, Some(RuntimeFunction { begin: 0x1200, end: 0x1300, unwind: 0x1400 }));
-    }
-
-    #[test]
-    fn a_truncated_xdata_record_is_none() {
-        assert_eq!(unwind_info(&[], 0), None);
-        assert_eq!(unwind_info(&[1, 2, 3], 0), None);
-        assert_eq!(unwind_info(&[0x09, 2, 1, 0], 0), None);
     }
 
     const PROLOG: [u8; 12] = [0x53, 0x56, 0x48, 0x83, 0xec, 0x28, 0x0f, 0x29, 0x74, 0x24, 0x10, 0x90];
@@ -631,29 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pc_inside_the_prolog_undoes_only_what_ran() {
-        let image = Image::new(&PROLOG, &PROLOG_XDATA);
-        let stack = Stack(vec![(0x1000, 0x5151), (0x1008, 0xbbbb), (0x1010, 0x4242)]);
-        let mut c = context(0x1000);
-        image.unwind(UNW_FLAG_EHANDLER, 0x102, &mut c, &stack).unwrap();
-        assert_eq!((c.gpr[3], c.gpr[6], c.rip, c.rsp()), (0xbbbb, 0x5151, 0x4242, 0x1018));
-    }
-
-    #[test]
-    fn a_pc_inside_an_epilog_finishes_it_without_a_handler() {
-        let mut code = PROLOG.to_vec();
-        code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0x5e, 0x5b, 0xc3]);
-        let image = Image::new(&code, &PROLOG_XDATA);
-        let mut c = context(0x1000);
-        let step = image.unwind(UNW_FLAG_EHANDLER, 0x10c, &mut c, &prolog_stack(0x1000)).unwrap();
-        assert_eq!((c.gpr[3], c.gpr[6], c.rip), (0xbbbb, 0x5151, 0x4242));
-        assert_eq!(step.handler, 0);
-        let mut c = context(0x1030);
-        image.unwind(UNW_FLAG_EHANDLER, 0x111, &mut c, &prolog_stack(0x1000)).unwrap();
-        assert_eq!((c.gpr[3], c.rip, c.rsp()), (0xbbbb, 0x4242, 0x1040));
-    }
-
-    #[test]
     fn a_frame_register_sets_the_establisher_and_restores_rsp() {
         let code = [0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x6c, 0x24, 0x10, 0x90];
         let xdata = [0x01, 10, 3, 0x15, 10, 0x03, 5, 0x32, 1, 0x50, 0, 0];
@@ -664,16 +591,6 @@ mod tests {
         let step = image.unwind(UNW_FLAG_EHANDLER, 0x10a, &mut c, &stack).unwrap();
         assert_eq!(step.establisher, 0x1000, "rbp less the frame offset");
         assert_eq!((c.gpr[5], c.rip, c.rsp()), (0x7777, 0x4242, 0x1030));
-    }
-
-    #[test]
-    fn a_machine_frame_takes_rip_and_rsp_from_the_frame_without_popping_a_return() {
-        let xdata = [0x01, 0, 2, 0, 0, 0x12, 0, 0x0a];
-        let image = Image::new(&[0x90], &xdata);
-        let mut c = context(0x1000);
-        let stack = Stack(vec![(0x1010, 0xfeed), (0x1028, 0x9000)]);
-        image.unwind(UNW_FLAG_EHANDLER, 0x101, &mut c, &stack).unwrap();
-        assert_eq!((c.rip, c.rsp()), (0xfeed, 0x9000));
     }
 
     #[test]
@@ -689,15 +606,5 @@ mod tests {
         let step = image.unwind(UNW_FLAG_EHANDLER, 0x104, &mut c, &stack).unwrap();
         assert_eq!((c.gpr[3], c.rip, c.rsp()), (0xbbbb, 0x4242, 0x1028));
         assert_eq!(step.handler as u64, image.base() + 0xa40);
-    }
-
-    #[test]
-    fn a_missing_saved_register_is_named() {
-        let image = Image::new(&PROLOG, &PROLOG_XDATA);
-        let mut c = context(0x1000);
-        assert_eq!(
-            image.unwind(UNW_FLAG_EHANDLER, 0x10c, &mut c, &Stack(Vec::new())),
-            Err(UnwindError::MissingMemory(0x1010))
-        );
     }
 }

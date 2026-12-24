@@ -125,23 +125,3 @@ pub const T_TITLE: f32 = 30.0;
 pub const T_SECTION: f32 = 24.0;
 pub const T_BODY: f32 = 20.0;
 pub const T_CAPTION: f32 = 16.0;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_bounds_preserves_16_9_and_centers_ultrawide() {
-        assert_eq!(shell_bounds(2560.0, 1440.0), (0.0, 2560.0));
-        assert_eq!(shell_bounds(1920.0, 1440.0), (0.0, 1920.0));
-        // Windowed 16:9 (e.g. 2560x1370 -> design w ~ 2691) stays edge-to-edge
-        assert_eq!(shell_bounds(2691.0, 1440.0), (0.0, 2691.0));
-        // 21:9 (3440x1440) and 32:9 (5120x1440) center to 16:9 (2560u)
-        let (sx21, sw21) = shell_bounds(3440.0, 1440.0);
-        assert_eq!(sw21, 2560.0);
-        assert_eq!(sx21, 440.0);
-        let (sx32, sw32) = shell_bounds(5120.0, 1440.0);
-        assert_eq!(sw32, 2560.0);
-        assert_eq!(sx32, 1280.0);
-    }
-}

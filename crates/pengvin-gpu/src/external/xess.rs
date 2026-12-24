@@ -105,8 +105,14 @@ pub fn record(
         )
         .ok_or("cannot allocate XeSS output")?
     };
+    let packed = (dest.format == VK_E5B9G9R9_UFLOAT)
+        .then(|| {
+            e5b9::Packed::new(&destination)
+        })
+        .transpose()?;
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
-    list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let provider = crate::upscaler::Provider::Xess as u32;
+    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
         sync::hold(cmd, (color, motion, depth, destination));
         transition(
             ctx,
@@ -125,7 +131,10 @@ pub fn record(
         );
         result?;
         if out.image != dest.image {
-            blit(cmd, &handle(&out), &dest);
+            match &packed {
+                Some(packed) => e5b9::record(cmd, &out, packed)?,
+                None => blit(cmd, &handle(&out), &dest),
+            }
         }
         let usage = match z.format {
             VK_D32_SFLOAT_S8_UINT => FFX_USAGE_DEPTHTARGET | FFX_USAGE_STENCILTARGET,

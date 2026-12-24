@@ -7,7 +7,7 @@ use std::sync::{LockResult, PoisonError, TryLockError, TryLockResult, WaitTimeou
 use std::time::Duration;
 
 use super::emit::{now, wait_at};
-use super::thread::tid;
+use super::thread::{attached, tid};
 use crate::Wait;
 
 pub struct Held {
@@ -17,6 +17,16 @@ pub struct Held {
 
 fn place(at: &'static Location<'static>) -> u32 {
     (at as *const Location<'static> as usize).wrapping_sub(super::site::anchor()) as u32
+}
+
+impl Held {
+    #[inline(always)]
+    fn taken(&self, at: &'static Location<'static>) {
+        if attached() {
+            self.by.store(tid(), Relaxed);
+            self.at.store(place(at), Relaxed);
+        }
+    }
 }
 
 pub struct Mutex<T: ?Sized> {
@@ -35,8 +45,7 @@ fn held<'a, T: ?Sized>(
     at: &'static Location<'static>,
     locked: LockResult<std::sync::MutexGuard<'a, T>>,
 ) -> LockResult<MutexGuard<'a, T>> {
-    holder.by.store(tid(), Relaxed);
-    holder.at.store(place(at), Relaxed);
+    holder.taken(at);
     match locked {
         Ok(inner) => Ok(MutexGuard { holder, inner }),
         Err(poisoned) => Err(PoisonError::new(MutexGuard { holder, inner: poisoned.into_inner() })),
@@ -217,8 +226,7 @@ fn timed_out<'a, T: ?Sized>(
     at: &'static Location<'static>,
     woken: LockResult<(std::sync::MutexGuard<'a, T>, WaitTimeoutResult)>,
 ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
-    holder.by.store(tid(), Relaxed);
-    holder.at.store(place(at), Relaxed);
+    holder.taken(at);
     match woken {
         Ok((inner, how)) => Ok((MutexGuard { holder, inner }, how)),
         Err(poisoned) => {
@@ -238,7 +246,9 @@ impl By {
 
     #[inline(always)]
     pub fn note(&self) {
-        self.0.store(tid(), Relaxed);
+        if attached() {
+            self.0.store(tid(), Relaxed);
+        }
     }
 
     #[inline(always)]

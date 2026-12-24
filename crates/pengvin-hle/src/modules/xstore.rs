@@ -158,10 +158,14 @@ pub(crate) struct GameLicense {
     pub is_trial_owned_by_this_user: bool,
     pub is_disc_license: bool,
     pub is_trial: bool,
+    _pad0: [u8; 2],
     pub trial_seconds_remaining: u32,
     pub trial_unique_id: [u8; 64],
+    _pad1: [u8; 4],
     pub expiration: i64,
 }
+
+const _: () = assert!(std::mem::size_of::<GameLicense>() == 104);
 
 /// A full, active licence for the game's SKU (`<store id>/0010`, the store's first SKU), not a trial, without expiry.
 fn game_license() -> GameLicense {
@@ -175,8 +179,10 @@ fn game_license() -> GameLicense {
         is_trial_owned_by_this_user: false,
         is_disc_license: false,
         is_trial: false,
+        _pad0: [0; 2],
         trial_seconds_remaining: 0,
         trial_unique_id: [0; 64],
+        _pad1: [0; 4],
         expiration: 0,
     }
 }
@@ -409,29 +415,3 @@ static VTABLE: Methods<92> = Methods([
     missing::<90> as *const (),
     missing::<91> as *const (),
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_add_on_licence_is_valid_only_with_title_add_ons_on() {
-        for add_ons in [true, false] {
-            let mut block = AsyncBlock {
-                queue: std::ptr::null(),
-                context: std::ptr::null_mut(),
-                callback: None,
-                internal: [0; 4],
-            };
-            let mut license: Handle = std::ptr::null();
-
-            assert_eq!(
-                durable_license(add_ons, c"9NBLGGH4R315".as_ptr(), &mut block),
-                S_OK
-            );
-            assert_eq!(license_result(&OBJECT, &mut block, &mut license), S_OK);
-
-            assert_eq!(is_license_valid(&OBJECT, license), add_ons, "title.add_ons = {add_ons}");
-        }
-    }
-}

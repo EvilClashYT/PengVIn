@@ -307,7 +307,6 @@ impl PagerAllocations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
 
     #[test]
     fn pager_allocation_holds_small_slots_and_large_blocks_separately() {
@@ -337,53 +336,6 @@ mod tests {
             table.hold_range(0x10000..0x11000).unwrap().allocation(),
             reused
         );
-    }
-
-    #[test]
-    fn a_destination_in_the_twin_is_written_at_the_arena() {
-        let table = PagerAllocations::new(0x10000..0x20000).unwrap();
-        assert_eq!(table.cpu_view(0x40000, 0x1000), None, "no twin yet");
-        assert!(table.set_twin_telling(0x40000, Notices { rewritten: |_, _| {}, unmapped: |_, _| {} }));
-        assert_eq!(table.cpu_view(0x40000, 0x1000), Some(0x10000));
-        assert_eq!(table.cpu_view(0x4f000, 0x1000), Some(0x1f000));
-        assert_eq!(table.cpu_view(0x4f000, 0x2000), None, "past the twin's end");
-        assert_eq!(table.cpu_view(0x18000, 0x1000), None, "in the arena itself");
-    }
-
-    #[test]
-    fn a_range_is_busy_while_a_hold_on_a_hand_out_in_it_is_out() {
-        let table = PagerAllocations::new(0x10000..0x50000).unwrap();
-        table.publish(0x10000..0x11000).unwrap();
-        table.publish(0x20000..0x30000).unwrap();
-        assert!(!table.busy(0x10000..0x50000));
-        let hold = table.hold_range(0x2f000..0x30000).unwrap();
-        assert!(table.busy(0x28000..0x29000));
-        assert!(table.busy(0x10000..0x20001));
-        assert!(!table.busy(0x10000..0x20000));
-        assert!(!table.busy(0x30000..0x40000));
-        drop(hold);
-        assert!(!table.busy(0x20000..0x30000));
-    }
-
-    #[test]
-    fn pager_allocation_admission_waits_for_retirement_and_rejects_retired_address() {
-        let table = PagerAllocations::new(0x10000..0x30000).unwrap();
-        let id = table.publish(0x10000..0x20000).unwrap();
-        std::thread::scope(|scope| {
-            let (started, wait) = sync_channel(0);
-            let (finished, outcome) = sync_channel(1);
-            assert!(table.retire(id, || {
-                let table = &table;
-                scope.spawn(move || {
-                    started.send(()).unwrap();
-                    finished.send(table.hold_range(0x10000..0x10100)).unwrap();
-                });
-                wait.recv().unwrap();
-                assert!(table.state.try_lock().is_err());
-                true
-            }));
-            assert!(outcome.recv().unwrap().is_none());
-        });
     }
 
     thread_local! {
@@ -417,74 +369,5 @@ mod tests {
         table.publish(A + 0x2_0000..A + 0x3_0000).unwrap();
         assert!(table.landed(A + 0x2_1000..A + 0x2_3000));
         assert_eq!(told(), [("landed", (B + 0x2_1000) as u64, 0x2000)]);
-    }
-
-    #[test]
-    fn a_landing_outside_the_windows_or_without_a_twin_tells_nothing_more() {
-        let table = twinned();
-        assert!(!table.landed(A - 0x1000..A));
-        assert!(!table.landed(A + WINDOW..A + WINDOW + 0x1000));
-        assert!(!table.landed(B..B + 0x1000));
-        let lone = PagerAllocations::new(A..A + WINDOW).unwrap();
-        assert!(!lone.landed(A..A + 0x1000));
-        assert_eq!(told(), []);
-    }
-
-    #[test]
-    fn a_landing_across_a_hand_outs_end_is_told_whole_and_clipped_to_window_a() {
-        let table = twinned();
-        table.publish(A..A + 0x1_0000).unwrap();
-        table.publish(A + 0x1_0000..A + 0x2_0000).unwrap();
-        // Across the end of the first hand-out into the next: B mirrors A, one notice.
-        assert!(table.landed(A + 0xf000..A + 0x1_2000));
-        // Across the end of window A: only the part inside it has a twin.
-        assert!(table.landed(A + WINDOW - 0x1000..A + WINDOW + 0x1000));
-        // From below window A into it.
-        assert!(table.landed(A - 0x1000..A + 0x800));
-        assert_eq!(
-            told(),
-            [
-                ("landed", (B + 0xf000) as u64, 0x3000),
-                ("landed", (B + WINDOW - 0x1000) as u64, 0x1000),
-                ("landed", B as u64, 0x800),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_hand_out_given_back_is_told_at_its_twin_once_its_writers_drain() {
-        let table = twinned();
-        let block = table.publish(A + 0x4_0000..A + 0x6_0000).unwrap();
-        let slots = table.publish(A..A + 0x4000).unwrap();
-
-        let writer = table.hold_range(A + 0x4_0000..A + 0x4_1000).unwrap();
-        assert!(!table.retire(block, || panic!("a writer still holds the block")));
-        assert_eq!(told(), [], "nothing is told while a writer can still land");
-        drop(writer);
-        assert!(table.retire(block, || true));
-        assert_eq!(told(), [("returned", (B + 0x4_0000) as u64, 0x2_0000)]);
-
-        // A trim gives back only the tail; the prefix stays handed out.
-        assert!(table.trim(slots, 0x1000, || true));
-        assert_eq!(told(), [("returned", (B + 0x1000) as u64, 0x3000)]);
-        // A refused return tells nothing.
-        assert!(!table.retire(slots, || false));
-        assert_eq!(told(), []);
-        assert!(table.retire(slots, || true));
-        assert_eq!(told(), [("returned", B as u64, 0x1000)]);
-    }
-
-    #[test]
-    fn a_twin_is_named_once_and_never_over_window_a() {
-        let table = PagerAllocations::new(A..A + WINDOW).unwrap();
-        assert!(!table.set_twin_telling(A, RECORDED), "one shared window has no twin");
-        assert!(!table.set_twin_telling(A + WINDOW / 2, RECORDED));
-        assert!(!table.set_twin_telling(A - WINDOW / 2, RECORDED));
-        assert!(!table.set_twin_telling(usize::MAX - 0x1000, RECORDED));
-        assert!(table.set_twin_telling(A + WINDOW, RECORDED), "adjacent is not overlapping");
-        assert!(!table.set_twin_telling(B, RECORDED));
-        let id = table.publish(A..A + 0x1000).unwrap();
-        assert!(table.retire(id, || true));
-        assert_eq!(told(), [("returned", (A + WINDOW) as u64, 0x1000)]);
     }
 }

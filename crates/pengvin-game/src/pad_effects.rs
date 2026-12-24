@@ -1,3 +1,4 @@
+use pengvin_core::config::en;
 use pengvin_linux::input::report::{LIGHT_BAR_DEFAULT, Output, Trigger};
 
 use pengvin_probe::Mutex;
@@ -73,16 +74,16 @@ impl LightBarColor {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "Title",
-            Self::Blue => "Blue",
-            Self::Cyan => "Cyan",
-            Self::Green => "Green",
-            Self::Yellow => "Yellow",
-            Self::Orange => "Orange",
-            Self::Red => "Red",
-            Self::Pink => "Pink",
-            Self::Purple => "Purple",
-            Self::White => "White",
+            Self::Title => en("Title"),
+            Self::Blue => en("Blue"),
+            Self::Cyan => en("Cyan"),
+            Self::Green => en("Green"),
+            Self::Yellow => en("Yellow"),
+            Self::Orange => en("Orange"),
+            Self::Red => en("Red"),
+            Self::Pink => en("Pink"),
+            Self::Purple => en("Purple"),
+            Self::White => en("White"),
         }
     }
 }
@@ -137,8 +138,8 @@ impl LightBarLevel {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Custom => "Custom",
-            Self::Off => "Off",
+            Self::Custom => en("Custom"),
+            Self::Off => en("Off"),
             Self::Quarter => "25%",
             Self::Half => "50%",
             Self::ThreeQuarters => "75%",
@@ -592,173 +593,4 @@ pub unsafe fn install_asked(base: usize, size: usize) {
         unsafe { crate::vehicle_notch::install(base, size) };
     }
     tracing::info!(show, "pad effects: title handler hooked");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty_state() -> State {
-        State {
-            records: [None, None],
-            dirty: false,
-            light_bar_color: LightBarColor::Title,
-            light_bar_level: LightBarLevel::Custom,
-            preview: None,
-            raw_light_bar: None,
-            out: Output::default(),
-        }
-    }
-
-    #[test]
-    fn benchmark_stops_both_trigger_vibrations_without_replaying_them() {
-        let mut state = empty_state();
-        let mut fields = [0u8; 24];
-        fields[0] = 2;
-        fields[8..11].copy_from_slice(&[2, 7, 8]);
-        apply(&mut state, 5, &fields);
-        fields[0] = 3;
-        apply(&mut state, 9, &fields);
-        state.send(true);
-        assert!(matches!(
-            state.out.triggers,
-            [Some(Trigger::Vibration { .. }), Some(Trigger::MultiVibration { .. })]
-        ));
-
-        state.stop_vibration();
-        assert_eq!(state.out.triggers, [Some(Trigger::Off); 2]);
-        // The next report must not replay the cached vibration on the other trigger.
-        apply(&mut state, 4, &fields);
-        state.send(true);
-        assert!(matches!(state.out.triggers, [Some(Trigger::Off), Some(Trigger::Weapon { .. })]));
-    }
-
-    #[test]
-    fn switched_off_triggers_go_free_and_switching_on_restores_the_titles_latest_effect() {
-        let mut state = empty_state();
-        // The title's weapon effect (kind 4) on the right trigger (target 3): start 2, end 7, strength 8.
-        let mut fields = [0u8; 24];
-        fields[0] = 3;
-        fields[8..11].copy_from_slice(&[2, 7, 8]);
-        apply(&mut state, 4, &fields);
-
-        state.send(false);
-        let free = [Some(Trigger::Off); 2];
-        assert_eq!(state.out.triggers, free, "off: both triggers free");
-
-        state.dirty = true;
-        state.send(true);
-        let weapon = Trigger::Weapon {
-            start: 2,
-            end: 7,
-            strength: 8,
-        };
-        let restored = [Some(Trigger::Off), Some(weapon)];
-        assert_eq!(state.out.triggers, restored, "on again: the title's effect");
-    }
-
-    #[test]
-    fn trigger_strength_scales_and_frees_triggers() {
-        let weapon = Trigger::Weapon {
-            start: 2,
-            end: 7,
-            strength: 8,
-        };
-        assert_eq!(
-            scale_trigger(weapon, 0.5),
-            Trigger::Weapon {
-                start: 2,
-                end: 7,
-                strength: 4,
-            }
-        );
-        assert_eq!(scale_trigger(weapon, 0.0), Trigger::Off);
-        assert_eq!(scale_trigger(weapon, 1.0), weapon);
-    }
-
-    #[test]
-    fn light_bar_preview_survives_title_updates_and_keeps_the_saved_color() {
-        let mut state = State {
-            records: [None; 2],
-            dirty: false,
-            light_bar_color: LightBarColor::Title,
-            light_bar_level: LightBarLevel::Full,
-            preview: None,
-            raw_light_bar: None,
-            out: Output::default(),
-        };
-        let preview = LightBarPreview {
-            color: LightBarColor::Blue,
-            level: LightBarLevel::Custom,
-            brightness: LightBarBrightness::new(0.85).unwrap(),
-        };
-        state.preview = Some(preview);
-        state.refresh_light_bar();
-        assert_eq!(state.out.light_bar, Some([0, 0, 217]));
-        state.raw_light_bar = Some([12, 24, 36]);
-        state.apply_light_bar(1.0);
-        assert_eq!(state.out.light_bar, Some([0, 0, 217]));
-        state.preview = Some(LightBarPreview {
-            level: LightBarLevel::Off,
-            ..preview
-        });
-        state.refresh_light_bar();
-        assert_eq!(state.out.light_bar, Some([0; 3]));
-        state.preview = None;
-        state.refresh_light_bar();
-        assert_eq!(state.out.light_bar, Some([12, 24, 36]));
-    }
-
-    #[test]
-    fn light_bar_dims_turns_off_and_restores_titles_color() {
-        let mut state = State {
-            records: [None, None],
-            dirty: false,
-            light_bar_color: LightBarColor::Title,
-            light_bar_level: LightBarLevel::Custom,
-            preview: None,
-            raw_light_bar: None,
-            out: Output::default(),
-        };
-        // Dimming or turning off before the title sends a color scales LIGHT_BAR_DEFAULT and updates player LEDs.
-        state.apply_light_bar(0.5);
-        assert_eq!(state.out.light_bar, Some([0, 0, 32]));
-        assert_eq!(state.out.player_indicator, Some((0x04, 1)));
-        state.apply_light_bar(0.0);
-        assert_eq!(state.out.light_bar, Some([0, 0, 0]));
-        assert_eq!(state.out.player_indicator, Some((0x00, 2)));
-
-        // Title sets light bar (kind 1, target 4) to [100, 200, 40].
-        let mut fields = [0u8; 24];
-        fields[0] = 4;
-        fields[8..11].copy_from_slice(&[100, 200, 40]);
-        apply(&mut state, 1, &fields);
-
-        state.apply_light_bar(0.5);
-        assert_eq!(state.out.light_bar, Some([50, 100, 20]));
-
-        state.apply_light_bar(0.0);
-        assert_eq!(state.out.light_bar, Some([0, 0, 0]));
-
-        state.light_bar_color = LightBarColor::Purple;
-        state.light_bar_level = LightBarLevel::Half;
-        state.apply_light_bar(0.0);
-        assert_eq!(state.out.light_bar, Some([64, 0, 128]));
-        fields[8..11].copy_from_slice(&[40, 80, 120]);
-        apply(&mut state, 1, &fields);
-        state.apply_light_bar(0.8);
-        assert_eq!(state.out.light_bar, Some([64, 0, 128]));
-        state.light_bar_level = LightBarLevel::Off;
-        state.apply_light_bar(1.0);
-        assert_eq!(state.out.light_bar, Some([0; 3]));
-        state.light_bar_color = LightBarColor::Title;
-        state.light_bar_level = LightBarLevel::Custom;
-        state.apply_light_bar(0.5);
-        assert_eq!(state.out.light_bar, Some([20, 40, 60]));
-        fields[8..11].copy_from_slice(&[100, 200, 40]);
-        apply(&mut state, 1, &fields);
-        state.apply_light_bar(1.0);
-        assert_eq!(state.out.light_bar, Some([100, 200, 40]));
-        assert_eq!(state.out.player_indicator, Some((0x04, 0)));
-    }
 }

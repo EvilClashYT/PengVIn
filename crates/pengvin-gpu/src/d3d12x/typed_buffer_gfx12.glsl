@@ -1,3 +1,5 @@
+#include "buffer_format.glsl"
+
 // Match native_typed_vsharp and indexed_record_in_range for indexed compute
 // accesses. The table packs element bytes, channels, alignment mask and host
 // format. An unsupported format has zero channels and uses a safe descriptor.
@@ -59,7 +61,7 @@ uint formatInfo(uint fmt) {
 }
 
 TypedBuf typedBuf(uvec4 d, bool store) {
-    uint info = formatInfo(bitfieldExtract(d.w, 12, 7));
+    uint info = formatInfo(bufferFormat(d.w));
     uint bytes = info & 31u;
     uint channels = bitfieldExtract(info, 5, 3);
     uint stride = bitfieldExtract(d.y, 16, 14);

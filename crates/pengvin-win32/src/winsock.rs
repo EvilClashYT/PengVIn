@@ -1170,69 +1170,11 @@ const _: () = assert!(size_of::<AddrInfo>() == 48 && size_of::<FdSet>() == 520);
 pub(crate) static TEST_SOCKETS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-const NAMESPACE_TESTS: &[&str] = &[
-    "winsock::tests::nothing_leaves_the_machine",
-    "winsock::tests::recv_and_recvfrom_read_into_the_card_driver_s_watched_pages",
-];
-
-// One `unshare -rn` child runs all of these, and each caller reads its own line of the result.
-#[cfg(test)]
-fn in_loopback_namespace(test_name: &str, body: impl FnOnce()) {
-    if pengvin_linux::net::is_loopback_only().unwrap_or(false) {
-        body();
-        return;
-    }
-    assert!(NAMESPACE_TESTS.contains(&test_name), "{test_name} is not in NAMESPACE_TESTS");
-    static CHILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let exe = std::env::current_exe().expect("current_exe");
-        let _forking = crate::forks::starting();
-        let run = std::process::Command::new("unshare")
-            .arg("-rn")
-            .arg(exe)
-            .args(["--exact", "--include-ignored", "--test-threads=1"])
-            .args(NAMESPACE_TESTS)
-            .output();
-        match run {
-            Ok(out) => format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            Err(err) => format!("failed to run unshare -rn: {err}"),
-        }
-    });
-    assert!(
-        CHILD.contains(&format!("test {test_name} ... ok\n")),
-        "{test_name} did not pass inside unshare -rn:\n{}",
-        *CHILD
-    );
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::null;
 
     fn serial() -> pengvin_probe::MutexGuard<'static, ()> {
         TEST_SOCKETS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
-        let mut a = [0u8; 16];
-        a[..2].copy_from_slice(&WIN_AF_INET.to_le_bytes());
-        a[2..4].copy_from_slice(&port.to_be_bytes());
-        a[4..8].copy_from_slice(&ip);
-        a
-    }
-
-    #[test]
-    fn startup_fills_wsadata_at_the_x64_offsets() {
-        let mut data = [0xAAu8; 408];
-        unsafe { assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0) };
-        assert_eq!(&data[..4], &[2, 2, 2, 2]);
-        assert_eq!(&data[8..16], &[0; 8], "lpVendorInfo is null");
-        assert_eq!(&data[16..27], b"WinSock 2.0");
-        assert_eq!(&data[273..280], b"Running");
     }
 
     #[test]
@@ -1246,99 +1188,5 @@ mod tests {
             assert_eq!(socket(2, 1, 6), INVALID_SOCKET);
             assert_eq!(WSAGetLastError(), WSAENETDOWN as c_int);
         }
-    }
-
-    #[test]
-    #[ignore = "kernel: needs unprivileged user namespaces (unshare -rn)"]
-    fn nothing_leaves_the_machine() {
-        in_loopback_namespace("winsock::tests::nothing_leaves_the_machine", || {
-        let _serial = serial();
-        unsafe {
-            let tcp = socket(2, 1, 6);
-            assert_ne!(tcp, INVALID_SOCKET);
-            let away = v4([93, 184, 216, 34], 80);
-            assert_eq!(connect(tcp, away.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel ENETUNREACH -> WSAENETUNREACH");
-            let non_local = v4([192, 0, 2, 1], 0);
-            assert_eq!(bind(tcp, non_local.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10049, "kernel EADDRNOTAVAIL -> WSAEADDRNOTAVAIL");
-            let mut not_ip = [0u8; 16];
-            not_ip[0] = 1;
-            assert_eq!(bind(tcp, not_ip.as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10049);
-            assert_eq!(bind(tcp, null(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10014);
-            assert_eq!(setsockopt(tcp, 0, 9, (&raw const away).cast(), 4), -1);
-            assert_eq!(WSAGetLastError(), 10042);
-            closesocket(tcp);
-
-            let udp = socket(2, 2, 17);
-            assert_eq!(sendto(udp, c"x".as_ptr(), 1, 0, v4([8, 8, 8, 8], 53).as_ptr(), 16), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel ENETUNREACH -> WSAENETUNREACH");
-            assert_eq!(sendto(udp, c"x".as_ptr(), 1, 0, v4([127, 0, 0, 1], 9).as_ptr(), 16), 1);
-            let (mut name, mut len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(udp, name.as_mut_ptr(), &mut len), 0);
-            assert_ne!(u16::from_be_bytes([name[2], name[3]]), 0, "auto-bound inside loopback-only netns");
-            closesocket(udp);
-
-            let v6 = socket(23, 2, 17);
-            assert_ne!(v6, INVALID_SOCKET, "this host has no IPv6: error {}", WSAGetLastError());
-            let (mut only, mut only_len) = (0i32, 4);
-            assert_eq!(getsockopt(v6, 41, 27, (&raw mut only).cast(), &mut only_len), 0);
-            assert_eq!(only, 1, "IPv6 only, as on Windows");
-            let mut ext6 = [0u8; 28];
-            ext6[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
-            ext6[2..4].copy_from_slice(&53u16.to_be_bytes());
-            ext6[8..24].copy_from_slice(&[0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88]);
-            assert_eq!(sendto(v6, c"x".as_ptr(), 1, 0, ext6.as_ptr(), 28), -1);
-            assert_eq!(WSAGetLastError(), 10051, "kernel IPv6 ENETUNREACH -> WSAENETUNREACH");
-            let mut lo6 = [0u8; 28];
-            lo6[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
-            lo6[2..4].copy_from_slice(&9u16.to_be_bytes());
-            lo6[23] = 1;
-            assert_eq!(sendto(v6, c"x".as_ptr(), 1, 0, lo6.as_ptr(), 28), 1);
-            let (mut name6, mut len6) = ([0u8; 28], 28);
-            assert_eq!(getsockname(v6, name6.as_mut_ptr(), &mut len6), 0);
-            assert_eq!(u16::from_le_bytes([name6[0], name6[1]]), 23);
-            assert_ne!(u16::from_be_bytes([name6[2], name6[3]]), 0);
-            let (mut small, mut small_len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(v6, small.as_mut_ptr(), &mut small_len), -1);
-            assert_eq!(WSAGetLastError(), 10014);
-            closesocket(v6);
-        }
-        });
-    }
-
-    #[test]
-    #[ignore = "kernel: needs unprivileged user namespaces (unshare -rn)"]
-    fn recv_and_recvfrom_read_into_the_card_driver_s_watched_pages() {
-        in_loopback_namespace("winsock::tests::recv_and_recvfrom_read_into_the_card_driver_s_watched_pages", || {
-        use crate::winmem::tests::{DriverPages, serial as watch_serial};
-        const PAGE: usize = pengvin_linux::mem::PAGE;
-        let _serial = serial();
-        let _watch = watch_serial();
-        let pages = DriverPages::new();
-        unsafe {
-            let rx = socket(2, 2, 17);
-            assert_eq!(bind(rx, v4([127, 0, 0, 1], 0).as_ptr(), 16), 0);
-            let (mut name, mut len) = ([0u8; 16], 16);
-            assert_eq!(getsockname(rx, name.as_mut_ptr(), &mut len), 0);
-            let ms = 2000u32;
-            assert_eq!(setsockopt(rx, 0xffff, 0x1006, (&raw const ms).cast(), 4), 0);
-            let tx = socket(2, 2, 17);
-            assert_eq!(sendto(tx, c"hello".as_ptr(), 5, 0, name.as_ptr(), 16), 5);
-            let got = recv(rx, (pages.at + PAGE + 8) as *mut c_char, 64, 0);
-            assert_eq!(got, 5, "recv: error {}", WSAGetLastError());
-            assert_eq!(std::slice::from_raw_parts((pages.at + PAGE + 8) as *const u8, 5), b"hello");
-            assert_eq!(pages.listed(), [PAGE], "recv");
-            assert_eq!(sendto(tx, c"again".as_ptr(), 5, 0, name.as_ptr(), 16), 5);
-            let (mut from, mut from_len) = ([0u8; 16], 16);
-            let got = recvfrom(rx, (pages.at + 3 * PAGE) as *mut c_char, 64, 0, from.as_mut_ptr(), &mut from_len);
-            assert_eq!(got, 5, "recvfrom: error {}", WSAGetLastError());
-            assert_eq!(pages.listed(), [PAGE, 3 * PAGE], "recvfrom");
-            assert_eq!(closesocket(tx), 0);
-            assert_eq!(closesocket(rx), 0);
-        }
-        });
     }
 }

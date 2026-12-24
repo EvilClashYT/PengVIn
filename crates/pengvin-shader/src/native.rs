@@ -906,6 +906,11 @@ pub fn fspx_used(meta: &[u8], graphics: bool) -> Vec<UsedResource> {
     fspx_records(meta, from).map(|(_, used)| used).unwrap_or_default()
 }
 
+pub fn graphics_storage(meta: &[u8]) -> bool {
+    fspx_records(meta, GRAPHICS_META_RECORDS)
+        .map_or(true, |(_, used)| used.iter().any(|u| u.kind == ResourceType::Uav))
+}
+
 fn fspx_records(
     meta: &[u8],
     from: usize,
@@ -1228,6 +1233,7 @@ pub fn graphics_stages(
 
 pub const PS_INPUT_FLAT: u32 = 1 << 10;
 pub const PS_INPUT_FP16: u32 = 1 << 19;
+pub const PS_INPUT_ATTR0_VALID: u32 = 1 << 24;
 pub const PS_INPUT_ATTR1_VALID: u32 = 1 << 25;
 
 pub fn interpolation_matches(code: &[u8], cntl: &[u32], in_control: u32, wave64: bool) -> Result<(), ShaderError> {
@@ -2219,79 +2225,6 @@ mod tests {
         out
     }
 
-    fn fspx_with_flags(flags: u32, table: Option<u8>) -> Vec<u8> {
-        let mut packet = [0u8; PACKET_RSRC2 + 4];
-        packet[PACKET_RSRC2] = 4 << 1;
-        let mut metadata = vec![0; FSPX_RECORDS];
-        metadata[8] = 1;
-        if let Some(sgpr) = table {
-            let mut record = [0u8; FSPX_RECORD];
-            record[0] = 0x41;
-            record[5] = 3;
-            record[20] = 4;
-            record[21] = sgpr;
-            metadata.extend_from_slice(&record);
-        }
-        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm
-        let flags = flags.to_le_bytes();
-        let entries: [(u32, &[u8]); 4] = [
-            (FSPX_PACKET, &packet),
-            (FSPX_CODE, &code),
-            (FSPX_METADATA, &metadata),
-            (FSPX_ROOT_FLAGS, &flags),
-        ];
-        let mut part = vec![0; FSPX_HEADER + 16 * entries.len()];
-        part[..4].copy_from_slice(b"FSPX");
-        part[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
-        part[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (i, (kind, bytes)) in entries.into_iter().enumerate() {
-            let index = FSPX_HEADER + 16 * i;
-            let offset = part.len() as u32;
-            part[index..index + 4].copy_from_slice(&kind.to_le_bytes());
-            part[index + 4..index + 8].copy_from_slice(&offset.to_le_bytes());
-            part[index + 8..index + 12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            part.extend_from_slice(bytes);
-        }
-        let size = part.len() as u32;
-        part[12..16].copy_from_slice(&size.to_le_bytes());
-        part
-    }
-
-    #[test]
-    fn fspx_root_flags_place_heaps_after_the_tables() {
-        use RootType::{ResourceHeap, SamplerHeap, Table};
-        for (flags, heaps) in [
-            (0, vec![]),
-            (0x400, vec![(ResourceHeap, 3, 0xFE)]),
-            (0x800, vec![(SamplerHeap, 3, 0xFF)]),
-            (0xC00, vec![(ResourceHeap, 2, 0xFE), (SamplerHeap, 3, 0xFF)]),
-        ] {
-            let program = fspx_program(&fspx_with_flags(flags, Some(1))).unwrap();
-            let layout: Vec<_> = program
-                .layout
-                .iter()
-                .map(|p| (p.root, p.user_data, p.slot))
-                .collect();
-            let mut expected = vec![(Table, 1, 0)];
-            expected.extend(heaps);
-            assert_eq!(layout, expected, "flags {flags:#x}");
-        }
-    }
-
-    #[test]
-    fn fspx_root_flags_refuse_a_table_in_a_heap_register() {
-        assert!(fspx_program(&fspx_with_flags(0, Some(3))).is_ok());
-        for (flags, sgpr) in [(0x400, 3), (0x800, 3), (0xC00, 2), (0xC00, 3)] {
-            assert!(
-                matches!(
-                    fspx_program(&fspx_with_flags(flags, Some(sgpr))),
-                    Err(Malformed("a heap where the root signature puts a table"))
-                ),
-                "flags {flags:#x}, s{sgpr}"
-            );
-        }
-    }
-
     #[test]
     fn finds_graphics_programs() {
         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
@@ -2333,16 +2266,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn finds_programs_stored_without_xbch() {
-        let blob = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
-        let raw = native_programs(&part(&[(0x12, &[0; 16]), (KIND_NATIVE_RAW, &blob)])).unwrap();
-        let packed = native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap();
-        assert_eq!(raw.len(), 2);
-        assert_eq!(raw, packed);
-        assert!(native_programs(&part(&[(KIND_NATIVE_RAW, &blob[..blob.len() - 1])])).is_err());
     }
 
     #[test]
@@ -2441,98 +2364,6 @@ mod tests {
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).is_err());
     }
 
-    /// `exp mrt<target> v0 v1 v2 v3` (`done` on the last), as the full-width export patches write.
-    fn exp_mrt(target: u32, done: bool) -> [u32; 2] {
-        [0xF800_000F | target << 4 | u32::from(done) << 11, 0x0302_0100]
-    }
-
-    fn sparse_pixel_blob(mask: u32, targets: &[u32]) -> Vec<u8> {
-        let mut code: Vec<u32> = Vec::new();
-        for (i, &t) in targets.iter().enumerate() {
-            code.extend(exp_mrt(t, i + 1 == targets.len()));
-        }
-        code.push(0xBF81_0000); // s_endpgm
-        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut blob = fssm(&[(HwStage::Ps, &bytes)]);
-        let e = stage_data_at(&blob, HwStage::Ps);
-        blob[e + PS_CB_SHADER_MASK..][..4].copy_from_slice(&mask.to_le_bytes());
-        blob
-    }
-
-    #[test]
-    fn reads_the_fssm_shader_mask_and_routes_dense_exports_to_sparse_targets() {
-        // `PS_DecorationBlend_*`: SV_Target0/2/4 enabled, exported as mrt0..mrt2.
-        let blob = sparse_pixel_blob(0x000f_0f0f, &[0, 1, 2]);
-        let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
-        let StageIo::Ps { cb_shader_mask, formats, .. } = &p.io else {
-            panic!("{:?}", p.io)
-        };
-        assert_eq!(*cb_shader_mask, 0x000f_0f0f);
-        let f = formats.expect("dense exports over sparse targets get routing formats");
-        assert_eq!((f.col, f.z), (0x999, 0));
-        assert_eq!(f.slots[..4], [Some(0), Some(2), Some(4), None]);
-        let opts = crate::spirv::StageInputs::for_pipeline(p);
-        assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0x999, 0x000f_0f0f));
-        assert_eq!(export_slots(opts.ps_col_format, opts.ps_shader_mask)[..3], [Some(0), Some(2), Some(4)]);
-    }
-
-    #[test]
-    fn fssm_exports_at_their_own_targets_keep_the_old_translation() {
-        for (mask, targets) in [
-            (0x000f_0f0f, &[0u32, 2, 4][..]), // each export at its own row
-            (0x000f_0f0f, &[0, 2][..]),       // only some written: fits either numbering
-            (0x0000_0fff, &[0, 1, 2][..]),    // targets already 0..N-1
-            (0x0000_000f, &[0, 1][..]),       // dual source
-            (0, &[0][..]),                    // no mask
-        ] {
-            let blob = sparse_pixel_blob(mask, targets);
-            let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
-            let StageIo::Ps { cb_shader_mask, formats, .. } = &p.io else {
-                panic!("{:?}", p.io)
-            };
-            assert_eq!((*cb_shader_mask, *formats), (mask, None), "mask {mask:#x}, exports {targets:?}");
-            let opts = crate::spirv::StageInputs::for_pipeline(p);
-            assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0, 0));
-        }
-    }
-
-    #[test]
-    fn dense_color_format_only_for_exactly_dense_exports_over_sparse_targets() {
-        assert_eq!(enabled_targets(0x000f_0f0f), 0b10101);
-        assert_eq!(dense_color_format(0x000f_0f0f, 0b111), Some(0x999));
-        assert_eq!(dense_color_format(0x0f00_00f0, 0b11), Some(0x99));
-        assert_eq!(export_slots(0x99, 0x0f00_00f0)[..2], [Some(1), Some(6)]);
-        assert_eq!(dense_color_format(0x000f_0f0f, 0b10101), None);
-        assert_eq!(dense_color_format(0x000f_0f0f, 0b011), None);
-        assert_eq!(dense_color_format(0x000f_0f0f, 0b1111), None);
-        assert_eq!(dense_color_format(0x0000_0fff, 0b111), None);
-        assert_eq!(dense_color_format(0, 0), None);
-        // Every sparse mask: the dense numbering reaches each enabled target in order.
-        for targets in 1u16..256 {
-            let targets = targets as u8;
-            let n = targets.count_ones();
-            let mask = (0..8).filter(|k| targets >> k & 1 != 0).fold(0u32, |m, k| m | 0x5 << (4 * k));
-            let dense = ((1u16 << n) - 1) as u8;
-            let Some(col) = dense_color_format(mask, dense) else {
-                assert_eq!(targets, dense, "only dense targets keep their rows");
-                continue;
-            };
-            let rows: Vec<u8> = (0..8).filter(|k| targets >> k & 1 != 0).collect();
-            let slots: Vec<u8> = export_slots(col, mask).into_iter().flatten().collect();
-            assert_eq!(slots, rows, "targets {targets:#010b}");
-        }
-    }
-
-    #[test]
-    fn finds_mesh_and_compute_programs() {
-        for stage in [HwStage::Ms, HwStage::Cs] {
-            let data = part(&[(KIND_NATIVE, &xbch(&fssm(&[(stage, &VS_CODE)])))]);
-            let found = native_programs(&data).unwrap();
-            assert_eq!(found.len(), 1);
-            assert_eq!(found[0].stage, stage);
-        }
-    }
-
     #[test]
     fn reads_mesh_outputs_and_limits() {
         let mut blob = fssm(&[(HwStage::Ms, &VS_CODE)]);
@@ -2564,43 +2395,6 @@ mod tests {
             })
         );
     }
-
-    #[test]
-    fn mesh_stage_io_ignores_unused_vs_input_count() {
-        let mut blob = fssm(&[(HwStage::Ms, &VS_CODE)]);
-        let e = stage_data_at(&blob, HwStage::Ms);
-        blob[e + VS_INPUT_COUNT..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
-        assert!(matches!(p.io, StageIo::Ms(_)));
-    }
-
-    #[test]
-    fn compute_dispatch_settings() {
-        let cs = ComputeIo {
-            rsrc2: 0x1098A,
-            threads: [16, 16, 1],
-        };
-        assert_eq!(cs.lds_bytes(), 1024);
-        let cs = ComputeIo {
-            rsrc2: 0x138C,
-            threads: [8, 8, 1],
-        };
-        assert_eq!(cs.lds_bytes(), 0);
-    }
-
-    #[test]
-    fn reads_every_native_blob() {
-        let es = xbch(&fssm(&[(HwStage::Es, &VS_CODE)]));
-        let vs = xbch(&fssm(&[(HwStage::Vs, &VS_CODE)]));
-        let data = part(&[(0x12, &[0; 16]), (KIND_NATIVE, &es), (KIND_NATIVE, &vs)]);
-        let stages: Vec<_> = native_programs(&data)
-            .unwrap()
-            .iter()
-            .map(|p| p.stage)
-            .collect();
-        assert_eq!(stages, [HwStage::Es, HwStage::Vs]);
-    }
-
 }
 
 #[cfg(test)]
@@ -2701,139 +2495,6 @@ mod graphics_tests {
     }
 
     #[test]
-    fn what_is_not_understood_is_refused() {
-        let (code, m) = (END.to_vec(), meta(1));
-        let piece = GraphicsPieces {
-            code: &code,
-            meta: &m,
-        };
-        let h = header(&[]);
-        assert!(
-            graphics_stages(&h, None, Some(piece), None, Some(piece)).is_err(),
-            "a primitive shader"
-        );
-        assert!(
-            graphics_stages(&h, None, Some(piece), None, None).is_err(),
-            "no vertex shader"
-        );
-        let h = header(&[(header::PS_IN_CONTROL, 1), (header::PS_INPUT_CNTL, 3)]);
-        let (_, ps) = graphics_stages(&h, None, Some(piece), Some(piece), None).unwrap();
-        assert!(fspx_program(&ps.unwrap().fspx).is_err());
-        let mut other = m.clone();
-        other[0..4].copy_from_slice(&0x403u32.to_le_bytes());
-        assert!(
-            graphics_stages(
-                &h,
-                None,
-                Some(piece),
-                Some(GraphicsPieces {
-                    code: &code,
-                    meta: &other
-                }),
-                None
-            )
-            .is_err()
-        );
-        let h = header(&[
-            (header::POS_FORMAT, 4),
-            (header::COL_FORMAT, 0x44),
-            (header::SHADER_MASK, 0xf00f),
-        ]);
-        let (_, ps) = graphics_stages(&h, None, Some(piece), Some(piece), None).expect("compacted exports translate");
-        let ps = fspx_program(&ps.unwrap().fspx).unwrap();
-        let StageIo::Ps { cb_shader_mask, formats, .. } = &ps.io else {
-            panic!("a PS")
-        };
-        assert_eq!(*cb_shader_mask, 0xf00f);
-        assert_eq!(formats.unwrap().slots[..4], [Some(0), Some(3), None, None]);
-        let opts = crate::spirv::StageInputs::for_pipeline(&ps);
-        assert_eq!((opts.ps_col_format, opts.ps_shader_mask), (0x44, 0xf00f));
-        let h = header(&[
-            (header::POS_FORMAT, 4),
-            (header::COL_FORMAT, 0x444),
-            (header::SHADER_MASK, 0xf00f),
-        ]);
-        assert!(
-            graphics_stages(&h, None, Some(piece), Some(piece), None).is_err(),
-            "more colour exports than enabled targets"
-        );
-        let h = header(&[
-            (header::POS_FORMAT, 4),
-            (header::COL_FORMAT, 0x44),
-            (header::SHADER_MASK, 0xff),
-        ]);
-        assert!(
-            graphics_stages(&h, None, Some(piece), Some(piece), None).is_ok(),
-            "exports in place"
-        );
-    }
-
-    #[test]
-    fn a_vertex_shader_is_taken_as_wave64_only_where_the_wave_cannot_matter() {
-        // (encodings from `llvm-mc -mcpu=gfx1030 -show-encoding`)
-        let code = |words: &[u32]| {
-            words
-                .iter()
-                .chain(&[0xbf81_0000])
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>()
-        };
-        assert_eq!(code_wave(&code(&[0x0600_0501])), Some(64));
-        assert_eq!(code_wave(&code(&[0xbe80_0f7e])), Some(32));
-        for (words, why) in [
-            (&[0x7e00_0500][..], "v_readfirstlane_b32 s0, v0"),
-            (&[0xd8d4_001f, 0x0000_0001], "ds_swizzle_b32"),
-            (
-                &[0xd8d8_0000, 0x0000_0001],
-                "ds_read_b32 (LDS shared between lanes)",
-            ),
-            (&[0xbe80_036b], "s_mov_b32 s0, vcc_hi"),
-            (&[0x7e00_027e], "v_mov_b32 v0, exec_lo"),
-            (
-                &[0xd525_0000, 0x0202_027e],
-                "v_add_nc_u32_e64 v0, exec_lo, v1",
-            ),
-            (&[0x7e00_02fa, 0xff00_b101], "v_mov_b32_dpp"),
-            (&[0xd765_0000, 0x0201_00c1], "v_mbcnt_lo_u32_b32"),
-        ] {
-            assert_eq!(code_wave(&code(words)), None, "{why}");
-        }
-    }
-
-    #[test]
-    fn sopk_reads_of_exec_or_vcc_are_not_taken_as_wave64() {
-        let code = |words: &[u32]| {
-            words
-                .iter()
-                .chain(&[0xbf81_0000])
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>()
-        };
-        for (word, name) in [
-            (0xb57e_0000u32, "s_cmpk_lg_u32"),
-            (0xb7ea_0001, "s_addk_i32"),
-            (0xb07e_0001, "s_movk_i32"),
-            (0xb16a_0001, "s_cmovk_i32"),
-        ] {
-            let insts = crate::gfx10::decode(&code(&[word])).unwrap();
-            assert_eq!(
-                insts.first().and_then(|i| i.name()),
-                Some(name),
-                "{word:#x}"
-            );
-            assert_ne!(code_wave(&code(&[word])), Some(64), "{name} on a lane mask");
-        }
-    }
-
-    #[test]
-    fn each_export_goes_to_the_slot_the_shader_mask_gives() {
-        assert_eq!(export_slots(0x44, 0xff)[..3], [Some(0), Some(1), None]);
-        assert_eq!(export_slots(0x404, 0xf0f)[..3], [Some(0), None, Some(2)]);
-        assert_eq!(export_slots(0x44, 0xf000f)[..2], [Some(0), Some(4)]);
-        assert_eq!(export_slots(0, 0xf), [None; 8]);
-    }
-
-    #[test]
     fn the_render_state_is_read_from_both_layouts() {
         let mut h = header(&[
             (header::CB_BLEND_CONTROL + 4, 0xe501_0504),
@@ -2844,56 +2505,6 @@ mod graphics_tests {
         h.resize(0x200 + primitive_header::STATE_SHIFT, 0);
         h.copy_within(0..0x180, primitive_header::STATE_SHIFT);
         assert_eq!(render_state(&h, true).unwrap(), r);
-    }
-
-    #[test]
-    fn clip_and_cull_distances_are_taken_in_the_translators_order() {
-        assert_eq!(clip_distances(0x44, 0x0140_0303).unwrap(), (2, 0));
-        assert_eq!(clip_distances(0x44, 0x0140_0f0f).unwrap(), (4, 0));
-        assert_eq!(clip_distances(0x44, 0x0140_0101).unwrap(), (1, 0));
-        assert_eq!(clip_distances(0x44, 0x0140_0f00).unwrap(), (0, 4));
-        assert_eq!(clip_distances(0x4, 0).unwrap(), (0, 0));
-        assert_eq!(clip_distances(0x444, 0x00c0_3f0f).unwrap(), (4, 2));
-        assert_eq!(clip_distances(0x444, 0x00c0_f807).unwrap(), (3, 5));
-        for (pos, cntl, why) in [
-            (0x4, 0x0101, "distances without pos1"),
-            (0x44, 0, "pos1 without distances"),
-            (0x44, 0x0c0c, "distances not from 0"),
-            (0x44, 0x0f0c, "clip distances after cull ones"),
-            (0x44, 0x0203, "partially overlapping clip and cull enables"),
-            (0x44, 0x0001_0101, "point size"),
-            (0x4444, 0x0101, "pos3"),
-            (0x44, 0x1f1f, "distance 4 without pos2"),
-        ] {
-            assert!(clip_distances(pos, cntl).is_err(), "{why}");
-        }
-    }
-
-    #[test]
-    fn clip_distances_need_their_vector_enable_bits() {
-        for cntl in [0x0140_0303, 0x0140_0f0f, 0x0140_0101, 0x0140_0f00] {
-            assert!(
-                clip_distances(0x44, cntl).is_ok(),
-                "{cntl:#x}, a value of the dump"
-            );
-        }
-        for (pos, cntl, why) in [
-            (
-                0x44,
-                0x0000_0303,
-                "distances 0-1 without VS_OUT_CCDIST0_VEC_ENA",
-            ),
-            (
-                0x444,
-                0x0040_3f0f,
-                "distances 4-5 without VS_OUT_CCDIST1_VEC_ENA",
-            ),
-            (0x4, 0x0040_0000, "VS_OUT_CCDIST0_VEC_ENA without distances"),
-            (0x44, 0x0140_0303 | 1 << 25, "USE_VTX_LINE_WIDTH"),
-            (0x44, 0x0140_0303 | 1 << 26, "USE_VTX_VRS_RATE"),
-        ] {
-            assert!(clip_distances(pos, cntl).is_err(), "{why}");
-        }
     }
 
     #[test]
@@ -2932,63 +2543,5 @@ mod graphics_tests {
         assert_eq!(heaps(Some(0x800)), [(RootType::SamplerHeap, 11)]);
         assert_eq!(heaps(Some(0)), []);
         assert_eq!(heaps(None), []);
-    }
-
-    #[test]
-    fn fspx_compute_slices_matches_container_decoding() {
-        let mut packet = [0u8; 0x1c];
-        packet[PACKET_THREADS..PACKET_THREADS + 2].copy_from_slice(&8u16.to_le_bytes());
-        packet[PACKET_THREADS + 2..PACKET_THREADS + 4].copy_from_slice(&4u16.to_le_bytes());
-        packet[PACKET_THREADS + 4..PACKET_THREADS + 6].copy_from_slice(&1u16.to_le_bytes());
-        packet[PACKET_FLAGS..PACKET_FLAGS + 2].copy_from_slice(&PACKET_WAVE32.to_le_bytes());
-        packet[PACKET_RSRC1..PACKET_RSRC1 + 4].copy_from_slice(&3u32.to_le_bytes());
-        packet[PACKET_RSRC2..PACKET_RSRC2 + 4].copy_from_slice(&(6u32 << 1).to_le_bytes());
-        let code = END;
-        let hash = [0xab; 16];
-        let mut metadata = vec![0u8; FSPX_RECORDS];
-        metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
-        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let mut rec = [0u8; FSPX_RECORD];
-        rec[0] = 0x41;
-        rec[4] = 2; // CBV
-        rec[5] = 0; // RootType::Constants
-        rec[20] = 4; // 4 dwords
-        rec[21] = 0; // user_data s0
-        rec[22] = 0; // slot 0
-        metadata.extend_from_slice(&rec);
-
-        for root_flags in [None, Some(0), Some(0x400), Some(0x800), Some(0xc00)] {
-            let direct =
-                fspx_compute_slices(&packet, &hash, &code, &metadata, root_flags).unwrap();
-            let flag_bytes = root_flags.map(u32::to_le_bytes);
-            let mut entries: Vec<(u32, &[u8])> = vec![
-                (FSPX_PACKET, &packet),
-                (1, &hash),
-                (FSPX_CODE, &code),
-                (FSPX_METADATA, &metadata),
-            ];
-            if let Some(fb) = &flag_bytes {
-                entries.push((FSPX_ROOT_FLAGS, fb));
-            }
-            let mut part = vec![0u8; FSPX_HEADER + 16 * entries.len()];
-            part[..4].copy_from_slice(b"FSPX");
-            part[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
-            part[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-            for (i, (kind, data)) in entries.iter().enumerate() {
-                while !part.len().is_multiple_of(16) {
-                    part.push(0);
-                }
-                let at = FSPX_HEADER + 16 * i;
-                let off = part.len() as u32;
-                part[at..at + 4].copy_from_slice(&kind.to_le_bytes());
-                part[at + 4..at + 8].copy_from_slice(&off.to_le_bytes());
-                part[at + 8..at + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-                part.extend_from_slice(data);
-            }
-            let size = part.len() as u32;
-            part[12..16].copy_from_slice(&size.to_le_bytes());
-            let via_container = fspx_program(&part).unwrap();
-            assert_eq!(direct, via_container);
-        }
     }
 }

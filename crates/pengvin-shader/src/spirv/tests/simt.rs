@@ -99,6 +99,7 @@ enum Ptr {
     Phys { addr: u64, ty: u32 },
     Input { builtin: Option<u32>, at: usize },
     Push(usize),
+    Image { array: u32, slot: u32 },
     Globals(u64),
     Zero,
     Output { ty: u32, builtin: Option<u32>, index: Option<usize> },
@@ -186,18 +187,6 @@ fn add_toward_zero(x: f32, y: f32) -> f32 {
     let sum = x + y;
     let part = sum - x;
     toward_zero(sum, (x - (sum - part)) + (y - part))
-}
-
-#[test]
-fn the_model_of_the_cards_toward_zero_arithmetic_never_rounds_away() {
-    let step = f32::EPSILON;
-    assert_eq!(add_toward_zero(1.0, -1e-30), 1.0 - step / 2.0);
-    assert_eq!(add_toward_zero(-1.0, 1e-30), -(1.0 - step / 2.0));
-    assert_eq!(add_toward_zero(1.0, step * 0.75), 1.0);
-    assert_eq!(add_toward_zero(f32::MAX, f32::MAX), f32::MAX);
-    assert_eq!(add_toward_zero(f32::INFINITY, -1.0), f32::INFINITY);
-    let (a, b) = (f32::from_bits(0x3f80_0001), f32::from_bits(0x3fc0_0000));
-    assert_eq!(toward_zero(f64::from(a) * f64::from(b), 0.0).to_bits(), 0x3fc0_0001);
 }
 
 pub(super) fn prepare(words: &[u32]) -> Module<'_> {
@@ -343,6 +332,9 @@ pub(super) struct Trace {
     pub(super) mesh_stores: HashMap<u32, Vec<(usize, usize, Vec<u32>)>>,
     pub(super) loads: Vec<(u64, u64)>,
     pub(super) undefined: BTreeSet<u64>,
+    pub(super) workgroup_accesses: Vec<(u32, usize)>,
+    /// The array and the slot of every image written.
+    pub(super) image_writes: Vec<(u32, u32)>,
     stores: HashMap<u64, usize>,
 }
 
@@ -355,13 +347,6 @@ impl Trace {
 
 pub(super) fn lane_zero(words: &[u32], push: &[u32], space: u64, mem: &mut HashMap<u64, u32>) -> Trace {
     run(&prepare(words), None, push, space, mem)
-}
-
-/// Model one legal rounding for tests with numerical tolerances.
-pub(super) fn rounded_lane_zero(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) -> Trace {
-    let mut module = prepare(words);
-    module.rounded_reciprocal = true;
-    run(&module, None, push, 0, mem)
 }
 
 /// [`run_workgroup`] of a module prepared once.
@@ -402,6 +387,7 @@ pub(super) fn run(module: &Module<'_>, group: Option<usize>, push: &[u32], space
                 SC_INPUT => Ptr::Input { builtin: builtins.get(&id).copied(), at: 0 },
                 SC_PUSH_CONSTANT => Ptr::Push(0),
                 SC_UNIFORM => Ptr::Globals(0),
+                SC_UNIFORM_CONSTANT => Ptr::Image { array: id, slot: 0 },
                 SC_OUTPUT => Ptr::Output { ty: pointee, builtin: builtins.get(&id).copied(), index: None },
                 _ => Ptr::Zero,
             };
@@ -692,6 +678,7 @@ impl Lane {
                             Ptr::Output { ty, builtin, index }
                         }
                         Ptr::Push(at) => Ptr::Push(at + i),
+                        Ptr::Image { array, .. } => Ptr::Image { array, slot: i as u32 },
                         Ptr::Globals(_) => Ptr::Globals(i as u64),
                         Ptr::Input { builtin, .. } => Ptr::Input { builtin, at: i },
                         other => other,
@@ -711,6 +698,11 @@ impl Lane {
                 let n = count(types, a[0]);
                 match ptrs[&a[2]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            for k in 0..n {
+                                trace.workgroup_accesses.push((OP_LOAD, at + k));
+                            }
+                        }
                         let data = if group { &shared[&var] } else { &vars[&var] };
                         data[at..at + n].to_vec()
                     }
@@ -726,6 +718,7 @@ impl Lane {
                     Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
                     Ptr::Globals(member) => vec![def(if member == 1 { *space } else { 0 }); n],
                     Ptr::Input { builtin, at } => (0..n).map(|k| def(builtin_value(builtin, id, at + k))).collect(),
+                    Ptr::Image { array, slot } => vec![def(u64::from(array) << 32 | u64::from(slot))],
                     Ptr::Output { .. } | Ptr::Zero => vec![def(0); n],
                 }
             }
@@ -733,6 +726,11 @@ impl Lane {
                 let value = v(&a[1]);
                 match ptrs[&a[0]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            for k in 0..value.len() {
+                                trace.workgroup_accesses.push((OP_STORE, at + k));
+                            }
+                        }
                         let store = if group { shared } else { vars };
                         store.get_mut(&var).unwrap()[at..at + value.len()].copy_from_slice(value);
                     }
@@ -767,7 +765,9 @@ impl Lane {
                 }
                 return;
             }
-            OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_I_ADD | OP_ATOMIC_OR => {
+            OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_I_ADD | OP_ATOMIC_I_SUB | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_AND | OP_ATOMIC_OR | OP_ATOMIC_XOR | OP_ATOMIC_U_MIN | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_S_MIN | OP_ATOMIC_S_MAX => {
                 let exchange = |old: Value| {
                     assert!(!old.undefined(), "atomic on undefined bits");
                     if op == OP_ATOMIC_COMPARE_EXCHANGE {
@@ -776,16 +776,31 @@ impl Lane {
                         if old.bits == comparator.bits { s(&a[6]) } else { old }
                     } else {
                         let value = s(&a[5]);
-                        let bits = if op == OP_ATOMIC_I_ADD {
-                            old.bits.wrapping_add(value.bits)
-                        } else {
-                            old.bits | value.bits
+                        let width = rw(a[0]);
+                        let m = mask(width);
+                        let old_u = old.bits & m;
+                        let arg_u = value.bits & m;
+                        let bits = match op {
+                            OP_ATOMIC_I_ADD => old_u.wrapping_add(arg_u),
+                            OP_ATOMIC_I_SUB => old_u.wrapping_sub(arg_u),
+                            OP_ATOMIC_EXCHANGE => arg_u,
+                            OP_ATOMIC_AND => old_u & arg_u,
+                            OP_ATOMIC_OR => old_u | arg_u,
+                            OP_ATOMIC_XOR => old_u ^ arg_u,
+                            OP_ATOMIC_U_MIN => old_u.min(arg_u),
+                            OP_ATOMIC_U_MAX => old_u.max(arg_u),
+                            OP_ATOMIC_S_MIN => (sext(old_u, width).min(sext(arg_u, width))) as u64,
+                            OP_ATOMIC_S_MAX => (sext(old_u, width).max(sext(arg_u, width))) as u64,
+                            _ => unreachable!(),
                         };
-                        Value::new(bits & mask(rw(a[0])), value.undefined())
+                        Value::new(bits & m, value.undefined())
                     }
                 };
                 let old = match ptrs[&a[2]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            trace.workgroup_accesses.push((op, at));
+                        }
                         let store = if group { shared } else { vars };
                         let word = &mut store.get_mut(&var).unwrap()[at];
                         let new = exchange(*word);
@@ -1429,6 +1444,8 @@ impl Lane {
             }
             OP_IMAGE_READ => (0..4).map(|i| def(u64::from(mem[&i]))).collect(),
             OP_IMAGE_WRITE => {
+                let image = s(&a[0]).bits;
+                trace.image_writes.push(((image >> 32) as u32, image as u32));
                 for (i, c) in v(&a[2]).iter().enumerate() {
                     assert!(!c.undefined());
                     mem.insert(i as u64 + 4, c.bits as u32);

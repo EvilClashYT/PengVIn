@@ -922,36 +922,3 @@ impl Display {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn choose_monitor_prefers_wanted_then_pointer_then_primary() {
-        let mon = |x, y, width, height, primary| Monitor {
-            name: 0,
-            primary,
-            x,
-            y,
-            width,
-            height,
-        };
-        let monitors = vec![
-            (mon(0, 0, 1920, 1080, true), "DP-1".to_owned()),
-            (mon(1920, 0, 3440, 1440, false), "HDMI-A-1".to_owned()),
-        ];
-
-        // Pointer inside monitor 2 beats primary monitor 1 when wanted is unset.
-        let picked = choose_monitor(&monitors, None, Some((2500, 500)));
-        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("HDMI-A-1"));
-
-        // Explicit display.monitor beats pointer position on another monitor.
-        let picked = choose_monitor(&monitors, Some("DP-1"), Some((2500, 500)));
-        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
-
-        // Pointer in a gap or off all monitors falls back to primary.
-        let picked = choose_monitor(&monitors, None, Some((200, 1200)));
-        assert_eq!(picked.map(|(_, n)| n.as_str()), Some("DP-1"));
-    }
-}

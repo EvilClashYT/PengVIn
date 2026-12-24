@@ -13,14 +13,18 @@ use crate::thread::collect::{self, Registers};
 use crate::{clock, fault};
 
 const MAGIC: u32 = 0x5243_5650;
-const VERSION: u32 = 4;
+const VERSION: u32 = 6;
 const PR_SET_PTRACER: c_int = 0x5961_6d61;
 const PAGE_FAULT: i64 = 14;
+const ASKED: u32 = 1;
+const ANSWERED: u32 = 2;
+const CLAIMED: i32 = -1;
 
 pub const EVENTS: usize = 8;
 pub const SLOTS: usize = 768;
 pub const IMAGES: usize = 96;
 pub const PANICS: usize = 4;
+pub const WAITS: usize = 32;
 pub const PATH: usize = 512;
 pub const PLACE: usize = 256;
 pub const NAME: usize = 16;
@@ -153,6 +157,22 @@ struct Image {
 }
 
 #[repr(C)]
+struct Poll {
+    tid: AtomicI32,
+    address: AtomicU64,
+    target: AtomicU64,
+    value: AtomicU64,
+    submitted: AtomicU64,
+}
+
+#[repr(C)]
+struct Wait {
+    tid: AtomicI32,
+    programs: [AtomicU32; 4],
+    since_ms: AtomicU64,
+}
+
+#[repr(C)]
 struct Shared {
     magic: AtomicU32,
     version: AtomicU32,
@@ -164,6 +184,7 @@ struct Shared {
     first_frame: AtomicU64,
     stage: AtomicU32,
     mod_faults: AtomicU32,
+    mod_archives: AtomicU32,
     claimed: AtomicU32,
     published: AtomicU32,
     generation: AtomicU32,
@@ -174,12 +195,15 @@ struct Shared {
     stack_owner: AtomicU32,
     armed: AtomicU32,
     panics: AtomicU32,
+    overdue: AtomicU32,
     stack_base: AtomicU64,
     stack: Bytes<STACK>,
     events: [Event; EVENTS],
     panic: [Panic; PANICS],
     slots: [Slot; SLOTS],
     image: [Image; IMAGES],
+    poll: Poll,
+    waits: [Wait; WAITS],
 }
 
 fn size() -> usize {
@@ -302,10 +326,59 @@ pub fn presented() {
     }
 }
 
+pub fn polled(address: u64, target: u64, value: u64, submitted: u64) {
+    if let Some(shared) = shared() {
+        let poll = &shared.poll;
+        poll.address.store(address, Ordering::Relaxed);
+        poll.target.store(target, Ordering::Relaxed);
+        poll.value.store(value, Ordering::Relaxed);
+        poll.submitted.store(submitted, Ordering::Relaxed);
+        poll.tid.store(crate::wait::thread_id() as i32, Ordering::Release);
+    }
+}
+
+pub(crate) struct Waiting(&'static Wait);
+
+pub(crate) fn waiting(programs: [u32; 4]) -> Option<Waiting> {
+    let wait = shared()?.waits.iter().find(|wait| {
+        wait.tid
+            .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    })?;
+    for (slot, program) in wait.programs.iter().zip(programs) {
+        slot.store(program, Ordering::Relaxed);
+    }
+    wait.since_ms
+        .store(millis(clock::monotonic()), Ordering::Relaxed);
+    wait.tid
+        .store(crate::wait::thread_id() as i32, Ordering::Release);
+    Some(Waiting(wait))
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.tid.store(0, Ordering::Release);
+    }
+}
+
 pub fn stage(stage: Stage) {
     if let Some(shared) = shared() {
         shared.stage.fetch_max(stage as u32, Ordering::Release);
     }
+}
+
+pub fn overdue() {
+    let Some(shared) = shared() else {
+        return;
+    };
+    shared.overdue.store(ASKED, Ordering::Release);
+    shared.published.fetch_add(1, Ordering::AcqRel);
+    wake(&shared.published);
+    if shared.listening.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let patience = Duration::from_millis(u64::from(shared.patience_ms.load(Ordering::Relaxed)));
+    until(&shared.overdue, patience, |overdue| overdue != ASKED);
 }
 
 pub fn image(base: u64, path: &[u8]) {
@@ -325,6 +398,12 @@ pub fn image(base: u64, path: &[u8]) {
 pub fn mod_fault() {
     if let Some(shared) = shared() {
         shared.mod_faults.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn mod_archive() {
+    if let Some(shared) = shared() {
+        shared.mod_archives.store(1, Ordering::Release);
     }
 }
 
@@ -570,6 +649,22 @@ impl Panicked {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Polled {
+    pub tid: i32,
+    pub address: u64,
+    pub target: u64,
+    pub value: u64,
+    pub submitted: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Waited {
+    pub tid: i32,
+    pub programs: [u32; 4],
+    pub since: Duration,
+}
+
 pub struct Host {
     shared: *mut Shared,
     fd: OwnedFd,
@@ -629,6 +724,33 @@ impl Host {
             .and_then(|ms| u32::try_from(ms).ok())
     }
 
+    pub fn polled(&self) -> Option<Polled> {
+        let poll = &self.shared().poll;
+        let tid = poll.tid.load(Ordering::Acquire);
+        (tid > 0).then(|| Polled {
+            tid,
+            address: poll.address.load(Ordering::Relaxed),
+            target: poll.target.load(Ordering::Relaxed),
+            value: poll.value.load(Ordering::Relaxed),
+            submitted: poll.submitted.load(Ordering::Relaxed),
+        })
+    }
+
+    pub fn waits(&self) -> Vec<Waited> {
+        let now = millis(clock::monotonic());
+        let waited = |wait: &Wait| {
+            let tid = wait.tid.load(Ordering::Acquire);
+            (tid > 0).then(|| Waited {
+                tid,
+                programs: std::array::from_fn(|k| wait.programs[k].load(Ordering::Relaxed)),
+                since: Duration::from_millis(
+                    now.saturating_sub(wait.since_ms.load(Ordering::Relaxed)),
+                ),
+            })
+        };
+        self.shared().waits.iter().filter_map(waited).collect()
+    }
+
     pub fn title(&self) -> Option<i32> {
         Some(self.shared().title.load(Ordering::Acquire)).filter(|&pid| pid != 0)
     }
@@ -637,8 +759,22 @@ impl Host {
         Stage::of(self.shared().stage.load(Ordering::Acquire))
     }
 
+    pub fn overdue(&self) -> bool {
+        self.shared().overdue.load(Ordering::Acquire) == ASKED
+    }
+
+    pub fn answer_overdue(&self) {
+        let shared = self.shared();
+        shared.overdue.store(ANSWERED, Ordering::Release);
+        wake(&shared.overdue);
+    }
+
     pub fn mod_faults(&self) -> u32 {
         self.shared().mod_faults.load(Ordering::Relaxed)
+    }
+
+    pub fn mod_archives(&self) -> bool {
+        self.shared().mod_archives.load(Ordering::Acquire) != 0
     }
 
     pub fn published(&self) -> u32 {
@@ -797,6 +933,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.shared().listening.store(0, Ordering::Release);
         self.release();
+        self.answer_overdue();
         for index in 0..EVENTS {
             self.serve(index);
         }

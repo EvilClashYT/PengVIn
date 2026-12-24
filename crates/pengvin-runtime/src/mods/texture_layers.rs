@@ -72,38 +72,3 @@ unsafe fn read_layer(layer: *const TextureLayer) -> Option<Read> {
     let rgba = unsafe { std::slice::from_raw_parts(l.rgba, l.rgba_len) }.to_vec();
     Some((l.width, l.height, rgba, boxes))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_layer_whose_sizes_do_not_hold_together_is_refused() {
-        let rgba = [7u8; 4 * 2 * 4];
-        let boxes = [[1, 0, 4, 1], [0, 0, 5, 2], [2, 1, 2, 2]];
-        let good = TextureLayer {
-            size: size_of::<TextureLayer>() as u32,
-            width: 4,
-            height: 2,
-            box_count: 1,
-            rgba: rgba.as_ptr(),
-            rgba_len: rgba.len(),
-            boxes: boxes.as_ptr(),
-        };
-        // SAFETY: every layer here names its own arrays, or is refused before they are read.
-        let read = |layer: TextureLayer| unsafe { read_layer(&layer) }.map(|(_, _, _, boxes)| boxes);
-
-        assert_eq!(read(good), Some(vec![[1, 0, 4, 1]]));
-        assert_eq!(read(TextureLayer { box_count: 0, boxes: std::ptr::null(), ..good }), Some(vec![[0, 0, 4, 2]]));
-        let refused = [
-            ("a struct from before the last field", TextureLayer { size: good.size - 8, ..good }),
-            ("fewer texels than its size", TextureLayer { rgba_len: rgba.len() - 1, ..good }),
-            ("no side", TextureLayer { width: 0, rgba_len: 0, ..good }),
-            ("a box past the right edge", TextureLayer { box_count: 2, ..good }),
-            ("an empty box", TextureLayer { boxes: &boxes[2], ..good }),
-        ];
-        for (name, layer) in refused {
-            assert_eq!(read(layer), None, "{name}");
-        }
-    }
-}

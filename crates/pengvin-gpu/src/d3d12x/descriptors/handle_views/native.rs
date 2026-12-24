@@ -68,6 +68,10 @@ pub(crate) struct NativeViews {
     counts: [AtomicU64; COUNTS.len()],
 }
 
+fn bytes_of(words: &[u32; 8]) -> &[u8; 32] {
+    words.as_bytes().try_into().expect("32 bytes")
+}
+
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -123,13 +127,7 @@ impl NativeViews {
                 old,
                 now,
                 handle,
-                || {
-                    // Guarded: the title may have made the holder's page read-only since it was
-                    // read (#1838's review); a refused store leaves the slot as it is.
-                    // SAFETY: a holder is a descriptor slot of the title's, which it named in a
-                    // view call: title memory (in its heap or not), never a Rust object.
-                    unsafe { title::write_unchecked(at as usize, slot.as_bytes()) }.is_ok()
-                },
+                || unsafe { title::swap_unchecked(at as usize, bytes_of(&old.words), bytes_of(&slot)) } == Ok(true),
             );
             if !wrote {
                 self.count(REFUSED, 1);

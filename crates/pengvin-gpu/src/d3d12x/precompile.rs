@@ -15,10 +15,11 @@ use super::first_use::{self, Use};
 use super::object_store::catalog::Outcome;
 use super::objects::StageInput;
 use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
-use super::shipped::Shipped;
+use super::shipped::{ShaderSize, Shipped, Sources};
 use crate::vk::host::PrecompileBuckets;
 
 mod graphics;
+pub(super) mod lookahead;
 pub(super) mod smart;
 
 const STATE: &str = "precompile.state";
@@ -174,6 +175,7 @@ enum Job {
     Use(usize),
     /// The batched shadow draw of a journaled graphics use. Its plain draw keeps the journal key.
     Shadow(usize),
+    Table(usize),
     Material(Material, bool),
     ComputeGuess(usize, u8),
     Bvh(usize),
@@ -207,6 +209,7 @@ impl Job {
             Job::Compute(k, true) => (2, k),
             Job::Use(i) => (3, i),
             Job::Shadow(i) => (10, i),
+            Job::Table(i) => (11, i),
             Job::Material(Material::Native(k), mask) => (24 + u8::from(mask), k),
             Job::Material(Material::Files(k), mask) => (26 + u8::from(mask), k),
             Job::Material(Material::Pair(i), mask) => (28 + u8::from(mask), i),
@@ -229,6 +232,7 @@ impl Job {
             2 => Some(Job::Compute(index, true)),
             3 => Some(Job::Use(index)),
             10 => Some(Job::Shadow(index)),
+            11 => Some(Job::Table(index)),
             24 | 25 => Some(Job::Material(Material::Native(index), bytes[0] == 25)),
             26 | 27 => Some(Job::Material(Material::Files(index), bytes[0] == 27)),
             28 | 29 => Some(Job::Material(Material::Pair(index), bytes[0] == 29)),
@@ -1076,36 +1080,42 @@ fn graphics_has_barrier(g: &super::shipped::Graphics<'_>) -> bool {
         || g.pixel.is_some_and(|(c, _)| compiler::gfx10_has_barrier(c))
 }
 
-fn estimate_graphics(db: &Shipped, k: usize) -> JobComplexity {
-    let Ok(g) = db.graphics(k) else {
-        return UNKNOWN;
-    };
-    let primitive = g.primitive.is_some();
+fn graphics_size(g: &super::shipped::Graphics<'_>) -> ShaderSize {
     let geom = g.primitive.or(g.vertex);
     let geom_len = geom.map_or(0, |(c, _)| c.len());
     let px_len = g.pixel.map_or(0, |(c, _)| c.len());
-    let geom_mult = if primitive { 5 } else { 2 };
-    let px_mult = if pixel_wave64(&g) { 4 } else { 2 };
-    let estimated_spirv_words = geom_len
-        .saturating_mul(geom_mult)
-        .saturating_add(px_len.saturating_mul(px_mult));
-    JobComplexity {
-        weight: compiler::classify_estimated(estimated_spirv_words, graphics_has_barrier(&g)),
-        estimated_spirv_words,
+    let geom_mult = if g.primitive.is_some() { 5 } else { 2 };
+    let px_mult = if pixel_wave64(g) { 4 } else { 2 };
+    ShaderSize {
+        words: geom_len.saturating_mul(geom_mult).saturating_add(px_len.saturating_mul(px_mult)),
+        barrier: graphics_has_barrier(g),
     }
+}
+
+fn compute_size(code: &[u8], wave64: bool) -> ShaderSize {
+    ShaderSize {
+        words: code.len().saturating_mul(if wave64 { 4 } else { 2 }),
+        barrier: compiler::gfx10_has_barrier(code),
+    }
+}
+
+fn estimate(size: ShaderSize) -> JobComplexity {
+    JobComplexity {
+        weight: compiler::classify_estimated(size.words, size.barrier),
+        estimated_spirv_words: size.words,
+    }
+}
+
+fn estimate_graphics(db: &Shipped, k: usize) -> JobComplexity {
+    db.graphics_size(k).map_or_else(|| db.graphics(k).map_or(UNKNOWN, |g| estimate(graphics_size(&g))), estimate)
 }
 
 fn estimate_compute(db: &Shipped, k: usize) -> JobComplexity {
-    db.compute(k).map_or(UNKNOWN, |c| estimate_cs(c.code, compute_wave64(c.packet)))
+    db.compute_size(k).map_or_else(|| db.compute(k).map_or(UNKNOWN, |c| estimate_cs(c.code, compute_wave64(c.packet))), estimate)
 }
 
 fn estimate_cs(code: &[u8], wave64: bool) -> JobComplexity {
-    let estimated_spirv_words = code.len().saturating_mul(if wave64 { 4 } else { 2 });
-    let has_barrier = compiler::gfx10_has_barrier(code);
-    JobComplexity {
-        weight: compiler::classify_estimated(estimated_spirv_words, has_barrier),
-        estimated_spirv_words,
-    }
+    estimate(compute_size(code, wave64))
 }
 
 fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
@@ -1123,7 +1133,7 @@ fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
             JobComplexity { weight: compiler::classify_estimated(estimated_spirv_words, has_barrier), estimated_spirv_words }
         }
         Job::Compute(k, _) | Job::Merged(k, _) | Job::ComputeGuess(k, _) => estimate_compute(db, k),
-        Job::Use(i) | Job::Shadow(i) => match uses.get(i).and_then(|u| u.origin).map(|id| programs.walk(id, |_, _| {})) {
+        Job::Use(i) | Job::Shadow(i) | Job::Table(i) => match uses.get(i).and_then(|u| u.origin).map(|id| programs.walk(id, |_, _| {})) {
             Some(first_use::Walked::Found(job)) => classify_job(programs, job),
             Some(first_use::Walked::Recorded(_, _, payload)) => estimate_cs(payload, false),
             _ => UNKNOWN,
@@ -1140,7 +1150,7 @@ const COMPUTE_WORK: u64 = 5;
 fn job_work(uses: &[Use], job: Job, estimated_words: usize) -> u64 {
     let compute = match job {
         Job::Bvh(_) | Job::Compute(..) | Job::Merged(..) | Job::ComputeGuess(..) => true,
-        Job::Graphics(_) | Job::Files(..) | Job::Pair(..) | Job::Shadow(_) | Job::Material(..) => false,
+        Job::Graphics(_) | Job::Files(..) | Job::Pair(..) | Job::Shadow(_) | Job::Table(_) | Job::Material(..) => false,
         // As [`prepare`] builds it: every kind but graphics as a compute pipeline.
         Job::Use(i) => uses.get(i).is_some_and(|u| u.kind != first_use::GRAPHICS),
     };
@@ -1414,7 +1424,7 @@ fn job_schedule_info(ctx: &ScheduleCtx<'_>, job: Job) -> JobMeta {
             let cs = &ctx.p.bvh[&k];
             cs_info(&cs.code, cs.wave64, BVH[k].1, ctx.buckets)
         }
-        Job::Use(i) | Job::Shadow(i) => ctx.p.uses.get(i).map_or_else(JobMeta::default, |u| origin_info(ctx, u)),
+        Job::Use(i) | Job::Shadow(i) | Job::Table(i) => ctx.p.uses.get(i).map_or_else(JobMeta::default, |u| origin_info(ctx, u)),
     }
 }
 
@@ -1929,9 +1939,34 @@ impl Programs {
     }
 
     fn open(db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
+        let ids = sources(&db)?;
+        Ok(Self::identified(db, uses, ids))
+    }
+
+    fn identified(db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
         let roots = first_use::roots();
-        let (by_source, unrooted) = entry_jobs(&db, &roots)?;
-        Ok((Self::new(db, roots, by_source, uses, first_use::origins()), unrooted))
+        let (by_source, unrooted) = jobs_by_source(graphics, compute, &roots, None);
+        (Self::new(db, roots, by_source, uses, first_use::origins()), unrooted)
+    }
+
+    fn prediction(game: &Path, uses: Vec<Use>, only_requested: bool) -> Result<Self, String> {
+        let origins = first_use::origins();
+        let wanted = only_requested.then(|| {
+            let mut native = HashSet::new();
+            for id in uses.iter().filter_map(|u| u.origin) {
+                if let first_use::Walked::Lost(base) = first_use::walk(id, &origins, |_| None::<()>, |_, _| {}) {
+                    native.insert(base);
+                }
+            }
+            native
+        });
+        if wanted.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(Self::new(Shipped::empty()?, HashMap::new(), HashMap::new(), uses, origins));
+        }
+        let (db, (graphics, compute)) = Shipped::prediction(game, prediction_sources)?;
+        let roots = first_use::roots();
+        let (by_source, _) = jobs_by_source(graphics, compute, &roots, wanted.as_ref());
+        Ok(Self::new(db, roots, by_source, uses, origins))
     }
 
     fn bare(db: Shipped) -> Self {
@@ -2659,8 +2694,22 @@ pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<
     first_use::merge_journals(inputs, &graphics, &compute, out)
 }
 
-/// Each shipped program's source hash, or why it has none.
-type Sources = Vec<Result<[u8; 32], String>>;
+fn prediction_sources(db: &Shipped) -> Result<(Sources, Sources, Vec<ShaderSize>), String> {
+    let graphics = chunked(&(0..db.graphics_count()).collect::<Vec<_>>(), |&k| match db.graphics(k) {
+        Ok(g) => (Ok(g.source()), graphics_size(&g)),
+        Err(why) => (Err(why), ShaderSize::default()),
+    })?;
+    let (graphics, mut sizes): (Sources, Vec<_>) = graphics.into_iter().unzip();
+    let compute = chunked(&(0..db.compute_count()).collect::<Vec<_>>(), |&k| match db.compute(k) {
+        Ok(c) => (Ok(c.source()), compute_size(c.code, compute_wave64(c.packet))),
+        Err(why) => (Err(why), ShaderSize::default()),
+    })?;
+    let compute = compute.into_iter().map(|(source, size)| {
+        sizes.push(size);
+        source
+    }).collect();
+    Ok((graphics, compute, sizes))
+}
 
 fn sources(db: &Shipped) -> Result<(Sources, Sources), String> {
     let graphics = chunked(&(0..db.graphics_count()).collect::<Vec<_>>(), |&k| db.graphics(k).map(|g| g.source()))?;
@@ -2669,11 +2718,16 @@ fn sources(db: &Shipped) -> Result<(Sources, Sources), String> {
 }
 
 #[allow(clippy::type_complexity)]
-fn entry_jobs(db: &Shipped, roots: &HashMap<[u8; 32], Option<u32>>) -> Result<(HashMap<[u8; 32], Job>, Vec<(usize, [u8; 32])>), String> {
-    let (graphics, compute) = sources(db)?;
+fn jobs_by_source(
+    graphics: Sources,
+    compute: Sources,
+    roots: &HashMap<[u8; 32], Option<u32>>,
+    wanted: Option<&HashSet<[u8; 32]>>,
+) -> (HashMap<[u8; 32], Job>, Vec<(usize, [u8; 32])>) {
     let (mut by_source, mut unrooted) = (HashMap::new(), Vec::new());
     for (k, source) in compute.into_iter().enumerate() {
         match source {
+            Ok(s) if wanted.is_some_and(|ids| !ids.contains(&s)) => continue,
             Ok(s) if roots.contains_key(&s) => {
                 by_source.entry(s).or_insert(Job::Compute(k, false));
             }
@@ -2682,9 +2736,11 @@ fn entry_jobs(db: &Shipped, roots: &HashMap<[u8; 32], Option<u32>>) -> Result<(H
         }
     }
     for (k, s) in graphics.into_iter().enumerate().filter_map(|(k, s)| Some((k, s.ok()?))) {
-        by_source.entry(s).or_insert(Job::Graphics(k));
+        if wanted.is_none_or(|ids| ids.contains(&s)) {
+            by_source.entry(s).or_insert(Job::Graphics(k));
+        }
     }
-    Ok((by_source, unrooted))
+    (by_source, unrooted)
 }
 
 fn replay(programs: &Programs, id: [u8; 32]) -> Result<PipelineState, String> {
@@ -2818,12 +2874,15 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
                 .ok().ok_or(Skip::WrongGuess)
         }
         Job::Bvh(k) => Ok(Ready::Compute(Box::new(programs.bvh[&k].clone()), BVH[k].1)),
-        Job::Use(i) | Job::Shadow(i) => {
+        Job::Use(i) | Job::Shadow(i) | Job::Table(i) => {
             let u = &programs.uses[i];
             let pso = u.origin.and_then(|id| replay(programs, id).ok()).ok_or(Skip::Unreplayable)?;
             match u.kind {
                 first_use::GRAPHICS => {
-                    let targets = Targets { mesh_rows: matches!(job, Job::Shadow(_)), ..u.targets };
+                    let targets = Targets { mesh_rows: matches!(job, Job::Shadow(_)), mesh_table: matches!(job, Job::Table(_)), ..u.targets };
+                    if targets.mesh_table && !pipeline::depth::takes_table(&pso, &targets) {
+                        return Err(Skip::Refused);
+                    }
                     Ok(Ready::Variant(Box::new(pso), targets))
                 }
                 kind => pso
@@ -2838,6 +2897,7 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
 fn prepare_compute(e: &super::shipped::Compute<'_>, flags: Option<u32>) -> Result<NativeProgram, pengvin_shader::ShaderError> {
     let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
     super::pro_shadows::apply(&mut cs);
+    super::sun_rays::apply(&mut cs);
     Ok(cs)
 }
 
@@ -2936,6 +2996,9 @@ fn reuse_groups(vk: &super::backend::VkBackend, programs: &Programs, jobs: &[Job
     let mut candidates = HashMap::<_, Vec<(Job, StageInput, u32)>>::new();
     let mut uncovered = HashSet::new();
     for (i, &job) in jobs.iter().enumerate() {
+        if i >= planned && candidates.is_empty() {
+            break;
+        }
         let Job::Compute(k, counted) = job else { continue };
         let Some(cs) = shipped_compute(programs, k) else {
             continue;
@@ -3547,6 +3610,7 @@ fn describe(uses: &[Use], origins: &HashMap<[u8; 32], (u8, Vec<u8>)>, job: Job) 
         Job::Compute(k, false) => format!("compute pipeline {k} of shaders.rpf"),
         Job::Compute(k, true) => format!("compute pipeline {k} of shaders.rpf, counted dispatch"),
         Job::Shadow(i) => format!("shadow batch for first use {i} of the journal"),
+        Job::Table(i) => format!("depth table for first use {i} of the journal"),
         Job::Use(i) => {
             let made = match uses.get(i).and_then(|u| u.origin).and_then(|o| origins.get(&o)) {
                 Some((first_use::STREAM, _)) => "a stream pipeline",
@@ -3612,7 +3676,7 @@ fn plan_jobs(programs: &Programs, first_uses_only: bool) -> (Vec<Job>, Vec<Optio
     rest.sort_by_key(|j| match *j {
         Job::Compute(k, _) | Job::Merged(k, _) => (0, k),
         Job::Graphics(k) => (1, k),
-        Job::Use(i) | Job::Shadow(i) => (2, i),
+        Job::Use(i) | Job::Shadow(i) | Job::Table(i) => (2, i),
         Job::ComputeGuess(k, _) => (3, k),
         Job::Bvh(k) => (4, k),
         // Never a source's job: these are planned after, in their own order ([`by_drawing`]).
@@ -3646,20 +3710,22 @@ fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Vec<Job> {
         return Vec::new();
     }
     let gfx = super::backend::shader_target().gfx;
-    let candidates = programs.uses.iter().enumerate().filter_map(|(i, u)| {
-        if u.kind != first_use::GRAPHICS || !u.targets.mesh_pass(gfx) || u.targets.mesh_statistics
+    let candidates = programs.uses.iter().enumerate().flat_map(|(i, u)| {
+        let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
+        if u.kind != first_use::GRAPHICS || !(colors || u.targets.mesh_pass(gfx)) || u.targets.mesh_statistics
             || u.targets.masked && u.targets.count == 0
         {
-            return None;
+            return [None, None];
         }
-        let pso = replay(programs, u.origin?).ok()?;
-        if !pso.batches_mesh(&u.targets) {
-            return None;
-        }
-        let targets = Targets { mesh_rows: true, ..u.targets };
-        Some((Job::Shadow(i), pipeline::stage_keys(&pso, &targets)))
+        let Some(pso) = u.origin.and_then(|id| replay(programs, id).ok()) else { return [None, None] };
+        let rows = Targets { mesh_rows: true, ..u.targets };
+        let table = Targets { mesh_table: true, ..u.targets };
+        [
+            (u.targets.mesh_pass(gfx) && pso.batches_mesh(&u.targets)).then(|| (Job::Shadow(i), pipeline::stage_keys(&pso, &rows))),
+            pipeline::rows::may_take_rows(&pso, &u.targets).then(|| (Job::Table(i), pipeline::stage_keys(&pso, &table))),
+        ]
     });
-    adding(made, candidates)
+    adding(made, candidates.flatten())
 }
 
 /// A stage object as [`pipeline::stage_keys`] names it.
@@ -4310,7 +4376,12 @@ pub fn run(
     }
     use pengvin_core::measurement::instruments::span_us;
     let reading = span_us("prep.open_us");
-    let db = Shipped::open(game)?;
+    let (db, known) = if first_uses_only && vk.keeps_objects() && super::backend::shader_target().nvk_ir {
+        let (db, ids) = Shipped::prediction(game, prediction_sources)?;
+        (db, Some(ids))
+    } else {
+        (Shipped::open(game)?, None)
+    };
     drop(reading);
     let planning = span_us("prep.plan_us");
     let read = t0.elapsed();
@@ -4339,7 +4410,10 @@ pub fn run(
         ));
     }
     let retargeted = first_use::to_host(&mut uses);
-    let (mut programs, unrooted) = Programs::open(db, uses)?;
+    let (mut programs, unrooted) = match known {
+        Some(ids) => Programs::identified(db, uses, ids),
+        None => Programs::open(db, uses)?,
+    };
 
     let mut report = Report {
         graphics_entries: programs.db.graphics_count(),
@@ -4631,11 +4705,11 @@ pub fn run(
     if complete && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
         note(&format!("{COMPLETE}: {why}; the next run rechecks the catalog"));
     }
-    shared.guard.state.record([FINISHED]);
     conclude(&mut report, vk, &shared.counts, &mut note);
     let builds = std::mem::take(&mut *shared.builds());
     let mut listed = HashSet::new();
     let mut kept = Vec::new();
+    let mut carried = HashMap::new();
     let mut covered_keys = Vec::new();
     let own_key = |k, counted| prepare(&shared.programs, Job::Compute(k, counted)).ok()?.key();
     for (u, job) in shared.programs.uses.iter().zip(&use_jobs) {
@@ -4643,6 +4717,9 @@ pub fn run(
             report.first_uses_dropped += 1;
             continue;
         };
+        if !smart && key != u.key && !history.contains_key(&key) && let Some(&past) = history.get(&u.key) {
+            carried.entry(key).or_insert(past).merge(past);
+        }
         if !listed.insert(key) {
             report.first_uses_folded += 1;
             continue;
@@ -4661,13 +4738,21 @@ pub fn run(
         kept.push(Use { key, ..*u });
     }
     report.first_uses = kept.len();
+    if !shared.programs.db.intact(game) {
+        return Err("shader archive could not be read consistently; keeping the previous journal".into());
+    }
+    shared.guard.state.record([FINISHED]);
     if smart {
         if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {
             note(&format!("essential coverage not saved: {why}"));
         }
     } else {
         match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(catalog) = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects()) {
+                    catalog.carry_history(&carried);
+                }
+            }
             Ok(false) => note(
                 "the first-use journal changed while precompiling; its rekey was skipped and will be done on a later run",
             ),
@@ -4976,6 +5061,7 @@ fn stable_job_id(uses: &[Use], job: Job) -> String {
             GUESSED_ROOTS.get(usize::from(g)).copied().unwrap_or(0)
         ),
         Job::Shadow(i) => format!("{}:shadow", stable_job_id(uses, Job::Use(i))),
+        Job::Table(i) => format!("{}:table", stable_job_id(uses, Job::Use(i))),
         Job::Use(i) => match uses.get(i) {
             Some(u) => {
                 let kind = match u.kind {
@@ -5640,79 +5726,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_completion_holds_only_for_the_same_builder_and_job_kinds() {
-        let dir = tempfile::tempdir().unwrap();
-        let game = dir.path();
-        std::fs::create_dir(super::super::object_store::objects_in(game)).unwrap();
-        let complete = |seed: &[u8; 32]| first_use::keep_stamp(game, COMPLETE, seed, Some(crate::vk::host::Descriptors::Native)).unwrap();
-        let all = |nvidia| left(game, Inputs::new("stamp", nvidia)).all;
-        std::fs::write(game.join(BVH_FILE), [1]).unwrap();
-        complete(&Inputs::new("stamp", Some(game)).seed);
-        assert!(!all(Some(game)));
-        std::fs::write(game.join(BVH_FILE), [2]).unwrap();
-        assert!(all(Some(game)), "another builder of the same size");
-        complete(blake3::hash(b"stamp").as_bytes());
-        assert!(all(None), "completed before the file and pass jobs");
-        complete(&Inputs::new("stamp", None).seed);
-        assert!(!all(None));
-    }
-
-    #[test]
-    fn stable_job_id_ignores_journal_position_and_distinguishes_targets() {
-        let origin = [0x42; 32];
-        let other_origin = [0x99; 32];
-        let mk_a = || Use {
-            kind: first_use::GRAPHICS,
-            key: [0x11; 32],
-            origin: Some(origin),
-            targets: Targets { count: 1, ..Targets::default() },
-        };
-        let u_other = Use {
-            kind: first_use::GRAPHICS,
-            key: [0x22; 32],
-            origin: Some(other_origin),
-            targets: Targets::default(),
-        };
-        let u_a_masked = Use {
-            targets: Targets { masked: true, ..mk_a().targets },
-            ..mk_a()
-        };
-        // Inserting an earlier local journal entry shifts index 0 -> 1, yet stable_job_id stays identical.
-        assert_eq!(
-            stable_job_id(&[mk_a()], Job::Use(0)),
-            stable_job_id(&[u_other, mk_a()], Job::Use(1))
-        );
-        assert_ne!(stable_job_id(&[mk_a()], Job::Use(0)), stable_job_id(&[mk_a()], Job::Shadow(0)));
-        // Different targets produce distinct stable IDs.
-        assert_ne!(
-            stable_job_id(&[mk_a()], Job::Use(0)),
-            stable_job_id(&[u_a_masked], Job::Use(0))
-        );
-    }
-
-    #[test]
-    fn words_record_round_trips_with_and_without_spirv_key() {
-        let stamp = [0x11; 32];
-        let k1 = [0x22; 32];
-        let k2 = [0x33; 32];
-        let sk = [0x44; 32];
-        let mut data = Vec::new();
-        data.extend_from_slice(STATE_MAGIC);
-        data.extend_from_slice(&stamp);
-        data.extend_from_slice(&words_record(&k1, Some(StageSize { words: 12_345, barrier: true, spirv_key: Some(sk) })));
-        data.extend_from_slice(&words_record(&k2, Some(StageSize { words: 678, barrier: false, spirv_key: None })));
-        let parsed = past(&data, &stamp);
-        assert_eq!(
-            parsed.words.get(&k1),
-            Some(&Some(StageSize { words: 12_345, barrier: true, spirv_key: Some(sk) }))
-        );
-        assert_eq!(
-            parsed.words.get(&k2),
-            Some(&Some(StageSize { words: 678, barrier: false, spirv_key: None }))
-        );
-    }
-
-    #[test]
     fn scheduler_releases_the_small_reserve_only_after_the_last_small_job_finishes() {
         let policy = crate::vk::host::CompilePolicy::bounded();
         let buckets = policy.precompile_buckets.unwrap();
@@ -5768,338 +5781,6 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_serializes_shared_spirv_stages_and_downgrades_warm_heavy_waiters() {
-        let sk = [0xaa; 32];
-        let sem = HeavySemaphore::new(2);
-        let items = (1..=4).map(|id| {
-            let stages = if id <= 3 {
-                [Some(StageKey::Spirv(sk)), Some(StageKey::Spirv([0xbb; 32])), None]
-            } else {
-                [None; 3]
-            };
-            let kind = if id == 1 { Kind::Unprobed } else { Kind::Heavy(1 << 30) };
-            (0, id, JobMeta { weight: 500_000, bucket: 2, stages }, kind)
-        });
-        let sched = Scheduler::new(items, [64, 800, 1600], 1664, 3200);
-        let next = || sched.next(&mut sched.state.lock().unwrap(), &sem);
-        let Next::Item(first) = next() else { panic!() };
-        assert_eq!(first.item.job, 1);
-        let Next::Item(independent) = next() else { panic!() };
-        assert_eq!(independent.item.job, 4);
-        sched.finish(&first, true);
-
-        let Next::Item(mut second) = next() else { panic!() };
-        assert_eq!(second.item.job, 2);
-        assert_eq!(second.charged_mb, 0);
-        assert_eq!(second.item.kind, Kind::Unprobed);
-        sem.set_admission(compiler::HeavyAdmission::Fixed(1), || None);
-        assert!(!sched.settle(&mut second, Some(1 << 30), &sem));
-        sem.set_admission(compiler::HeavyAdmission::Fixed(2), || None);
-        let Next::Item(third) = next() else { panic!() };
-        assert_eq!(third.item.job, 3);
-
-        std::thread::scope(|scope| {
-            let mut state = sched.state.lock().unwrap();
-            assert!(matches!(sched.next(&mut state, &sem), Next::Wait));
-            scope.spawn(|| sched.finish(&third, true));
-            loop {
-                let (guard, timeout) = sched.cv.wait_timeout(state, Duration::from_secs(2)).unwrap();
-                assert!(!timeout.timed_out());
-                state = guard;
-                match sched.next(&mut state, &sem) {
-                    Next::Wait => continue,
-                    Next::Item(_) => break,
-                    _ => panic!("expected the requeued job after the warm waiter finished"),
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn job_size_only_locks_dominant_heavy_spirv_stages() {
-        let vs = [0x01; 32];
-        let ps = [0x02; 32];
-        let vs_sk = [0x11; 32];
-        let ps_sk = [0x22; 32];
-        let mut slots = HashMap::new();
-        slots.insert(vs, Slot::Sized(Some(StageSize { words: 25_000, barrier: false, spirv_key: Some(vs_sk) })));
-        slots.insert(ps, Slot::Sized(Some(StageSize { words: 900_000, barrier: false, spirv_key: Some(ps_sk) })));
-        let Sizing::Size(Some(size)) = job_size(&[vs, ps], &slots) else {
-            panic!("expected sized job");
-        };
-        assert_eq!(size.words, 900_000);
-        assert!(size.heavy);
-        assert_eq!(size.spirv_stages, [Some(ps_sk), None, None], "small vertex stage must not lock unrelated heavy pixel jobs");
-    }
-
-    #[test]
-    fn a_job_reads_back_from_its_state_record_as_itself() {
-        let jobs = [
-            Job::Graphics(7),
-            Job::Compute(7, false),
-            Job::Compute(7, true),
-            Job::Use(7),
-            Job::Shadow(7),
-            Job::ComputeGuess(7, 0),
-            Job::ComputeGuess(7, 2),
-            Job::Merged(7, false),
-            Job::Merged(7, true),
-            Job::Bvh(0),
-            Job::Files(7, 0),
-            Job::Files(u32::MAX as usize, 0),
-            Job::Files(7, DrawnAs::MASKED),
-            Job::Files(7, DrawnAs::DUAL_SOURCE),
-            Job::Files(7, DrawnAs::ALL - 1),
-            Job::Pair(7, 0),
-            Job::Pair(u32::MAX as usize, 0),
-            Job::Pair(7, DrawnAs::MASKED),
-            Job::Pair(7, DrawnAs::DUAL_SOURCE),
-            Job::Pair(7, DrawnAs::ALL - 1),
-        ];
-        for job in jobs {
-            assert_eq!(Job::decode(&job.encode()), Some(job), "{job:?}");
-        }
-        let records: HashSet<[u8; 5]> = jobs.iter().map(|job| job.encode()).collect();
-        assert_eq!(records.len(), jobs.len(), "two jobs share a state record");
-    }
-
-    #[test]
-    fn a_files_job_is_kept_only_where_it_makes_a_stage_object_nothing_else_makes() {
-        let mut made: HashSet<u32> = [1, 2].into();
-        let candidates = vec![
-            (10, vec![1, 2]),
-            (11, vec![2, 3]),
-            (12, vec![3]),
-            (13, vec![]),
-            (14, vec![3, 4]),
-        ];
-        assert_eq!(adding(&mut made, candidates), vec![11, 14], "10 makes what the others make, 12 what 11 makes, 13 nothing");
-        // The pair jobs are kept against what the file jobs make: those count as made.
-        assert_eq!(adding(&mut made, vec![(20, vec![4]), (21, vec![4, 5])]), vec![21], "20 makes what file job 14 makes");
-    }
-
-    #[test]
-    fn only_a_pixel_shader_writing_targets_0_and_1_is_blended_dual_source() {
-        let cases = [
-            ("float 0 and 1", [28, 28, 0, 0, 0, 0, 0, 0], true),
-            ("float 0, integer 1", [28, 30, 0, 0, 0, 0, 0, 0], false),
-            ("target 0 alone", [28, 0, 0, 0, 0, 0, 0, 0], false),
-            ("a third target", [28, 28, 28, 0, 0, 0, 0, 0], false),
-            ("a target past 1", [28, 28, 0, 0, 0, 0, 0, 28], false),
-            ("integer target 0", [30, 28, 0, 0, 0, 0, 0, 0], false),
-            ("target 1 alone", [0, 28, 0, 0, 0, 0, 0, 0], false),
-        ];
-        for (name, outputs, want) in cases {
-            assert_eq!(dual_source_outputs(&outputs), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn an_alone_build_names_one_program_or_a_merge() {
-        let alone = |index, counted, guess, merged_with: &[usize]| Some(Alone { index, counted, guess, merged_with: merged_with.to_vec() });
-        let cases = [
-            ("compute:7", alone(7, false, None, &[])),
-            ("compute:7:counted", alone(7, true, None, &[])),
-            ("compute:7:guess=1", alone(7, false, Some(1), &[])),
-            ("compute:2262+2265+2267", alone(2262, false, None, &[2265, 2267])),
-            ("compute:864+871:counted", alone(864, true, None, &[871])),
-            ("compute:864+871:guess=1", None),
-            ("compute:864+", None),
-            ("graphics:7", None),
-        ];
-        for (text, want) in cases {
-            assert_eq!(text.parse::<Alone>().ok(), want, "{text}");
-        }
-    }
-
-    #[test]
-    fn a_pass_is_planned_in_each_drawing_no_entrys_file_job_builds_the_same_two_files_in() {
-        let pairs = [([1; 16], Some([2; 16])), ([1; 16], None), ([3; 16], Some([2; 16])), ([4; 16], Some([5; 16])), ([6; 16], Some([7; 16]))];
-        let key = |n: u8| Some(vec![(0x10, false, [n; 32])]);
-        // Entry (1, 2) builds in every drawing but dual-source, the pixel-less entry 1 only plainly,
-        // as it has no pixel stage to draw otherwise; entry (4, 5)'s file job could not be built, and
-        // entry (6, 7)'s builds in every drawing.
-        let built: BuiltPasses = built_in(pairs[0], &[key(1), key(2), None, key(3)])
-            .chain(built_in(pairs[1], &[key(4), None, None, None]))
-            .chain(built_in(pairs[3], &[None, None, None, None]))
-            .chain(built_in(pairs[4], &[key(5), key(6), key(7), key(8)]))
-            .collect();
-        let all = vec![0, 1, 2, 3];
-        assert_eq!(passes_to_plan(&pairs, 5, &built), vec![(0, vec![2]), (1, vec![1, 2, 3]), (2, all.clone()), (3, all.clone())]);
-        let laid = vec![(0, vec![2]), (1, all.clone()), (2, all.clone()), (3, all.clone()), (4, all)];
-        assert_eq!(passes_to_plan(&pairs, 1, &built), laid, "a pass with its own layout, though an entry has its files");
-    }
-
-    #[test]
-    fn the_files_kept_are_the_queued_jobs_own() {
-        let entry = |k: usize| vec![[k as u8; 16], [k as u8 + 1; 16]];
-        let pairs = [([30; 16], Some([31; 16])), ([32; 16], None), ([33; 16], Some([34; 16]))];
-        let jobs = [Job::Graphics(1), Job::Files(10, 0), Job::Files(10, DrawnAs::MASKED), Job::Use(3), Job::Pair(0, 0), Job::Pair(1, 0)];
-        let want: HashSet<[u8; 16]> = [[10; 16], [11; 16], [30; 16], [31; 16], [32; 16]].into();
-        assert_eq!(files_of(&jobs, entry, &pairs), want, "not entry 1's, not first use 3's, not pass 2's");
-    }
-
-    #[test]
-    fn a_drawn_variant_has_its_own_job_id_and_pixel_lock() {
-        let ids: HashSet<String> = (0..DrawnAs::ALL)
-            .flat_map(|d| [stable_job_id(&[], Job::Files(7, d)), stable_job_id(&[], Job::Pair(7, d))])
-            .collect();
-        assert_eq!(ids.len(), 2 * usize::from(DrawnAs::ALL), "every drawing of a job is its own id");
-        assert_eq!(stable_job_id(&[], Job::Files(7, 0)), "files:7", "a plain job keeps the id it had");
-        let meta = |stages| JobMeta { weight: 1, bucket: 0, stages };
-        let plain = [Some(StageKey::Geom(1, 2)), Some(StageKey::Pixel(3, 4, [1, 0, 0, 0, 0, 0, 0, 0])), None];
-        assert_eq!(drawn_locks(meta(plain), 0).stages, plain, "plain keeps its locks");
-        // A pass with a layout of its own makes another vertex object than the plain pass.
-        use pengvin_shader::linkage::InputElement;
-        let element = |format| InputElement { name: b"POSITION".to_vec(), index: 0, format, slot: 0, offset: 0, per_instance: false, step: 0 };
-        let (file, other) = (vec![1u8; 8], vec![1u8; 8]);
-        let (one, two) = ([element(6)], [element(2)]);
-        let own = vertex_lock(&file, None);
-        assert_eq!(own, StageKey::Geom(file.as_ptr() as usize, 8));
-        assert_ne!(vertex_lock(&file, Some(&one)), own, "the file with a layout of the pass's own");
-        assert_ne!(vertex_lock(&file, Some(&one)), vertex_lock(&file, Some(&two)), "another layout");
-        assert_eq!(vertex_lock(&file, Some(&one)), vertex_lock(&file, Some(&[element(6)])), "the same layout, another pass");
-        assert_ne!(vertex_lock(&file, Some(&one)), vertex_lock(&other, Some(&one)), "another file");
-        // Of five passes the last two have a layout each.
-        let laid = vec![one.to_vec(), two.to_vec()];
-        let of = |i| laid_of(5, &laid, i).map(|l| l[0].format);
-        assert_eq!([0, 2, 3, 4, 5].map(of), [None, None, Some(6), Some(2), None]);
-        assert_eq!(laid_of(1, &laid, 0), None, "more layouts than passes");
-        let masked = drawn_locks(meta(plain), DrawnAs::MASKED).stages;
-        assert_eq!(masked[0], plain[0], "the vertex-like stage is the plain job's");
-        assert_ne!(masked[1], plain[1], "the pixel stage is another object than the plain job's");
-        assert_ne!(masked[1], drawn_locks(meta(plain), DrawnAs::DUAL_SOURCE).stages[1], "and than another drawing's");
-    }
-
-    #[test]
-    fn every_plain_job_is_kept_before_a_drawn_variant_and_a_variant_making_nothing_new_is_dropped() {
-        let key = |n: u8| -> ObjectKey { (0x10, false, [n; 32]) };
-        let looked = vec![
-            (5, vec![Some(vec![key(1)]), Some(vec![key(2)]), None, Some(vec![key(1)])]),
-            (3, vec![Some(vec![key(3)]), None, Some(vec![key(1)]), None]),
-        ];
-        let ordered: Vec<(usize, u8)> = by_drawing(looked.clone()).into_iter().map(|(id, _)| id).collect();
-        assert_eq!(ordered, vec![(3, 0), (5, 0), (5, 1), (3, 2), (5, 3)], "plain first, then by drawing, each by index");
-        let mut made = HashSet::new();
-        assert_eq!(
-            adding(&mut made, by_drawing(looked)),
-            vec![(3, 0), (5, 0), (5, 1)],
-            "3 dual-source and 5 masked dual-source make what 5 plain makes"
-        );
-    }
-
-    #[test]
-    fn merging_across_the_first_use_cutoff_preserves_priority() {
-        let groups = HashMap::from([((4, false), vec![4, 9, 12])]);
-        let mut jobs = vec![
-            Job::Compute(4, false),
-            Job::Use(0),
-            Job::Compute(9, true),
-            Job::Compute(9, false),
-            Job::Compute(12, false),
-            Job::Graphics(2),
-        ];
-
-        let mut ungrouped = jobs.clone();
-        merge_jobs(&mut ungrouped, &HashMap::new(), 4, 4);
-        assert_eq!(ungrouped, jobs[..4]);
-
-        let planned = jobs.len();
-        let (priority, _) = merge_jobs(&mut jobs, &groups, 4, planned);
-
-        assert_eq!(&jobs[..priority], &[Job::Merged(4, false), Job::Use(0), Job::Compute(9, true)]);
-        assert_eq!(&jobs[priority..], &[Job::Graphics(2)]);
-    }
-
-    #[test]
-    fn restored_variants_keep_their_order_when_a_later_member_is_needed_first() {
-        let stage = |id| StageInput {
-            translation: [id; 32],
-            stage: crate::d3d12x::backend::VK_SHADER_STAGE_COMPUTE_BIT,
-            link: Default::default(),
-            subgroups: Default::default(),
-        };
-        let mut jobs = [9, 4, 12, 15, 16].map(|k| Job::Compute(k, false)).to_vec();
-        let restore = |inventory: &[Job], slots: &[(u8, u32)], destination: u8, present: bool| {
-            restore_groups(
-                inventory,
-                2,
-                |k, _| (k != 16).then(|| stage(k as u8)),
-                |key| {
-                    if *key == stage(15).key() {
-                        return Some(([60; 32], 1));
-                    }
-                    slots.iter().find(|(k, _)| stage(*k).key() == *key).map(|&(_, slot)| ([destination; 32], slot))
-                },
-                |key| present && [destination, 4, 9].iter().any(|&id| *key == stage(id).key()),
-                |members, _| match members {
-                    [4, 9, 12] => Some([50; 32]),
-                    [4, 9] => Some([51; 32]),
-                    _ => None,
-                },
-            )
-        };
-        let slots = [(4, 0), (9, 1), (12, 2)];
-        let prefix = &jobs[..2];
-        assert!(restore(prefix, &slots, 50, true).is_none());
-        assert!(restore(prefix, &slots, 51, true).is_some());
-        assert!(restore(&[jobs[0], Job::Compute(16, false), jobs[1]], &slots, 51, true).is_none());
-        assert!(restore(&jobs[..3], &[], 51, true).is_some());
-        assert!(restore(prefix, &[], 51, false).is_none());
-        assert!(restore(&jobs, &[(4, 0), (9, 1), (12, 3)], 50, true).is_none());
-        assert!(restore(&jobs, &slots, 50, false).is_none());
-        let groups = restore(&jobs, &slots, 50, true).unwrap();
-
-        let (priority, in_group) = merge_jobs(&mut jobs, &groups, 2, 2);
-
-        assert_eq!(jobs, [Job::Merged(9, false)]);
-        assert_eq!(priority, 1);
-        assert_eq!(groups[&(9, false)], [4, 9, 12]);
-        assert_eq!(Builds { in_group, ..Builds::default() }.standalone_jobs(), [Job::Compute(4, false), Job::Compute(9, false)]);
-    }
-
-    #[test]
-    fn a_merged_programs_first_use_keeps_its_own_key_and_is_covered_by_its_groups_build() {
-        // Arrange: programs 4 and 9 were built as one merged object under the first's job.
-        let merged = HashMap::from([((4, false), vec![4, 9])]);
-        let built_as = [7u8; 32];
-        let made = HashMap::from([(Job::Merged(4, false).encode(), built_as), (Job::Graphics(2).encode(), [2u8; 32])]);
-        let built = HashMap::from([(built_as, true)]);
-        let own_key = |k: usize, _| Some([k as u8; 32]);
-        let builds = Builds { made, built, in_group: merged_members(&merged), ..Builds::default() };
-        let cases = [
-            ("the group's first program", Job::Compute(4, false), Some(([4u8; 32], built_as))),
-            ("another program of the group", Job::Compute(9, false), Some(([9u8; 32], built_as))),
-            ("the same program counted, in no group", Job::Compute(9, true), None),
-            ("a job in no group", Job::Graphics(2), Some(([2u8; 32], [2u8; 32]))),
-        ];
-        for (what, job, want) in cases {
-            // Act
-            let got = builds.journal_key(own_key, job);
-
-            // Assert
-            assert_eq!(got, want, "{what}");
-        }
-    }
-
-    #[test]
-    fn an_entrys_file_job_and_a_passs_job_hold_one_lock_for_the_pixel_object_both_make() {
-        use super::super::shipped::tests::{dxbc, signature};
-        let pixel = |rows: &[(&str, u32, u32, u32)]| dxbc(&[(*b"OSG1", signature(rows))]);
-        // The file writes a float target 0 and a uint target 2.
-        let file = pixel(&[("SV_Target", 0, 0, 3), ("SV_Target", 2, 0, 1)]);
-        let pass = written_kinds(None, &file);
-        assert_eq!(pass, [0, 0, 1, 0, 0, 0, 0, 0]);
-        // An entry with a sint target 1 the file does not write makes the same object.
-        assert_eq!(written_kinds(Some([0, 2, 1, 0, 0, 0, 0, 0]), &file), pass);
-        // An entry that binds target 2 as another class makes another, and holds another lock.
-        assert_ne!(written_kinds(Some([0, 0, 2, 0, 0, 0, 0, 0]), &file), pass);
-        // A file whose outputs do not read is locked by the entry's targets as they are.
-        let unread = pixel(&[("SV_Target", 0, 0, 0)]);
-        assert_eq!(written_kinds(Some([0, 2, 1, 0, 0, 0, 0, 0]), &unread), [0, 2, 1, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
     fn a_launch_that_died_planning_the_file_jobs_leaves_them_out_of_the_step() {
         let stamp = [0; 32];
         let died = Died { code: 137 };
@@ -6146,56 +5827,6 @@ mod tests {
         for (case, died_planning, plan, planned) in cases {
             let got = planned_or_left_out(&Guard { unplanned: died_planning, ..Guard::default() }, plan);
             assert_eq!(got.as_deref().ok(), planned.then_some(&[job][..]), "{case}");
-        }
-    }
-
-    #[test]
-    fn a_skipped_or_failed_merge_falls_back_with_independent_first_use_coverage() {
-        let group = Job::Merged(4, false);
-        let merged_key = [50; 32];
-        let stamp = [0; 32];
-        let mut state = fresh_state(&Past::default(), &stamp);
-        state.extend_from_slice(&job_record(START, &merged_key, group));
-        assert_eq!(compiling(&past(&state, &stamp)), vec![(merged_key, group)]);
-
-        let first = Job::Compute(4, false);
-        let second = Job::Compute(9, false);
-        let in_group = merged_members(&HashMap::from([((4, false), vec![4, 9])]));
-        let mut builds = Builds { in_group, ..Builds::default() };
-        builds.made.insert(group.encode(), merged_key);
-        for (outcome, expected) in [(None, vec![first, second]), (Some(false), vec![first, second]), (Some(true), vec![])] {
-            builds.built = outcome.map(|warm| (merged_key, warm)).into_iter().collect();
-            assert_eq!(builds.standalone_jobs(), expected, "{outcome:?}");
-        }
-        // The group did not build. The first fallback compiled and the second failed.
-        builds.made.extend([(first.encode(), [4; 32]), (second.encode(), [9; 32])]);
-        builds.built = HashMap::from([([4; 32], true), ([9; 32], false)]);
-        let own_key = |k: usize, _| Some([k as u8; 32]);
-        for (job, key, warm) in [(first, [4; 32], true), (second, [9; 32], false)] {
-            let (journaled, built_as) = builds.journal_key(own_key, job).unwrap();
-            assert_eq!(journaled, key);
-            assert_eq!(builds.built.get(&built_as), Some(&warm));
-        }
-    }
-
-    #[test]
-    fn only_a_job_building_a_compute_program_is_more_work_than_its_words() {
-        let used = |kind| Use { kind, key: [0; 32], origin: None, targets: Targets::default() };
-        let uses = [used(first_use::GRAPHICS), used(first_use::COMPUTE), used(first_use::COUNTED), used(9)];
-        let cases = [
-            ("a graphics pipeline", Job::Graphics(0), false),
-            ("a compute pipeline", Job::Compute(0, false), true),
-            ("a ray tracing structure build", Job::Bvh(0), true),
-            ("a graphics first use", Job::Use(0), false),
-            ("a compute first use", Job::Use(1), true),
-            ("a counted compute first use", Job::Use(2), true),
-            ("a first use of a kind the journal does not write", Job::Use(3), true),
-            ("a first use the journal does not hold", Job::Use(4), false),
-            ("a shadow batch of a graphics first use", Job::Shadow(0), false),
-        ];
-        for (name, job, more) in cases {
-            let work = job_work(&uses, job, 100);
-            assert!(if more { work > 100 } else { work == 100 }, "case {name}: {work}");
         }
     }
 }

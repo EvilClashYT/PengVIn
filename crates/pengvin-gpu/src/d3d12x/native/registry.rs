@@ -65,6 +65,15 @@ macro_rules! variants {
             ],
         }
     };
+    (Compute(Nvk, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            Rebased(".nvk", ["-DREBASED"], None, Plain) => [
+                ("", Some(false), ".validation"),
+                (".ftz", Some(true), ".validation")
+            ],
+        }
+    };
     (Compute(Rebased, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -106,6 +115,20 @@ shaders! {
     vehicle("vehicle.mesh", []) {
         stage: Mesh,
         matches: vehicle::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_skin4("vehicle.mesh", ["-DPENGVIN_SKIN4"]) {
+        stage: Mesh,
+        matches: vehicle_skin4_gfx103::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_nodeform("vehicle.mesh", ["-DPENGVIN_NO_DEFORM"]) {
+        stage: Mesh,
+        matches: vehicle_nodeform_gfx103::matches,
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
@@ -181,6 +204,15 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    cloud_density_gfx103("cloud_density.comp", ["-DPENGVIN_GFX103"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::CLOUDS,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     cloud_density("cloud_density.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::CLOUDS,
@@ -234,7 +266,7 @@ shaders! {
         automatic: true,
     }
 
-    radix_scatter("radix_scatter.comp", []) {
+    radix_scatter("radix_scatter.comp", ["-DAHEAD=16"]) {
         stage: Compute(Raw, F32),
         matches: radix_scatter::matches,
         architectures: &[Architecture::Rdna3, Architecture::Rdna4],
@@ -243,7 +275,7 @@ shaders! {
         automatic: true,
     }
 
-    radix_scatter_gfx103("radix_scatter.comp", ["-DTYPED_BUFFER_GFX103"]) {
+    radix_scatter_gfx103("radix_scatter.comp", ["-DTYPED_BUFFER_GFX103", "-DAHEAD=16"]) {
         stage: Compute(Raw, F32),
         matches: radix_scatter::matches,
         architectures: &[Architecture::Rdna2],
@@ -276,30 +308,40 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    temporal_resolve_fast("temporal_resolve.comp", ["-DTEMPORAL_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TEMPORAL_FAST,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    temporal_resolve_fast_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103", "-DTEMPORAL_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TEMPORAL_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    temporal_resolve_fast_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11", "-DTEMPORAL_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TEMPORAL_FAST,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     temporal_resolve("temporal_resolve.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::TEMPORAL,
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
-    }
-
-    lighting_outputs("temporal_resolve.comp", ["-DNEURAL_DIFFUSE"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        explicit: true,
-    }
-
-    lighting_outputs_no_half("temporal_resolve.comp", ["-DNEURAL_DIFFUSE", "-DNO_HALF_RES"]) {
-        stage: Compute(Raw, F32),
-        matches: lighting_outputs_no_half::matches,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        explicit: true,
+        automatic: true,
     }
 
     temporal_resolve_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103"]) {
@@ -308,6 +350,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     temporal_resolve_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11"]) {
@@ -354,12 +397,123 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    probe_shadow("probe_shadow.comp", []) {
+        stage: Compute(Nvk, F32),
+        matches: compute::PROBE_SHADOW,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    probe_shadow_gfx103("probe_shadow.comp", ["-DPROBE_TRACE_RAW"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::PROBE_SHADOW,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    screen_probes("screen_probes.comp", []) {
+        stage: Compute(Nvk, F32),
+        matches: compute::SCREEN_PROBES,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    screen_probes_fast_gfx103("screen_probes.comp", ["-DPROBE_TRACE_RAW", "-DSCREEN_PROBES_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SCREEN_PROBES_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    screen_probes_gfx103("screen_probes.comp", ["-DPROBE_TRACE_RAW"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SCREEN_PROBES,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    probe_gather_primary_fast_gfx103("probe_gather.comp", ["-DPROBE_TRACE_RAW", "-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::PROBE_GATHER_PRIMARY_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    probe_gather_primary("probe_gather.comp", ["-DPRIMARY"]) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
+        matches: compute::PROBE_GATHER_PRIMARY,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    probe_gather_cache_fast_gfx103("probe_gather.comp", ["-DPROBE_TRACE_RAW", "-DPROBE_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::PROBE_GATHER_CACHE_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    probe_gather_cache("probe_gather.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
+        matches: compute::PROBE_GATHER_CACHE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    ray_binning_fast_gfx103("ray_binning.comp", ["-DRAY_BINNING_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    ray_binning_fast_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11", "-DRAY_BINNING_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_FAST,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    ray_binning_fast_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12", "-DRAY_BINNING_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_FAST,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     ray_binning_gfx103("ray_binning.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     ray_binning_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11"]) {
@@ -466,12 +620,67 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    final_gather_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::GATHER_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    final_gather_transmission_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TRANSMISSION_FAST,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    final_gather_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::GATHER_FAST,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    final_gather_transmission_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TRANSMISSION_FAST,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    final_gather_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::GATHER_FAST,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    final_gather_transmission_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::TRANSMISSION_FAST,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     final_gather_gfx103("final_gather.comp", ["-DPENGVIN_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: compute::GATHER,
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     final_gather_transmission_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_TRANSMISSION"]) {
@@ -480,6 +689,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     final_gather_gfx11("final_gather.comp", ["-DPENGVIN_GFX11"]) {
@@ -504,6 +714,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     final_gather_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_TRANSMISSION"]) {
@@ -512,6 +723,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     irradiance_cache_shade_verify_gfx103("irradiance_cache_shade_verify.comp", []) {
@@ -538,6 +750,24 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
+    }
+
+    irradiance_cache_shade_verify_nvk("irradiance_cache_shade_verify.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::SHADE_VERIFY,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
         automatic: true,
     }
 
@@ -618,6 +848,15 @@ shaders! {
         automatic: true,
     }
 
+    irradiance_cache_shade_gfx12("irradiance_cache_shade_verify.comp", ["-DPENGVIN_GFX12", "-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADE,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     primary_shade_gfx103("primary_shade.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::PRIMARY_SHADE,
@@ -625,5 +864,50 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
+    }
+
+    primary_shade_gfx12("primary_shade.comp", ["-DPENGVIN_GFX12"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    irradiance_cache_shade_nvk("irradiance_cache_shade_verify.comp", ["-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::SHADE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 1,
+        uses_raw_desc: false,
+        automatic: false,
+    }
+
+    primary_shade_nvk("primary_shade.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: false,
     }
 }

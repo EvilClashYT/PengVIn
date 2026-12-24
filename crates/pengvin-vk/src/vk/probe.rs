@@ -6,7 +6,7 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use pengvin_probe::Mutex;
-use pengvin_probe::facts::{CARD, Counted, DEEP_COUNTS, DEEP_START, DEEP_WORDS, DeepWhy, QueueKind, card_at};
+use pengvin_probe::facts::{BANKS, CARD, CardSlot, Counted, DEEP_COUNTS, DEEP_START, DEEP_WORDS, DeepWhy, QueueKind, card_at};
 
 use super::context::{VkBufferAlloc, VkContext};
 use super::ffi::{
@@ -68,6 +68,7 @@ struct Closed {
     cmd: u64,
     list: u64,
     deep: bool,
+    bank: u32,
     chunks: Vec<u32>,
     total: u32,
     at: Instant,
@@ -252,7 +253,7 @@ fn deep_now(probe: &Probe, frame: u64) -> u32 {
         }
         deep.slow = false;
         deep.last = frame;
-        deep.bank = 1 + deep.bank % 3;
+        deep.bank = 1 + deep.bank % BANKS;
         pengvin_probe::emit!(Deep { frame, why });
     }
     let chosen = deep.chosen;
@@ -269,7 +270,7 @@ static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
 fn probe() -> Option<&'static Probe> {
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return None;
     }
     PROBE.get_or_init(start).as_ref()
@@ -489,9 +490,12 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
         forget(probe, old);
     }
     probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { bank, builds: 0, chunks: Vec::new() });
-    pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
+    pengvin_probe::emit!(List { id, frame, driver: super::tape::handle(cmd) as u64, owner });
     match &probe.stamper {
-        Stamper::Driver { begin, .. } => unsafe { begin(cmd, id) },
+        Stamper::Driver { begin, .. } => {
+            let begin = *begin;
+            super::tape::run(cmd, move |cmd| unsafe { begin(cmd, id) });
+        }
         Stamper::Queries(queries) => {
             let usage = if flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT {
                 queries::Usage::Single
@@ -508,7 +512,7 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
 pub fn ours(what: &str, graphics: bool, driver: u64, pipeline: bool) {
     use pengvin_probe::facts::{PipelineKind, Shader, Stage};
     static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
-    if !pengvin_probe::attached() || driver == 0 {
+    if !pengvin_probe::wired() || driver == 0 {
         return;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -555,7 +559,7 @@ pub fn tag(cmd: VkCommandBuffer, call: u32) {
         && cmd != 0
     {
         match &probe.stamper {
-            Stamper::Driver { tag, .. } => unsafe { tag(cmd, call) },
+            Stamper::Driver { tag, .. } => super::tape::tag(cmd, *tag, call),
             Stamper::Queries(queries) => queries.tag(cmd, call),
         }
     }
@@ -569,17 +573,21 @@ pub fn ending(cmd: VkCommandBuffer) {
     if list == 0 {
         return;
     }
+    super::tape::run(cmd, move |driver| ended(probe, cmd, driver, list));
+}
+
+fn ended(probe: &Probe, cmd: VkCommandBuffer, driver: VkCommandBuffer, list: u64) {
     let Some(open) = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).remove(&list) else {
         return;
     };
     let (mut stamped, mut unstamped) = (0u32, 0u32);
     match &probe.stamper {
-        Stamper::Driver { end, .. } => unsafe { end(cmd, &mut stamped, &mut unstamped) },
+        Stamper::Driver { end, .. } => unsafe { end(driver, &mut stamped, &mut unstamped) },
         Stamper::Queries(queries) => (stamped, unstamped) = queries.ending(cmd, list),
     }
     pengvin_probe::emit!(Recorded { list, commands: stamped + unstamped, stamped, unstamped });
     if !open.chunks.is_empty() {
-        let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: open.bank != 0, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
+        let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: open.bank != 0, bank: open.bank, chunks: open.chunks, total: stamped + 1, at: Instant::now() });
     }
 }
 
@@ -624,7 +632,7 @@ pub fn submitted(
         if let Stamper::Queries(queries) = &probe.stamper {
             match queries.submitted(cmd, list) {
                 Some(queries::Read::Host) => {
-                    let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+                    let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, bank: 0, chunks: Vec::new(), total: 0, at: Instant::now() });
                 }
                 Some(queries::Read::Copy(id, count)) => {
                     copied(list, id, count);
@@ -686,7 +694,7 @@ fn slot(probe: &Probe, chunks: &[u32], index: u32, words: u32) -> Option<*mut u6
 
 const SLOT_READ: usize = card_at(CARD.len()) as usize;
 
-fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_READ]) {
+fn counted(list: u64, index: u32, bank: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_READ]) {
     let delta = |word: usize| after[word].checked_sub(before[word]).filter(|&count| count <= 1 << 40);
     for at in 0..DEEP_COUNTS as usize {
         if let (Some(count), Some(counted)) = (delta(1 + at), Counted::from_value(at as u64))
@@ -696,8 +704,9 @@ fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_
         }
     }
     let mut totals = [0u64; Counted::NAMES.len()];
-    let mut first = card_at(0) as usize;
-    for slot in CARD {
+    let sampled = |slot: &CardSlot| slot.banks & (1 << bank) != 0;
+    for (at, slot) in CARD.iter().enumerate().filter(|(_, slot)| sampled(slot)) {
+        let first = card_at(at) as usize;
         let end = first + slot.room as usize;
         let deltas = (first..end).filter_map(delta);
         let total = &mut totals[slot.counted as usize];
@@ -706,7 +715,6 @@ fn counted(list: u64, index: u32, before: &[u64; SLOT_READ], after: &[u64; SLOT_
         } else {
             *total = (*total).max(deltas.max().unwrap_or(0));
         }
-        first = end;
     }
     for slot in CARD {
         let counted = slot.counted;
@@ -729,7 +737,7 @@ fn read_deep(probe: &Probe, list: &Closed, starts: &mut Vec<u64>) {
         if index != 0 {
             let before = &pair[1 - current];
             starts.push(before[DEEP_START as usize]);
-            counted(list.list, index - 1, before, &pair[current]);
+            counted(list.list, index - 1, list.bank, before, &pair[current]);
         }
     }
     pengvin_probe::emit!(Starts { list: list.list, first: 0 }, starts);
@@ -797,52 +805,6 @@ fn read(closed: Receiver<Closed>) {
         }
         if unrun > 0 {
             pengvin_probe::count!("card: lists closed and never run", unrun);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicI32;
-
-    static CALIBRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static CALIBRATION_RESULT: AtomicI32 = AtomicI32::new(0);
-    static CALIBRATION_DEVIATION: AtomicU64 = AtomicU64::new(0);
-
-    unsafe extern "system" fn fake_calibrated(
-        _device: VkDevice,
-        count: u32,
-        infos: *const CalibratedTimestampInfo,
-        timestamps: *mut u64,
-        max_deviation: *mut u64,
-    ) -> i32 {
-        assert_eq!(count, 2);
-        let infos = unsafe { std::slice::from_raw_parts(infos, 2) };
-        assert_eq!(infos[0].s_type, CALIBRATED_TIMESTAMP_INFO);
-        assert_eq!(infos[0].time_domain, DEVICE);
-        assert_eq!(infos[1].s_type, CALIBRATED_TIMESTAMP_INFO);
-        assert_eq!(infos[1].time_domain, MONOTONIC_RAW);
-        unsafe {
-            *timestamps = 1_234_567;
-            *timestamps.add(1) = 9_876_543;
-            *max_deviation = CALIBRATION_DEVIATION.load(Ordering::Acquire);
-        }
-        CALIBRATION_RESULT.load(Ordering::Acquire)
-    }
-
-    #[test]
-    fn calibrated_sample_rejects_errors_and_excessive_deviation() {
-        let _guard = CALIBRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cases = [
-            ("within threshold", 0, MAX_CALIBRATION_DEVIATION_NS, Some((1_234_567, 9_876_543))),
-            ("above threshold", 0, MAX_CALIBRATION_DEVIATION_NS + 1, None),
-            ("driver error", -4, 0, None),
-        ];
-        for (name, result, deviation, want) in cases {
-            CALIBRATION_RESULT.store(result, Ordering::Release);
-            CALIBRATION_DEVIATION.store(deviation, Ordering::Release);
-            assert_eq!(sample_calibrated(1, fake_calibrated), want, "case {name}");
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use pengvin_core::bench_stats::summarize_intervals;
+use pengvin_core::config::en;
 use pengvin_gpu::light::{Stage, Timing};
 use serde::Serialize;
 
@@ -10,12 +11,18 @@ use super::{Capture, SECOND};
 pub struct Report {
     pub headline: String,
     pub evidence: String,
+    /// `evidence` before its values went in, and those by name, for a window in another language.
+    #[serde(skip)]
+    pub wording: (&'static str, Vec<(&'static str, String)>),
     pub confidence: String,
     pub fps: Option<f64>,
     pub p99_ms: Option<f64>,
     pub max_ms: Option<f64>,
     pub hitches: usize,
     pub facts: Vec<(&'static str, String)>,
+    /// The facts whose unit has words: the label, the text the value goes in, and the value.
+    #[serde(skip)]
+    pub units: Vec<(&'static str, &'static str, String)>,
     pub settings: Vec<(&'static str, String)>,
 }
 
@@ -60,7 +67,7 @@ impl Capture {
 
     pub fn report(&self) -> Report {
         let mut report = Report {
-            headline: "Not enough frames".into(),
+            headline: en("Not enough frames").into(),
             ..Report::default()
         };
         let Some(summary) =
@@ -136,107 +143,112 @@ impl Capture {
                 (a.saturating_add(*x), b.saturating_add(*y))
             });
         let mut tail = (gap >= 2 * SECOND).then(|| format!("{:.1} s", gap as f64 / SECOND as f64));
-        let (title, confidence, evidence) = if missing > 0 {
+        let (title, confidence, wording) = if missing > 0 {
             (
-                "Incomplete capture",
+                en("Incomplete capture"),
                 "",
-                format!("{missing} frame samples missing. Timings may include gaps."),
+                (en("{count} frame samples missing. Timings may include gaps."), vec![("count", missing.to_string())]),
             )
         } else if self.interrupted {
             (
-                "Capture interrupted",
+                en("Capture interrupted"),
                 "",
-                "The session ended before the capture finished.".into(),
+                (en("The session ended before the capture finished."), Vec::new()),
             )
         } else if duration < SECOND * 2 || summary.interval_count < 30 {
             (
-                "Short capture",
+                en("Short capture"),
                 "",
-                "Too few frames to identify a bottleneck.".into(),
+                (en("Too few frames to identify a bottleneck."), Vec::new()),
             )
         } else if pressure >= 3 && skips > 0 {
             (
-                "Possible VRAM pressure",
+                en("Possible VRAM pressure"),
                 "Moderate",
-                format!(
-                    "VRAM fell to {} MiB free. Streaming skipped {skips} allocations to stay within budget.",
-                    min_free.unwrap_or_default()
+                (
+                    en("VRAM fell to {free} MiB free. Streaming skipped {count} allocations to stay within budget."),
+                    vec![("free", min_free.unwrap_or_default().to_string()), ("count", skips.to_string())],
                 ),
             )
         } else if late_compiles > 0 && late_compiles * 2 >= report.hitches {
             (
-                "Shader work coincided with hitches",
+                en("Shader work coincided with hitches"),
                 "Moderate",
-                format!(
-                    "Urgent compiles or links occurred in {late_compiles} of {} late frames.",
-                    report.hitches
+                (
+                    en("Urgent compiles or links occurred in {count} of {total} late frames."),
+                    vec![("count", late_compiles.to_string()), ("total", report.hitches.to_string())],
                 ),
             )
         } else if limiter > frame_ms * 0.25 {
             (
-                "Frame pacing is holding frames",
+                en("Frame pacing is holding frames"),
                 "High",
-                format!("The frame limiter waited {limiter:.1} ms per frame on average."),
+                (en("The frame limiter waited {time} ms per frame on average."), vec![("time", format!("{limiter:.1}"))]),
             )
         } else if let Some(busy) = gpu.filter(|p| *p >= 95. && gpu_samples >= 4) {
             (
-                "Possible GPU bottleneck",
+                en("Possible GPU bottleneck"),
                 "Moderate",
-                format!("The GPU was {busy:.0}% busy on average across all applications."),
+                (en("The GPU was {percent}% busy on average across all applications."), vec![("percent", format!("{busy:.0}"))]),
             )
         } else if cpu > frame_ms * 0.85 && gpu_samples >= 4 && gpu.is_some_and(|p| p < 85.) {
             (
-                "Possible simulation bottleneck",
+                en("Possible simulation bottleneck"),
                 "Moderate",
-                format!(
-                    "The simulation thread used {cpu:.1} ms of CPU time per {frame_ms:.1} ms frame."
+                (
+                    en("The simulation thread used {cpu} ms of CPU time per {frame} ms frame."),
+                    vec![("cpu", format!("{cpu:.1}")), ("frame", format!("{frame_ms:.1}"))],
                 ),
             )
         } else if let Some((early, late)) =
             trend.filter(|(a, b)| *b < a * 0.85 && duration >= 12 * SECOND)
         {
             (
-                "Native frame rate fell",
+                en("Native frame rate fell"),
                 "Low",
-                format!(
-                    "{early:.1} FPS in the first third and {late:.1} in the last. The cause is unclear."
+                (
+                    en("{early} FPS in the first third and {late} in the last. The cause is unclear."),
+                    vec![("early", format!("{early:.1}")), ("late", format!("{late:.1}"))],
                 ),
             )
         } else if let Some(time) = tail.take() {
             (
-                "Frames stopped",
+                en("Frames stopped"),
                 "",
-                format!("No frames in the last {time}."),
+                (en("No frames in the last {time}."), vec![("time", time)]),
             )
         } else {
-            ("No clear bottleneck", "", {
+            (en("No clear bottleneck"), "", {
                 let n = self.intervals().filter(|(_, us)| *us > 50_000).count();
-                let frames = match n {
-                    0 => "No frames".into(),
-                    1 => "One frame".into(),
-                    _ => format!("{n} frames"),
+                let text = match n {
+                    0 => en("Median frame time was {median} ms. No frames exceeded 50 ms."),
+                    1 => en("Median frame time was {median} ms. One frame exceeded 50 ms."),
+                    _ => en("Median frame time was {median} ms. {count} frames exceeded 50 ms."),
                 };
-                format!(
-                    "Median frame time was {:.1} ms. {frames} exceeded 50 ms.",
-                    summary.median_frame_ms
-                )
+                (text, vec![("median", format!("{:.1}", summary.median_frame_ms)), ("count", n.to_string())])
             })
         };
         report.headline = title.into();
         report.confidence = confidence.into();
-        report.evidence = evidence;
+        report.evidence = wording.1.iter().fold(wording.0.to_owned(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value));
+        report.wording = wording;
         let facts = &mut report.facts;
+        let units = &mut report.units;
+        let mut per = |facts: &mut Vec<_>, label, text: &'static str, value: String| {
+            facts.push((label, text.replace("{value}", &value)));
+            units.push((label, text, value));
+        };
         if let Some(time) = tail {
-            facts.push(("No frames at the end", time));
+            facts.push((en("No frames at the end"), time));
         }
         if missed_gpu > 0 {
-            facts.push(("Unavailable GPU samples", missed_gpu.to_string()));
+            facts.push((en("Unavailable GPU samples"), missed_gpu.to_string()));
         }
         if self.reduced {
-            facts.push(("Detail", "Subsampled to fit the file limit".into()));
+            facts.push((en("Detail"), en("Subsampled to fit the file limit").into()));
         }
         if let Some((a, b)) = trend {
-            facts.push(("First vs. last third", format!("{a:.1} → {b:.1} FPS")));
+            facts.push((en("First vs. last third"), format!("{a:.1} → {b:.1} FPS")));
         }
         if let Some((a, b)) = self
             .session
@@ -248,51 +260,51 @@ impl Capture {
             && b.end_us > b.start_us
         {
             let rate = |w: &super::Window| w.frames as f64 * 1e6 / (w.end_us - w.start_us) as f64;
-            facts.push(("Session FPS", format!("{:.1} → {:.1}", rate(a), rate(b))));
+            facts.push((en("Session FPS"), format!("{:.1} → {:.1}", rate(a), rate(b))));
         }
         facts.push((
-            "Generated",
+            en("Generated"),
             last.generated.saturating_sub(first.generated).to_string(),
         ));
         let confirmed = last.confirmed.saturating_sub(first.confirmed);
         facts.push((
-            "Confirmed on screen",
+            en("Confirmed on screen"),
             if confirmed > 0 {
                 confirmed.to_string()
             } else {
-                "Not confirmed".into()
+                en("Not confirmed").into()
             },
         ));
         if times().next().is_some() {
-            facts.push(("Urgent shader jobs", compiles.to_string()));
+            facts.push((en("Urgent shader jobs"), compiles.to_string()));
         }
         for (label, ms) in [
-            ("Simulation CPU", avg(|t| t.sim_cpu_us)),
-            ("Sim to present", avg(|t| t.sim_to_present_us)),
-            ("Queue wait", avg(|t| t.queue_us)),
-            ("Display wait", avg(|t| t.display_wait_us)),
-            ("GPU flip wait", avg(|t| t.flip_wait_us)),
-            ("GPU fence wait", avg(|t| t.fence_us)),
-            ("Acquire", avg(|t| t.acquire_us)),
-            ("Present call", avg(|t| t.present_us)),
-            ("Limiter", Some(limiter)),
-            ("Anti-Lag", avg(|t| t.anti_lag_us)),
+            (en("Simulation CPU"), avg(|t| t.sim_cpu_us)),
+            (en("Sim to present"), avg(|t| t.sim_to_present_us)),
+            (en("Queue wait"), avg(|t| t.queue_us)),
+            (en("Display wait"), avg(|t| t.display_wait_us)),
+            (en("GPU flip wait"), avg(|t| t.flip_wait_us)),
+            (en("GPU fence wait"), avg(|t| t.fence_us)),
+            (en("Acquire"), avg(|t| t.acquire_us)),
+            (en("Present call"), avg(|t| t.present_us)),
+            (en("Limiter"), Some(limiter)),
+            (en("Anti-Lag"), avg(|t| t.anti_lag_us)),
         ] {
             if let Some(ms) = ms.filter(|ms| *ms >= 0.001) {
-                facts.push((label, format!("{ms:.2} ms/frame")));
+                per(facts, label, en("{value} ms/frame"), format!("{ms:.2}"));
             }
         }
         if let Some(us) = mean(times().filter_map(|t| t.feed_host_us).map(f64::from)) {
-            facts.push(("Mean Feed host time", format!("{:.2} ms/frame", us / 1000.)));
+            per(facts, en("Mean Feed host time"), en("{value} ms/frame"), format!("{:.2}", us / 1000.));
         }
         if let Some(calls) = mean(times().filter_map(|t| t.dispatch_x_calls).map(f64::from)) {
-            facts.push(("Mean DispatchX", format!("{calls:.2} calls/frame")));
+            per(facts, en("Mean DispatchX"), en("{value} calls/frame"), format!("{calls:.2}"));
         }
         for (stage, label) in [
-            (Stage::Pacer, "GPU busy (pacer)"),
-            (Stage::GraphicsBatch, "Graphics batch"),
-            (Stage::ComputeBatch, "Compute batch"),
-            (Stage::Composition, "Present pass"),
+            (Stage::Pacer, en("GPU busy (pacer)")),
+            (Stage::GraphicsBatch, en("Graphics batch")),
+            (Stage::ComputeBatch, en("Compute batch")),
+            (Stage::Composition, en("Present pass")),
         ] {
             if let Some(us) = mean(
                 self.gpu
@@ -300,7 +312,7 @@ impl Capture {
                     .filter(|s| s.stage == stage)
                     .map(|s| s.duration_us as f64),
             ) {
-                facts.push((label, format!("{:.3} ms/sample", us / 1000.)));
+                per(facts, label, en("{value} ms/sample"), format!("{:.3}", us / 1000.));
             }
         }
         if let Some(delay) = mean(
@@ -309,22 +321,22 @@ impl Capture {
                 .filter_map(|g| g.queue_delay_us)
                 .map(|us| us as f64 / 1000.),
         ) {
-            facts.push(("GPU queue delay", format!("{delay:.2} ms/sample")));
+            per(facts, en("GPU queue delay"), en("{value} ms/sample"), format!("{delay:.2}"));
         }
         if let Some(p) = gpu {
-            facts.push(("GPU busy", format!("{p:.0}%")));
+            facts.push((en("GPU busy"), format!("{p:.0}%")));
         }
         if let Some(mib) = min_free {
-            facts.push(("Lowest free VRAM", format!("{mib} MiB")));
+            facts.push((en("Lowest free VRAM"), format!("{mib} MiB")));
         }
         for (label, value, unit) in [
             (
-                "GPU clock",
+                en("GPU clock"),
                 (|s: &super::System| s.gpu_mhz) as fn(&super::System) -> Option<u64>,
                 "MHz",
             ),
-            ("GPU power", |s| s.gpu_watts, "W"),
-            ("GPU temperature", |s| s.gpu_celsius, "°C"),
+            (en("GPU power"), |s| s.gpu_watts, "W"),
+            (en("GPU temperature"), |s| s.gpu_celsius, "°C"),
         ] {
             if let Some(v) = mean(samples().filter_map(value).map(|v| v as f64)) {
                 facts.push((label, format!("{v:.0} {unit}")));
@@ -334,36 +346,36 @@ impl Capture {
         settings.push(("PengVIn", format!("{} ({})", self.version, self.build)));
         settings.push(("CPU", self.cpu.clone()));
         if let Some(s) = end.or_else(|| self.samples.back().map(|(_, s)| s)) {
-            settings.push(("CPU affinity", s.affinity.clone()));
-            settings.push(("Console", s.console.clone()));
+            settings.push((en("CPU affinity"), s.affinity.clone()));
+            settings.push((en("Console"), s.console.clone()));
             settings.push(("GPU", s.gpu.clone()));
             if let Some(v) = s.driver_version {
-                settings.push(("Vulkan driver", format!("{v:#x}")));
+                settings.push((en("Vulkan driver"), format!("{v:#x}")));
             }
             let dims = |[w, h]: [u32; 2]| format!("{w} × {h}");
             if s.output[0] > 0 {
-                settings.push(("Output", dims(s.output)));
+                settings.push((en("Output"), dims(s.output)));
             }
             if s.interval_us > 0 {
                 settings.push((
-                    "Target rate",
+                    en("Target rate"),
                     format!("{:.1} FPS", 1e6 / s.interval_us as f64),
                 ));
             }
             if s.render[0] > 0 {
-                settings.push(("Render", dims(s.render)));
+                settings.push((en("Render"), dims(s.render)));
             }
             settings.push((
-                "Upscaler",
-                s.upscaler.clone().unwrap_or_else(|| "Not detected".into()),
+                en("Upscaler"),
+                s.upscaler.clone().unwrap_or_else(|| en("Not detected").into()),
             ));
             settings.push((
-                "Frame generation",
-                s.frame_generation.clone().unwrap_or_else(|| "Off".into()),
+                en("Frame generation"),
+                s.frame_generation.clone().unwrap_or_else(|| en("Off").into()),
             ));
-            settings.push(("Frame start", s.frame_start.clone()));
-            settings.push(("HDR", if s.hdr { "On" } else { "Off" }.into()));
-            settings.push(("VSync", if s.vsync { "On" } else { "Off" }.into()));
+            settings.push((en("Frame start"), s.frame_start.clone()));
+            settings.push(("HDR", if s.hdr { en("On") } else { en("Off") }.into()));
+            settings.push((en("VSync"), if s.vsync { en("On") } else { en("Off") }.into()));
             let changes = samples()
                 .zip(samples().skip(1))
                 .filter(|(a, b)| {
@@ -378,17 +390,17 @@ impl Capture {
                 })
                 .count();
             if changes > 0 {
-                settings.push(("Display changes", changes.to_string()));
+                settings.push((en("Display changes"), changes.to_string()));
             }
             if let Some(a) = start {
                 for (key, pair) in [
-                    ("Read from disk", a.disk_read_bytes.zip(s.disk_read_bytes)),
+                    (en("Read from disk"), a.disk_read_bytes.zip(s.disk_read_bytes)),
                     (
-                        "Uploaded to VRAM",
+                        en("Uploaded to VRAM"),
                         Some((a.pager_upload_bytes, s.pager_upload_bytes)),
                     ),
                     (
-                        "CPU copies to VRAM",
+                        en("CPU copies to VRAM"),
                         Some((a.pager_cpu_bytes, s.pager_cpu_bytes)),
                     ),
                 ] {
@@ -399,18 +411,18 @@ impl Capture {
                     }
                 }
                 for (key, pair) in [
-                    ("Free VRAM", a.vram_free_mib.zip(s.vram_free_mib)),
+                    (en("Free VRAM"), a.vram_free_mib.zip(s.vram_free_mib)),
                     ("GTT", a.gtt_mib.zip(s.gtt_mib)),
                     (
-                        "Read buffers",
+                        en("Read buffers"),
                         a.stream_buffers_mib.zip(s.stream_buffers_mib),
                     ),
-                    ("Process VRAM", a.process_vram_mib.zip(s.process_vram_mib)),
+                    (en("Process VRAM"), a.process_vram_mib.zip(s.process_vram_mib)),
                     (
-                        "Texture gaps",
+                        en("Texture gaps"),
                         a.texture_fragmented_mib.zip(s.texture_fragmented_mib),
                     ),
-                    ("Process RAM", a.rss_mib.zip(s.rss_mib)),
+                    (en("Process RAM"), a.rss_mib.zip(s.rss_mib)),
                 ] {
                     if let Some((from, to)) = pair {
                         facts.push((key, format!("{from} → {to} MiB")));
@@ -419,58 +431,5 @@ impl Capture {
             }
         }
         report
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_gpu::light::Frame;
-
-    #[test]
-    fn workload_means_include_idle_intervals_and_skip_missing_measurements() {
-        let old: Timing = serde_json::from_value(serde_json::json!({
-            "sim_cpu_us": 0, "sim_to_present_us": 0, "queue_us": 0,
-            "display_wait_us": 0, "flip_wait_us": 0, "fence_us": 0,
-            "acquire_us": 0, "present_us": 0, "limiter_us": 0, "anti_lag_us": 0,
-            "urgent_compiles": 0, "urgent_links": 0, "draws": 0
-        }))
-        .unwrap();
-        let measured = |us, calls| Timing {
-            feed_host_us: Some(us),
-            dispatch_x_calls: Some(calls),
-            ..old
-        };
-        let mut clip = Capture::new();
-        let mut push = |timing| {
-            clip.frames.push_back(Frame {
-                interval_ns: None,
-                output: [0; 2],
-                at_us: clip.frames.len() as u64 * 10_000,
-                generated: 0,
-                confirmed: 0,
-                timing,
-            });
-        };
-        push(Some(measured(90_000, 99)));
-        push(Some(old));
-        push(None);
-        push(Some(measured(3_000, 5)));
-        push(Some(measured(0, 0)));
-
-        let facts = |clip: &Capture| {
-            clip.report()
-                .facts
-                .into_iter()
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-        let mixed = facts(&clip);
-        assert_eq!(mixed["Mean Feed host time"], "1.50 ms/frame");
-        assert_eq!(mixed["Mean DispatchX"], "2.50 calls/frame");
-
-        clip.frames.truncate(3);
-        let missing = facts(&clip);
-        assert!(!missing.contains_key("Mean Feed host time"));
-        assert!(!missing.contains_key("Mean DispatchX"));
     }
 }

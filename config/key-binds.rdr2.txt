@@ -268,7 +268,8 @@ INPUT_VEH_PUSHBIKE_SPRINT = Shift
 INPUT_VEH_PUSHBIKE_SPRINT_ALT = Shift
 INPUT_VEH_DUCK = Ctrl
 INPUT_VEHICLE_MELEE = F
-# The horn fires nitrous when accelerating in an equipped car.
+# The horn fires nitrous when accelerating in an equipped car. On a motorcycle it stays on the horn's key:
+# Shift leans back there.
 INPUT_VEH_HORN = G unless RICO_NITROUS, Shift if RICO_NITROUS
 INPUT_VEH_HEADLIGHT = O
 INPUT_VEH_SHUFFLE = H

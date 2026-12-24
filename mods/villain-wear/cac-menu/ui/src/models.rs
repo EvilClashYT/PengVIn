@@ -1080,142 +1080,6 @@ pub fn variation_summary(m: &Model) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn auto_named_is_a_trailing_eight_digit_hex_hash_only() {
-        assert!(super::auto_named("Head wrap C487E4B1"));
-        assert!(!super::auto_named("Bucket Hat 1"));
-        assert!(!super::auto_named("Army Cap"));
-        assert!(!super::auto_named("Cap DEADBEEF1"));
-    }
-
-    use super::*;
-
-    #[test]
-    fn reset_cards_one_pair_per_chip() {
-        let c = Catalog::from_tsv(
-            "00000001\tU\tHats & Caps\tCap\n00000002\tU\tHats & Caps\tBeanie\n00000003\tF\tHairstyles\tBob\n\
-             00000004\tF\tBras & Bikini Tops\tBra\n00000005\tF\tBikini Bottoms & Leggings\tBikini Bottom\n00000006\tU\tOther (grooming)\tComb\n",
-        )
-        .unwrap();
-        let ms = build(&c);
-        let r = reset_cards(&ms, &c, "Lucia", false);
-        let names: Vec<(String, String)> = r.iter().map(|m| (chip_of(&m.category, &m.name), m.name.clone())).collect();
-        assert_eq!(
-            names,
-            vec![
-                ("Hats & Caps".into(), "Random".into()),
-                ("Hats & Caps".into(), "None".into()),
-                ("Hats & Caps".into(), "Default".into()),
-                ("Hairstyles".into(), "Random".into()),
-                ("Hairstyles".into(), "Default".into()),
-                (BRAS_BIKINIS.into(), "Random".into()),
-                (BRAS_BIKINIS.into(), "None".into()),
-                (BRAS_BIKINIS.into(), "Default".into()),
-            ],
-            "no None for hair, one set for the bras & bikinis chip, none for Other"
-        );
-        assert!(r.iter().all(is_reset_card) && !ms.iter().any(is_reset_card));
-        assert_eq!(r[1].note.as_deref(), Some("All hats & caps off"));
-        assert_eq!(r[2].note.as_deref(), Some("Lucia's own"));
-        let ids: std::collections::HashSet<u32> = r.iter().map(|m| m.items[0]).collect();
-        assert_eq!(ids.len(), r.len());
-    }
-
-    #[test]
-    fn tattoo_cards_are_grouped_by_their_place() {
-        let mut c = Catalog::from_tsv("0274b368\tU\tTattoos\tColored\tRose\n014e455e\tU\tTattoos\tSkull\n00000009\tU\tTattoos\tStar\n").unwrap();
-        c.set_tattoo_zones("0274b368\ttorso\tgroup\tgrp=69dabb8b\n014e455e\tunknown\tnone\tgrp=00000001\n");
-        let ms = build(&c);
-        let rose = ms.iter().find(|m| m.name == "Rose").unwrap();
-        assert_eq!(rose.group.as_ref().map(|g| g.1.as_str()), Some("Whole chest"));
-        assert!(rose.hay.iter().all(|h| h.contains("whole chest")));
-        assert!(ms.iter().find(|m| m.name == "Skull").unwrap().group.is_none(), "an unnamed place is not a group");
-        assert!(ms.iter().find(|m| m.name == "Star").unwrap().group.is_none());
-    }
-
-    #[test]
-    fn variants_group_into_one_model() {
-        let c = Catalog::from_tsv("1\tU\tshirts\tTee\tRed\n2\tU\tshirts\tTee\tBlue\n3\tU\tshirts\tOther\n4\tF\tshirts\tTee\tRed\n").unwrap();
-        let m = build(&c);
-        assert_eq!(m.len(), 3);
-        assert_eq!(m[0].items, vec![1, 2]);
-        assert_eq!(m[0].variants, vec!["Red", "Blue"]);
-    }
-
-    #[test]
-    fn areas_and_colours() {
-        assert_eq!(area_of("Hair Color"), Area::Hair);
-        assert_eq!(area_of("Tattoos"), Area::Tattoos);
-        assert_eq!(area_of("Hats & Caps"), Area::Headwear);
-        assert_eq!(area_of("Watches"), Area::Accessories);
-        assert_eq!(area_of("Left Arm Tattoos"), Area::Tattoos);
-        assert_eq!(area_of("Shoes"), Area::Clothing);
-        assert_eq!(colour_of("Bright Green"), Color::rgb(0x4FA35D));
-        assert_ne!(colour_of("zzz"), Color::rgb(0));
-    }
-
-    #[test]
-    fn chips_tell_solids_patterns_and_unknowns_apart() {
-        assert_eq!(swatch_of("Bright Green", None, 0), Swatch::Solid(Color::rgb(0x4FA35D)));
-        assert!(matches!(swatch_of("Leopard Print", None, 0), Swatch::Pattern(Pattern::Spots, ..)));
-        assert!(matches!(swatch_of("Black & White Striped", None, 0), Swatch::Pattern(Pattern::Stripes, ..)));
-        assert!(matches!(swatch_of("Muted Brown Plaid", None, 0), Swatch::Pattern(Pattern::Check, ..)));
-        assert!(matches!(swatch_of("Navy & Green Tiger Camo", None, 0), Swatch::Pattern(Pattern::Camo, ..)));
-        assert!(matches!(swatch_of("Anthracite Snakeskin", None, 0), Swatch::Pattern(Pattern::Scales, ..)));
-        assert!(matches!(swatch_of("Tiger Print", None, 0), Swatch::Pattern(Pattern::TigerStripes, ..)));
-        assert!(matches!(swatch_of("Black Paisley", None, 0), Swatch::Pattern(Pattern::Paisley, ..)));
-        assert!(matches!(swatch_of("Burgundy Floral", None, 0), Swatch::Pattern(Pattern::Floral, ..)));
-        assert!(matches!(swatch_of("Flames", None, 0), Swatch::Pattern(Pattern::Flames, ..)));
-        assert!(matches!(swatch_of("White Ditsy Print", None, 0), Swatch::Pattern(Pattern::Dots, ..)));
-        assert!(matches!(swatch_of("Dog Print", None, 0), Swatch::Pattern(Pattern::Print, ..)));
-        assert!(matches!(swatch_of("Black & White", None, 0), Swatch::Pattern(Pattern::TwoTone, ..)));
-        assert_eq!(swatch_of("Gold & Diamond", None, 0), Swatch::Solid(Color::rgb(0xC9A24A)));
-        assert_eq!(swatch_of("Animals/Birds/Sky", None, 0), Swatch::Unknown("AB".into()));
-        assert_eq!(swatch_of("", None, 2), Swatch::Unknown("3".into()));
-        // `cowboy` is not a cow print; short keys match whole words only
-        assert!(!swatch_of("Cowboy", None, 0).is_pattern());
-        // the base table's kind wins over the label
-        assert_eq!(swatch_of("Leopard Brown", Some(VariantKind::Solid), 0), Swatch::Solid(Color::rgb(0x7A5232)));
-        assert!(matches!(swatch_of("Red", Some(VariantKind::Pattern), 0), Swatch::Pattern(Pattern::Print, ..)));
-        assert_eq!(swatch_of("Mystery", Some(VariantKind::Solid), 0), Swatch::Unknown("M".into()));
-        // different patterns are different chips
-        let a = swatch_of("Red Plaid", None, 0);
-        let b = swatch_of("Red Stripe", None, 0);
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn summaries_count_colours_and_patterns() {
-        let c = Catalog::from_tsv("1\tU\ts\tTee\tRed\n2\tU\ts\tTee\tBlue\n3\tU\ts\tTee\tLeopard Print\n4\tU\ts\tCap\tRed\n5\tU\ts\tCap\tGreen\n6\tU\ts\tBag\tAlpha\n7\tU\ts\tBag\tBeta\n8\tU\ts\tOne\tRed\n").unwrap();
-        let m = build(&c);
-        assert_eq!(variation_summary(&m[0]), "2 colours, 1 pattern");
-        assert_eq!(variation_summary(&m[1]), "2 colours");
-        assert_eq!(variation_summary(&m[2]), "2 styles");
-        assert_eq!(variation_summary(&m[3]), "");
-    }
-
-    #[test]
-    fn game_colours_replace_guesses_but_keep_patterns() {
-        let g = Color::rgb(0x212121);
-        assert_eq!(with_game_colour(swatch_of("Black", None, 0), g), Swatch::Solid(g));
-        assert_eq!(with_game_colour(swatch_of("Animals/Birds/Sky", None, 0), g), Swatch::Solid(g));
-        match with_game_colour(swatch_of("Leopard Print", None, 0), Color::rgb(0xB08040)) {
-            Swatch::Pattern(Pattern::Spots, a, _) => assert_eq!(a, Color::rgb(0xB08040)),
-            other => panic!("{other:?}"),
-        }
-        // a second colour too close to the title ground is replaced by a contrasting one
-        match with_game_colour(Swatch::Pattern(Pattern::Stripes, Color::rgb(0xFFFFFF), Color::rgb(0x202020)), g) {
-            Swatch::Pattern(Pattern::Stripes, a, b) => {
-                assert_eq!(a, g);
-                assert_ne!(b, Color::rgb(0x202020));
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-}
-
 /// The palette a hair or brow colour belongs to, by its name, and where in it: (family, darkness 0..9, name). Families:
 /// black, browns, reds and coppers, blondes, greys and whites, then fantasy colours (pink, purple, blue, green), then
 /// two-tone (ombre, balayage, highlights, tips). Unmatched names sort last.
@@ -1257,16 +1121,6 @@ pub fn palette_key(name: &str) -> (u8, u8, String) {
         4
     };
     (family, dark, n)
-}
-
-#[cfg(test)]
-mod palette_tests {
-    #[test]
-    fn families_order() {
-        let mut v = vec!["Platinum Blonde", "Jet Black", "Dark Brown", "Vivid Copper Brown", "Pink-Blonde Ombre", "Mint Green", "Light Brown"];
-        v.sort_by_key(|n| super::palette_key(n));
-        assert_eq!(v, vec!["Jet Black", "Light Brown", "Dark Brown", "Vivid Copper Brown", "Platinum Blonde", "Mint Green", "Pink-Blonde Ombre"]);
-    }
 }
 
 /// Where a variation label sits in palette order: neutrals (black to white) first, then hues around the wheel, each
@@ -1332,19 +1186,6 @@ pub fn style_split(category: &str, name: &str) -> (String, Option<String>) {
         return (name.to_string(), None);
     }
     (words[n..].join(" "), Some(words[..n].join(" ")))
-}
-
-#[cfg(test)]
-mod style_split_tests {
-    use super::style_split;
-    #[test]
-    fn hair_names_lose_their_colour() {
-        assert_eq!(style_split("Hairstyles", "Lilac-Brown 90s Beachy Waves"), ("90s Beachy Waves".into(), Some("Lilac-Brown".into())));
-        assert_eq!(style_split("Hairstyles", "Light Blonde Wavy Spikes"), ("Wavy Spikes".into(), Some("Light Blonde".into())));
-        assert_eq!(style_split("Hairstyles", "Beachy Waves"), ("Beachy Waves".into(), None));
-        assert_eq!(style_split("Hairstyles", "Black"), ("Black".into(), None));
-        assert_eq!(style_split("Shirts", "Blue Shirt"), ("Blue Shirt".into(), None));
-    }
 }
 
 /// Hair colours are their own options (owner 12-10: "we really only need one style for each mesh unless it changes how

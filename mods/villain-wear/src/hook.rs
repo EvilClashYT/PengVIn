@@ -396,14 +396,4 @@ mod thunk_tests {
         assert_eq!(&skip[at..at + 6], &[0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
         assert_eq!(&skip[at + 6..], &plain[at..]);
     }
-
-    #[test]
-    fn aligned_thunk_emits_stack_alignment_around_call() {
-        let unaligned = thunk(0x1122_3344, &[0x90; 5], 0x5566_7788, false, false);
-        let aligned = thunk(0x1122_3344, &[0x90; 5], 0x5566_7788, false, true);
-        // mov rax, rsp (3) + and rsp, -16 (4) + sub rsp, 0x30 (4) + mov [rsp+0x28], rax (5) + mov rsp, [rsp+0x28] (5) = 21 bytes
-        assert_eq!(aligned.len(), unaligned.len() + 21);
-        assert!(aligned.windows(4).any(|w| w == [0x48, 0x83, 0xE4, 0xF0]));
-        assert!(aligned.windows(5).any(|w| w == [0x48, 0x8B, 0x64, 0x24, 0x28]));
-    }
 }

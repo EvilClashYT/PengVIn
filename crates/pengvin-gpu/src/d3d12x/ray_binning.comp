@@ -479,7 +479,7 @@ bool runPrimaryWalk(
     if (!tlasCanTrace(va)) {
         return false;
     }
-    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), 16u, mask, ray_origin, 0.0, ray_dir, tmax);
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT, mask, ray_origin, 0.0, ray_dir, tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -541,7 +541,8 @@ PrimaryResult tracePrimary(
     float radius,
     float spread,
     uint limit,
-    bool tested
+    bool tested,
+    float primary_tmax
 ) {
     PrimaryResult res;
     res.present = false;
@@ -575,7 +576,7 @@ PrimaryResult tracePrimary(
 
     if (direct_far) {
         uint walk_id = view_is_2 ? 1u : 4u;
-        bool hit = runPrimaryWalk(rq, walk_id, acc, origin, dir, 10000.0, origin, spread, limit, tested);
+        bool hit = runPrimaryWalk(rq, walk_id, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
         float committed_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
         res.mark = (committed_t >= acc.mark_t) ? acc.mark : 31u;
         if (hit) {
@@ -597,7 +598,7 @@ PrimaryResult tracePrimary(
 
     // Near walk (Walk 2 or Walk 5), followed by far continuation (Walk 3 or Walk 6) on miss.
     uint near_walk = view_is_2 ? 2u : 5u;
-    bool hit = runPrimaryWalk(rq, near_walk, acc, origin, dir, 10000.0, origin, spread, limit, tested);
+    bool hit = runPrimaryWalk(rq, near_walk, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
     float near_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
     uint saved_packed = (acc.packed_t < near_t) ? acc.packed_hit : 0u;
     uint saved_mark = (near_t >= acc.mark_t) ? acc.mark : 31u;
@@ -605,6 +606,7 @@ PrimaryResult tracePrimary(
     float advance = 0.0;
     bool continued = false;
     float committed_t = near_t;
+#ifndef RAY_BINNING_FAST
     if (!hit) {
         advance = sphereAdvance(origin, dir, radius);
         float rem = 10000.0 - advance;
@@ -616,6 +618,7 @@ PrimaryResult tracePrimary(
             continued = true;
         }
     }
+#endif
 
     res.mark = saved_mark;
     res.packed_hit = saved_packed;
@@ -910,6 +913,9 @@ void main() {
             precise float lim_scaled = lim_span * t_lim;
             precise float lim_sum = lim_lo_f + lim_scaled;
             uint limit = min(v0 & 0x08000000u, f2uSat(ceil(lim_sum)));
+#ifdef RAY_BINNING_FAST
+            limit = min(limit, 1u);
+#endif
 
             bool tested = false;
             if (limit != 0u) {
@@ -936,7 +942,30 @@ void main() {
 
             // 6. Primary ray trace (Walks 1-6 via single shared rayQueryEXT)
             rayQueryEXT rq;
-            PrimaryResult hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested);
+            PrimaryResult hit;
+#ifdef RAY_BINNING_FAST
+            if (depth > 75.0 && !top_cat) {
+                hit.present = false;
+                hit.continued = false;
+                hit.front = false;
+                hit.region = false;
+                hit.distance = -1.0;
+                hit.material = 0xffffffffu;
+                hit.object_id = 0xffffffffu;
+                hit.geometry = 0xffffffffu;
+                hit.primitive = 0xffffffffu;
+                hit.instance_id = 0u;
+                hit.mark = 31u;
+                hit.packed_hit = 0u;
+                hit.bary = vec2(0.0);
+                hit.normal = vec3(0.0);
+            } else {
+                float primary_tmax = (depth < 25.0) ? 24.0 : 12.0;
+                hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, primary_tmax);
+            }
+#else
+            hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, 10000.0);
+#endif
 
             // 7. Post-primary water/plane irradiance probe mark (0x096e8..0x09ea0)
             if (view != 2u && hit.mark != 31u) {
@@ -946,8 +975,15 @@ void main() {
                 float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
                 float inv_dz = (ray_dir.z != 0.0) ? (1.0 / ray_dir.z) : 0.0;
                 float t_plane = max(uintBitsToFloat(0x38d1b717u), ((plane_z - origin.z) + z_bias) * inv_dz);
+#ifdef RAY_BINNING_FAST
+                if (t_plane < 16.0) {
+                    vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
+                    markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
+                }
+#else
                 vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
                 markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
+#endif
             }
 
             // 8. Hit vs miss + screen-space shortcut + Walk 7 visibility (0x09ea0..0x0c034)
@@ -989,7 +1025,11 @@ void main() {
 
                 uint frame_seed = cbvLoad1(cb1020, 0x180u);
                 float h1 = hash24(sample_px.x * 0x00c083c5u + 0x3c6ef35fu, sample_px.y * 0x00c083c5u + 0x3c6ef35fu, frame_seed & 8u);
+#ifdef RAY_BINNING_FAST
+                bool ss_rand_ok = true;
+#else
                 bool ss_rand_ok = (view != 0u) || (uintBitsToFloat(cbvLoad1(cb1020, 0x2fcu)) > h1);
+#endif
                 bool in_screen = (ndc_z > 0.0) && (sat(hit_uv.x) == hit_uv.x) && (sat(hit_uv.y) == hit_uv.y);
 
                 if (user.sgpr[9] != 0u && ss_rand_ok && in_screen) {
@@ -997,7 +1037,11 @@ void main() {
                     vec2 zparams = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
                     float min_d = min(min(d4.x, min(d4.y, d4.z)), d4.w);
                     float lin_d = zparams.x * (1.0 / ((zparams.y + 1.0) - min_d));
+#ifdef RAY_BINNING_FAST
+                    bool ss_ok = abs(clip.w - lin_d) < (0.15 * lin_d);
+#else
                     bool ss_ok = abs(clip.w - lin_d) < (0.1 * lin_d);
+#endif
 
                     float neg_vdotr = fma(ray_dir.z, -view_dir.z, fma(ray_dir.y, -view_dir.y, -(view_dir.x * ray_dir.x)));
                     if (neg_vdotr > 0.01 * h1) {
@@ -1030,13 +1074,21 @@ void main() {
                                 vec4 pd = abs(pd4) + vec4(bias_d);
                                 vec4 rel = abs(pd - vec4(lin_d)) * (vec4(1.0) / max(vec4(uintBitsToFloat(0x3727c5acu)), pd));
                                 float min_rel = min(min(rel.x, min(rel.y, rel.z)), rel.w);
+#ifdef RAY_BINNING_FAST
+                                disocc_ok = (min_rel <= 0.2);
+#else
                                 disocc_ok = (min_rel <= 0.125);
+#endif
                             } else {
                                 disocc_ok = false;
                             }
                         }
                         float ndotv_hit = fma(hit.normal.z, -view_dir.z, fma(hit.normal.y, -view_dir.y, -(view_dir.x * hit.normal.x)));
+#ifdef RAY_BINNING_FAST
+                        screen_space_hit = disocc_ok && (ndotv_hit >= 0.0);
+#else
                         screen_space_hit = disocc_ok && (ndotv_hit >= 0.1);
+#endif
                     }
                 }
 
@@ -1083,16 +1135,29 @@ void main() {
                     }
 
                     // Second irradiance probe mark at hit_pos - 0.25 * ray_dir (0x0a714..0x0ae58)
+#ifdef RAY_BINNING_FAST
+                    if (out_dist < 16.0) {
+                        vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
+                        markIrradianceProbe(cb320, probe_pos, -ray_dir);
+                    }
+#else
                     vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
                     markIrradianceProbe(cb320, probe_pos, -ray_dir);
+#endif
 
                     // Walk 7 visibility ray (0x0ae58..0x0b6e4) — reuses the SAME single rayQueryEXT!
+#ifdef RAY_BINNING_FAST
+                    bool run_vis = (out_dist < 12.0) && (depth < 24.0) && ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
+                    float vis_tmax = min(10000.0, out_dist + 8.0);
+#else
                     bool run_vis = ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
+                    float vis_tmax = 10000.0;
+#endif
                     if (run_vis) {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
-                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), 2u, 0xffu, origin, 0.0, ray_dir, 10000.0);
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT, 0xffu, origin, 0.0, ray_dir, vis_tmax);
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);
@@ -1122,7 +1187,11 @@ void main() {
                 }
 
                 // 9. Vertex-color / signed RGB9E5 image store to pass[0x220] when view == 0 (0x0b700..0x0c014)
+#ifdef RAY_BINNING_FAST
+                if (view == 0u && !screen_space_hit) {
+#else
                 if (view == 0u) {
+#endif
                     uvec4 materials = rawBuffer(globalDesc(0x240u));
                     uint mat_off = (hit.material & 0x3fffu) * 0x74u;
                     uint mat_w1 = rawLoad1(materials, mat_off, 4u);

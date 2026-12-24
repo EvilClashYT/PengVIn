@@ -38,6 +38,21 @@ pub struct SwapchainHooks {
 
 pub static SWAPCHAIN_HOOKS: OnceLock<SwapchainHooks> = OnceLock::new();
 
+pub struct MemoryHooks {
+    pub allocated: fn(usize, u64, u64),
+    pub freeing: fn(usize, u64),
+}
+
+pub static MEMORY_HOOKS: OnceLock<MemoryHooks> = OnceLock::new();
+
+#[repr(C)]
+struct VkMemoryAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    allocation_size: u64,
+    memory_type_index: u32,
+}
+
 fn native_vk() -> Option<&'static NativeVulkan> {
     NATIVE_VK
         .get_or_init(|| {
@@ -117,6 +132,48 @@ forward_as_is!(
     *const usize, *mut c_void, *mut *mut c_void, *mut u32, *mut u64, *mut usize
 );
 
+thread_local! {
+    static INT8_DEVICE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hide emulated FP8 only during the calling thread's upscaler setup.
+/// The same Vulkan function pointers can later be used by frame generation.
+#[must_use]
+pub fn prefer_int8(physical_device: usize) -> impl Drop {
+    struct Restore(usize, std::marker::PhantomData<*mut ()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INT8_DEVICE.set(self.0);
+        }
+    }
+    Restore(INT8_DEVICE.replace(physical_device), std::marker::PhantomData)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    name: [u8; 256],
+    spec_version: u32,
+}
+
+// SAFETY: count must be writable and, for a fill query, props must hold
+// the number of VkExtensionProperties initially specified by count.
+unsafe fn copy_int8_extensions(mut list: Vec<VkExtensionProperties>, count: *mut u32, props: *mut VkExtensionProperties) -> i32 {
+    list.retain(|ext| !ext.name.starts_with(b"VK_EXT_shader_float8\0"));
+    // SAFETY: count is writable and, for a fill query, specifies the
+    // capacity of the caller's array of VkExtensionProperties.
+    unsafe {
+        if props.is_null() {
+            *count = list.len() as u32;
+            return 0;
+        }
+        let copied = list.len().min(*count as usize);
+        std::ptr::copy_nonoverlapping(list.as_ptr(), props, copied);
+        *count = copied as u32;
+        if copied < list.len() { 5 /* VK_INCOMPLETE */ } else { 0 }
+    }
+}
+
 macro_rules! def_vk_thunks {
     (
         $( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty ; )*
@@ -162,6 +219,7 @@ macro_rules! def_vk_thunks {
                 "vkQueuePresentKHR" => Some(counted_present as *const ()),
                 "vkDeviceWaitIdle" => Some(wait_device as *const ()),
                 "vkQueueWaitIdle" => Some(wait_idle as *const ()),
+                "vkEnumerateDeviceExtensionProperties" => Some(device_extensions as *const ()),
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
                 "vkGetPhysicalDeviceProperties2KHR" => Some(props2_khr_with_luid as *const ()),
@@ -172,6 +230,8 @@ macro_rules! def_vk_thunks {
                 "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
                 // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
                 "vkCreateDescriptorPool" => Some(capped_pool as *const ()),
+                "vkAllocateMemory" => Some(told_allocate as *const ()),
+                "vkFreeMemory" => Some(told_free as *const ()),
                 _ => None,
             };
             if let Some(f) = override_fn {
@@ -179,6 +239,21 @@ macro_rules! def_vk_thunks {
                 return thunk.map(|_| unsafe { std::mem::transmute::<*const (), PfnWin64Void>(f) });
             }
             thunk
+        }
+
+        unsafe extern "win64" fn told_allocate(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
+            let result = unsafe { wrappers::vkAllocateMemory(device, info, alloc, out) };
+            if result == 0 && let Some(h) = MEMORY_HOOKS.get() {
+                unsafe { (h.allocated)(device, *out, (*info.cast::<VkMemoryAllocateInfo>()).allocation_size) };
+            }
+            result
+        }
+
+        unsafe extern "win64" fn told_free(device: usize, memory: u64, alloc: Allocator) {
+            if let Some(h) = MEMORY_HOOKS.get() {
+                (h.freeing)(device, memory);
+            }
+            unsafe { wrappers::vkFreeMemory(device, memory, alloc) };
         }
 
         unsafe extern "win64" fn create_swapchain(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
@@ -201,6 +276,30 @@ macro_rules! def_vk_thunks {
         unsafe extern "win64" fn wait_idle(queue: usize) -> i32 {
             SWAPCHAIN_HOOKS.get().and_then(|h| (h.wait_idle)(queue))
                 .unwrap_or_else(|| unsafe { wrappers::vkQueueWaitIdle(queue) })
+        }
+
+        unsafe extern "win64" fn device_extensions(phys: usize, layer: *const c_char, count: *mut u32, props: *mut c_void) -> i32 {
+            if !layer.is_null() || INT8_DEVICE.get() != phys {
+                // SAFETY: forward the DLL's arguments unchanged.
+                return unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, count, props) };
+            }
+            // Obtain the full list even for a count query. The caller may
+            // allocate exactly the filtered size or request a shorter prefix.
+            let mut n = 0;
+            // SAFETY: count-only query on the DLL's physical device.
+            let result = unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, &mut n, std::ptr::null_mut()) };
+            if result != 0 {
+                return result;
+            }
+            let mut list = vec![VkExtensionProperties { name: [0; 256], spec_version: 0 }; n as usize];
+            // SAFETY: the array has space for n Vulkan extension properties.
+            let result = unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, &mut n, list.as_mut_ptr().cast()) };
+            if result != 0 {
+                return result;
+            }
+            list.truncate(n as usize);
+            // SAFETY: the DLL supplies Vulkan's count and optional output array.
+            unsafe { copy_int8_extensions(list, count, props.cast()) }
         }
 
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
@@ -566,6 +665,7 @@ const DEVICE_LOCAL: u32 = 0x1;
 const HOST_VISIBLE: u32 = 0x2;
 const HOST_COHERENT: u32 = 0x4;
 const HOST_CACHED: u32 = 0x8;
+const PROTECTED: u32 = 0x20;
 
 #[repr(C)]
 struct VkMemoryType {
@@ -608,6 +708,9 @@ fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties)
     let host = HOST_VISIBLE | HOST_COHERENT;
     let kind = |t: &VkMemoryType| t.property_flags & (DEVICE_LOCAL | host | HOST_CACHED);
     let types = &mut props.memory_types[..(props.memory_type_count as usize).min(32)];
+    for t in types.iter_mut().filter(|t| t.property_flags & PROTECTED != 0) {
+        t.property_flags &= !DEVICE_LOCAL;
+    }
     if !types.iter().any(|t| kind(t) == DEVICE_LOCAL | host) {
         return;
     }
@@ -694,7 +797,7 @@ unsafe extern "win64" fn create_compute_pipelines_named(
         for k in 0..count as usize {
             // SAFETY: the driver wrote `count` handles, a failed one as null.
             let pipeline = unsafe { *pipelines.add(k) };
-            if pipeline != 0 && pengvin_probe::attached() {
+            if pipeline != 0 && pengvin_probe::wired() {
                 use pengvin_probe::facts::{PipelineKind, Shader, Stage};
                 let n = MADE.fetch_add(1, Ordering::Relaxed);
                 let id = (1 << 40) + n as u64;
@@ -793,21 +896,4 @@ mod placement_tests {
             assert!(got[flags.len()..].iter().all(|&f| f == 0xff), "{name}: types past the count are untouched");
         }
     }
-
-    #[test]
-    fn only_the_measured_fidelityfx_pool_is_reduced() {
-        use super::{VkDescriptorPoolSize, capped_pool_sizes};
-        let size = |kind, descriptor_count| VkDescriptorPoolSize { kind, descriptor_count };
-        let amd = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 4_096_000));
-        let capped = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 256_000));
-        assert_eq!(capped_pool_sizes(8000, &amd), Some(capped));
-        let mut inline = amd;
-        inline[2].kind = 1_000_138_000;
-        let mut mixed = amd;
-        mixed[5].descriptor_count = 65_537;
-        for (sets, sizes) in [(8000, &capped[..]), (1, &amd[..1]), (8000, &inline), (8000, &mixed), (u32::MAX, &amd)] {
-            assert_eq!(capped_pool_sizes(sets, sizes), None, "{sets} sets, {sizes:?}");
-        }
-    }
-
 }

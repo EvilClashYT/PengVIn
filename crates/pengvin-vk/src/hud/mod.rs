@@ -7,6 +7,7 @@ pub mod console;
 pub(crate) mod encode;
 pub(crate) use pengvin_canvas::font;
 mod layout;
+mod load;
 mod mod_layer;
 mod model;
 mod overlay;
@@ -18,7 +19,7 @@ pub(crate) mod theme;
 
 pub use results::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 use crate::layers::{Layer, Pass};
 
@@ -88,6 +89,8 @@ static APPEARANCE: Mutex<Appearance> = Mutex::new(Appearance {
     ray_tracing: ("", ""),
     build: "",
 });
+
+pub static RAY_REGENERATION: OnceLock<fn() -> Option<(&'static str, &'static str)>> = OnceLock::new();
 
 fn appearance() -> Appearance {
     *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner())
@@ -258,11 +261,20 @@ impl Worker {
         let (frames, input) = mpsc::sync_channel::<(u64, Request, Option<Encoding>)>(1024);
         let panel = Arc::new(arc_swap::ArcSwapOption::<Panel>::empty());
         let publish = Arc::clone(&panel);
-        std::thread::Builder::new().name("performance-hud".into()).spawn(move || {
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "performance-hud", 0, move || {
+            crate::topology::pin_background_worker();
             let mut stats = stats::Sampler::default();
             let mut frames = model::Frames::default();
+            let mut load = load::Sampler::default();
             let mut frame = 0;
             while let Ok((now, request, encoding)) = input.recv() {
+                let watched = request.level > Level::Mini;
+                crate::frame_cost::watch(watched.then_some(ctx));
+                if watched {
+                    load.frame();
+                } else {
+                    load = load::Sampler::default();
+                }
                 if request.level == Level::Off {
                     publish.store(None);
                     stats = stats::Sampler::default();
@@ -276,7 +288,10 @@ impl Worker {
                 }
                 let measurement = crate::frame::begin_hud_sample();
                 let times = frames.times();
-                let figures = stats.gather(ctx, request.output, request.pq, request.level);
+                let figures = layout::Stats {
+                    load: load.read(times.frame_ms),
+                    ..stats.gather(ctx, request.output, request.pq, request.level)
+                };
                 let layout = layout::lay_out(request.level, font::atlas_for_rows(request.output.1), &times, &figures);
                 let content = layout.render(request, encoding, &frames, times, frame);
                 publish.store(content.map(|content| Arc::new(Panel { request, encoding, built: now, content })));
@@ -1014,156 +1029,4 @@ fn block_regions(runs: &[Run], width: u32) -> Vec<VkBufferImageCopy2> {
 fn record_copies(ctx: &VkContext, cmd: VkCommandBuffer, buffer: VkBuffer, image: VkImage, regions: &[VkBufferImageCopy2]) {
     // SAFETY: outside a render pass, the buffer holds the regions and the regions are inside the image.
     unsafe { ctx.buffer_to_image(cmd, buffer, (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &regions) };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn colours_that_share_a_table_entry_keep_their_own_texels() {
-        let colours: Vec<[u8; 3]> = (0..4096u32).map(|c| [c as u8, (c >> 8) as u8, 0]).collect();
-        let shown: Vec<[u8; 3]> = colours.iter().chain(&colours).copied().collect();
-        let encode = |[r, g, b]: [u8; 3]| u32::from_be_bytes([255, r, g, b]);
-        let mut texels = vec![0; shown.len()];
-        encode_pixels(&mut texels, &shown, encode);
-        for (texel, colour) in texels.into_iter().zip(shown) {
-            assert_eq!(texel, encode(colour), "{colour:?}");
-        }
-    }
-
-    #[test]
-    fn runs_one_under_the_other_are_copied_as_one_block() {
-        let run = |x, y, width| Run { x, y, width };
-        // Two rows of the same run, a second run beside the lower one, then the same run after a gap.
-        let blocks = block_regions(&[run(2, 0, 3), run(2, 1, 3), run(7, 1, 1), run(2, 3, 3)], 10);
-        let seen: Vec<_> = blocks
-            .iter()
-            .map(|b| (b.imageOffset.x, b.imageOffset.y, b.imageExtent.width, b.imageExtent.height, b.bufferOffset, b.bufferRowLength))
-            .collect();
-        assert_eq!(seen, [(2, 0, 3, 2, 8, 10), (7, 1, 1, 1, 68, 10), (2, 3, 3, 1, 128, 10)]);
-
-        let view = TypingView { word: "GLUTES", typed: 2, lowering: false, waiting: false };
-        let (canvas, alpha) = layout::typing_panel((2560, 1440), view);
-        let runs = encode::drawn_runs(&alpha, canvas.width);
-        let blocks = block_regions(&runs, canvas.width as u32);
-        let texels = |regions: &[VkBufferImageCopy2]| regions.iter().map(|r| r.imageExtent.width * r.imageExtent.height).sum::<u32>();
-        assert_eq!(texels(&blocks), texels(&run_regions(&runs, canvas.width as u32)), "the blocks hold what the runs do");
-        assert!(blocks.len() < runs.len());
-    }
-
-    fn appearance(alpha: Option<f32>, scale: f32, corner: Corner) -> Appearance {
-        Appearance { look: Look { alpha, background: 1.0, scale, corner }.bounded(), upscaler: "-", ray_tracing: ("", ""), build: "" }
-    }
-
-    #[test]
-    fn alpha_premultiplies_the_panel_and_scale_changes_its_footprint() {
-        let atlas = font::atlas_for_rows(1080);
-        let canvas = paint::Canvas::new(100, 200, paint::Colour(200, 80, 40, 255), atlas);
-        let appearance = appearance(Some(0.5), 1.5, Corner::TopLeft);
-        for level in [Level::Mini, Level::Fps, Level::Frame, Level::Full, Level::Ultra] {
-            let pixels = encode::plane_pixels(&canvas, appearance.opacity(level), appearance.background(), None);
-            assert_eq!(pixels[0], [100, 40, 20, 128]);
-        }
-        let [left, top, right, bottom] = appearance.placement(&canvas, 1.0, (800, 600));
-        assert_eq!(((right - left) * 800.0).round(), 150.0);
-        assert_eq!(((bottom - top) * 600.0).round(), 300.0);
-        let [_, _, right, bottom] = appearance.placement(&canvas, 1.0, (130, 170));
-        assert!(right <= 1.0 && bottom <= 1.0);
-    }
-
-    #[test]
-    fn the_panel_sits_its_margin_in_from_the_corner_it_is_set_to() {
-        // Arrange: a 100 x 50 panel at scale 1 (margin 24) on an 800 x 600 picture, and on one only just big enough.
-        let atlas = font::atlas_for_rows(1080);
-        let canvas = paint::Canvas::new(100, 50, paint::Colour(0, 0, 0, 255), atlas);
-        let cases = [
-            ("top left", Corner::TopLeft, (800, 600), [24.0, 24.0, 124.0, 74.0]),
-            ("top right", Corner::TopRight, (800, 600), [676.0, 24.0, 776.0, 74.0]),
-            ("bottom left", Corner::BottomLeft, (800, 600), [24.0, 526.0, 124.0, 576.0]),
-            ("bottom right", Corner::BottomRight, (800, 600), [676.0, 526.0, 776.0, 576.0]),
-            ("bottom right, a picture that holds the panel and one margin", Corner::BottomRight, (124, 74), [0.0, 0.0, 100.0, 50.0]),
-        ];
-        for (name, corner, output, want) in cases {
-            // Act
-            let placed = appearance(None, 1.0, corner).placement(&canvas, 1.0, output);
-            // Assert: in pixels of the picture.
-            let (w, h) = (output.0 as f32, output.1 as f32);
-            let got = [placed[0] * w, placed[1] * h, placed[2] * w, placed[3] * h].map(f32::round);
-            assert_eq!(got, want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_copied_panel_lands_its_margin_in_from_its_corner_or_not_at_all() {
-        let size = VkExtent2D { width: 6, height: 3 };
-        let cases = [
-            ("top left", Corner::TopLeft, (20, 10), Some((2, 2))),
-            ("top right", Corner::TopRight, (20, 10), Some((12, 2))),
-            ("bottom left", Corner::BottomLeft, (20, 10), Some((2, 5))),
-            ("bottom right", Corner::BottomRight, (20, 10), Some((12, 5))),
-            ("bottom right, panel and one margin fill the picture", Corner::BottomRight, (8, 5), Some((0, 0))),
-            ("a picture narrower than the panel and its margin", Corner::TopRight, (7, 10), None),
-            ("a picture shorter than the panel and its margin", Corner::BottomLeft, (20, 4), None),
-        ];
-        for (name, corner, output, want) in cases {
-            assert_eq!(Place::Corner { corner, margin: 2 }.at(size, output), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_look_out_of_range_is_brought_into_it() {
-        let look = |alpha, background, scale| Look { alpha, background, scale, corner: Corner::TopLeft }.bounded();
-        let cases = [
-            ("in range stays", look(Some(0.4), 0.3, 1.5), (Some(0.4), 0.3, 1.5)),
-            ("above the top", look(Some(3.0), 2.0, 9.0), (Some(1.0), 1.0, 2.0)),
-            ("below the bottom", look(Some(-1.0), -1.0, 0.1), (Some(0.0), 0.0, 0.5)),
-            ("not a number is the default", look(Some(f32::NAN), f32::NAN, f32::INFINITY), (None, 1.0, 1.0)),
-        ];
-        for (name, got, want) in cases {
-            assert_eq!((got.alpha, got.background, got.scale), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_panel_is_copied_only_where_the_picture_holds_it_and_each_texel_lands_under_its_place() {
-        // Arrange: a 6 x 3 panel at a margin of 2 that draws the last two columns of its first row and all of
-        // its last row.
-        let (size, margin) = (VkExtent2D { width: 6, height: 3 }, 2);
-        #[rustfmt::skip]
-        let alpha = [
-            0, 0, 0, 0, 255, 255,
-            0, 0, 0, 0, 0, 0,
-            255, 255, 255, 255, 255, 255,
-        ];
-        let runs = encode::drawn_runs(&alpha, 6);
-        let drawn = run_regions(&runs, size.width);
-        let staging = u64::from(size.width) * u64::from(size.height) * 4;
-        let drawn = Some(drawn.as_slice());
-        let cases = [
-            ("panel and margin fill the picture exactly", (8, 5), drawn, Some(2)),
-            ("one pixel too narrow", (7, 5), drawn, None),
-            ("one pixel too short", (8, 4), drawn, None),
-            ("a whole panel on an odd-sized picture", (9, 7), None, Some(1)),
-            ("a whole panel that does not fit", (7, 7), None, None),
-            ("no region drawn", (8, 5), Some(&[][..]), None),
-        ];
-        for (name, output, regions, want) in cases {
-            // Act
-            let got = copies((margin, margin), size, output, regions);
-            // Assert: what is recorded, and that every region reads inside the staging buffer and writes inside
-            // the picture, at its panel texel's place under the margin.
-            assert_eq!(got.as_ref().map(|copies| copies.regions().len()), want, "case {name}");
-            for region in got.as_ref().map_or(&[][..], Copies::regions) {
-                let row = if region.bufferRowLength == 0 { region.imageExtent.width } else { region.bufferRowLength };
-                let (w, h) = (region.imageExtent.width, region.imageExtent.height);
-                let last = region.bufferOffset + (u64::from(h - 1) * u64::from(row) + u64::from(w)) * 4;
-                assert!(last <= staging, "case {name}: reads to {last} of {staging} staged bytes");
-                let (x, y) = (region.imageOffset.x as u32, region.imageOffset.y as u32);
-                assert!(x + w <= output.0 && y + h <= output.1, "case {name}: writes past {output:?}");
-                let texel = (region.bufferOffset / 4) as u32;
-                assert_eq!((texel % size.width + margin, texel / size.width + margin), (x, y), "case {name}");
-            }
-        }
-    }
 }

@@ -348,20 +348,16 @@ impl LoweringCtx<'_> {
             self.b.label(header);
             let i = self.b.alloc_id();
             let i_next = self.b.alloc_id();
-            self.b.emit(OP_PHI, &[u32_ty, i, zero, entry, i_next, next]);
+            self.b.define(OP_PHI, u32_ty, i, &[zero, entry, i_next, next]);
             let near_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let near_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let found_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let found_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             for k in 0..4 {
-                self.b.emit(
-                    OP_PHI,
-                    &[near_ty, near_phi[k], far, entry, near_next[k], next],
-                );
-                self.b.emit(
-                    OP_PHI,
-                    &[u32_ty, found_phi[k], miss, entry, found_next[k], next],
-                );
+                self.b
+                    .define(OP_PHI, near_ty, near_phi[k], &[far, entry, near_next[k], next]);
+                self.b
+                    .define(OP_PHI, u32_ty, found_phi[k], &[miss, entry, found_next[k], next]);
             }
             let more = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[i, four]);
             self.b.loop_merge(done, next);
@@ -383,13 +379,11 @@ impl LoweringCtx<'_> {
                 let kc = self.b.const_u32(k as u32);
                 let is_k = self.b.emit_res(OP_I_EQUAL, bool_ty, &[i, kc]);
                 self.b
-                    .emit(OP_SELECT, &[near_ty, near_next[k], is_k, near, near_phi[k]]);
-                self.b.emit(
-                    OP_SELECT,
-                    &[u32_ty, found_next[k], is_k, found, found_phi[k]],
-                );
+                    .define(OP_SELECT, near_ty, near_next[k], &[is_k, near, near_phi[k]]);
+                self.b
+                    .define(OP_SELECT, u32_ty, found_next[k], &[is_k, found, found_phi[k]]);
             }
-            self.b.emit(OP_I_ADD, &[u32_ty, i_next, i, one]);
+            self.b.define(OP_I_ADD, u32_ty, i_next, &[i, one]);
             self.b.branch(header);
 
             self.b.label(done);
@@ -445,12 +439,11 @@ impl LoweringCtx<'_> {
         if self.opts.target.rtz_f32 && !self.opts.strip_custom_ext_for_validation {
             let f32_ty = self.b.ty_f32();
             let vec3_ty = self.b.ty_vec3_f32();
-            let ext = self.b.import_ext(RADV_ALU_EXT_NAME);
             let axes: [u32; 3] = std::array::from_fn(|axis| {
                 let [plane, neg_origin, inv] =
                     [plane, neg_origin, inv].map(|v| self.b.composite_extract(f32_ty, v, axis as u32));
-                let from = self.b.ext_inst(f32_ty, ext, RADV_ALU_FADD_RTZ, &[plane, neg_origin]);
-                self.b.ext_inst(f32_ty, ext, RADV_ALU_FMUL_RTZ, &[from, inv])
+                let from = self.b.emit_res(OP_F_ADD_RTZ, f32_ty, &[plane, neg_origin]);
+                self.b.emit_res(OP_F_MUL_RTZ, f32_ty, &[from, inv])
             });
             return self.b.composite_construct(vec3_ty, &axes);
         }

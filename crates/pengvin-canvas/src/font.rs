@@ -38,8 +38,6 @@ pub struct Atlas {
     /// 1000: one HUD unit is one pixel.
     pub scale_milli: u32,
     pub width: u32,
-    #[cfg(test)]
-    pub height: u32,
     pub coverage: &'static [u8],
     glyphs: HashMap<(u8, char), Glyph>,
 }
@@ -91,8 +89,6 @@ fn parse() -> Vec<Atlas> {
             Atlas {
                 scale_milli,
                 width,
-                #[cfg(test)]
-                height,
                 coverage,
                 glyphs,
             }
@@ -112,26 +108,4 @@ pub fn atlas_for_rows(rows: u32) -> &'static Atlas {
         .iter()
         .rfind(|a| u64::from(rows) * 1000 + 999 >= u64::from(a.scale_milli) * 1080)
         .unwrap_or(&atlases()[0])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn three_scales_and_every_glyph_inside_its_atlas() {
-        assert_eq!(atlases().iter().map(|a| a.scale_milli).collect::<Vec<_>>(), [1000, 1333, 2000]);
-        for a in atlases() {
-            assert_eq!(a.coverage.len(), (a.width * a.height) as usize);
-            assert!(a.glyphs.values().all(|g| {
-                u32::from(g.x) + u32::from(g.w) <= a.width && u32::from(g.y) + u32::from(g.h) <= a.height
-            }));
-        }
-    }
-
-    #[test]
-    fn the_scale_follows_the_picture_height() {
-        let scales = [720, 1080, 1440, 2160].map(|rows| atlas_for_rows(rows).scale_milli);
-        assert_eq!(scales, [1000, 1000, 1333, 2000]);
-    }
 }

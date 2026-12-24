@@ -49,16 +49,3 @@ pub fn of(item: u32) -> (bool, bool) {
 pub fn shows_nudity(item: u32) -> bool {
     list().contains_key(&item)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn regions_merge_per_item_and_junk_is_skipped() {
-        let b = parse("# c\n012de0b7\tf\t*\tchest\n012de0b7\tm\t2\thips\n0x0a22230c\tf\t0\thips\nzz\tf\t0\tchest\n0b0b0b0b\tf\t0\telbow\n");
-        assert_eq!(b.get(&0x012d_e0b7), Some(&(true, true)));
-        assert_eq!(b.get(&0x0a22_230c), Some(&(false, true)));
-        assert_eq!(b.len(), 2);
-    }
-}

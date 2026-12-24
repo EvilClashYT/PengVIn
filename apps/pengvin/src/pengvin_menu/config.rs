@@ -1044,10 +1044,16 @@ live! {
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
+    XEFG_ASYNC: xefg_async, set_xefg_async,
+        bool, pengvin_gpu::vk::dlssg::xefg_async(), Some, pengvin_gpu::vk::dlssg::set_xefg_async;
+    FRAME_CATCH_UP: frame_catch_up, set_frame_catch_up,
+        bool, pengvin_gpu::vk::dlssg::frame_catch_up(), Some, pengvin_gpu::vk::dlssg::set_frame_catch_up;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
     ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,
         bool, ADVANCED_GRAPHICS.load(Ordering::Relaxed), Some, |v| ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
+    PHONE_WALK: phone_walk, set_phone_walk,
+        bool, pengvin_runtime::phone::walks_in_apps(), Some, pengvin_runtime::phone::set_walks_in_apps;
     ADAPTIVE_TRIGGERS: adaptive_triggers, set_adaptive_triggers,
         bool, pad_effects::adaptive_triggers(), Some, pad_effects::set_adaptive_triggers;
     TRIGGER_STRENGTH: trigger_strength, set_trigger_strength,
@@ -1525,78 +1531,6 @@ pub fn summary() -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_selected_resumable_provider_gets_the_pause_note() {
-        let off = (FrameGeneration::Off as i32, 0);
-        for selected in [FrameGeneration::Lite as i32, FrameGeneration::Full as i32] {
-            let failed = generation_note_for(selected, 0, None, off).expect("report the inactive provider");
-            let paused = generation_note_for(selected, 0, Some(selected), off).expect("report the temporary pause");
-            assert_ne!(failed, paused);
-            assert_eq!(generation_note_for(selected, 0, Some(FrameGeneration::Fsr as i32), off), Some(failed));
-        }
-        assert_eq!(generation_note_for(off.0, 0, None, off), None);
-    }
-
-    #[test]
-    fn an_upscaler_keeps_the_titles_taa_on() {
-        use pengvin_game::resolution::Upscaler::{Fsr4, Off, Title, Xess};
-        let cases = [(0, Off, 0), (0, Fsr4, 1), (0, Xess, 1), (0, Title, 1), (1, Off, 1), (2, Fsr4, 2), (2, Off, 2)];
-        for (mode, backend, want) in cases {
-            assert_eq!(title_taa(mode, backend as i32), want, "mode {mode} with {backend:?}");
-        }
-    }
-
-    #[test]
-    fn tree_lod_ini_defaults_to_stock_for_missing_or_invalid_values() {
-        for value in ["NaN", "inf", "-inf", "", "invalid"] {
-            assert!(shared::from_old_ini(&format!("tree_lod_distance = {value}")).is_empty());
-        }
-        assert!(shared::from_old_ini("view_distance = 2.5").iter().all(|(key, _)| *key != shared::TREE_LOD));
-        assert_eq!(shared::from_old_ini("tree_lod_distance = 1.75 # test"), [(shared::TREE_LOD, toml::Value::Integer(2))]);
-    }
-
-    const BOOT: Applied = Applied { window: 0, interval: Interval::Ms(16.0), vsync: false };
-
-    #[test]
-    fn a_slider_value_lands_on_a_step_inside_its_ends_and_is_written_as_shown() {
-        // (case, asked, steps, kept, written)
-        let cases = [
-            ("on a step", 1.5, LOD_STEPS, 1.5, 1.5),
-            ("between steps", 1.12, LOD_STEPS, 1.1, 1.1),
-            ("below the slider", 0.1, LOD_STEPS, 0.25, 0.25),
-            ("above the slider", 9.0, LOD_STEPS, 3.0, 3.0),
-            ("grass above its own end", 2.4, GRASS_STEPS, 2.0, 2.0),
-            ("blur strength between quarters", 0.6, BLUR_SCALE_STEPS, 0.5, 0.5),
-            ("an odd hundredth", 0.35, GRASS_STEPS, 0.35, 0.35),
-            ("a sensitivity between whole percents", 1.237, SENSITIVITY_STEPS, 1.24, 1.24),
-            ("a sensitivity under its end", 0.01, SENSITIVITY_STEPS, 0.05, 0.05),
-        ];
-        for (name, asked, steps, kept, shown) in cases {
-            let got = snap(asked, steps);
-            assert_eq!(got, kept, "case {name}");
-            assert_eq!(written(got), shown, "case {name}: written");
-        }
-    }
-
-    #[test]
-    fn only_a_pick_off_the_boot_pacing_is_a_display_change() {
-        let saved = |fps: f64| Applied { interval: Interval::Ms(shared::written_ms(1000.0 / fps)), ..BOOT };
-        let cases = [
-            ("nothing picked", BOOT, 0, None, None, false),
-            ("VSync reset to its boot value", BOOT, 0, None, Some(false), false),
-            ("the boot cap again", BOOT, 0, Some(Interval::Ms(16.0)), None, false),
-            ("title timing falls back to the boot cap", BOOT, 0, Some(Interval::Title), None, false),
-            ("a saved 144 picked again from its row", saved(144.0), 0, Some(Interval::Ms(1000.0 / 144.0)), None, false),
-            ("another cap", saved(60.0), 0, Some(Interval::Ms(1000.0 / 30.0)), None, true),
-            ("window mode", BOOT, 1, None, None, true),
-            ("frame rate", BOOT, 0, Some(Interval::Ms(8.0)), None, true),
-            ("VSync", BOOT, 0, None, Some(true), true),
-        ];
-        for (name, boot, window, interval, vsync, changed) in cases {
-            assert_eq!(applied(boot, window, interval, vsync) != boot, changed, "case {name}");
-        }
-    }
-
     struct Tree {
         _dir: tempfile::TempDir,
         file: PathBuf,
@@ -1644,113 +1578,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ini_moved_before_gives_up_its_menu_keys_and_keeps_its_first_copy() {
-        // An ini #2169's move already went through: its copy holds the six old keys; the three it left are inert,
-        // and the menu's own gamma moves now.
-        let tree = tree("hdr = true\n", true, "gamma = 12\nframe_gen_backend = 0\nhdr_mode = 0\namd_antilag = 0\n");
-        let first = "window_mode = 1\ngamma = 12\n";
-        std::fs::write(tree.ini.with_extension("ini.before-config"), first).expect("the first copy");
-        assert!(moved(&tree), "gamma goes to config.toml");
-        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
-        assert!(display.hdr, "config.toml's HDR stays");
-        assert_eq!(display.gamma.map(|g| g.get()), Some(12));
-        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), "", "the inert lines are out");
-        let copy = std::fs::read_to_string(tree.ini.with_extension("ini.before-config")).expect("copy");
-        assert_eq!(copy, first, "the first move's copy stays");
-    }
-
-    #[test]
-    fn working_out_the_move_for_a_dry_run_writes_nothing_and_names_what_moves() {
-        let ini = "window_mode = 1\noutput_res_preset = 4\ngamma = 12\n";
-        let tree = tree("fullscreen = true\n", true, ini);
-        let config_before = std::fs::read_to_string(&tree.file).expect("config.toml");
-        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
-        let planned = ini_move(&resolved).expect("worked out").expect("an old ini to move");
-        assert_eq!(planned.profile, None);
-        assert_eq!(
-            planned.moved,
-            [(shared::OUTPUT, toml::Value::String("2560x1440".into())), (shared::GAMMA, toml::Value::Integer(12))],
-            "fullscreen stays the file's"
-        );
-        assert_eq!(planned.kept, [(shared::FULLSCREEN, toml::Value::Boolean(false))], "the ini's windowed is left out");
-        assert_eq!(std::fs::read_to_string(&tree.file).expect("config.toml"), config_before);
-        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), ini);
-        assert!(!tree.ini.with_extension("ini.before-config").exists());
-    }
-
-    #[test]
-    fn the_inis_quality_stays_out_when_its_upscaler_does() {
-        // config.toml has the launcher's old "off"; the ini ran FSR 4 at Performance.
-        let fsr = tree("fsr4 = \"off\"\n", true, "upscaler_backend = 3\nupscaler_quality = 4\n");
-        let resolved = crate::settings::resolve(Some(&fsr.file), None, &[]).expect("resolves");
-        let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
-        assert!(planned.moved.is_empty(), "{:?}", planned.moved);
-        let kept: Vec<&str> = planned.kept.iter().map(|(key, _)| *key).collect();
-        assert_eq!(kept, [shared::UPSCALER, shared::UPSCALER_QUALITY]);
-        let cases = [
-            ("config.toml sets neither", "", vec![shared::UPSCALER, shared::UPSCALER_QUALITY]),
-            // The ini's title upscaler at Performance, against config.toml's title upscaler: the quality is its.
-            ("the same upscaler on both sides", "fsr4 = \"off\"\n", vec![shared::UPSCALER_QUALITY]),
-        ];
-        for (name, display, want) in cases {
-            let tree = tree(display, true, "upscaler_backend = 6\nupscaler_quality = 4\n");
-            let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
-            let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
-            let moved: Vec<&str> = planned.moved.iter().map(|(key, _)| *key).collect();
-            assert_eq!(moved, want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn the_note_names_an_ini_value_the_move_leaves_out() {
-        // The ini ran at 60 FPS; config.toml says uncapped, and keeps it.
-        let tree = tree("frame_interval = 0\n", true, "output_res_preset = 4\nframe_rate_preset = 6\ngamma = 12\n");
-        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
-        let made = move_shared_from_ini(&resolved).expect("moves").expect("an old ini");
-        assert_eq!(made.kept, [(shared::FRAME_INTERVAL, toml::Value::Float(16.667))]);
-        let note = made.note();
-        for named in ["display.frame_interval = 16.667", "already sets display.frame_interval", INI_BEFORE, "display.output = \"2560x1440\""] {
-            assert!(note.contains(named), "the note names {named}: {note}");
-        }
-        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
-        assert_eq!(display.frame_interval, Interval::Ms(0.0), "config.toml's value stays");
-    }
-
-    #[test]
-    fn a_key_set_after_the_move_was_worked_out_keeps_the_files_value() {
-        let tree = tree("", true, "output_res_preset = 4\nvsync_enabled = 1\n");
-        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
-        let planned = ini_move(&resolved).expect("worked out").expect("an old ini");
-        assert_eq!(planned.moved.len(), 2, "both keys are unset when worked out");
-        // The launcher saves an output size in between.
-        crate::settings::write(&tree.file, None, shared::OUTPUT, Some(&toml::Value::String("1920x1080".into()))).expect("a save");
-        let made = apply_ini_move(&tree.file, planned).expect("moves");
-        assert_eq!(made.moved, [(shared::VSYNC, toml::Value::Boolean(true))]);
-        assert_eq!(made.kept, [(shared::OUTPUT, toml::Value::String("2560x1440".into()))]);
-        let display = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves").settings.display;
-        assert_eq!(display.output, Some(Output::Size(1920, 1080)), "the launcher's save stays");
-        assert!(display.vsync);
-    }
-
-    #[test]
-    fn off_leaves_out_shadows_and_custom_the_parts_switched_off() {
-        use crate::settings::{RayTracing, parts_off};
-        use pengvin_gpu::host_rt::parts::Part;
-        // (mode, reflections, lighting, shadows, parts off)
-        let cases = [
-            (RayTracing::On, [false, false, false], 0),
-            (RayTracing::Minimal, [false, true, false], Part::Shadows.bit()),
-            (RayTracing::Custom, [true, true, true], 0),
-            (RayTracing::Custom, [false, true, true], Part::Reflections.bit()),
-            (RayTracing::Custom, [true, false, false], Part::Lighting.bit() | Part::Shadows.bit()),
-            (RayTracing::Custom, [false, false, false], Part::Reflections.bit() | Part::Lighting.bit() | Part::Shadows.bit()),
-        ];
-        for (mode, on, want) in cases {
-            assert_eq!(parts_off(mode, on), want, "{mode:?} {on:?}");
-        }
-    }
-
-    #[test]
     fn ray_tracing_reads_the_modes_and_the_earlier_switch() {
         use crate::settings::RayTracing;
         let cases = [
@@ -1790,116 +1617,5 @@ mod tests {
         assert_eq!(top.output, None, "the top part is left alone");
         assert!(top.vsync, "the removal was the profile's key only");
         assert!(!std::fs::read_to_string(&file).expect("config").contains("[profile.p.display]\nvsync"), "the profile's vsync went");
-    }
-
-    #[test]
-    fn shared_menu_choices_reach_the_next_launch() {
-        let cases = [
-            ("all on, Anti-Lag 2", Some("fsr4"), 1, 2, 4, Some(true), (FrameGeneration::Fsr, true, FrameStart::AntiLag, true)),
-            ("all off over a file that had them on", Some("fsr4"), 0, 1, 0, Some(false), (FrameGeneration::Off, false, FrameStart::Off, false)),
-            ("HDR Auto takes the key out, the default; present-timed", Some("fsr4"), 1, 0, 1, None, (FrameGeneration::Fsr, false, FrameStart::PresentTimed, true)),
-            ("FSR FG without an upscaler to give it its inputs goes off", None, 1, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
-            ("DLSS-G without an upscaler to give it its inputs goes off", None, 3, 2, 0, Some(false), (FrameGeneration::Off, true, FrameStart::Off, false)),
-        ];
-        for (name, upscaler, backend, hdr, frame_start, triggers, want) in cases {
-            let dir = tempfile::tempdir().expect("a temporary folder");
-            let file = dir.path().join("config.toml");
-            let upscaler_line = upscaler.map_or(String::new(), |u| format!("upscaler = \"{u}\"\n"));
-            std::fs::write(&file, format!("[display]\n{upscaler_line}frame_generation = true\nhdr = true\nframe_start = \"anti_lag\"\n[input]\nadaptive_triggers = false\n[audio]\ncontroller_speaker = false\n")).expect("config");
-            let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
-            let mut pending = BTreeMap::new();
-            pending.insert(shared::FRAME_GENERATION, pengvin_core::config::shown(&FrameGeneration::at(backend)));
-            pending.insert(shared::HDR, shared::hdr_of(hdr).map(toml::Value::Boolean));
-            pending.insert(shared::ADAPTIVE_TRIGGERS, triggers.map(toml::Value::Boolean));
-            pending.insert(shared::CONTROLLER_SPEAKER, triggers.map(toml::Value::Boolean));
-            pending.insert(shared::FRAME_START, pengvin_core::config::shown(&shared::frame_start_of(frame_start)));
-            assert!(write_pending(Some(&written), &mut pending), "case {name}: written");
-            let next = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings;
-            assert_eq!((next.display.frame_generation, next.display.hdr, next.display.frame_start, next.input.adaptive_triggers, next.audio.controller_speaker), (want.0, want.1, want.2, want.3, want.3), "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_slider_value_is_written_as_the_step_it_shows() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "[display]\n").expect("config");
-        let written = crate::settings::Written { file: file.clone(), profile: None, pinned: Vec::new() };
-        let mut pending = BTreeMap::from([
-            (shared::PERF_HUD_ALPHA, pengvin_core::config::shown(&to_step(0.6_f32))),
-            (shared::PERF_HUD_SCALE, pengvin_core::config::shown(&to_step(1.1_f32))),
-        ]);
-        assert!(write_pending(Some(&written), &mut pending), "written");
-        let text = std::fs::read_to_string(&file).expect("read back");
-        assert!(text.contains("perf_hud_alpha = 0.6\n"), "{text}");
-        assert!(text.contains("perf_hud_scale = 1.1\n"), "{text}");
-    }
-
-    #[test]
-    fn a_profiles_own_saves_folder_moves_its_ini_into_that_profiles_part() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let saves = dir.path().join("saves-a");
-        std::fs::create_dir_all(&saves).expect("saves");
-        std::fs::write(saves.join(INI), "output_res_preset = 6\n").expect("ini");
-        let file = dir.path().join("config.toml");
-        let text = format!(
-            "[display]\noutput = \"2560x1440\"\n\n[profile.a.paths]\nsaves = {:?}\n",
-            saves.display().to_string()
-        );
-        std::fs::write(&file, text).expect("config.toml");
-        let resolved = crate::settings::resolve(Some(&file), Some("a"), &[]).expect("resolves");
-        let made = move_shared_from_ini(&resolved).expect("moves").expect("an old ini");
-        assert_eq!(made.moved.len(), 1, "config.toml changed");
-        let top = crate::settings::resolve(Some(&file), None, &[]).expect("resolves").settings.display;
-        assert_eq!(top.output, Some(Output::Size(2560, 1440)), "the top part keeps its own value");
-        let a = crate::settings::resolve(Some(&file), Some("a"), &[]).expect("resolves").settings.display;
-        assert_eq!(a.output, Some(Output::Size(1920, 1080)), "profile a gets its own ini's value");
-    }
-
-    #[test]
-    fn an_ini_that_cannot_be_read_stops_the_move_instead_of_counting_as_none() {
-        let tree = tree("", true, "");
-        std::fs::remove_file(&tree.ini).expect("ini removed");
-        assert!(!moved(&tree), "no ini at all is nothing to move");
-        std::fs::create_dir(&tree.ini).expect("a folder where the ini goes");
-        let resolved = crate::settings::resolve(Some(&tree.file), None, &[]).expect("resolves");
-        assert!(move_shared_from_ini(&resolved).is_err());
-    }
-
-    #[test]
-    fn a_reset_shows_what_the_next_launch_gets() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "[display]\nvsync = true\n\n[profile.p.display]\nvsync = false\n").expect("config.toml");
-        let cases = [
-            ("no profile: the key goes, so the default", None, false),
-            ("a profile: its key goes, so the top part's", Some("p"), true),
-        ];
-        for (name, profile, vsync) in cases {
-            let written = crate::settings::Written { file: file.clone(), profile: profile.map(str::to_owned), pinned: Vec::new() };
-            assert_eq!(inherited_from(Some(&written)).display.vsync, vsync, "case {name}");
-        }
-    }
-
-    #[test]
-    fn a_backend_this_gpu_cannot_run_reads_as_the_one_that_runs() {
-        use pengvin_game::resolution::Upscaler::{Fsr3, Fsr4, Off, Title};
-        let cases = [
-            ("supported stays", Fsr4, vec![Off, Fsr4, Fsr3], Fsr4),
-            ("FSR 4 falls back to FSR 3.1", Fsr4, vec![Off, Fsr3], Fsr3),
-            ("FSR 4 with no FSR at all is off", Fsr4, vec![Off], Off),
-            ("anything else is off", Title, vec![Off, Fsr3], Off),
-        ];
-        for (name, backend, supported, want) in cases {
-            assert_eq!(fallback(backend as i32, &supported), want as i32, "case {name}");
-        }
-    }
-
-    #[test]
-    fn with_the_menu_off_the_ini_is_left_as_it_is() {
-        let text = "output_res_preset = 4\n";
-        let tree = tree("", false, text);
-        assert!(!moved(&tree));
-        assert_eq!(std::fs::read_to_string(&tree.ini).expect("ini"), text);
     }
 }

@@ -60,8 +60,9 @@ blake3.workspace = true
 walkdir.workspace = true
 
 [features]
-default = ["launcher"]
+default = ["launcher", "interpreted"]
 launcher = ["dep:pengvin-gui", "dep:pengvin-experiments", "dep:pulldown-cmark", "frame-work"]
+interpreted = ["pengvin-gui?/interpreted"]
 frame-work = ["dep:rustc-demangle", "pengvin-gpu/frame-work"]
 # The debugging switches (frame capture, stack dumps, the host debug layer).
 # Off in a plain release build.
@@ -74,6 +75,7 @@ diagnostics = [
 # The probes `pengvin run --profiling` records from, and the recorder itself.
 profiling = [
     "pengvin-probe/profiling",
+    "pengvin-profile/read",
     "pengvin-profile/record",
 ]
 

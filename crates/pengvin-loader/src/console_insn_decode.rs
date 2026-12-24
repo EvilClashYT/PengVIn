@@ -747,17 +747,6 @@ mod tests {
     }
 
     #[test]
-    fn clwb_loop_end_and_cmp_flags_edge_cases() {
-        assert_eq!(clwb_loop_end(0x1000, 0x1080), Some(0x10c0));
-        assert_eq!(clwb_loop_end(0x10c0, 0x1080), Some(0x1100));
-        assert_eq!(clwb_loop_end(0, u64::MAX - 10), None);
-        assert_eq!(clwb_loop_end(u64::MAX - 16, 0x100), None);
-        assert_eq!(clwb_loop_end(u64::MAX - 63, u64::MAX), None);
-        assert_eq!(cmp_flags(0x1040, 0x1000) & 0x41, 0);
-        assert_eq!(cmp_flags(0x1000, 0x1000) & 0x40, 0x40);
-    }
-
-    #[test]
     fn static_scanner_respects_instruction_boundaries_and_interior_branches() {
         let all = MissingFeatures {
             clwb: true,

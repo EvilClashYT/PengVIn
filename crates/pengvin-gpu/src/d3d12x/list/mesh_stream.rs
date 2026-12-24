@@ -28,20 +28,23 @@ impl CommandList {
         let Some(set_topology) = vk.fns.cmd_set_primitive_topology else {
             return;
         };
+        let indexed = layout.indexed();
+        let kind = if indexed { indirect::ARG_DRAW_INDEXED } else { indirect::ARG_DRAW };
         let address = super::halves(buffer.device_address);
         let mut compute = [0; 64];
         self.graphics_words_into(&mut compute, pso);
         let mut raster = compute;
         raster[..2].copy_from_slice(&address);
         compute[STREAM_ADDRESS as usize..STREAM_ADDRESS as usize + 2].copy_from_slice(&address);
-        if let Some((at, max)) = self.batch_stream((layout, shader), buffer.size, &compute, call) {
+        compute[STREAM_FIRST_GROUP as usize] = 0;
+        if let Some((at, max)) = self.batch_stream((layout, &shader), buffer.size, &compute, call) {
             let range = VkStridedDeviceAddressRange {
-                address: at + 12,
-                size: kernels::STREAM_RECORD * u64::from(max) - 12,
+                address: at + if indexed { u64::from(kernels::REGION_ROWS) * kernels::STREAM_RECORD } else { 12 },
+                size: kernels::STREAM_RECORD * u64::from(max) - if indexed { 8 } else { 12 },
                 stride: kernels::STREAM_RECORD,
             };
             let count = VkDeviceAddressRange { address: 0, size: 4 };
-            let draw = DrawCall::Indirect { kind: indirect::ARG_DRAW, range, count, max };
+            let draw = DrawCall::Indirect { kind, range, count, max };
             self.draw_from_stream(vk, pso, quad_mask, (topology, set_topology), &raster, draw);
             return;
         }
@@ -76,7 +79,7 @@ impl CommandList {
                     max,
                     count.address,
                     capacity,
-                    vertices,
+                    layout,
                 ) else {
                     warn_once!("could not prepare indirect mesh stream records");
                     return;
@@ -97,8 +100,21 @@ impl CommandList {
                     let offset = u64::from(row * windows + window) * kernels::STREAM_RECORD;
                     (
                         DrawCall::DispatchIndirect { va: at + offset, stride: 12, count: 1 },
-                        DrawCall::indirect(indirect::ARG_DRAW, at + offset + 12, 16, 1, 0),
+                        if indexed {
+                            let out = at + offset + u64::from(draws * windows) * kernels::STREAM_RECORD;
+                            DrawCall::indirect(kind, out, 20, 1, 0)
+                        } else {
+                            DrawCall::indirect(kind, at + offset + 12, 16, 1, 0)
+                        },
                     )
+                } else if indexed {
+                    (DrawCall::Dispatch([n, 1, 1]), DrawCall::Indexed {
+                        count: vertices * n,
+                        instances: 1,
+                        first: n * (layout.vertex_bytes() / 4),
+                        base_vertex: 0,
+                        first_instance: 0,
+                    })
                 } else {
                     (
                         DrawCall::Dispatch([n, 1, 1]),
@@ -112,6 +128,7 @@ impl CommandList {
                 };
                 self.pause_rendering();
                 self.quiesce();
+                self.rest();
                 barriers::emit(
                     self.cmd,
                     backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -119,7 +136,7 @@ impl CommandList {
                     backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
                 );
-                vk.cmd_bind_shaders(self.cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+                vk.cmd_bind_shaders(self.cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader.shader()]);
                 vk.descriptors.bind(
                     self.cmd,
                     backend::VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -128,8 +145,10 @@ impl CommandList {
                 compute[STREAM_FIRST_GROUP as usize] = first;
                 self.push_changed(vk, &compute, 256);
                 self.title_work_outside();
+                self.pen.own(self.cmd, *b"MSTR", 0);
                 deferred::emit(vk, self.cmd, dispatch, None, None);
                 self.quiesce();
+                self.rest();
                 self.compute_clobbered();
                 barriers::emit(
                     self.cmd,
@@ -137,8 +156,8 @@ impl CommandList {
                     backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
                         | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
                         | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | attachments,
-                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                    backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | attachments,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | backend::VK_ACCESS_2_INDEX_READ_BIT
                         | backend::VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
                         | backend::VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
                         | backend::VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
@@ -169,6 +188,19 @@ impl CommandList {
         }
         self.dynamic_dirty |= DYN_TOPOLOGY;
         self.apply_restart(0, false);
+        if draw.indexed() && !self.stream_index_bound {
+            let Some(buffer) = vk.mesh_scratch() else { return };
+            let info = super::VkBindIndexBuffer3Info {
+                sType: super::VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR,
+                pNext: std::ptr::null(),
+                range: VkDeviceAddressRange { address: buffer.device_address, size: buffer.size },
+                flags: 0,
+                indexType: backend::VK_INDEX_TYPE_UINT32,
+            };
+            unsafe { (vk.fns.cmd_bind_index_buffer3)(self.cmd, &info) };
+            self.stream_index_bound = true;
+            self.ib_dirty = true;
+        }
         self.push_changed(vk, raster, 256);
         self.cmd_pushed_pso = 0;
         deferred::emit(vk, self.cmd, draw, programs, None);

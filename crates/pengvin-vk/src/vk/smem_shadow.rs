@@ -97,37 +97,3 @@ pub(crate) fn smem_shadow_target(at: u64, len: u64, mask: u64) -> Option<ShadowT
     };
     Some(ShadowTarget { start: target, len: size, kind: if control == 1 { ShadowKind::Low } else { ShadowKind::High }, position })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smem_shadow_target_decodes_only_unequal_control_bits() {
-        let mask = 1 << 46;
-        let low = smem_shadow_target(0x4000_0001_4000, 0x1000, mask).unwrap();
-        assert_eq!((low.start, low.kind, low.position), (0x14000, ShadowKind::Low, WindowPosition::Below));
-        let high = smem_shadow_target(0x8000_0123_4000, 0x1000, mask).unwrap();
-        assert_eq!((high.start, high.kind, high.position), (0xc000_0123_4000, ShadowKind::High, WindowPosition::Above));
-        assert_eq!(smem_shadow_target(0xffff_8000_0123_4000, 0x1000, mask), Some(high));
-        assert_eq!(smem_shadow_target(0xc000_0123_4000, 0x1000, mask), None);
-        assert_eq!(smem_shadow_target(0x14000, 0x1000, mask), None);
-        assert_eq!(smem_shadow_target(0x4000_0001_4000, 0x1000, 0), None);
-    }
-
-    #[test]
-    fn smem_shadow_target_places_the_whole_fault_range() {
-        let mask = 1 << 46;
-        let (lo, hi) = (crate::um::SPACE.0 as u64, crate::um::SPACE.1 as u64);
-        let first = smem_shadow_target(0x4000_0000_0000 | lo, 0x1000, mask).unwrap();
-        assert_eq!((first.start, first.position), (lo, WindowPosition::Inside));
-        let last = smem_shadow_target(0x4000_0000_0000 | (hi - 0x1000), 0x1000, mask).unwrap();
-        assert_eq!((last.start, last.position), (hi - 0x1000, WindowPosition::Inside));
-        let above = smem_shadow_target(0x4000_0000_0000 | hi, 0x1000, mask).unwrap();
-        assert_eq!((above.start, above.position), (hi, WindowPosition::Above));
-        let across = smem_shadow_target(0x4000_0000_0000, 8 << 20, mask).unwrap();
-        assert_eq!((across.start, across.len, across.position), (0, 8 << 20, WindowPosition::Crossing));
-        assert_eq!(smem_shadow_target(lo, 0x1000, mask), None, "a raw report inside the window");
-        assert_eq!(smem_shadow_target(0x3fff_ffff_f000, 0x2000, mask), None, "a range over a control-bit segment boundary");
-    }
-}

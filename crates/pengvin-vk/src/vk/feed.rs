@@ -1775,18 +1775,6 @@ impl Pages {
         self.card_views = generation.zip(card);
     }
 
-    /// A page joining a piece is read before the CPU's writes are scanned, and the changes run
-    /// after: a write lands in the scan, which leaves the page whole, or after the read, where
-    /// the next scan finds it different from what was taken as sent.
-    #[cfg(test)]
-    fn work(&mut self, changes: &[Change], title: &dyn Title, watch: &mut dyn Watch) -> Planned {
-        let mut planned = Planned::default();
-        let mut work_raw = Vec::new();
-        let mut work_extra = Vec::new();
-        self.work_into(changes, title, watch, &mut planned, &mut work_raw, &mut work_extra);
-        planned
-    }
-
     fn work_into(
         &mut self,
         changes: &[Change],

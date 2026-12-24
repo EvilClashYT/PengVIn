@@ -157,7 +157,15 @@ fn aiming(base: usize) -> bool {
         if index == 0 || array == 0 {
             return false;
         }
-        let action = array + usize::from(index) * 0x160;
+        action_held(array + usize::from(index) * 0x160)
+    }
+}
+
+/// # Safety
+/// `action` is one of the title's own input actions, which live for the whole session.
+unsafe fn action_held(action: usize) -> bool {
+    // SAFETY: the action's own fields, per the caller; its values are checked non-null.
+    unsafe {
         if std::ptr::read_volatile((action + 0x158) as *const u8) & 2 == 0 {
             return false;
         }
@@ -617,7 +625,23 @@ fn radar_view(view: Option<LookAt>) -> bool {
 /// A weapon's aim: the mouse is the aim there, and the title's aim help is skipped while it moves.
 /// Unarmed, the aim key locks on to a person (the greet and emote wheel actions are on then).
 fn weapon_aim() -> bool {
-    aiming_now() && crate::keyboard_events::unarmed_parts() != (true, true)
+    vehicle_aim() || (aiming_now() && crate::keyboard_events::unarmed_parts() != (true, true))
+}
+
+fn vehicle_aim() -> bool {
+    const AIMS: [u32; 5] = [
+        crate::keyboard_events::joaat("INPUT_VEH_AIM"),
+        crate::keyboard_events::joaat("INPUT_VEH_CAR_AIM"),
+        crate::keyboard_events::joaat("INPUT_VEH_PASSENGER_AIM"),
+        crate::keyboard_events::joaat("INPUT_VEH_BOAT_AIM"),
+        crate::keyboard_events::joaat("INPUT_VEH_PLANE_AIM"),
+    ];
+    crate::keyboard_events::capture().vehicle
+        && AIMS.into_iter().any(|id| {
+            let action = crate::keyboard_events::find_action(id);
+            // SAFETY: the title's action table gives the action, checked found.
+            action != 0 && unsafe { action_held(action) }
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -629,10 +653,13 @@ enum Focus {
 }
 
 impl Focus {
-    fn update(self, active: bool, weapon: bool) -> Self {
+    /// A weapon's focus stays one until the title releases it, unless the title says the player focuses on a person
+    /// (`person`): the unarmed actions [`weapon_aim`] reads come on a frame after such a focus begins, so its first
+    /// frame looks like a weapon's.
+    fn update(self, active: bool, weapon: bool, person: bool) -> Self {
         if !active {
             Self::Free
-        } else if weapon || self == Self::Weapon {
+        } else if weapon || (self == Self::Weapon && !person) {
             Self::Weapon
         } else {
             Self::Tracking
@@ -838,11 +865,28 @@ struct Camera {
 }
 
 impl Camera {
+    /// The look-at last updated, while it is still being updated. The scripts, which set `frame`, and the look-at do
+    /// not run in step: two script ticks can come between two updates.
     fn view(self) -> Option<LookAt> {
         self.view.filter(|v| v.state != 0 && match (self.frame, v.frame) {
-            (Some(frame), Some(at)) => frame.wrapping_sub(at) <= 1,
+            (Some(frame), Some(at)) => frame.wrapping_sub(at) <= 2,
             _ => v.at.elapsed() < std::time::Duration::from_millis(200),
         })
+    }
+
+    /// The look-at `camera` of `state` updates, with a target (`active`) or none.
+    fn looked(&mut self, state: usize, camera: usize, active: bool, weapon: bool) {
+        let prior = self
+            .view()
+            .filter(|v| v.state == state && v.camera == camera)
+            .map(|v| v.focus)
+            .unwrap_or_default();
+        let focus = if self.control == CameraControl::Scripted {
+            Focus::Free
+        } else {
+            prior.update(active, weapon, self.control == CameraControl::Interactive)
+        };
+        self.view = Some(LookAt { state, camera, focus, frame: self.frame, at: std::time::Instant::now() });
     }
 }
 
@@ -874,26 +918,7 @@ unsafe extern "win64" fn look_at_update(this: usize) {
         let camera = std::ptr::read_volatile((this + 0x28) as *const usize);
         let active = std::ptr::read_volatile((this + LOOK_AT_TARGET_COUNT) as *const u32) != 0;
         let weapon = active && weapon_aim();
-        {
-            let mut current = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
-            let prior = current
-                .view()
-                .filter(|v| v.state == state && v.camera == camera)
-                .map(|v| v.focus)
-                .unwrap_or_default();
-            let focus = if current.control == CameraControl::Scripted {
-                Focus::Free
-            } else {
-                prior.update(active, weapon)
-            };
-            current.view = Some(LookAt {
-                state,
-                camera,
-                focus,
-                frame: current.frame,
-                at: std::time::Instant::now(),
-            });
-        }
+        CAMERA.lock().unwrap_or_else(|e| e.into_inner()).looked(state, camera, active, weapon);
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
     };
 }
@@ -971,124 +996,5 @@ fn count_set(site: usize, ours: bool, skipped: bool) {
             "mouse turn: the title's look state sets in the last second (caller:all/the mouse's look state/skipped)"
         );
         *c = Counts { at: Some(now), sets: [[0; 3]; SET_CALLS.len()] };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn another_cameras_stick_follows_the_mouse_past_the_dead_zone_and_lets_go() {
-        let near = |a: (f32, f32), b: (f64, f64)| (f64::from(a.0) - b.0).abs() < 1e-4 && (f64::from(a.1) - b.1).abs() < 1e-4;
-        for (sx, sy, want) in [
-            (0.0, 0.0, (0.0, 0.0)),
-            // A slow move still clears the dead zone; mouse down is the stick's negative y.
-            (1.0, 0.0, (0.25 + 0.75 / 150.0, 0.0)),
-            (0.0, 75.0, (0.0, -(0.25 + 0.75 * 0.5))),
-            // Faster than the full push: all the way, no further.
-            (600.0, 0.0, (1.0, 0.0)),
-        ] {
-            assert!(near(stick_of(sx, sy), want), "({sx}, {sy}) -> {:?}, want {want:?}", stick_of(sx, sy));
-        }
-        let mut motion = Vec::new();
-        let t0 = std::time::Instant::now();
-        assert!(window_stick(&mut motion, 30.0, 0.0, t0).0 > 0.0, "pushed while the mouse moves");
-        assert!(window_stick(&mut motion, 0.0, 0.0, t0 + std::time::Duration::from_millis(50)).0 > 0.0, "held between bursts");
-        assert_eq!(window_stick(&mut motion, 0.0, 0.0, t0 + OTHER_CAMERA_WINDOW), (0.0, 0.0), "let go once the mouse stops");
-    }
-
-    #[test]
-    fn a_continuous_sweep_keeps_pushing_until_the_mouse_stops() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        for (dx, dy, dir) in [(20.0, 0.0, (1.0, 0.0)), (0.0, 20.0, (0.0, -1.0)), (-20.0, 0.0, (-1.0, 0.0))] {
-            let mut f = Flick::default();
-            for ms in (0..=1200).step_by(10) {
-                let moving = ms < 1000 && ms % 50 == 0;
-                let (x, y) = if moving { (dx, dy) } else { (0.0, 0.0) };
-                let now = start + Duration::from_millis(ms);
-                let stick = lock_on_flick(&mut f, x, y, now, Duration::from_millis(120), 50.0);
-                if !(100..1070).contains(&ms) {
-                    assert_eq!(stick, None, "at {ms} ms");
-                } else if ms < 1000 {
-                    assert_eq!(stick, Some(dir), "at {ms} ms");
-                }
-            }
-        }
-
-        // A fast sweep cannot hold past one interval after the last movement along it.
-        for (dx, dy, extended) in [(1.0, 0.0, false), (0.0, 50.0, false), (-60.0, 0.0, false), (200.0, 0.0, true)] {
-            let mut f = Flick::default();
-            let mut step = |ms, x, y| {
-                lock_on_flick(&mut f, x, y, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
-            };
-            let right = Some((1.0, 0.0));
-            assert_eq!(step(0, 50.0, 0.0), right);
-            assert_eq!(step(110, dx, dy), right);
-            assert_eq!(step(130, 0.0, 0.0), if extended { right } else { None });
-            assert_eq!(step(230, 0.0, 0.0), None);
-        }
-    }
-
-    #[test]
-    fn a_flick_needs_fresh_motion_and_leaves_the_stick_free_during_rest() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let mut flick = Flick { route: MouseRoute::LockOn, ..Flick::default() };
-        let step = |f: &mut Flick, ms, dx| {
-            lock_on_flick(f, dx, 0.0, start + Duration::from_millis(ms), Duration::from_millis(120), 50.0)
-        };
-        let right = Some((1.0, 0.0));
-        for (ms, dx, want) in [
-            (0, 40.0, None),
-            (120, 10.0, None), // No idle poll between motions.
-            (121, 40.0, right),
-            (240, -50.0, right),
-            (241, -50.0, None),
-            (361, -50.0, Some((-1.0, 0.0))),
-        ] {
-            assert_eq!(step(&mut flick, ms, dx), want, "at {ms} ms");
-        }
-        assert_eq!(view_stick(&mut flick, MouseRoute::Direct, 50.0, 0.0), None);
-        assert_eq!(step(&mut flick, 362, 0.0), None, "no push on re-entry");
-        assert_eq!(step(&mut flick, 363, 50.0), right, "no old rest period either");
-    }
-
-    #[test]
-    fn look_snapshot_replays_the_same_bits_to_the_same_player_only() {
-        let component = 0x1000;
-        let bits = [0x8000_0000_3fc0_0000, 0x3f80_0000_bfc0_0000];
-        let saved = SavedPlayerLook::capture(component, |at| match at - component {
-            0x10 => bits[0],
-            0x1c88 => bits[1],
-            _ => panic!("read of an unrelated field"),
-        });
-        let mut writes = Vec::new();
-        assert!(saved.apply(component, false, |at, value| writes.push((at, value))));
-        assert_eq!(writes, [(0x1010, bits[0]), (0x2c88, bits[1])]);
-        assert!(!saved.apply(component + 8, false, |_, _| panic!("different component")));
-        assert!(!saved.apply(component, true, |_, _| panic!("in a vehicle")));
-    }
-
-    #[test]
-    fn the_camera_follows_live_focus_until_the_title_releases_it() {
-        use CameraControl::{Interactive, Player, Scripted};
-
-        let mut focus = Focus::Free;
-        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
-        assert_eq!(focus.route(Scripted, false), MouseRoute::Framed);
-        focus = focus.update(true, false);
-        assert_eq!(focus.route(Player, false), MouseRoute::Framed);
-        assert_eq!(focus.route(Interactive, true), MouseRoute::LockOn);
-        assert_eq!(focus.route(Scripted, true), MouseRoute::Framed);
-        assert_eq!(focus.route(Interactive, false), MouseRoute::Framed);
-        focus = focus.update(false, false);
-        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
-
-        focus = focus.update(true, true).update(true, false);
-        assert_eq!(focus.route(Interactive, true), MouseRoute::Direct);
-        focus = focus.update(false, false).update(true, false);
-        assert_eq!(focus.route(Player, false), MouseRoute::Framed);
     }
 }

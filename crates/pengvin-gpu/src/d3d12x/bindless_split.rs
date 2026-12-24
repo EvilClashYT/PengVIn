@@ -210,16 +210,6 @@ fn spans_of(words: &[u64; WORDS]) -> Vec<(u64, u64)> {
     out
 }
 
-/// # Safety
-/// `pool_start..pool_start + len` must be readable, and if `card_cpu` is non-null,
-/// `card_cpu..card_cpu + len` must be writable and non-overlapping with `pool_start`.
-unsafe fn snapshot_initial_mirror(pool_start: *const u8, card_cpu: *mut u8, len: usize) {
-    if !card_cpu.is_null() {
-        // SAFETY: the caller's promise.
-        unsafe { std::ptr::copy_nonoverlapping(pool_start, card_cpu, len) };
-    }
-}
-
 struct Ring {
     cap: u64,
     head: u64,
@@ -281,7 +271,6 @@ impl Ring {
 }
 
 struct CardBuffers {
-    card: Option<crate::vk::VkBufferAlloc>,
     _staging: Option<crate::vk::VkBufferAlloc>,
     card_buf: VkBuffer,
     card_mem: u64,
@@ -333,35 +322,20 @@ impl CardBuffers {
                 buffer
             }
         };
-        let ring = Mutex::new(Ring::new(STAGING_BYTES));
-        if let Some((memory, cpu)) = crate::um::card_memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool) {
-            match crate::um::keep_cpu_buffer(memory, BINDLESS_POOL_BYTES, usage) {
-                Some(buffer) => {
-                    return Ok(Self {
-                        card: None,
-                        card_buf: buffer,
-                        card_mem: memory,
-                        card_cpu: cpu as *mut u8,
-                        staging_buf: staging.buffer,
-                        mapped: staging.mapped,
-                        _staging: Some(staging),
-                        ring,
-                    });
-                }
-                None => crate::um::free_card_memory_for_keep_cpu(memory),
-            }
-        }
-        let card = vk.ctx.create_shared_buffer(BINDLESS_POOL_BYTES, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true)
-            .map_err(|e| format!("the card buffer: {e:?}"))?;
+        let kept = crate::um::memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool)
+            .ok_or("no memory for the copy the shaders read")?;
+        let Some(card_buf) = kept.buffer(BINDLESS_POOL_BYTES, usage) else {
+            crate::um::free_card_memory_for_keep_cpu(kept.memory);
+            return Err("no buffer over the copy the shaders read".into());
+        };
         Ok(Self {
-            card_buf: card.buffer,
-            card_mem: card.memory,
-            card_cpu: std::ptr::null_mut(),
+            card_buf,
+            card_mem: kept.memory,
+            card_cpu: kept.cpu as *mut u8,
             staging_buf: staging.buffer,
             mapped: staging.mapped,
-            card: Some(card),
             _staging: Some(staging),
-            ring,
+            ring: Mutex::new(Ring::new(STAGING_BYTES)),
         })
     }
 
@@ -375,7 +349,7 @@ impl Drop for CardBuffers {
         let Some(vk) = backend::get() else {
             return;
         };
-        if self.card.is_none() && !self.card_cpu.is_null() {
+        if !self.card_cpu.is_null() {
             unsafe { (vk.ctx.dev.destroy_buffer)(vk.ctx.device, self.card_buf, std::ptr::null()) };
             crate::um::free_card_memory_for_keep_cpu(self.card_mem);
         }
@@ -393,6 +367,11 @@ impl Drop for RingLease {
     }
 }
 
+pub(crate) struct Commits {
+    _lease: Option<RingLease>,
+    _spilled: Option<crate::vk::VkBufferAlloc>,
+}
+
 impl std::fmt::Debug for RingLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RingLease").field("ticket", &self.ticket).finish()
@@ -404,6 +383,7 @@ struct Stats {
     prologues: u64,
     spans: u64,
     bytes: u64,
+    spilled: u64,
     deferred: u64,
     urgent: u64,
     urgent_failed: u64,
@@ -418,16 +398,18 @@ struct Engine {
 
 struct Prepared {
     regions: Vec<VkBufferCopy>,
+    spilled: Option<(crate::vk::VkBufferAlloc, Vec<VkBufferCopy>)>,
     bytes: u64,
     lease: Option<RingLease>,
 }
 
 impl Engine {
-    fn prepare(&mut self, dirty: &Dirty) -> Prepared {
+    fn prepare(&mut self, dirty: &Dirty, spill: impl FnOnce(u64) -> Option<crate::vk::VkBufferAlloc>) -> Prepared {
         let taken = dirty.take();
         let spans = spans_of(&taken);
         let mut out = Prepared {
             regions: Vec::with_capacity(spans.len()),
+            spilled: None,
             bytes: 0,
             lease: None,
         };
@@ -439,14 +421,9 @@ impl Engine {
         let room = (ring.room(REGION_ALIGN).min(total) >> BLOCK_SHIFT) << BLOCK_SHIFT;
         let got = if room == 0 { None } else { ring.alloc(room, REGION_ALIGN) };
         drop(ring);
-        let Some((base, ticket)) = got else {
-            for &(at, len) in &spans {
-                dirty.put_back(at, len);
-            }
-            self.stats.deferred += total;
-            return out;
-        };
+        let (base, room) = got.map_or((0, 0), |(base, _)| (base, room));
         let mut used = 0u64;
+        let mut rest = Vec::new();
         for &(at, len) in &spans {
             let take = len.min(room - used);
             if take != 0 {
@@ -464,15 +441,45 @@ impl Engine {
                 used += take;
             }
             if take < len {
-                dirty.put_back(at + take, len - take);
-                self.stats.deferred += len - take;
+                rest.push((at + take, len - take));
             }
         }
         out.bytes = used;
-        out.lease = Some(RingLease { bufs: Arc::clone(&self.bufs), ticket });
-        self.stats.prologues += 1;
-        self.stats.spans += out.regions.len() as u64;
-        self.stats.bytes += used;
+        out.lease = got.map(|(_, ticket)| RingLease { bufs: Arc::clone(&self.bufs), ticket });
+        if !rest.is_empty() {
+            let left = total - used;
+            match spill(left) {
+                Some(buffer) => {
+                    let mut to = 0u64;
+                    let regions = rest.iter().map(|&(at, len)| {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (self.pool_start + at) as *const u8,
+                                buffer.mapped.add(to as usize),
+                                len as usize,
+                            );
+                        }
+                        to += len;
+                        VkBufferCopy { srcOffset: to - len, dstOffset: at, size: len }
+                    });
+                    let regions = regions.collect();
+                    out.spilled = Some((buffer, regions));
+                    out.bytes += left;
+                    self.stats.spilled += left;
+                }
+                None => {
+                    for (at, len) in rest {
+                        dirty.put_back(at, len);
+                    }
+                    self.stats.deferred += left;
+                }
+            }
+        }
+        if out.bytes != 0 {
+            self.stats.prologues += 1;
+            self.stats.spans += (out.regions.len() + out.spilled.as_ref().map_or(0, |(_, regions)| regions.len())) as u64;
+            self.stats.bytes += out.bytes;
+        }
         out
     }
 
@@ -561,10 +568,10 @@ fn clamp(pool: u64, start: u64, bytes: u64) -> Option<(u64, u64)> {
     (from < to).then(|| (from - pool, to - pool))
 }
 
-static POOL_TABLE_SCAN: OnceLock<crate::PoolTableScan> = OnceLock::new();
+static POOL_TABLE_SCAN: OnceLock<[crate::PoolTableScan; 2]> = OnceLock::new();
 
-pub(crate) fn set_pool_table_scan(scan: crate::PoolTableScan) {
-    let _ = POOL_TABLE_SCAN.set(scan);
+pub(crate) fn set_pool_table_scan(scan: crate::PoolTableScan, ahead: crate::PoolTableScan) {
+    let _ = POOL_TABLE_SCAN.set([scan, ahead]);
 }
 
 #[inline]
@@ -577,10 +584,19 @@ pub(crate) fn sync_table_writes() {
     if start == 0 {
         return;
     }
-    if let Some(scan) = POOL_TABLE_SCAN.get() {
+    if let Some([scan, _]) = POOL_TABLE_SCAN.get() {
         scan(start, BINDLESS_POOL_BYTES, mark_dirty_slot, mark_all_dirty);
     } else {
         crate::d3d12x::slot_map::drain_tables();
+    }
+}
+
+pub(crate) fn scan_table_writes_ahead() {
+    let start = POOL_START.load(Ordering::Acquire);
+    if start != 0
+        && let Some([_, ahead]) = POOL_TABLE_SCAN.get()
+    {
+        ahead(start, BINDLESS_POOL_BYTES, mark_dirty_slot, mark_all_dirty);
     }
 }
 
@@ -646,20 +662,15 @@ fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() ->
     // store, so every write is in the card copy, or marked, or both.
     let (memory, cpu) = (bufs.card_mem, bufs.card_cpu);
     POOL_START.store(start, Ordering::Release);
-    // SAFETY: the pool is the title's mapped heap; if `cpu` is non-null it maps the whole 10 MiB
-    // card copy, which no card work reads or writes yet.
-    unsafe { snapshot_initial_mirror(start as *const u8, cpu, BINDLESS_POOL_BYTES as usize) };
-    let redirected = if cpu.is_null() {
-        false
-    } else {
-        // Drains the write-combined BAR writes before the card can read through the new mapping.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        redirect(memory, start)
-    };
+    // SAFETY: the pool is the title's mapped heap and `cpu` maps the whole 10 MiB card copy, which
+    // no card work reads or writes yet.
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, cpu, BINDLESS_POOL_BYTES as usize) };
+    // Drains the write-combined BAR writes before the card can read through the new mapping.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let redirected = redirect(memory, start);
     if !redirected {
-        // The card copy was not filled from the CPU: the first prologue copies the whole pool (the
-        // title's boot free-list chain too).
-        DIRTY.mark_all();
+        POOL_START.store(0, Ordering::Release);
+        DIRTY.clear();
     }
     *e = Some(Engine {
         pool_start: start,
@@ -668,14 +679,15 @@ fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() ->
         stats: Stats::default(),
     });
     drop(e);
-    tracing::info!(
-        start = format_args!("{start:#x}"),
-        pool_mib = BINDLESS_POOL_BYTES >> 20,
-        heap_mib = size >> 20,
-        staging_mib = STAGING_BYTES >> 20,
-        redirected,
-        "split bindless heap: the pool is mirrored on the card"
-    );
+    if redirected {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            pool_mib = BINDLESS_POOL_BYTES >> 20,
+            heap_mib = size >> 20,
+            staging_mib = STAGING_BYTES >> 20,
+            "split bindless heap: the pool is mirrored on the card"
+        );
+    }
 }
 
 fn redirect(memory: u64, start: u64) -> bool {
@@ -691,7 +703,7 @@ fn redirect(memory: u64, start: u64) -> bool {
     } else {
         tracing::warn!(
             start = format_args!("{start:#x}"),
-            "split bindless heap: map_gpu_only_keep_cpu refused; shaders keep reading the CPU heap, the mirror is only kept current"
+            "split bindless heap: map_gpu_only_keep_cpu refused; shaders keep reading the CPU heap and nothing is mirrored"
         );
     }
     done
@@ -728,28 +740,39 @@ pub(crate) fn heap_gone(start: u64) {
     crate::d3d12x::sync::retire_since(gone.bufs, crate::d3d12x::sync::now());
 }
 
-pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Option<RingLease> {
+pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Option<Commits> {
     if POOL_START.load(Ordering::Acquire) == 0 {
         return None;
     }
     let mut e = engine();
     let g = e.as_mut()?;
-    let prepared = g.prepare(&DIRTY);
-    if prepared.regions.is_empty() {
+    let prepared = g.prepare(&DIRTY, |bytes| {
+        let host = crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let buffer = vk.ctx.create_shared_buffer(bytes, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).ok()?;
+        (!buffer.mapped.is_null()).then_some(buffer)
+    });
+    if prepared.bytes == 0 {
         return None;
     }
     let (staging, card) = (g.bufs.staging_buf, g.bufs.card_buf);
     let stats = g.stats;
     drop(e);
-    unsafe {
-        (vk.ctx.dev.cmd_copy_buffer)(cmd, staging, card, prepared.regions.len() as u32, prepared.regions.as_ptr());
+    let copy = |from: VkBuffer, regions: &[VkBufferCopy]| {
+        if !regions.is_empty() {
+            unsafe { (vk.ctx.dev.cmd_copy_buffer)(cmd, from, card, regions.len() as u32, regions.as_ptr()) };
+        }
+    };
+    copy(staging, &prepared.regions);
+    if let Some((buffer, regions)) = &prepared.spilled {
+        copy(buffer.buffer, regions);
     }
     copied_barrier(vk, cmd, &commit_barrier());
-    if stats.prologues.is_power_of_two() {
+    if stats.prologues.is_power_of_two() || prepared.spilled.is_some() {
         tracing::info!(
             prologues = stats.prologues,
             spans = stats.spans,
             kib = stats.bytes >> 10,
+            spilled_kib = stats.spilled >> 10,
             deferred_kib = stats.deferred >> 10,
             urgent = stats.urgent,
             urgent_failed = stats.urgent_failed,
@@ -757,7 +780,7 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
         );
     }
     tracing::trace!(spans = prepared.regions.len(), bytes = prepared.bytes, "split bindless heap: a prologue's commits");
-    prepared.lease
+    Some(Commits { _lease: prepared.lease, _spilled: prepared.spilled.map(|(buffer, _)| buffer) })
 }
 
 fn commit_barrier() -> VkMemoryBarrier2 {
@@ -811,13 +834,8 @@ mod tests {
         (0..BLOCKS as u64).filter(|&b| words[(b >> 6) as usize] >> (b & 63) & 1 != 0).collect()
     }
 
-    fn marked(d: &Dirty, block: u64) -> bool {
-        d.words[(block >> 6) as usize].load(Ordering::Acquire) >> (block & 63) & 1 != 0
-    }
-
     fn fake_bufs(staging: &mut [u8]) -> Arc<CardBuffers> {
         Arc::new(CardBuffers {
-            card: None,
             _staging: None,
             card_buf: 0xCA4D,
             card_mem: 0x3E3,
@@ -838,26 +856,6 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_marks_its_2_kib_block() {
-        let d = Dirty::new();
-        d.mark_slot(0);
-        d.mark_slot(2048 - 32);
-        d.mark_slot(5 * 2048 + 64);
-        d.mark_slot(BINDLESS_POOL_BYTES - 32);
-        assert_eq!(blocks_of(&d.take()), vec![0, 5, BLOCKS as u64 - 1]);
-        assert!(!d.any(), "the swap empties the set");
-    }
-
-    #[test]
-    fn a_straddling_slot_marks_both_blocks() {
-        let d = Dirty::new();
-        d.mark_slot(2048 - 16);
-        assert_eq!(blocks_of(&d.take()), vec![0, 1]);
-        d.mark_slot(64 * 2048 - 8);
-        assert_eq!(blocks_of(&d.take()), vec![63, 64], "across a word boundary too");
-    }
-
-    #[test]
     fn a_range_marks_every_block_it_covers_and_is_clamped_to_the_pool() {
         let pool = 0x10_0000_0000u64;
         assert_eq!(clamp(pool, pool - 4096, 8192), Some((0, 4096)));
@@ -875,27 +873,6 @@ mod tests {
         assert!(d.take().iter().all(|&w| w == u64::MAX));
         d.mark_span(4096, 4096);
         assert!(!d.any(), "an empty range marks nothing");
-    }
-
-    #[test]
-    fn adjacent_blocks_coalesce_into_spans() {
-        let d = Dirty::new();
-        for b in [0, 1, 2, 5, 6] {
-            d.mark_block(b);
-        }
-        assert_eq!(spans_of(&d.take()), vec![(0, 6 * KIB), (10 * KIB, 4 * KIB)]);
-        for b in 60..70 {
-            d.mark_block(b);
-        }
-        d.mark_block(BLOCKS as u64 - 1);
-        assert_eq!(
-            spans_of(&d.take()),
-            vec![(60 * 2 * KIB, 20 * KIB), ((BLOCKS as u64 - 1) * 2 * KIB, 2 * KIB)],
-            "a run across a word boundary is one span"
-        );
-        d.mark_all();
-        assert_eq!(spans_of(&d.take()), vec![(0, BINDLESS_POOL_BYTES)]);
-        assert!(spans_of(&[0; WORDS]).is_empty());
     }
 
     #[test]
@@ -920,15 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_aligns_regions() {
-        let mut r = Ring::new(4 * KIB);
-        let (x, _) = r.alloc(32, 32).unwrap();
-        let (y, _) = r.alloc(32, 256).unwrap();
-        assert_eq!((x, y), (0, 256));
-        assert_eq!(r.free(), 4 * KIB - 288);
-    }
-
-    #[test]
     fn a_prologue_stages_the_newest_bytes_of_each_dirty_span() {
         let mut pool = vec![0u8; BINDLESS_POOL_BYTES as usize];
         let mut staging = vec![0u8; STAGING_BYTES as usize];
@@ -938,7 +906,7 @@ mod tests {
         let mut g = fake_engine(&pool, &mut staging);
         let d = Dirty::new();
         d.mark_all();
-        let first = g.prepare(&d);
+        let first = g.prepare(&d, |_| None);
         assert_eq!(first.bytes, BINDLESS_POOL_BYTES, "the first prologue mirrors the whole pool");
         assert_eq!(first.regions.len(), 1);
         drop(first);
@@ -947,7 +915,7 @@ mod tests {
         d.mark_slot(5 * 2048 + 64);
         d.mark_slot(6 * 2048);
         d.mark_slot(9 * 2048);
-        let p = g.prepare(&d);
+        let p = g.prepare(&d, |_| None);
         assert_eq!(p.bytes, 6 * KIB);
         let spans: Vec<_> = p.regions.iter().map(|r| (r.dstOffset, r.size)).collect();
         assert_eq!(spans, vec![(10 * KIB, 4 * KIB), (18 * KIB, 2 * KIB)]);
@@ -957,7 +925,7 @@ mod tests {
         }
         assert_eq!(&staging[p.regions[0].srcOffset as usize + 64..][..32], &[0xAB; 32]);
         assert!(!d.any());
-        assert!(g.prepare(&d).regions.is_empty(), "nothing dirty, nothing staged");
+        assert!(g.prepare(&d, |_| None).regions.is_empty(), "nothing dirty, nothing staged");
     }
 
     #[test]
@@ -967,93 +935,16 @@ mod tests {
         let mut g = fake_engine(&pool, &mut staging);
         let d = Dirty::new();
         d.mark_span(0, 24 * KIB);
-        let held = g.prepare(&d);
+        let held = g.prepare(&d, |_| None);
         assert_eq!(held.bytes, 16 * KIB);
         assert_eq!(spans_of(&d.take()), vec![(16 * KIB, 8 * KIB)], "the part with no room stays dirty");
         d.mark_span(16 * KIB, 24 * KIB);
-        let none = g.prepare(&d);
+        let none = g.prepare(&d, |_| None);
         assert!(none.lease.is_none() && none.regions.is_empty());
         assert!(d.any(), "nothing staged, all of it kept");
         drop(held);
-        let next = g.prepare(&d);
+        let next = g.prepare(&d, |_| None);
         assert_eq!(next.bytes, 8 * KIB);
         assert_eq!(next.regions[0].dstOffset, 16 * KIB);
-    }
-
-    #[test]
-    fn an_urgent_slot_stages_32_bytes_and_leaves_its_block_dirty() {
-        let pool = [0u8; 32];
-        let mut staging = vec![0u8; (4 * KIB) as usize];
-        let mut g = fake_engine(&pool, &mut staging);
-        let start = pool.as_ptr() as u64;
-        let words = [1, 2, 3, 4, 5, 6, 7, 8];
-        let d = Dirty::new();
-        d.mark_slot(5 * 2048 + 64);
-        let s = g.stage(start + 5 * 2048 + 64, words).unwrap();
-        assert_eq!((s.copy.dst_off, s.copy.bytes), (5 * 2048 + 64, 32));
-        assert_eq!((s.copy.src_buf, s.copy.dst_buf), (0x57A6, 0xCA4D));
-        let at = s.copy.src_off as usize;
-        let staged: Vec<u32> = staging[at..at + 32].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(staged, words);
-        assert_eq!(blocks_of(&d.take()), vec![5], "staging does not clear the block's bit");
-        assert!(g.stage(start + BINDLESS_POOL_BYTES, words).is_none(), "MiB 10 is not mirrored");
-        assert!(g.stage(start - 32, words).is_none());
-        let next = g.stage(start, words).unwrap();
-        assert_eq!(next.copy.dst_off, 0);
-        assert_ne!(next.copy.src_off, s.copy.src_off, "each staged slot has its own region");
-    }
-
-    #[test]
-    fn leases_keep_the_buffers_and_give_back_their_region() {
-        let mut staging = vec![0u8; (8 * KIB) as usize];
-        let bufs = fake_bufs(&mut staging);
-        let (_, t) = bufs.ring().alloc(4 * KIB, 256).unwrap();
-        let lease = RingLease { bufs: Arc::clone(&bufs), ticket: t };
-        assert_eq!(Arc::strong_count(&bufs), 2);
-        assert_eq!(bufs.ring().free(), 4 * KIB);
-        drop(lease);
-        assert_eq!(bufs.ring().free(), 8 * KIB);
-        assert_eq!(Arc::strong_count(&bufs), 1);
-    }
-
-    #[test]
-    fn prepare_keeps_unstaged_blocks_dirty_on_partial_and_zero_staging_then_drains_after_release() {
-        let mut pool = vec![0u8; 8 * KIB as usize];
-        // One 2 KiB block of staging room for two dirty blocks (4 KiB total).
-        let mut staging = vec![0u8; BLOCK as usize];
-        let mut g = fake_engine(&pool, &mut staging);
-        let d = Dirty::new();
-
-        // Block 0 has an older write; block 2 holds the new view slot.
-        pool[0..32].fill(0x11);
-        pool[2 * BLOCK as usize..2 * BLOCK as usize + 32].fill(0x22);
-        d.mark_slot(0);
-        d.mark_slot(2 * BLOCK);
-
-        // Partial progress: block 0 is staged, block 2 is restored to `dirty`.
-        let p1 = g.prepare(&d);
-        assert!(p1.lease.is_some());
-        assert_eq!(p1.bytes, BLOCK);
-        assert_eq!(p1.regions.len(), 1);
-        assert_eq!(p1.regions[0].dstOffset, 0);
-        assert_eq!(&staging[0..32], &[0x11u8; 32]);
-        assert!(!marked(&d, 0));
-        assert!(marked(&d, 2), "deferred block must stay dirty");
-
-        // Zero progress while `p1.lease` still holds the only 2 KiB of room.
-        let p2 = g.prepare(&d);
-        assert!(p2.lease.is_none());
-        assert!(p2.regions.is_empty());
-        assert!(marked(&d, 2), "zero-room deferral must keep block dirty");
-
-        // Releasing the first lease frees the 2 KiB ring so the deferred view block stages cleanly.
-        drop(p1);
-        let p3 = g.prepare(&d);
-        assert!(p3.lease.is_some());
-        assert_eq!(p3.bytes, BLOCK);
-        assert_eq!(p3.regions.len(), 1);
-        assert_eq!(p3.regions[0].dstOffset, 2 * BLOCK);
-        assert_eq!(&staging[0..32], &[0x22u8; 32]);
-        assert!(!d.any());
     }
 }

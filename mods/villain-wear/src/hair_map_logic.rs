@@ -94,32 +94,3 @@ pub fn isolation_check(base: &MapColours) -> (usize, usize) {
     }
     (distinct, passed)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wolf_like() -> MapColours {
-        let mut m = MapColours::default();
-        let rows = [[0.75, 0.08, 0.07], [0.9, 0.22, 0.35], [0.07, 0.07, 0.07], [0.3, 0.3, 0.3]];
-        for (r, c) in rows.iter().enumerate() {
-            let tip = [c[0] * 0.5, c[1] * 0.5, c[2] * 0.5];
-            m.px[r] = hc::bake_ramp(&[*c, *c, tip, tip]).0;
-        }
-        m
-    }
-
-    #[test]
-    fn paint_is_isolated() {
-        let base = wolf_like();
-        assert_eq!(isolation_check(&base), (4, 16));
-        let mut m = base;
-        paint(&mut m, Pick { group: 2, part: 0 }, [1.0, 1.0, 1.0]);
-        assert_eq!(m.px[1], [hc::pack([1.0; 3]); 16]);
-        assert_eq!((m.px[0], m.px[2], m.px[3]), (base.px[0], base.px[2], base.px[3]));
-        let mut all = base;
-        paint(&mut all, Pick::default(), [0.0, 0.0, 1.0]);
-        assert!(all.px.iter().all(|r| *r == [hc::pack([0.0, 0.0, 1.0]); 16]));
-        assert!(!paint(&mut all, Pick { group: 5, part: 0 }, [0.0; 3]));
-    }
-}

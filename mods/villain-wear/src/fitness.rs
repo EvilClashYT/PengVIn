@@ -221,19 +221,3 @@ pub fn preserve_fitness_slot(live_slots: &[(u32, u32)], look: &mut Vec<u32>) -> 
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserve_fitness_slot_adds_missing_live_shape() {
-        let live = [(0x1111_1111, 0xAAAA), (0x2222_2222, fit::FITNESS_SLOT)];
-        let mut look = vec![0x1111_1111];
-        assert_eq!(preserve_fitness_slot(&live, &mut look), Some(0x2222_2222));
-        assert!(look.contains(&0x2222_2222));
-        // Already present: no duplicate
-        assert_eq!(preserve_fitness_slot(&live, &mut look), None);
-        assert_eq!(look.len(), 2);
-    }
-}

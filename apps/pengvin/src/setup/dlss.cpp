@@ -15,7 +15,12 @@ struct Frame {
     float view[16], projection[16];
     D4rMImage material[3];
 };
+struct FrameV2 {
+    Frame v1;
+    D4rMImage specularHitDistance;
+};
 static_assert(sizeof(Frame) == 464);
+static_assert(sizeof(FrameV2) == 504);
 
 struct Context {
     std::unique_ptr<EModel> cnn;
@@ -43,6 +48,14 @@ template <class F> const char *run(F body) noexcept {
 }
 
 GameImage image(const D4rMImage &i) { return {i.image, i.format, i.layout, i.aspect, i.x, i.y, i.view}; }
+
+// PengVIn's device enables these wherever the card has them. Preset F then measures the exposure in one pass, not two.
+bool int64Atomics(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12};
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    return features.features.shaderInt64 && vk12.shaderBufferInt64Atomics;
+}
 
 template <class T> void inputs(T &frame, const D4rMFrame &in) {
     frame.color = image(in.color);
@@ -75,9 +88,11 @@ extern "C" const char *pengvin_dlss_create_v1(VkPhysicalDevice gpu, VkDevice dev
             ctx->transformer = std::make_unique<Model>(gpu, device, dir, VK_NULL_HANDLE, net);
             ctx->sr4 = std::make_unique<GameUpscaler>(*ctx->transformer, gpu, device, ow, oh, w, h);
         } else {
-            ctx->ray = std::make_unique<RModel>(gpu, device, dir);
+            ctx->ray = std::make_unique<RModel>(gpu, device, dir, VK_NULL_HANDLE, int64Atomics(gpu));
             if (ctx->ray->preset() + 100 != preset)
                 throw std::runtime_error("wrong Ray Reconstruction preset");
+            if (ctx->ray->preset() == 6 && (3ull * ow < 4ull * w || 3ull * oh < 4ull * h) && !ctx->ray->hasPost32())
+                throw std::runtime_error("Ray Reconstruction preset F below 4/3 scaling requires post32.spv");
             ctx->guides = std::make_unique<Guides>(gpu, device, w, h);
             ctx->rr = std::make_unique<GameDenoiser>(*ctx->ray, gpu, device, ow, oh, w, h);
         }
@@ -85,7 +100,7 @@ extern "C" const char *pengvin_dlss_create_v1(VkPhysicalDevice gpu, VkDevice dev
     });
 }
 
-extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd, const Frame *input) {
+static const char *record(Context *ctx, VkCommandBuffer cmd, const Frame *input, const D4rMImage *hitDistance) {
     return run([&] {
         const auto &src = input->base;
         if (ctx->sr3) {
@@ -116,10 +131,21 @@ extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd,
             s.hardwareDepth = true;
             std::copy_n(input->view, 16, s.worldToView);
             std::copy_n(input->projection, 16, s.viewToClip);
+            if (hitDistance && hitDistance->image)
+                frame.specularHitDistance = image(*hitDistance);
             ctx->guides->prepare(cmd, input->material, frame);
             ctx->rr->record(cmd, frame);
         }
     });
+}
+
+extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd, const Frame *input) {
+    return record(ctx, cmd, input, nullptr);
+}
+
+// v2 adds the reflections' hit distance; without an image it is left out.
+extern "C" const char *pengvin_dlss_record_v2(Context *ctx, VkCommandBuffer cmd, const FrameV2 *input) {
+    return record(ctx, cmd, &input->v1, &input->specularHitDistance);
 }
 
 extern "C" void pengvin_dlss_destroy_v1(Context *ctx) { delete ctx; }

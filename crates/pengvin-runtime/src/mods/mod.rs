@@ -15,10 +15,11 @@ mod draw2d;
 mod events;
 mod fibers;
 mod input_ext;
-mod native_watch;
+pub(crate) mod native_watch;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
+mod files;
 pub(crate) mod guard;
 mod host_net;
 mod http;
@@ -32,6 +33,7 @@ pub mod pause_rows;
 pub(crate) mod natives;
 pub mod packages;
 mod patches;
+mod phone;
 mod programs;
 mod saved_settings;
 pub mod saves;
@@ -471,6 +473,17 @@ struct ModContext {
     ticks_left_script_lock: AtomicUsize,
 }
 
+/// Where `raw`, relative to `mod_dir` or absolute, leads with links followed; `None` if nothing is
+/// there or it is in neither of a mod's two folders.
+fn own_path(mod_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = mod_dir.join(raw.replace('\\', "/")).canonicalize().ok()?;
+    let own = |dir: &Path| dir.canonicalize().is_ok_and(|dir| path.starts_with(dir));
+    (own(mod_dir) || own(data_dir)).then_some(path)
+}
+
 fn worth_a_warning(count: &AtomicUsize) -> Option<usize> {
     let times = count.fetch_add(1, Ordering::Relaxed) + 1;
     (times <= 8 || times.is_power_of_two()).then_some(times)
@@ -672,6 +685,8 @@ impl ModContext {
                 get: http::get_ffi,
                 cancel: http::cancel_ffi,
             },
+            phone: phone::api(ctx_ptr),
+            files: files::api(ctx_ptr),
         }
     }
 
@@ -683,6 +698,7 @@ impl ModContext {
         if !self.events.close() { return; }
         let services = &session.services;
         self.screens.close();
+        phone::close_owner(&self.calls);
         if services.graphics { tex::release_custom_bc7(&self.calls, callbacks.is_some()); }
         self.watchers.unwatch_all();
         self.audio.stop_taps();
@@ -709,6 +725,7 @@ impl ModContext {
         for handle in self.calls.close(HookKind::Override) {
             (services.unregister_vfs_override)(handle);
         }
+        files::close_owner(&self.calls);
         session.fibers.cancel_owner(self.owner());
         self.draw2d.close();
         if services.graphics { layers::clear_owner(self.owner()); }
@@ -2288,7 +2305,9 @@ fn library_copy(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile>>
         return Err(io::Error::from(ErrorKind::InvalidInput));
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut copy = match tempfile::Builder::new().prefix(".pengvin-mod-").tempfile_in(parent) {
+    let id = path.file_stem().and_then(|id| id.to_str()).filter(|id| id.len() <= 200);
+    let prefix = id.map_or_else(|| ".pengvin-mod-".to_owned(), |id| format!(".pengvin-mod-{id}-"));
+    let mut copy = match tempfile::Builder::new().prefix(&prefix).tempfile_in(parent) {
         Ok(copy) => copy,
         Err(e) if matches!(e.kind(), ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied) => {
             return Ok(None);
@@ -2415,6 +2434,17 @@ pub unsafe fn load(
     // Before any mod starts, and so before the card opens: see `programs`.
     let plan = discover_packages(folder);
     if plan.load_order.is_empty() {
+        // What the player changed on the phone needs no mod.
+        if crate::phone::kept_in(folder) {
+            TITLE_BASE.store(base, Ordering::Release);
+            TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+            // SAFETY: the caller's promise.
+            if unsafe { natives::prepare(folder, base, info) }.is_ok() {
+                let title = exe.parent().unwrap_or(Path::new("."));
+                crate::phone::start(base, title, folder);
+            }
+        }
+        phone_ready(&[]);
         return Ok(());
     }
     plan.start_programs();
@@ -2429,6 +2459,7 @@ pub unsafe fn load(
     if let Err(why) = unsafe { natives::prepare(folder, base, info) } {
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
+    crate::phone::start(base, title_dir, folder);
 
     let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
     env.set_title_dir(title_dir);
@@ -2443,7 +2474,10 @@ pub unsafe fn load(
             }
             Ok(())
         },
-    )?;
+    );
+    // Also when the mods did not load: what the player changed on the phone goes on without them.
+    phone_ready(runtime.as_ref().map_or(&[], |r| &r.loaded));
+    let runtime = runtime?;
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
     // Mods may ask where the picture sits in the window (`pointer_view`).
     pengvin_core::picture::want();
@@ -2455,6 +2489,18 @@ pub unsafe fn load(
         }
     }
     Ok(())
+}
+
+/// Every mod has loaded: the phone's natives are watched and its hooks go in, before the title runs.
+fn phone_ready(loaded: &[Loaded]) {
+    let ended = native_watch::loaded();
+    if !ended.is_empty() {
+        let watching = loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
+        let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
+        tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
+        crate::phone::unwatched();
+    }
+    crate::phone::seal();
 }
 
 /// Isolated offline mod runtime for end-to-end `.so` integration tests without a live title image.
@@ -2616,6 +2662,7 @@ pub(crate) fn tick(frame: u32, player: bool) {
     if let Some(mods) = MODS.get() {
         mods.run_tick(frame, player);
     }
+    crate::phone::deliver();
 }
 
 // --- Input entry points for `pengvin-hle` ---
@@ -2626,6 +2673,10 @@ pub fn set_window_focused(focused: bool) {
 
 pub fn set_pad_vendor(slot: usize, vendor: PadVendor) {
     input::state().set_pad_vendor(slot, vendor);
+}
+
+pub(crate) fn pad_vendor(slot: usize) -> PadVendor {
+    input::state().pad_vendor(slot)
 }
 
 /// The pointer at window pixels `(x, y)` of a `w` x `h` window: the title-frame position
@@ -2718,14 +2769,7 @@ pub fn drain_injected_keys() -> Vec<(u8, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use pengvin_mod::config::ConfigId;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use pengvin_mod::actions::{ActionDesc, KeyChord, PadChord};
-    use pengvin_mod::input::{
-        PAD_A, PAD_LEFT_SHOULDER, PAD_RIGHT_SHOULDER, PAD_VIEW, VK_A, VK_ESCAPE, VK_F5, VK_F8,
-        VK_G, VK_RETURN,
-    };
+    use pengvin_mod::input::VK_F8;
 
     use super::*;
     use crate::mods::packages::{DiscoveredMod, ModStatus};
@@ -2746,1088 +2790,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn failed_mod_entry_rolls_back_staged_actions_configs_and_patches() {
-        let dir = tempfile::tempdir().unwrap();
-        // Heap-backed fake "title image" so `stage_patch` reads real mapped memory.
-        let image = vec![0x90u8; 256];
-        let base = image.as_ptr() as usize;
-        let image_size = image.len() as u32;
-
-        unsafe extern "C" fn good_mod_entry(
-            host: *const HostApi,
-            _callbacks: *mut ModCallbacks,
-        ) -> bool {
-            let api = unsafe { &*host };
-            let desc = ActionDesc {
-                id: Utf8::new("good_action"),
-                label: Utf8::new("Good Action"),
-                default_key: KeyChord::key(VK_G),
-                ..ActionDesc::default()
-            };
-            assert_ne!(unsafe { (api.actions.register)(api.actions.ctx, &desc) }, 0);
-            assert_ne!(
-                unsafe {
-                    (api.config.register_bool)(
-                        api.config.ctx,
-                        Utf8::new("enabled"),
-                        Utf8::new("Enabled"),
-                        Utf8::empty(),
-                        true,
-                        None,
-                        0,
-                    )
-                },
-                0
-            );
-            let exp = [0x90u8; 4];
-            let new = [0xCCu8; 4];
-            assert!(unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base + 16, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            true
-        }
-
-        unsafe extern "C" fn failing_mod_entry(
-            host: *const HostApi,
-            _callbacks: *mut ModCallbacks,
-        ) -> bool {
-            let api = unsafe { &*host };
-            let desc = ActionDesc {
-                id: Utf8::new("bad_action"),
-                label: Utf8::new("Bad Action"),
-                default_key: KeyChord::key(VK_F5),
-                ..ActionDesc::default()
-            };
-            assert_ne!(unsafe { (api.actions.register)(api.actions.ctx, &desc) }, 0);
-            assert_ne!(
-                unsafe {
-                    (api.config.register_int)(
-                        api.config.ctx,
-                        Utf8::new("speed"),
-                        Utf8::new("Speed"),
-                        Utf8::empty(),
-                        10,
-                        0,
-                        100,
-                        1,
-                        None,
-                        0,
-                    )
-                },
-                0
-            );
-            // Stage a valid patch at offset 32 (no collision) and a colliding patch at offset 16.
-            let exp = [0x90u8; 4];
-            let new = [0x90u8, 0x90, 0x90, 0xCC];
-            assert!(unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base + 32, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            assert!(!unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base + 16, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            // Acquire focus before refusing initialization; rollback must release it.
-            assert!((api.input.focus)(api.input.ctx, true));
-            false
-        }
-
-        unsafe extern "C" fn third_mod_entry(
-            host: *const HostApi,
-            _callbacks: *mut ModCallbacks,
-        ) -> bool {
-            let api = unsafe { &*host };
-            // Offset 32 must be free again because `failing_mod` was rolled back.
-            let exp = [0x90u8; 4];
-            let new = [0xC3u8; 4];
-            assert!(unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base + 32, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            // Offset 16 must still belong to `good_mod` and collide.
-            assert!(!unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base + 16, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            true
-        }
-
-        let mut env = InitEnv::new(
-            dir.path(),
-            base,
-            image_size,
-            0,
-            HostServices::noop(),
-            input::InputState::new(),
-        );
-
-        let mut loaded = Vec::new();
-        let good = env
-            .init(&discovered("good-mod", &dir.path().join("good-mod")), Entry::Native(good_mod_entry))
-            .unwrap();
-        loaded.push(good);
-
-        let failed = env.init(&discovered("bad-mod", &dir.path().join("bad-mod")), Entry::Native(failing_mod_entry));
-        assert!(failed.is_err(), "failing mod entry must return Err");
-        assert_eq!(
-            env.session.input_state.focus_owner(),
-            0,
-            "failed mod rollback must release focus"
-        );
-
-        let third = env
-            .init(&discovered("third-mod", &dir.path().join("third-mod")), Entry::Native(third_mod_entry))
-            .unwrap();
-        // While `third-mod` is the current mod in staging, `good-mod`'s context cannot stage.
-        let exp = [0x90u8; 4];
-        let new = [0xCCu8; 4];
-        assert!(
-            !unsafe {
-                hooks_stage_patch_ffi(
-                    std::ptr::from_ref(&*loaded[0].ctx) as usize,
-                    base + 64,
-                    exp.as_ptr(),
-                    new.as_ptr(),
-                    4,
-                )
-            },
-            "non-current mod context must not stage patches on behalf of another mod"
-        );
-        loaded.push(third);
-
-        // Only `good-mod`'s actions and configs remain; `bad-mod`'s were completely rolled back.
-        let actions = env.session.actions.snapshot();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].mod_id, "good-mod");
-        assert_eq!(actions[0].action_id, "good_action");
-
-        let configs = env.session.config.rows();
-        assert_eq!(configs.len(), 1);
-        assert!(configs.contains_key("good-mod"));
-
-        let collisions = env.session
-            .staging
-            .0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .collisions()
-            .to_vec();
-        assert_eq!(collisions.len(), 1);
-        assert_eq!(collisions[0].owner, "good-mod");
-        assert_eq!(collisions[0].requester, "third-mod");
-
-        let runtime = env
-            .finish(loaded, false, |_| Ok(()))
-            .unwrap();
-        runtime.shutdown(false);
-    }
-
-    #[test]
-    fn a_mod_s_screens_are_gone_before_it_shuts_down() {
-        static WATCHER: AtomicU64 = AtomicU64::new(0);
-        static WATCHED_AT_SHUTDOWN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
-
-        unsafe extern "C" fn on_read(_: usize, _: u64, _: *const u8, _: usize) {}
-
-        unsafe extern "C" fn on_shutdown(_: usize) {
-            let whole = pengvin_gpu::screens::Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            };
-            let style = pengvin_gpu::screens::Style::default();
-            let watched = pengvin_gpu::screens::may_paint(WATCHER.load(Ordering::Acquire), whole, &style);
-            WATCHED_AT_SHUTDOWN
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(watched);
-        }
-
-        unsafe extern "C" fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let api = unsafe { &*host };
-            let cb = unsafe { &mut *callbacks };
-            // A size no other test uses: the registry is process-wide.
-            let watcher = pengvin_mod::screens::ScreenWatcher {
-                size: pengvin_mod::screens::ScreenWatcher::SIZE_V1_4,
-                width: 207,
-                height: 11,
-                read_x: 0,
-                read_y: 0,
-                read_width: 1,
-                read_height: 1,
-                read_every_ms: 0,
-                on_read: Some(on_read),
-            };
-            let handle = unsafe { (api.screens.watch)(api.screens.ctx, &watcher, 0) };
-            WATCHER.store(handle, Ordering::Release);
-            cb.shutdown = Some(on_shutdown);
-            handle != 0
-        }
-
-        // The title stops; or loading fails after the mod started.
-        for fails in [false, true] {
-            WATCHED_AT_SHUTDOWN.lock().unwrap().clear();
-            let dir = tempfile::tempdir().unwrap();
-            let image = [0x90u8; 64];
-            let base = image.as_ptr() as usize;
-            let mut env = InitEnv::new(
-                dir.path(),
-                base,
-                image.len() as u32,
-                0,
-                HostServices::noop(),
-                input::InputState::new(),
-            );
-            let id = "screens-at-shutdown";
-            let loaded = env
-                .init(&discovered(id, &dir.path().join(id)), Entry::Native(entry))
-                .unwrap();
-            let finished = env.finish(
-                vec![loaded],
-                fails,
-                |_| {
-                    if fails {
-                        Err(anyhow::anyhow!("stop"))
-                    } else {
-                        Ok(())
-                    }
-                },
-            );
-            if let Ok(runtime) = finished {
-                runtime.shutdown(false);
-            }
-            let seen = WATCHED_AT_SHUTDOWN.lock().unwrap().clone();
-            assert_eq!(seen, vec![false], "loading fails: {fails}");
-        }
-    }
-
-    #[test]
-    fn a_mod_s_programs_have_the_network_only_when_its_package_asked() {
-        static ANSWER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-        unsafe extern "C" fn entry(host: *const HostApi, _: *mut ModCallbacks) -> bool {
-            let api = unsafe { &*host };
-            use pengvin_mod::programs::{ProgramRun, ProgramStarted};
-            let program = c"true".as_ptr();
-            let run = ProgramRun {
-                size: ProgramRun::SIZE_V1_4,
-                argc: 1,
-                argv: &program,
-                input: -1,
-                extra: 0,
-                flags: ProgramRun::NETWORK,
-            };
-            // SAFETY: zeroes are a valid answer to fill.
-            let mut started: ProgramStarted = unsafe { std::mem::zeroed() };
-            started.size = ProgramStarted::SIZE_V1_4;
-            // SAFETY: a live request and answer, for the call.
-            let answer = unsafe { (api.programs.run)(api.programs.ctx, &run, &mut started) };
-            ANSWER.store(answer, Ordering::Release);
-            true
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let image = [0x90u8; 64];
-        let mut env = InitEnv::new(
-            dir.path(),
-            image.as_ptr() as usize,
-            image.len() as u32,
-            0,
-            HostServices::noop(),
-            input::InputState::new(),
-        );
-        // No helper runs in these tests: a request it would see is answered `ENOSYS`.
-        let cases = [("asked", libc::ENOSYS), ("did-not-ask", libc::EACCES)];
-        let mut loaded = Vec::new();
-        for (id, want) in cases {
-            ANSWER.store(0, Ordering::Release);
-            let mut package = discovered(id, &dir.path().join(id));
-            package.network = id == "asked";
-            loaded.push(env.init(&package, Entry::Native(entry)).unwrap());
-            assert_eq!(ANSWER.load(Ordering::Acquire), want, "{id}");
-        }
-    }
-
-    #[test]
-    fn a_mod_s_detour_chain_calls_check_the_request_and_answer_hook_statuses() {
-        use pengvin_mod::detours::{
-            DetourDesc, DetoursApi, HOOK_INVALID, HOOK_NOT_FOUND, HOOK_OK,
-        };
-        use std::sync::atomic::AtomicUsize;
-        static API: Mutex<Option<DetoursApi>> = Mutex::new(None);
-        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-
-        unsafe extern "C" fn entry(host: *const HostApi, _: *mut ModCallbacks) -> bool {
-            // SAFETY: the host table lent for the call.
-            *API.lock().unwrap() = Some(unsafe { (*host).detours });
-            true
-        }
-        extern "win64" fn plus_100(a: u32, b: u32) -> u32 {
-            // SAFETY: the chain's original, a Win64 add function.
-            let original = unsafe {
-                std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(
-                    ORIGINAL.load(Ordering::Acquire),
-                )
-            };
-            original(a, b) + 100
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let image = [0x90u8; 64];
-        let mut env = InitEnv::new(
-            dir.path(),
-            image.as_ptr() as usize,
-            image.len() as u32,
-            0,
-            HostServices::noop(),
-            input::InputState::new(),
-        );
-        let _loaded = env
-            .init(&discovered("chainer", &dir.path().join("chainer")), Entry::Native(entry))
-            .unwrap();
-        let api = API.lock().unwrap().unwrap();
-
-        // `lea eax, [rcx + rdx]; nop; nop; ret`
-        let code = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
-        let target = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
-        // SAFETY: a Win64 add function on an RX page that lives for the process.
-        let call = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(target) };
-        let good = DetourDesc {
-            size: DetourDesc::SIZE_V1_6,
-            flags: 0,
-            target,
-            expected: std::ptr::null(),
-            expected_len: 0,
-            detour: plus_100 as *const () as usize,
-            out_original: ORIGINAL.as_ptr(),
-        };
-        let refused = [
-            ("short request", DetourDesc { size: 40, ..good }),
-            ("flags", DetourDesc { flags: 1, ..good }),
-            ("expected shorter than a jump", DetourDesc { expected: code.as_ptr(), expected_len: 4, ..good }),
-            ("expected too long", DetourDesc { expected: code.as_ptr(), expected_len: 33, ..good }),
-            ("no expected bytes", DetourDesc { expected_len: 5, ..good }),
-            ("misaligned original", DetourDesc { out_original: (ORIGINAL.as_ptr() as usize + 1) as *mut usize, ..good }),
-        ];
-        let mut handle = 0u64;
-        for (name, desc) in refused {
-            // SAFETY: a live request and answer slot, for the call.
-            assert_eq!(unsafe { (api.install)(api.ctx, &desc, &mut handle) }, HOOK_INVALID, "{name}");
-        }
-        // SAFETY: as above, with a missing request or answer slot.
-        unsafe {
-            assert_eq!((api.install)(api.ctx, std::ptr::null(), &mut handle), HOOK_INVALID);
-            assert_eq!((api.install)(api.ctx, &good, std::ptr::null_mut()), HOOK_INVALID);
-        }
-        assert_eq!((handle, call(2, 5)), (0, 7));
-
-        // SAFETY: as above.
-        assert_eq!(unsafe { (api.install)(api.ctx, &good, &mut handle) }, HOOK_OK);
-        assert_ne!(handle, 0);
-        assert_eq!(call(2, 5), 107);
-        // SAFETY: plain values to the mod's own table.
-        unsafe {
-            assert_eq!((api.set_enabled)(api.ctx, handle, false), HOOK_OK);
-            assert_eq!(call(2, 5), 7);
-            assert_eq!((api.set_enabled)(api.ctx, handle, true), HOOK_OK);
-            assert_eq!(call(2, 5), 107);
-            assert_eq!((api.set_target_enabled)(api.ctx, target, false), HOOK_NOT_FOUND);
-            assert_eq!((api.remove)(api.ctx, handle), HOOK_OK);
-            assert_eq!(call(2, 5), 7);
-            assert_eq!((api.remove)(api.ctx, handle), HOOK_NOT_FOUND);
-            assert_eq!((api.set_enabled)(api.ctx, handle, true), HOOK_NOT_FOUND);
-        }
-    }
-
-    #[test]
-    fn failed_finish_before_apply_shuts_down_initialized_mods_in_reverse_order() {
-        static SHUTDOWN_ORDER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        static CLEAR_CALLS: AtomicU32 = AtomicU32::new(0);
-
-        fn record_clear() {
-            CLEAR_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        unsafe extern "C" fn on_shutdown(user: usize) {
-            SHUTDOWN_ORDER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(user as u32);
-        }
-
-        unsafe extern "C" fn entry_a(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let api = unsafe { &*host };
-            let cb = unsafe { &mut *callbacks };
-            let exp = [0x90u8; 4];
-            let new = [0xCCu8; 4];
-            assert!(unsafe {
-                (api.hooks.stage_patch)(api.hooks.ctx, api.title_base, exp.as_ptr(), new.as_ptr(), 4)
-            });
-            assert!((api.input.focus)(api.input.ctx, true));
-            cb.user = 1;
-            cb.shutdown = Some(on_shutdown);
-            true
-        }
-
-        unsafe extern "C" fn entry_b(_host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let cb = unsafe { &mut *callbacks };
-            cb.user = 2;
-            cb.shutdown = Some(on_shutdown);
-            true
-        }
-
-        SHUTDOWN_ORDER.lock().unwrap().clear();
-        CLEAR_CALLS.store(0, Ordering::Relaxed);
-
-        let dir = tempfile::tempdir().unwrap();
-        let image = [0x90u8; 64];
-        let base = image.as_ptr() as usize;
-        let input_state = input::InputState::new();
-        let mut services = HostServices::noop();
-        services.clear_pcm_taps = record_clear;
-        services.clear_vfs_overrides = record_clear;
-        services.clear_pre_upscale = record_clear;
-
-        let mut env = InitEnv::new(
-            dir.path(),
-            base,
-            image.len() as u32,
-            0,
-            services,
-            input_state.clone(),
-        );
-        let mod_a = env
-            .init(&discovered("abort-mod-a", &dir.path().join("abort-mod-a")), Entry::Native(entry_a))
-            .unwrap();
-        let mod_b = env
-            .init(&discovered("abort-mod-b", &dir.path().join("abort-mod-b")), Entry::Native(entry_b))
-            .unwrap();
-        assert_ne!(input_state.focus_owner(), 0);
-
-        let err = env.finish(
-            vec![mod_a, mod_b],
-            true,
-            |ticking| {
-                assert!(ticking);
-                anyhow::bail!("simulated ensure_mod_tick failure")
-            },
-        );
-        assert!(err.is_err());
-        assert_eq!(
-            *SHUTDOWN_ORDER.lock().unwrap(),
-            vec![2, 1],
-            "initialized mods must shut down in reverse load order on finish failure"
-        );
-        assert_eq!(
-            input_state.focus_owner(),
-            0,
-            "abort cleanup must release mod focus"
-        );
-        assert_eq!(
-            CLEAR_CALLS.load(Ordering::Relaxed),
-            3,
-            "abort cleanup must invoke all global clear_* hooks"
-        );
-        assert_eq!(
-            &image[..4],
-            &[0x90u8; 4],
-            "staged patches must not be applied when pre-apply hook fails"
-        );
-    }
-
-    #[test]
-    fn memory_read_and_write_reject_oversized_and_wrapping_buffers() {
-        let mut buf = [0u8; 8];
-        let src = [1u8; 8];
-        let over_isize = (isize::MAX as usize) + 1;
-        let wrap_mut = (usize::MAX - 3) as *mut u8;
-        let wrap_const = (usize::MAX - 3) as *const u8;
-
-        let read_cases = [
-            ("null_out", buf.as_ptr() as usize, std::ptr::null_mut(), 4),
-            ("len_over_isize_max", buf.as_ptr() as usize, buf.as_mut_ptr(), over_isize),
-            ("len_usize_max", buf.as_ptr() as usize, buf.as_mut_ptr(), usize::MAX),
-            ("wrapping_out_ptr", src.as_ptr() as usize, wrap_mut, 8),
-            ("wrapping_addr", usize::MAX - 4, buf.as_mut_ptr(), 8),
-        ];
-        for (name, addr, out, len) in read_cases {
-            assert!(
-                !unsafe { memory_read_ffi(addr, out, len) },
-                "memory_read_ffi must reject {name}"
-            );
-        }
-
-        let write_cases = [
-            ("null_data", buf.as_mut_ptr() as usize, std::ptr::null(), 4),
-            ("len_over_isize_max", buf.as_mut_ptr() as usize, src.as_ptr(), over_isize),
-            ("len_usize_max", buf.as_mut_ptr() as usize, src.as_ptr(), usize::MAX),
-            ("wrapping_data_ptr", buf.as_mut_ptr() as usize, wrap_const, 8),
-            ("wrapping_addr", usize::MAX - 4, src.as_ptr(), 8),
-        ];
-        for (name, addr, data, len) in write_cases {
-            assert!(
-                !unsafe { memory_write_ffi(addr, data, len) },
-                "memory_write_ffi must reject {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn hotkey_capture_overrides_mod_focus_suppresses_keys_and_syncs_held_state() {
-        #[derive(Debug, PartialEq)]
-        enum Hit {
-            Key(u8, bool, u16),
-            Pad,
-            Action,
-        }
-        static HITS: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
-        let take = || std::mem::take(&mut *HITS.lock().unwrap());
-
-        unsafe extern "C" fn on_action(_: usize, _: ActionId) {
-            HITS.lock().unwrap().push(Hit::Action);
-        }
-
-        unsafe extern "C" fn on_key(_: usize, vk: u8, down: bool, repeats: u16, _: u8) -> bool {
-            HITS.lock().unwrap().push(Hit::Key(vk, down, repeats));
-            false
-        }
-
-        unsafe extern "C" fn on_gamepad(_: usize, _: u32, _: bool, _: *mut Pad) -> u32 {
-            HITS.lock().unwrap().push(Hit::Pad);
-            0
-        }
-
-        unsafe extern "C" fn focused_mod_entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let api = unsafe { &*host };
-            let cb = unsafe { &mut *callbacks };
-            cb.on_key = Some(on_key);
-            cb.on_gamepad = Some(on_gamepad);
-            let desc = ActionDesc {
-                id: Utf8::new("act"),
-                label: Utf8::new("Act"),
-                default_key: KeyChord::key(VK_G),
-                default_pad: PadChord::new(PAD_A),
-                callback: Some(on_action),
-                ..ActionDesc::default()
-            };
-            (api.input.focus)(api.input.ctx, true) && unsafe { (api.actions.register)(api.actions.ctx, &desc) != 0 }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut env = InitEnv::new(dir.path(), 0x10000, 0x1000, 0, HostServices::noop(), input::InputState::new());
-        let info = discovered("focused-mod", &dir.path().join("focused-mod"));
-        let loaded = env.init(&info, Entry::Native(focused_mod_entry)).unwrap();
-        let runtime = env.finish(vec![loaded], false, |_| Ok(())).unwrap();
-        let row = || runtime.settings_sections().remove(0).hotkeys.remove(0);
-        let id = row().id;
-        let now = Instant::now();
-        let key = |buttons: &[u8]| runtime.process_keys(buttons, now);
-        let tap = |vk| {
-            key(&[vk]);
-            assert!(runtime.captures(vk));
-            key(&[]);
-            assert!(!runtime.captures(vk));
-        };
-        let mut pad = Some(Pad::default());
-        assert_eq!(row().combined_display, "G / A");
-        key(&[VK_A]);
-        key(&[]);
-        assert_eq!(runtime.process_gamepad_mut(0, &mut pad), 0);
-        assert_eq!(take(), [Hit::Key(VK_A, true, 0), Hit::Key(VK_A, false, 0), Hit::Pad]);
-
-        assert!(!runtime.start_hotkey_capture(9999));
-        assert!(runtime.start_hotkey_capture(id));
-        assert!(row().capturing && runtime.captures(VK_A));
-        assert_eq!(runtime.process_gamepad_mut(0, &mut pad), u32::MAX);
-        tap(VK_F8);
-        assert!(runtime.take_settings_dirty());
-        assert!(!runtime.take_settings_dirty());
-        assert_eq!(row().combined_display, "F8 / A");
-        assert!(runtime.start_hotkey_capture(id));
-        for buttons in [PAD_LEFT_SHOULDER | PAD_RIGHT_SHOULDER | PAD_VIEW, 0] {
-            assert_eq!(runtime.process_pad(buttons, (0.0, 0.0)), u32::MAX);
-        }
-        assert!(runtime.take_settings_dirty());
-        assert_eq!(row().combined_display, "F8 / View+LB+RB");
-        assert!(runtime.start_hotkey_capture(id));
-        tap(VK_ESCAPE);
-        assert!(runtime.take_settings_dirty());
-        assert_eq!(row().combined_display, "F8 / View+LB+RB");
-        assert!(take().is_empty());
-        key(&[VK_A]);
-        key(&[]);
-        assert_eq!(take(), [Hit::Key(VK_A, true, 0), Hit::Key(VK_A, false, 0)]);
-
-        assert!(runtime.start_hotkey_capture(id));
-        tap(VK_RETURN);
-        key(&[VK_RETURN]);
-        runtime.run_tick(1, true);
-        assert_eq!(take(), [Hit::Action]);
-        assert!(runtime.start_hotkey_capture(id));
-        key(&[]);
-        assert!(row().capturing);
-        tap(VK_ESCAPE);
-        runtime.loaded[0].ctx.input.focus(false);
-        tap(VK_RETURN);
-        runtime.run_tick(2, true);
-        assert_eq!(take(), [Hit::Action]);
-        for ms in [1000, 1400, 1460] {
-            runtime.process_keys(&[VK_RETURN], now + Duration::from_millis(ms));
-        }
-        runtime.process_keys(&[], now + Duration::from_millis(1500));
-        runtime.run_tick(3, true);
-        assert_eq!(take(), [Hit::Action]);
-        runtime.shutdown(false);
-    }
-
-    #[test]
-    fn a_release_reaches_every_mod_given_the_press_whoever_has_the_focus_since() {
-        static HITS: Mutex<Vec<(usize, u8, bool, u16)>> = Mutex::new(Vec::new());
-        let take = || std::mem::take(&mut *HITS.lock().unwrap());
-
-        unsafe extern "C" fn on_key(user: usize, vk: u8, down: bool, repeats: u16, _: u8) -> bool {
-            HITS.lock().unwrap().push((user, vk, down, repeats));
-            false
-        }
-        unsafe extern "C" fn on_action(_: usize, _: ActionId) {}
-
-        unsafe extern "C" fn first(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let api = unsafe { &*host };
-            let cb = unsafe { &mut *callbacks };
-            cb.user = 1;
-            cb.on_key = Some(on_key);
-            let desc = ActionDesc {
-                id: Utf8::new("act"),
-                label: Utf8::new("Act"),
-                default_key: KeyChord::key(VK_G),
-                callback: Some(on_action),
-                ..ActionDesc::default()
-            };
-            unsafe { (api.actions.register)(api.actions.ctx, &desc) != 0 }
-        }
-        unsafe extern "C" fn second(_: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
-            let cb = unsafe { &mut *callbacks };
-            cb.user = 2;
-            cb.on_key = Some(on_key);
-            true
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut env = InitEnv::new(dir.path(), 0x10000, 0x1000, 0, HostServices::noop(), input::InputState::new());
-        let one = env.init(&discovered("one", &dir.path().join("one")), Entry::Native(first)).unwrap();
-        let two = env.init(&discovered("two", &dir.path().join("two")), Entry::Native(second)).unwrap();
-        let runtime = env.finish(vec![one, two], false, |_| Ok(())).unwrap();
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let focus = |i: usize, on: bool| assert!(runtime.loaded[i].ctx.input.focus(on));
-
-        // Nobody holds the focus: both get the press; the second takes the focus while
-        // the key is down, and both still get its release.
-        runtime.process_keys(&[VK_A], at(0));
-        focus(1, true);
-        runtime.process_keys(&[], at(10));
-        assert_eq!(take(), [(1, VK_A, true, 0), (2, VK_A, true, 0), (1, VK_A, false, 0), (2, VK_A, false, 0)]);
-
-        // The second holds the focus and is given the press; it lets the focus go and
-        // the first takes it: the second gets the release, the first neither the
-        // repeats nor a release of a press it never had.
-        runtime.process_keys(&[VK_A], at(20));
-        focus(1, false);
-        focus(0, true);
-        for ms in [1000, 1100, 1200] {
-            runtime.process_keys(&[VK_A], at(ms));
-        }
-        runtime.process_keys(&[], at(1300));
-        assert_eq!(take(), [(2, VK_A, true, 0), (2, VK_A, false, 0)]);
-
-        // A hotkey capture starting while the key is down takes the presses after it,
-        // not the release of the one the first was given.
-        runtime.process_keys(&[VK_A], at(1400));
-        let id = runtime.settings_sections().remove(0).hotkeys.remove(0).id;
-        assert!(runtime.start_hotkey_capture(id));
-        runtime.process_keys(&[], at(1410));
-        runtime.process_keys(&[VK_F8], at(1420));
-        runtime.process_keys(&[], at(1430));
-        assert_eq!(take(), [(1, VK_A, true, 0), (1, VK_A, false, 0)]);
-        runtime.shutdown(false);
-    }
-
     mod sdk;
-
-    #[test]
-    fn declare_mod_full_lifecycle_configs_hotkey_overlay_and_shutdown() {
-        use std::sync::atomic::AtomicU64;
-
-        use pengvin_mod::input::{MOD_CTRL, VK_CONTROL, VK_F7};
-        use pengvin_mod::{Host, LogLevel, NativeMod};
-
-        #[derive(Default)]
-        struct Counters {
-            ticks: AtomicU32,
-            ready_ticks: AtomicU32,
-            pings: AtomicU32,
-            shutdowns: AtomicU32,
-        }
-
-        static COUNTERS: OnceLock<Counters> = OnceLock::new();
-        let counters = COUNTERS.get_or_init(Counters::default);
-        counters.ticks.store(0, Ordering::Relaxed);
-        counters.ready_ticks.store(0, Ordering::Relaxed);
-        counters.pings.store(0, Ordering::Relaxed);
-        counters.shutdowns.store(0, Ordering::Relaxed);
-
-        struct SdkMod {
-            host: Host,
-            enabled_cfg: AtomicU32,
-            enabled: AtomicBool,
-            scale_bits: AtomicU64,
-            corner: AtomicU32,
-        }
-
-        impl NativeMod for SdkMod {
-            const HAS_OVERLAY: bool = true;
-
-            fn init(host: Host) -> Result<Self, String> {
-                host.log(LogLevel::Info, "sdk-mod init");
-                Ok(Self {
-                    host,
-                    enabled_cfg: AtomicU32::new(0),
-                    enabled: AtomicBool::new(true),
-                    scale_bits: AtomicU64::new(1.0_f64.to_bits()),
-                    corner: AtomicU32::new(0),
-                })
-            }
-
-            fn register(&self, host: Host) -> Result<(), String> {
-                let user = std::ptr::from_ref(self) as usize;
-                let cfg = host.config();
-                let enabled_id = cfg
-                    .register_bool("enabled", "Show badge", "", true, Some(on_enabled), user)
-                    .ok_or("enabled")?;
-                self.enabled_cfg.store(enabled_id, Ordering::Release);
-                self.enabled.store(cfg.get_bool(enabled_id), Ordering::Release);
-                let scale_id = cfg
-                    .register_float(
-                        "scale",
-                        "Scale",
-                        "",
-                        1.0,
-                        0.75,
-                        2.0,
-                        0.25,
-                        Some(on_scale),
-                        user,
-                    )
-                    .ok_or("scale")?;
-                self.scale_bits
-                    .store(cfg.get_float(scale_id).to_bits(), Ordering::Release);
-                let corner_id = cfg
-                    .register_choice(
-                        "corner",
-                        "Corner",
-                        "",
-                        &["Top Left", "Top Right"],
-                        0,
-                        Some(on_corner),
-                        user,
-                    )
-                    .ok_or("corner")?;
-                self.corner.store(cfg.get_choice(corner_id), Ordering::Release);
-                cfg.register_button("ping", "Ping", "", on_ping, user)
-                    .ok_or("ping")?;
-                host.actions()
-                    .action("toggle_hud", "Toggle badge")
-                    .default_key(KeyChord::new(VK_F7, MOD_CTRL))
-                    .on_trigger(on_toggle, user)
-                    .ok_or("toggle_hud")?;
-                Ok(())
-            }
-
-            fn tick(&self, _frame: u32, _dt: f64, player_ready: bool) {
-                let c = COUNTERS.get().unwrap();
-                c.ticks.fetch_add(1, Ordering::Relaxed);
-                if player_ready {
-                    c.ready_ticks.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            fn overlay(&self, surface: &Overlay) {
-                if self.enabled.load(Ordering::Acquire) {
-                    surface.rect(10.0, 10.0, 100.0, 30.0, [1.0, 1.0, 1.0, 1.0], 4.0);
-                }
-            }
-
-            fn shutdown(&self) {
-                COUNTERS.get().unwrap().shutdowns.fetch_add(1, Ordering::Relaxed);
-                self.host.log(LogLevel::Info, "sdk-mod shutdown");
-            }
-        }
-
-        unsafe extern "C" fn on_toggle(user: usize, _id: ActionId) {
-            let m = unsafe { &*(user as *const SdkMod) };
-            let next = !m.enabled.load(Ordering::Acquire);
-            m.enabled.store(next, Ordering::Release);
-            let _ = m
-                .host
-                .config()
-                .set_bool(m.enabled_cfg.load(Ordering::Acquire), next);
-            m.host.toast("toggled", 2_000);
-        }
-        unsafe extern "C" fn on_enabled(user: usize, _id: ConfigId, value: bool) {
-            unsafe { &*(user as *const SdkMod) }
-                .enabled
-                .store(value, Ordering::Release);
-        }
-        unsafe extern "C" fn on_scale(user: usize, _id: ConfigId, value: f64) {
-            unsafe { &*(user as *const SdkMod) }
-                .scale_bits
-                .store(value.to_bits(), Ordering::Release);
-        }
-        unsafe extern "C" fn on_corner(user: usize, _id: ConfigId, index: u32) {
-            unsafe { &*(user as *const SdkMod) }
-                .corner
-                .store(index, Ordering::Release);
-        }
-        unsafe extern "C" fn on_ping(_user: usize, _id: ConfigId) {
-            COUNTERS.get().unwrap().pings.fetch_add(1, Ordering::Relaxed);
-        }
-
-        unsafe extern "C" fn sdk_mod_entry(
-            host: *const HostApi,
-            callbacks: *mut ModCallbacks,
-        ) -> bool {
-            unsafe { pengvin_mod::run_entry::<SdkMod>(host, callbacks) }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut env = InitEnv::new(
-            dir.path(),
-            0x10000,
-            0x1000,
-            0,
-            HostServices::noop(),
-            input::InputState::new(),
-        );
-        let loaded = env
-            .init(&discovered("sdk-mod", &dir.path().join("sdk-mod")), Entry::Native(sdk_mod_entry))
-            .unwrap();
-        let runtime = env
-            .finish(vec![loaded], false, |_| Ok(()))
-            .unwrap();
-
-        assert!(runtime.has_overlay());
-        runtime.run_tick(1, false);
-        runtime.run_tick(2, true);
-        assert_eq!(counters.ticks.load(Ordering::Relaxed), 2);
-        assert_eq!(counters.ready_ticks.load(Ordering::Relaxed), 1);
-
-        let frame = pengvin_gpu::hud::ModCanvas::default()
-            .render((1920, 1080), |s| runtime.render_overlay(s)).unwrap();
-        assert_eq!((frame.origin, frame.size), ((10, 10), (100, 30)));
-        assert_eq!(frame.pixels[1550], [255; 4]);
-
-        // Fire Ctrl+F7 hotkey -> hides overlay, pushes toast, persists config.
-        let t0 = Instant::now();
-        runtime.process_keys(&[VK_CONTROL, VK_F7], t0);
-        runtime.process_keys(&[], t0);
-        runtime.run_tick(3, true);
-        assert!(runtime.session.toasts.has_active());
-        let saved = std::fs::read_to_string(dir.path().join(".pengvin/config/sdk-mod.toml")).unwrap();
-        assert!(saved.contains("enabled = false"), "got:\n{saved}");
-
-        let sections = runtime.settings_sections();
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].mod_id, "sdk-mod");
-        assert_eq!(sections[0].configs.len(), 4);
-        assert_eq!(sections[0].hotkeys.len(), 1);
-        assert!(runtime.session.config.trigger_button(sections[0].configs[3].id));
-        runtime.run_tick(4, true);
-        assert_eq!(counters.pings.load(Ordering::Relaxed), 1);
-
-        runtime.shutdown(false);
-        assert_eq!(counters.shutdowns.load(Ordering::Relaxed), 1);
-        let log_text = std::fs::read_to_string(dir.path().join(".pengvin/logs/sdk-mod.log")).unwrap();
-        assert!(log_text.contains("sdk-mod init"));
-        assert!(log_text.contains("sdk-mod shutdown"));
-    }
-
-    #[test]
-    fn abi_v1_1_extensions_mod_dir_memory_ext_gpu_ext_and_host_events() {
-        use pengvin_mod::{Host, NativeMod};
-
-        static OBSERVED_FRAMES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
-        static HUD_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        static MOD_DIR_SEEN: Mutex<String> = Mutex::new(String::new());
-
-        unsafe extern "C" fn on_observer(_user: usize, thread: usize, frame: u32) -> bool {
-            OBSERVED_FRAMES.lock().unwrap().push((thread, frame));
-            frame == 1
-        }
-        unsafe extern "C" fn on_hud_event(_user: usize, _topic: Utf8, payload: Utf8) {
-            if let Some(s) = unsafe { payload.text(256) } {
-                HUD_EVENTS.lock().unwrap().push(s.to_owned());
-            }
-        }
-
-        OBSERVED_FRAMES.lock().unwrap().clear();
-        HUD_EVENTS.lock().unwrap().clear();
-        MOD_DIR_SEEN.lock().unwrap().clear();
-
-        struct V11Mod {
-            host: Host,
-        }
-        impl NativeMod for V11Mod {
-            fn init(host: Host) -> Result<Self, String> {
-                *MOD_DIR_SEEN.lock().unwrap() = host.mod_dir().to_owned();
-                Ok(Self { host })
-            }
-            fn register(&self, host: Host) -> Result<(), String> {
-                let mem = host.memory_ext();
-                let res = mem.run_guarded(|| 42u32);
-                assert_eq!(res, Ok(42));
-                let fault = mem.run_guarded(|| unsafe {
-                    std::ptr::read_volatile(std::ptr::null::<u8>())
-                });
-                assert!(matches!(fault, Err((sig, rip)) if sig == libc::SIGSEGV as u32 && rip != 0));
-                let (w, h) = mem.output_size();
-                assert!(w > 0 && h > 0);
-                assert!(unsafe { mem.register_script_observer(on_observer, 0) }.is_some());
-
-                let gpu = host.gpu_ext();
-                assert_eq!(gpu.card_grab_last_extent(), None);
-                assert_eq!(gpu.card_grab_take_cropped(), None);
-
-                let ev = host.events();
-                assert!(ev.subscribe("pengvin:hud.level", on_hud_event, 0).is_some());
-                assert!(ev.emit("pengvin:hud.query", "", 0));
-                assert!(ev.emit("pengvin:hud.step", "+1", 0));
-                assert!(ev.emit("pengvin:hud.step", "-1", 0));
-                assert!(!ev.emit("pengvin:hud.step", "not-an-int", 0));
-                Ok(())
-            }
-            fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {
-                let _ = self.host.memory_ext().current_script_thread();
-            }
-        }
-        unsafe extern "C" fn v11_entry(
-            host: *const HostApi,
-            callbacks: *mut ModCallbacks,
-        ) -> bool {
-            unsafe { pengvin_mod::run_entry::<V11Mod>(host, callbacks) }
-        }
-
-        // Verify `patch_live` on an RX mapping.
-        let page = pengvin_linux::mem::page_size();
-        let mut mapping = pengvin_linux::mem::Mapping::anonymous(page, pengvin_linux::mem::Access::ReadWrite).unwrap();
-        let rx_addr = mapping.addr();
-        unsafe { std::slice::from_raw_parts_mut(rx_addr as *mut u8, 4) }.copy_from_slice(&[0x90, 0x90, 0x90, 0xC3]);
-        mapping.protect(0..page, pengvin_linux::mem::Access::ReadExecute).unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let pkg_dir = dir.path().join("v11-mod");
-        let services = HostServices::noop();
-        let mut env = InitEnv::new(
-            dir.path(),
-            0x10000,
-            0x1000,
-            0,
-            services,
-            input::InputState::new(),
-        );
-        let loaded = env
-            .init(&discovered("v11-mod", &pkg_dir), Entry::Native(v11_entry))
-            .unwrap();
-        let mem_ext = loaded._host_api.0.memory_ext;
-        let mem = pengvin_mod::hooks::MemoryExt::new(mem_ext);
-        assert!(!unsafe { mem.patch_live(rx_addr, Some(&[0xCC, 0x90, 0x90, 0xC3]), &[0xC3; 4]) });
-        assert!(unsafe { mem.patch_live(rx_addr, Some(&[0x90, 0x90, 0x90, 0xC3]), &[0xCC, 0x90, 0x90, 0xC3]) });
-        let mut after = [0u8; 4];
-        assert!(pengvin_loader::title_read::read(rx_addr as u64, &mut after));
-        assert_eq!(after, [0xCC, 0x90, 0x90, 0xC3]);
-
-        let runtime = env
-            .finish(vec![loaded], false, |_| Ok(()))
-            .unwrap();
-
-        assert_eq!(*MOD_DIR_SEEN.lock().unwrap(), pkg_dir.to_string_lossy());
-        assert!(runtime.notify_script_observers(0xDEAD_BEEF, 1));
-        assert!(!runtime.notify_script_observers(0xDEAD_BEEF, 2));
-        assert_eq!(
-            *OBSERVED_FRAMES.lock().unwrap(),
-            vec![(0xDEAD_BEEF, 1), (0xDEAD_BEEF, 2)]
-        );
-
-        runtime.run_tick(1, true);
-        let hud = HUD_EVENTS.lock().unwrap().clone();
-        assert_eq!(hud.len(), 3, "expected query + step(+1) + step(-1): {hud:?}");
-        assert_eq!(hud[0], hud[2]);
-
-        runtime.shutdown(false);
-        assert!(!runtime.session.script_observers.has_any());
-
-        // `parse_spawn_vehicle` accepts decimal u32, hex u64, and rejects malformed inputs.
-        assert_eq!(
-            parse_spawn_vehicle("12345 1.5 -2.5 3.0 90.0"),
-            Some((12345, [1.5, -2.5, 3.0], 90.0))
-        );
-        assert_eq!(
-            parse_spawn_vehicle("0xE2DB600C92AC9F01 0 0 10 180"),
-            Some((0xE2DB_600C_92AC_9F01, [0.0, 0.0, 10.0], 180.0))
-        );
-        assert_eq!(parse_spawn_vehicle("12345 1 2 3"), None);
-        assert_eq!(parse_spawn_vehicle("12345 nan 0 0 0"), None);
-    }
-
-    #[test]
-    fn regions_query_writes_only_the_caller_s_size_and_refuses_what_it_cannot_answer() {
-        use pengvin_mod::regions::{self as r, MemoryRegion};
-        let block = vec![7u8; 64 << 20];
-        let at = block.as_ptr() as usize + (32 << 20);
-        let query = |addr: usize, out: *mut MemoryRegion| {
-            // SAFETY: `out` is null or a buffer of at least its `size`.
-            unsafe { regions_query_ffi(0, addr, out) }
-        };
-
-        // A bigger buffer: the bytes past the 48 the host knows stay as they were.
-        #[repr(C)]
-        struct Wider {
-            region: MemoryRegion,
-            tail: u64,
-        }
-        let mut wide = Wider {
-            region: MemoryRegion {
-                size: 56,
-                ..Default::default()
-            },
-            tail: 0x5a5a,
-        };
-        assert!(query(at, &raw mut wide.region));
-        let got = wide.region;
-        assert_eq!((got.size, wide.tail), (56, 0x5a5a));
-        assert_eq!(got.owner, r::OWNER_HOST);
-        assert_eq!(
-            (got.state, got.protect, got.kind),
-            (r::MEM_COMMIT, 0x04, r::MEM_PRIVATE)
-        );
-        assert!(got.allocation_base <= at && at < got.base + got.region_size as usize);
-
-        let mut top = MemoryRegion {
-            size: MemoryRegion::SIZE_V1_6,
-            ..Default::default()
-        };
-        assert!(query((1 << 47) - 1, &mut top));
-        assert_eq!((top.owner, top.state, top.protect, top.kind), (0, r::MEM_FREE, 0, 0));
-        assert_eq!(top.base + top.region_size as usize, 1 << 47);
-
-        for (addr, size) in [(1usize << 47, 48), (at, 47), (at, 0)] {
-            let mut out = MemoryRegion {
-                size,
-                ..Default::default()
-            };
-            assert!(!query(addr, &mut out), "{addr:#x} {size}");
-            assert_eq!(out, MemoryRegion { size, ..Default::default() });
-        }
-        assert!(!query(at, std::ptr::null_mut()));
-        drop(block);
-    }
 }

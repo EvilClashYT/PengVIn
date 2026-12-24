@@ -8,7 +8,7 @@ use pengvin_shader::harness::generate::{Outcome, Seed, run};
 use pengvin_shader::harness::{Layout, corpus};
 
 fn main() {
-    let dir = std::env::args().nth(1).unwrap_or("/mnt/Games/pengvin-data/pso-dump".into());
+    let dir = std::env::args().nth(1).unwrap_or("pso-dump".into());
     let limit: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let mut dirs = corpus::psos(&dir).expect("dump dir");
     dirs.truncate(limit);

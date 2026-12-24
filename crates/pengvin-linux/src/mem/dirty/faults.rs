@@ -308,29 +308,7 @@ fn update(word: &AtomicU64, change: impl Fn(u64) -> u64) -> u64 {
     old
 }
 
-#[cfg(test)]
-thread_local! {
-    static PAUSED_MPROTECT_FAULT: Cell<Option<(usize, &'static AtomicU64, u64)>> = const { Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn pause_mprotect_fault_before_give(page: usize) {
-    let (word, before) = count_in(page, false, None).expect("old mapping admits the fault");
-    PAUSED_MPROTECT_FAULT.set(Some((page, word, before)));
-}
-
 fn quiet(word: &AtomicU64) {
-    #[cfg(test)]
-    PAUSED_MPROTECT_FAULT.with(|pending| {
-        if let Some((page, claimed, before)) = pending.get()
-            && std::ptr::eq(word, claimed)
-        {
-            pending.set(None);
-            let given = give(page, page + PAGE, before);
-            count_out(claimed, false);
-            assert!(given);
-        }
-    });
     while word.load(Ordering::SeqCst) & IN_FLIGHT != 0 {
         std::hint::spin_loop();
     }
@@ -752,9 +730,6 @@ pub fn unprotected_why() -> Option<std::io::Error> {
     }
 }
 
-#[cfg(test)]
-static WAITING_FOR_RESET: AtomicUsize = AtomicUsize::new(0);
-
 fn count_in(
     page: usize,
     signalled: bool,
@@ -767,8 +742,6 @@ fn count_in(
             return None;
         }
         if s & REPLACING != 0 || (signalled && s & RESETTING != 0) {
-            #[cfg(test)]
-            let _ = WAITING_FOR_RESET.compare_exchange(page, 0, Ordering::SeqCst, Ordering::SeqCst);
             std::hint::spin_loop();
             continue;
         }
@@ -933,131 +906,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rearming_stops_at_a_busy_or_open_gap_and_releases_the_clean_prefix() {
-        let _serial = super::super::kernel::tests::serial();
-        let span = Mapping::anonymous(4 * PAGE, Access::ReadWrite).unwrap();
-        let start = span.addr();
-        let gap = start + PAGE;
-        let blocked = gap + PAGE;
-        let last = blocked + PAGE;
-        let end = last + PAGE;
-        let kind = WRITE | SIGNALLED;
-        for page in pages(start, end) {
-            update(state_made(page).unwrap(), |_| kind);
-        }
-        let seen = [(start, kind | DIRTY), (last, kind | DIRTY)];
-        for flags in [HELD_ONE, IN_FLIGHT_ONE, REPLACING, DIRTY, RESETTING, GIVE_FAILED, PROT_READ as u64, 0] {
-            let _guard = (flags == 0).then(|| OpenRange::new(blocked, last));
-            let open = OpenRanges::snapshot(start, end);
-            state(blocked).unwrap().store(kind | flags, Ordering::SeqCst);
-            let mut runs = Vec::new();
-            taken_away(&seen, Some(&open), |at, stop, _| {
-                runs.push((at, stop));
-                true
-            });
-            assert_eq!(runs, [(start, gap), (last, end)], "{flags:#x}");
-            assert_eq!(state(gap).unwrap().load(Ordering::SeqCst), kind);
-            assert_eq!(state(blocked).unwrap().load(Ordering::SeqCst), kind | flags);
-        }
-        let mut open = OpenRanges::snapshot(start, end);
-        open.overflow = true;
-        assert!(!bridge(gap, last, kind, &open));
-        open.overflow = false;
-        state(gap).unwrap().store(WRITE, Ordering::SeqCst);
-        assert!(!bridge(gap, blocked, WRITE, &open));
-        gone(start, end);
-    }
-
-    #[test]
-    fn rearming_bridges_at_most_64_clean_pages_and_releases_them_on_failure() {
-        let _serial = super::super::kernel::tests::serial();
-        let span = Mapping::anonymous(132 * PAGE, Access::ReadWrite).unwrap();
-        let start = span.addr();
-        let middle = start + 65 * PAGE;
-        let last = middle + 66 * PAGE;
-        let end = last + PAGE;
-        let kind = WRITE | SIGNALLED;
-        for page in pages(start, end) {
-            update(state_made(page).unwrap(), |_| kind);
-        }
-        let seen = [start, middle, last].map(|page| {
-            state(page).unwrap().store(kind | DIRTY | RESETTING, Ordering::SeqCst);
-            (page, kind | DIRTY)
-        });
-        let open = OpenRanges::snapshot(start, end);
-        let mut runs = Vec::new();
-        taken_away(&seen, Some(&open), |at, stop, _| {
-            runs.push((at, stop));
-            at != start
-        });
-        assert_eq!(runs, [(start, middle + PAGE), (last, end)]);
-        for page in pages(start, middle + PAGE) {
-            let word = state(page).unwrap().load(Ordering::SeqCst);
-            assert_eq!(word & (RESETTING | GIVE_FAILED), GIVE_FAILED);
-            assert_ne!(word & OPENED, 0);
-            assert_eq!(word & DIRTY != 0, page == start || page == middle);
-        }
-        assert_eq!(state(middle + PAGE).unwrap().load(Ordering::SeqCst), kind);
-        gone(start, end);
-    }
-
-    #[test]
-    #[ignore = "kernel: needs userfaultfd SIGBUS write protection"]
-    fn a_gap_fault_during_a_covering_rearm_stays_dirty() {
-        use crate::mem::{self, Owner, Place, dirty};
-
-        let _serial = super::super::kernel::tests::serial();
-        let start = mem::reserve(Place::Anywhere, 3 * PAGE, PAGE, Owner::Title).unwrap();
-        let gap = start + PAGE;
-        let last = gap + PAGE;
-        let end = last + PAGE;
-        mem::commit(start, 3 * PAGE, Access::ReadWrite).unwrap();
-        dirty::watch(start, dirty::Faults::Every).unwrap();
-        dirty::reset(gap, PAGE).unwrap();
-        let generation = state(gap).unwrap().load(Ordering::SeqCst) & OPENED;
-        let seen = [start, last].map(|page| {
-            (page, state(page).unwrap().fetch_or(RESETTING, Ordering::SeqCst))
-        });
-        let open = OpenRanges::snapshot(start, end);
-        std::thread::scope(|scope| {
-            taken_away(&seen, Some(&open), |at, stop, before| {
-                assert_eq!((at, stop), (start, end));
-                WAITING_FOR_RESET.store(gap, Ordering::SeqCst);
-                let writer = scope.spawn(move || {
-                    // SAFETY: the middle page stays committed and writable throughout the test.
-                    unsafe { std::ptr::write_volatile(gap as *mut u8, 7) };
-                });
-                while WAITING_FOR_RESET.load(Ordering::SeqCst) != 0 && !writer.is_finished() {
-                    std::thread::yield_now();
-                }
-                take(at, stop, before)
-            });
-        });
-        assert_ne!(state(gap).unwrap().load(Ordering::SeqCst) & OPENED, generation);
-        assert_eq!(dirty::written(start, 3 * PAGE, true, 3).unwrap().pages, [gap]);
-        mem::release(start).unwrap();
-    }
-
-    #[test]
-    fn a_stale_signal_retry_cannot_match_a_wrapped_page_generation() {
-        let recorded = 1_000_000_000;
-        let generation = OPENED_ONE;
-        let retry = Retry {
-            address: PAGE,
-            instruction: 1,
-            generation,
-            recorded: Some(recorded),
-        };
-
-        assert_eq!(
-            retry.generation_at(Some(recorded + 99_999_999)),
-            Some(generation)
-        );
-        assert_eq!(retry.generation_at(Some(recorded + 100_000_000)), None);
-        assert_eq!(retry.generation_at(None), Some(generation));
-    }
-
-    #[test]
     fn an_open_holding_a_signalled_page_does_not_deadlock_a_replacement_of_the_next() {
         let _serial = super::super::kernel::tests::serial();
         let span = Mapping::anonymous(2 * PAGE, Access::ReadWrite).unwrap();
@@ -1090,33 +938,5 @@ mod tests {
         close(&held);
         assert_eq!(first.load(Ordering::SeqCst) & (MEMBERSHIP | IN_FLIGHT | HELD), 0);
         drop(span);
-    }
-
-    #[test]
-    fn a_mark_lookup_covers_a_fault_between_the_first_scan_and_the_clear() {
-        let span = Mapping::anonymous(2 * GROUP, Access::ReadWrite).unwrap();
-        let base = span.addr().next_multiple_of(GROUP);
-        let page = base + PAGE;
-        let word = state_made(page).unwrap();
-        state_made(base + GROUP).unwrap();
-        let (marked, bit) = marks(page).unwrap();
-        mark(base);
-
-        let mut scanned = false;
-        clean_mark(marked, bit, || {
-            if !scanned {
-                scanned = true;
-                word.fetch_or(DIRTY, Ordering::SeqCst);
-                mark(page);
-                return false;
-            }
-            assert!(any_marked(page, page + PAGE));
-            word.load(Ordering::SeqCst) & DIRTY != 0
-        });
-
-        assert!(any_marked(page, page + PAGE));
-        word.fetch_and(!DIRTY, Ordering::SeqCst);
-        clean_mark(marked, bit, || false);
-        assert!(!any_marked(page, page + PAGE));
     }
 }

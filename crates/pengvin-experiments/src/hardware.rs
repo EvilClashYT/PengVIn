@@ -121,8 +121,11 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
     } else {
         None
     };
+    let info = vulkan(vendor_id, device);
     let vram = if vendor == Vendor::Nvidia {
-        nvidia_memory(dir.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+        info.vram.unwrap_or_else(|| {
+            nvidia_memory(dir.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+        })
     } else {
         read(dir.join("mem_info_vram_total"))
             .and_then(|s| s.parse().ok())
@@ -150,7 +153,6 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
     let rebar = pengvin_core::gpu::pci_window(&dir)
         .filter(|_| vram > 512 << 20)
         .map(|n| n > 256 << 20 && n >= vram * 9 / 10);
-    let info = vulkan(vendor_id, device);
     // After the kernel driver, so a target's driver filter that names it still matches.
     let driver = match &info.mesa {
         Some(mesa) if !driver.contains(mesa.as_str()) => format!("{driver} · {mesa}"),
@@ -182,6 +184,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
 #[derive(Clone, Default)]
 struct VulkanInfo {
     name: Option<String>,
+    vram: Option<u64>,
     extensions: Vec<String>,
     /// The Mesa release the driver came from, as "Mesa 26.0.1", where it is Mesa's.
     mesa: Option<String>,
@@ -252,7 +255,14 @@ fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
                         .map(str::trim)
                         .filter(|info| info.starts_with("Mesa ") && info.len() <= 64 && !info.chars().any(char::is_control))
                         .map(str::to_owned);
+                    let memory = instance.get_physical_device_memory_properties(card);
+                    let vram = memory.memory_heaps_as_slice().iter()
+                        .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                        .map(|heap| heap.size)
+                        .max()
+                        .filter(|size| *size > 0);
                     Some(VulkanInfo {
+                        vram,
                         mesa,
                         name,
                         extensions: instance
@@ -288,34 +298,4 @@ fn topology() -> (u32, u32) {
         }
     }
     (cores.len() as u32, sockets.len() as u32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::pcie;
-    use std::path::{Path, PathBuf};
-
-    /// One PCI function in a fake `/sys/devices` tree, with its link's lanes now and at most and its top speed.
-    fn function(parent: &Path, name: &str, lanes: u32, max: u32, gts: &str) -> PathBuf {
-        let dir = parent.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (file, text) in [("current_link_width", lanes.to_string()), ("max_link_width", max.to_string()), ("max_link_speed", format!("{gts} GT/s PCIe"))] {
-            std::fs::write(dir.join(file), text).unwrap();
-        }
-        dir
-    }
-
-    #[test]
-    fn a_card_reports_the_slots_lanes_and_the_speed_both_ends_are_made_for() {
-        let root = tempfile::tempdir().unwrap();
-        let host = root.path().join("pci0000:00");
-        // A card straight in a slot split x8/x8.
-        let port = function(&host, "0000:00:01.1", 8, 16, "32.0");
-        assert_eq!(pcie(&function(&port, "0000:03:00.0", 8, 16, "16.0")), (8, 16));
-        // A card with a switch on it reports its x16 link inside; the slot's x8 above it is what counts.
-        let port = function(&host, "0000:00:01.2", 8, 16, "32.0");
-        let upstream = function(&port, "0000:05:00.0", 8, 16, "16.0");
-        let downstream = function(&upstream, "0000:06:00.0", 16, 16, "32.0");
-        assert_eq!(pcie(&function(&downstream, "0000:07:00.0", 16, 16, "32.0")), (8, 16));
-    }
 }

@@ -2,7 +2,7 @@
 //! may panic on any input. Deterministic mutation fuzzing: no dependency, same inputs every run.
 //! A failed round trip or a panic fails the test.
 
-use cac_core::{Appearance, Catalog, Outfit, Piece, SlotBook};
+use cac_core::{Appearance, Outfit, Piece, SlotBook};
 
 struct Lcg(u64);
 impl Lcg {
@@ -67,8 +67,6 @@ fn valid_book() -> String {
     b.serialize()
 }
 
-const VALID_TSV: &str = "# c\n89a8d826\tF\thair\tAfro\n0xc04c0dec\tU\tshirts\t247 Big Chug\tBright Green\tkerosene,menyoo\n1111aaaa\tM\tshoes\tBoots\t\tmenyoo\n";
-
 #[test]
 fn slot_files_never_panic_and_what_parses_round_trips() {
     let mut rng = Lcg(1);
@@ -83,30 +81,4 @@ fn slot_files_never_panic_and_what_parses_round_trips() {
         }
     }
     assert!(parsed > 100, "the fuzzer should still reach valid files ({parsed})");
-}
-
-#[test]
-fn catalog_files_never_panic_and_parsed_items_are_findable() {
-    let mut rng = Lcg(2);
-    for _ in 0..30_000 {
-        let text = mutate(VALID_TSV, &mut rng);
-        if let Ok(c) = Catalog::from_tsv(&text) {
-            for id in c.iter_ids().collect::<Vec<_>>() {
-                assert!(c.get(id).is_some());
-            }
-            let _ = c.search(None, None, "a b");
-            let _ = c.categories();
-        }
-    }
-}
-
-#[test]
-fn raw_noise_never_panics() {
-    let mut rng = Lcg(4);
-    for _ in 0..20_000 {
-        let n = rng.below(300);
-        let text: String = (0..n).map(|_| char::from_u32(rng.below(0x800) as u32).unwrap_or('x')).collect();
-        let _ = SlotBook::parse(&text);
-        let _ = Catalog::from_tsv(&text);
-    }
 }

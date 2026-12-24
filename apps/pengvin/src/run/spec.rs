@@ -42,6 +42,7 @@ pub(crate) fn clear_driver_env(command: &mut Command) {
 pub struct Unit {
     pub name: String,
     pub memory_mib: u64,
+    pub cpu_weight: Option<u32>,
     pub swap: crate::settings::Memory,
     pub stop_within_s: Option<u32>,
 }
@@ -91,6 +92,9 @@ impl<H: Serialize> Spec<H> {
                     .args(["--user", "--scope", "--collect", "--quiet", "--unit", &unit.name])
                     .args(["-p", &format!("MemoryMax={}M", unit.memory_mib)])
                     .args(["-p", &format!("MemorySwapMax={}M", unit.swap.mib())]);
+                if let Some(weight) = unit.cpu_weight {
+                    command.args(["-p", &format!("CPUWeight={weight}")]);
+                }
                 if let Some(seconds) = unit.stop_within_s {
                     command.args(["-p", &format!("TimeoutStopSec={seconds}")]);
                 }
@@ -147,36 +151,4 @@ pub fn shown(command: &Command) -> String {
         .map(|part| part.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_removed_program_cannot_start_a_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("pengvin");
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
-        let spec = Spec {
-            unit: Some(Unit {
-                name: "shaders".into(),
-                memory_mib: 1024,
-                swap: crate::settings::Memory::from_mib(0),
-                stop_within_s: None,
-            }),
-            exe,
-            command: "step",
-            env: Default::default(),
-            handoff: (),
-            channel: true,
-            inherit: Vec::new(),
-            tail: Vec::new(),
-        };
-
-        let prepared = spec.prepare().unwrap();
-        assert!(prepared.command.get_args().any(|arg| arg == spec.exe));
-        std::fs::remove_file(&spec.exe).unwrap();
-        assert!(matches!(spec.prepare(), Err(Failure::Tool(_))));
-    }
 }

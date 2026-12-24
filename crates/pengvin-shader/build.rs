@@ -61,7 +61,7 @@ fn main() {
             fs::copy(path, dest).unwrap();
         }
     }
-    fs::write(out.join("translator.rs"), "pub mod dxbc; pub mod gfx10; pub mod linkage; pub mod merge; pub mod native; pub mod spirv;").unwrap();
+    fs::write(out.join("translator.rs"), "pub mod dxbc; pub mod gfx10; pub(crate) mod ir; pub mod linkage; pub mod merge; pub mod native; pub mod recode; pub mod spirv;").unwrap();
     fs::write(out.join("source_hash"), state.finalize().to_hex().as_str()).unwrap();
     let units = program.finish(&mut common);
     fs::write(out.join("layout"), common.finalize().as_bytes()).unwrap();

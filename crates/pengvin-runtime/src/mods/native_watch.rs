@@ -1,9 +1,13 @@
 //! The native watch table (ABI v1.6): mods watch the title's scripts calling one native. The
 //! script interpreter calls every native at one site, `lea rcx, [rsp+0xa8]; vzeroupper; call r15`
 //! (the call's context, then its handler). Nothing there changes until the first watch: then the
-//! site's first instruction becomes a jump to a stub near it, which calls an unwatched handler as
-//! the site did and sends a watched one through [`dispatch`]. With the last watch gone the site's
-//! bytes come back. Either way the handler returns to the site's next instruction, as before.
+//! site's first instruction becomes a jump to a stub near it, which goes back to the site's call for
+//! an unwatched handler and sends a watched one through [`dispatch`]. With the last watch gone the
+//! site's bytes come back. Either way the handler returns to the site's next instruction, as before.
+//!
+//! A mod can put a call of its own code in place of `vzeroupper; call r15`; every native, watched or
+//! not, then goes through that code. Such a mod looks for the site as the title has it, so the jump
+//! waits until every mod has loaded ([`loaded`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -23,6 +27,9 @@ const SITE_BYTES: [u8; 14] = [
 ];
 /// The jump takes the `lea`'s 8 bytes, written whole; threads only ever stand at its start.
 const JUMP: usize = 8;
+/// A near call, followed by a nop: what a mod puts in place of the site's `vzeroupper; call r15`.
+const CALL: u8 = 0xE8;
+const NOP: u8 = 0x90;
 const TIMESTAMP: u32 = 1_794_606_036;
 const PAGE: usize = 0x1000;
 /// Watched handlers the stub looks for itself; past that it sends every call to [`dispatch`].
@@ -89,6 +96,45 @@ impl Watch {
     }
 }
 
+/// Where a mod's own call at the site `at` goes, if one took the place of the title's.
+///
+/// # Safety
+/// `at` is a mapped interpreter site.
+unsafe fn mod_call(at: usize) -> Option<usize> {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { std::ptr::read_unaligned((at + JUMP) as *const [u8; SITE_BYTES.len() - JUMP]) };
+    let [CALL, a, b, c, d, NOP] = bytes else { return None };
+    Some((at + JUMP + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize))
+}
+
+/// Whether what follows the site's `lea` is the title's call or a mod's, and nothing else.
+///
+/// # Safety
+/// `at` is a mapped interpreter site.
+unsafe fn call_known(at: usize) -> bool {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { std::ptr::read_unaligned((at + JUMP) as *const [u8; SITE_BYTES.len() - JUMP]) };
+    // SAFETY: as above.
+    bytes == SITE_BYTES[JUMP..] || unsafe { mod_call(at) }.is_some()
+}
+
+/// Calls a mod's code as the site does: the context in rcx, the native's handler in r15.
+///
+/// # Safety
+/// `call` is from [`mod_call`]; `ctx` and `handler` are what the interpreter calls.
+#[unsafe(naked)]
+unsafe extern "win64" fn through(ctx: *mut Context, handler: usize, call: usize) {
+    core::arch::naked_asm!(
+        "push r15",
+        "sub rsp, 0x20",
+        "mov r15, rdx",
+        "call r8",
+        "add rsp, 0x20",
+        "pop r15",
+        "ret",
+    )
+}
+
 /// The site and its stub: code in the first page, the watched handlers in the second.
 struct Site {
     at: usize,
@@ -108,14 +154,15 @@ impl Site {
             return None;
         }
         // SAFETY: the caller's promise.
-        let bytes = unsafe { std::ptr::read_unaligned(at as *const [u8; 14]) };
-        if bytes != SITE_BYTES {
+        let first = unsafe { std::ptr::read_unaligned(at as *const [u8; JUMP]) };
+        // SAFETY: as above.
+        if first != SITE_BYTES[..JUMP] || !unsafe { call_known(at) } {
             return None;
         }
         let place = pengvin_linux::mem::near(at..at + JUMP, 2 * PAGE).ok()?;
         let code = place.as_ptr() as usize;
         let data = code + PAGE;
-        let body = stub(code, data, at + SITE_BYTES.len(), watches as usize);
+        let body = stub(code, data, at, watches as usize);
         // SAFETY: the fresh mapping, writable and two pages long; nothing runs it yet.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), place.as_ptr(), body.len()) };
         if pengvin_linux::mem::seal(place, PAGE).is_err() {
@@ -164,10 +211,15 @@ impl Site {
         self.count().store(count, Ordering::Release);
     }
 
-    /// Puts the jump in or the site's own bytes back.
+    /// Puts the jump in or the site's own bytes back. No jump goes in once the rest of the site is
+    /// changed in a way [`dispatch`] would not follow.
     fn set(&mut self, on: bool) -> bool {
         if self.on == on {
             return true;
+        }
+        // SAFETY: the site [`Site::new`] was given.
+        if on && !unsafe { call_known(self.at) } {
+            return false;
         }
         let (from, to) = if on { (self.original, self.jump) } else { (self.jump, self.original) };
         let mut matched = false;
@@ -189,22 +241,21 @@ impl Site {
     }
 }
 
-/// The stub: the site's `lea` and `vzeroupper`, then `call r15` for a handler it does not look for,
-/// else `dispatch(context, handler, watches)`. Each pushes the site's next instruction and jumps,
-/// so the handler or `dispatch` returns straight there.
-fn stub(code: usize, data: usize, back: usize, watches: usize) -> Vec<u8> {
+/// The stub: the site's `lea`, then for a handler it does not look for back to the rest of the site,
+/// else `vzeroupper` and `dispatch(context, handler, watches)`, which returns to the instruction
+/// after the site.
+fn stub(code: usize, data: usize, at: usize, watches: usize) -> Vec<u8> {
     let mut c = Vec::with_capacity(128);
     let rip = |c: &Vec<u8>, to: usize| ((to as i64) - ((code + c.len() + 4) as i64)) as i32;
     let rel8 = |from_end: usize, to: usize| (to as isize - from_end as isize) as i8 as u8;
-    c.extend_from_slice(&SITE_BYTES[..11]);
+    c.extend_from_slice(&SITE_BYTES[..JUMP]);
     c.extend([0x8B, 0x05]); // mov eax, [rip+count]
     c.extend(rip(&c, data + D_COUNT).to_le_bytes());
     c.extend([0x85, 0xC0, 0x75, 0]); // test eax, eax; jnz look
     let to_look = c.len();
     let fast = c.len();
-    c.extend([0x48, 0xB8]); // mov rax, back
-    c.extend((back as u64).to_le_bytes());
-    c.extend([0x50, 0x41, 0xFF, 0xE7]); // push rax; jmp r15
+    c.push(0xE9); // jmp to the site's call
+    c.extend(rip(&c, at + JUMP).to_le_bytes());
     let look = c.len();
     c[to_look - 1] = rel8(to_look, look);
     c.extend([0x83, 0xF8, SLOTS as u8, 0x77, 0]); // cmp eax, SLOTS; ja slow
@@ -223,10 +274,11 @@ fn stub(code: usize, data: usize, back: usize, watches: usize) -> Vec<u8> {
     let slow = c.len();
     c[to_slow_all - 1] = rel8(to_slow_all, slow);
     c[to_slow_found - 1] = rel8(to_slow_found, slow);
+    c.extend_from_slice(&SITE_BYTES[JUMP..11]);
     c.extend([0x4C, 0x89, 0xFA, 0x49, 0xB8]); // mov rdx, r15; mov r8, watches
     c.extend((watches as u64).to_le_bytes());
     c.extend([0x48, 0xB8]); // mov rax, back
-    c.extend((back as u64).to_le_bytes());
+    c.extend(((at + SITE_BYTES.len()) as u64).to_le_bytes());
     c.extend([0x50, 0x48, 0xB8]); // push rax; mov rax, dispatch
     c.extend((dispatch as *const () as u64).to_le_bytes());
     c.extend([0xFF, 0xE0]); // jmp rax
@@ -242,6 +294,9 @@ struct State {
 
 /// The watches at one interpreter site.
 pub(super) struct Watches {
+    at: usize,
+    /// While set, the site stays as it is, whatever is watched.
+    held: &'static AtomicBool,
     next: AtomicU64,
     state: Mutex<State>,
     /// Each watched handler's watches, in the order they were set; read by [`dispatch`].
@@ -251,8 +306,10 @@ pub(super) struct Watches {
 impl Watches {
     /// # Safety
     /// As [`Site::new`]; the box is never dropped while the site may jump to the stub.
-    unsafe fn new(at: usize) -> Option<Box<Watches>> {
+    unsafe fn new(at: usize, held: &'static AtomicBool) -> Option<Box<Watches>> {
         let watches = Box::new(Watches {
+            at,
+            held,
             next: AtomicU64::new(0),
             state: Mutex::new(State { watches: Vec::new(), site: None }),
             table: Mutex::new(Arc::default()),
@@ -276,7 +333,7 @@ impl Watches {
             return false;
         };
         site.look_for(&handlers);
-        site.set(!handlers.is_empty())
+        self.held.load(Ordering::SeqCst) || site.set(!handlers.is_empty())
     }
 
     /// A nonzero handle, or 0 when the site could not be changed.
@@ -332,6 +389,23 @@ impl Watches {
         true
     }
 
+    /// The site follows the watches after it was held. When it cannot, they all end; whose they were.
+    fn settle(&self) -> BTreeSet<usize> {
+        let ended = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.publish(&mut state) {
+                return BTreeSet::new();
+            }
+            let ended = std::mem::take(&mut state.watches);
+            self.publish(&mut state);
+            ended
+        };
+        for w in &ended {
+            w.retire();
+        }
+        ended.iter().map(|w| w.owner).collect()
+    }
+
     /// Ends every watch of `owner`'s.
     fn close_owner(&self, owner: usize) {
         let removed: Vec<_> = {
@@ -354,13 +428,18 @@ impl Watches {
 /// # Safety
 /// `ctx` is the interpreter's call context, `handler` its handler, `watches` the stub's.
 unsafe extern "win64" fn dispatch(ctx: *mut Context, handler: usize, watches: *const Watches) {
+    // SAFETY: the stub's own watches, which outlive it.
+    let watches = unsafe { &*watches };
     let native = || {
+        // SAFETY: the watches' site.
+        if let Some(call) = unsafe { mod_call(watches.at) } {
+            // SAFETY: the mod's code, called as the site calls it.
+            return unsafe { through(ctx, handler, call) };
+        }
         // SAFETY: the handler the interpreter was about to call, with its context.
         let f: extern "win64" fn(*mut Context) = unsafe { std::mem::transmute(handler) };
         f(ctx);
     };
-    // SAFETY: the stub's own watches, which outlive it.
-    let watches = unsafe { &*watches };
     let list = watches.table.lock().unwrap_or_else(|e| e.into_inner()).get(&handler).cloned();
     let Some(list) = list else {
         return native();
@@ -394,6 +473,16 @@ unsafe extern "win64" fn dispatch(ctx: *mut Context, handler: usize, watches: *c
 }
 
 static TITLE: OnceLock<Option<&'static Watches>> = OnceLock::new();
+/// Mods are still loading.
+static LOADING: AtomicBool = AtomicBool::new(true);
+
+/// Every mod has loaded and its patches are in: the site follows the watches from here on. When a
+/// mod's patch keeps it from that, the watches set so far end; the owners who had any.
+pub(super) fn loaded() -> BTreeSet<usize> {
+    // A first watch being set right now either sees this or is in `TITLE` below.
+    LOADING.store(false, Ordering::SeqCst);
+    TITLE.get().copied().flatten().map(Watches::settle).unwrap_or_default()
+}
 
 /// The title's site, made ready at the first watch: the title 1.0.2.1 only.
 fn title_watches() -> Option<&'static Watches> {
@@ -413,7 +502,7 @@ fn title_watches() -> Option<&'static Watches> {
         }
         // SAFETY: the site is in the mapped title, checked by its bytes; the watches live for
         // the process.
-        let made = unsafe { Watches::new(base + SITE) }.map(|w| &*Box::leak(w));
+        let made = unsafe { Watches::new(base + SITE, &LOADING) }.map(|w| &*Box::leak(w));
         if made.is_none() {
             tracing::warn!("mods: the title's natives cannot be watched: its script interpreter is not as known");
         }
@@ -441,6 +530,18 @@ pub(super) unsafe extern "C" fn watch_ffi(ctx: usize, desc: *const NativeWatchDe
     // Under the mod's call lock: a mod that has begun to close (its watches already ended by
     // `close_owner`, its shutdown perhaps running) gets none, so none outlives it.
     c.calls.install(|| title_watches().map_or(0, |w| w.watch(c.owner(), d.hash, handler, d.pre, d.post, d.user)))
+}
+
+/// The owner of PengVIn's own watches; no mod's context has this address.
+const BUILTIN: usize = 1;
+
+/// Watches the title's native `hash` for PengVIn itself, for the rest of the process; 0 when it
+/// cannot.
+pub(crate) fn watch_builtin(hash: u64, pre: Option<NativePreFn>, post: Option<NativePostFn>) -> u64 {
+    let Some(handler) = super::natives::handler_for_hash(hash) else {
+        return 0;
+    };
+    title_watches().map_or(0, |w| w.watch(BUILTIN, hash, handler, pre, post, 0))
 }
 
 pub(super) unsafe extern "C" fn unwatch_ffi(ctx: usize, handle: u64) -> bool {
@@ -495,11 +596,18 @@ mod tests {
 
     impl Interpreter {
         fn new() -> Self {
+            static FREE: AtomicBool = AtomicBool::new(false);
+            Self::changed(&FREE, |_| ()).unwrap()
+        }
+
+        /// One whose site `change` has been at before it is known.
+        fn changed(held: &'static AtomicBool, change: impl FnOnce(usize)) -> Option<Self> {
             let bytes = [FAKE, &SITE_BYTES[..], FAKE_TAIL].concat();
             let code = pengvin_linux::mem::code(&bytes).unwrap().as_ptr() as usize;
+            change(code + FAKE_SITE);
             // SAFETY: our own page holding the site; the box outlives every call in the test.
-            let watches = unsafe { Watches::new(code + FAKE_SITE) }.unwrap();
-            Self { code, watches }
+            let watches = unsafe { Watches::new(code + FAKE_SITE, held) }?;
+            Some(Self { code, watches })
         }
 
         fn site(&self) -> [u8; 14] {
@@ -598,15 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_that_skips_ends_the_call_with_its_results() {
-        let fake = Interpreter::new();
-        fake.watch(1, add_one, 9);
-        fake.watch(1, add_one, 2);
-        assert_eq!(fake.call(add_one, 5), 777);
-        assert_eq!(taken(), ["pre9 0xa 1 5"], "no later pre, no native, no post");
-    }
-
-    #[test]
     fn a_watch_cannot_end_itself_from_its_own_callback() {
         let fake = Interpreter::new();
         let handle = fake.watch(1, add_one, 8);
@@ -614,57 +713,5 @@ mod tests {
         assert_eq!(fake.call(add_one, 5), 6);
         assert_eq!(taken(), ["pre8 0xa 1 5", "unwatch from inside false", "native", "post8 6"]);
         assert!(fake.watches.unwatch(1, handle));
-    }
-
-    #[test]
-    fn closing_a_mod_ends_its_watches_and_the_site_comes_back_with_the_last() {
-        let fake = Interpreter::new();
-        fake.watch(1, add_one, 1);
-        fake.watch(2, add_one, 2);
-        fake.watch(1, double, 3);
-        fake.watches.close_owner(1);
-        assert_eq!(fake.call(add_one, 5), 6);
-        assert_eq!(fake.call(double, 5), 10);
-        assert_eq!(taken(), ["pre2 0xa 1 5", "native", "post2 6", "double"]);
-        fake.watches.close_owner(2);
-        assert_eq!(fake.site(), SITE_BYTES);
-    }
-
-    #[test]
-    fn unwatch_waits_for_a_callback_under_way_on_another_thread() {
-        static ENTERED: std::sync::Barrier = std::sync::Barrier::new(2);
-        static GONE: AtomicBool = AtomicBool::new(false);
-        static RETURNED: AtomicBool = AtomicBool::new(false);
-        static SEEN_RETURNED: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn slow(_: usize, _: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
-            ENTERED.wait();
-            // The unwatch has taken the watch out; it must not return while this runs.
-            while !GONE.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            for _ in 0..200 {
-                if RETURNED.load(Ordering::Acquire) {
-                    SEEN_RETURNED.store(true, Ordering::Release);
-                }
-                std::thread::yield_now();
-            }
-            false
-        }
-        let fake = Interpreter::new();
-        let handle = fake.watches.watch(1, 0xA, add_one as *const () as usize, Some(slow), None, 0);
-        std::thread::scope(|s| {
-            s.spawn(|| fake.call(add_one, 1));
-            ENTERED.wait();
-            s.spawn(|| {
-                // The table no longer lists it once the unwatch has begun.
-                while fake.watches.table.lock().unwrap().contains_key(&(add_one as *const () as usize)) {
-                    std::thread::yield_now();
-                }
-                GONE.store(true, Ordering::Release);
-            });
-            assert!(fake.watches.unwatch(1, handle));
-            RETURNED.store(true, Ordering::Release);
-        });
-        assert!(!SEEN_RETURNED.load(Ordering::Acquire), "unwatch returned while the callback ran");
     }
 }

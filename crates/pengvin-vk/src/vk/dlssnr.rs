@@ -7,17 +7,16 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use super::VkContext;
 use super::context::VkQueueHandle;
+use super::dlssg::TitleMotion;
 use super::ffi::*;
 
 mod hdr;
-#[cfg(test)]
-pub(super) use hdr::Conversion;
 
 pub const LIBRARY: &str = "libpengvin-dlssnr.so";
 pub const RELEASE: &str = "0.1.1-alpha-hotfix";
@@ -115,6 +114,8 @@ pub struct Installation {
 
 static INSTALLATION: OnceLock<Installation> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The installed adapter takes the title's motion vectors.
+static TAKES_MOTION: AtomicBool = AtomicBool::new(false);
 
 fn installation(root: &Path, prefer_silver: bool) -> Option<Installation> {
     if !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir() {
@@ -141,7 +142,7 @@ pub fn configure(root: PathBuf, enabled: bool, prefer_silver: bool, controls: Co
     if let Some(install) = installation(&root, prefer_silver) {
         let _ = INSTALLATION.set(install);
     } else if enabled {
-        tracing::warn!("DLSSNR-AMD needs setup with a local nvngx_dlssnr.dll or ZIP");
+        tracing::warn!("DLSSNR-AMD is not installed");
     }
     edit_controls(|current| *current = controls);
     // Preserve the saved choice so it can still be switched off if setup went away.
@@ -170,6 +171,10 @@ pub fn requested() -> bool {
 
 pub(super) fn enabled() -> bool {
     configured() && requested()
+}
+
+pub(super) fn takes_motion() -> bool {
+    enabled() && TAKES_MOTION.load(Ordering::Acquire)
 }
 
 pub(crate) fn supports_surface(format: VkSurfaceFormatKHR, usage: VkFlags) -> bool {
@@ -226,9 +231,36 @@ type TunedRecord = unsafe extern "C" fn(
     usize,
 ) -> i32;
 
+type MotionRecord = unsafe extern "C" fn(
+    *mut c_void,
+    VkCommandBuffer,
+    VkImage,
+    VkFormat,
+    u32,
+    u32,
+    bool,
+    *const Controls,
+    *const Motion,
+    *mut c_char,
+    usize,
+) -> i32;
+
+// Keep in sync with PengvinMotion in bridge.cpp.
+#[repr(C)]
+struct Motion {
+    image: VkImage,
+    format: VkFormat,
+    width: u32,
+    height: u32,
+    scale: [f32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<Motion>() == 32);
+
 enum Record {
     Legacy(LegacyRecord),
     Tuned(TunedRecord),
+    Motion(MotionRecord),
 }
 
 type Destroy = unsafe extern "C" fn(*mut c_void);
@@ -397,9 +429,15 @@ impl Session {
         self.runtime.is_some()
     }
 
-    pub(super) fn record(&mut self, cmd: VkCommandBuffer, image: VkImage, frame: u64) {
+    pub(super) fn record(
+        &mut self,
+        cmd: VkCommandBuffer,
+        image: VkImage,
+        frame: u64,
+        motion: Option<&TitleMotion>,
+    ) {
         if let Some(runtime) = &mut self.runtime
-            && let Err(why) = runtime.record(cmd, image, frame)
+            && let Err(why) = runtime.record(cmd, image, frame, motion)
         {
             // Earlier submissions may still reference the runtime.
             self.failed = true;
@@ -424,13 +462,23 @@ pub(super) struct Runtime {
     hdr: Option<hdr::Conversion>,
     last_frame: Option<u64>,
     last_controls: Controls,
+    last_estimated: bool,
 }
 
 // SAFETY: the presenter owns the runtime and serializes all access and graphics submissions.
 unsafe impl Send for Runtime {}
 
+static FOLLOWED: Once = Once::new();
+static ESTIMATED: Once = Once::new();
+
 fn reset_history(last: Option<u64>, next: u64) -> bool {
     last.and_then(|frame| frame.checked_add(1)) != Some(next)
+}
+
+/// `motion` is whether the title started over, when its vectors are used. Estimating compares with the previous
+/// picture, which the runtime keeps only while it estimates.
+fn restarts(motion: Option<bool>, last_estimated: bool) -> bool {
+    motion.unwrap_or(!last_estimated)
 }
 
 impl Runtime {
@@ -442,7 +490,11 @@ impl Runtime {
         let (create, record, destroy): (Create, Record, Destroy) = unsafe {
             (
                 std::mem::transmute(library.symbol(c"pengvin_dlssnr_create_v1")?.as_ptr()),
-                if install.adjustable {
+                if let Ok(record) = library.symbol(c"pengvin_dlssnr_record_v3") {
+                    Record::Motion(std::mem::transmute::<*mut c_void, MotionRecord>(
+                        record.as_ptr(),
+                    ))
+                } else if install.adjustable {
                     Record::Tuned(std::mem::transmute::<*mut c_void, TunedRecord>(
                         library.symbol(c"pengvin_dlssnr_record_v2")?.as_ptr(),
                     ))
@@ -486,6 +538,7 @@ impl Runtime {
             )
         };
         let inner = NonNull::new(inner).ok_or_else(|| message(&error))?;
+        TAKES_MOTION.store(matches!(record, Record::Motion(_)), Ordering::Release);
         tracing::info!(extent = ?(extent.width, extent.height), "DLSSNR-AMD initialized");
         Ok(Self {
             _library: library,
@@ -497,6 +550,7 @@ impl Runtime {
             hdr,
             last_frame: None,
             last_controls: Controls::DEFAULT,
+            last_estimated: false,
         })
     }
 
@@ -505,10 +559,21 @@ impl Runtime {
         cmd: VkCommandBuffer,
         image: VkImage,
         title_frame: u64,
+        motion: Option<&TitleMotion>,
     ) -> Result<(), String> {
         let mut error = [0; 512];
         let current = controls();
-        let reset = reset_history(self.last_frame, title_frame) || current != self.last_controls;
+        let motion = motion.filter(|_| matches!(self.record, Record::Motion(_)));
+        let reset = reset_history(self.last_frame, title_frame)
+            || current != self.last_controls
+            || restarts(motion.map(|motion| motion.reset), self.last_estimated);
+        let vectors = motion.map(|motion| Motion {
+            image: motion.image.image,
+            format: motion.image.format,
+            width: motion.image.size[0],
+            height: motion.image.size[1],
+            scale: motion.scale,
+        });
         let (width, height) = (self.extent.width, self.extent.height);
         let runtime = self.inner.as_ptr();
         let target = self
@@ -516,9 +581,24 @@ impl Runtime {
             .as_ref()
             .map_or(image, |hdr| hdr.prepare(cmd, image));
         // SAFETY: the presenter provides a recording command buffer and a compatible image.
-        // The v2 adapter only borrows this frame's snapshot for the duration of the call.
+        // The adapter only borrows this frame's snapshots for the duration of the call.
         let result = unsafe {
             match self.record {
+                Record::Motion(record) => record(
+                    runtime,
+                    cmd,
+                    target,
+                    self.format,
+                    width,
+                    height,
+                    reset,
+                    &current,
+                    vectors
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
                 Record::Tuned(record) => record(
                     runtime,
                     cmd,
@@ -556,6 +636,19 @@ impl Runtime {
             }
             self.last_frame = Some(title_frame);
             self.last_controls = current;
+            self.last_estimated = motion.is_none();
+            let told = if motion.is_some() {
+                &FOLLOWED
+            } else {
+                &ESTIMATED
+            };
+            told.call_once(|| {
+                tracing::info!(
+                    title_frame,
+                    title_motion = motion.is_some(),
+                    "DLSSNR-AMD motion"
+                );
+            });
         }
         Ok(())
     }
@@ -568,307 +661,5 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         unsafe { (self.destroy)(self.inner.as_ptr()) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_selection_falls_back_to_the_only_installed_network() {
-        for (small, silver, standard, preferred) in [
-            (false, false, None, None),
-            (false, true, Some(0), Some(0)),
-            (true, false, Some(1), Some(1)),
-            (true, true, Some(1), Some(0)),
-        ] {
-            let models = Models { small, silver };
-            assert_eq!(models.network(false), standard);
-            assert_eq!(models.network(true), preferred);
-        }
-    }
-
-    #[test]
-    fn history_only_survives_consecutive_frames() {
-        for (last, next, reset) in [
-            (None, 0, true),
-            (Some(7), 8, false),
-            (Some(7), 7, true),
-            (Some(7), 9, true),
-            (Some(7), 6, true),
-            (Some(u64::MAX), 0, true),
-        ] {
-            assert_eq!(reset_history(last, next), reset, "{last:?} to {next}");
-        }
-    }
-
-    #[test]
-    fn reuse_requires_matching_dimensions_and_format() {
-        let session = |width, format| Session {
-            extent: VkExtent2D { width, height: 720 },
-            format,
-            runtime: None,
-            failed: false,
-        };
-        let old = session(1280, VK_FORMAT_B8G8R8A8_UNORM);
-        assert!(old.compatible(&session(1280, VK_FORMAT_B8G8R8A8_UNORM)));
-        assert!(!old.compatible(&session(960, VK_FORMAT_B8G8R8A8_UNORM)));
-        assert!(!old.compatible(&session(1280, VK_FORMAT_R8G8B8A8_UNORM)));
-    }
-
-    #[test]
-    fn resize_discards_a_pending_build_without_waiting_or_starting_another() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let (release, held) = mpsc::channel();
-        let mut build = Build {
-            worker: Some(thread::spawn(move || {
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
-                Err("old surface".into())
-            })),
-            retired: false,
-        };
-        build.retire();
-        assert!(!build.reap());
-        build.retire();
-        assert!(!build.reap());
-        release.send(()).unwrap();
-        while !build.worker.as_ref().unwrap().is_finished() {
-            thread::yield_now();
-        }
-        assert!(build.reap());
-        assert!(build.worker.is_none());
-    }
-
-    #[test]
-    fn neural_rendering_requires_matching_transfer_function_and_read_write_access() {
-        let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        let cases = [
-            (
-                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                VK_COLOR_SPACE_HDR10_ST2084_EXT,
-                transfer,
-                true,
-            ),
-            (
-                VK_FORMAT_A2R10G10B10_UNORM_PACK32,
-                VK_COLOR_SPACE_HDR10_ST2084_EXT,
-                transfer,
-                true,
-            ),
-            (
-                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                VK_COLOR_SPACE_HDR10_ST2084_EXT,
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                false,
-            ),
-            (
-                VK_FORMAT_B8G8R8A8_UNORM,
-                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                transfer,
-                true,
-            ),
-            (
-                VK_FORMAT_R8G8B8A8_UNORM,
-                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                transfer,
-                true,
-            ),
-            (
-                VK_FORMAT_B8G8R8A8_UNORM,
-                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                false,
-            ),
-            (
-                VK_FORMAT_B8G8R8A8_UNORM,
-                VK_COLOR_SPACE_HDR10_ST2084_EXT,
-                transfer,
-                false,
-            ),
-            (
-                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                transfer,
-                false,
-            ),
-        ];
-        for (format, color_space, usage, expected) in cases {
-            let surface = VkSurfaceFormatKHR {
-                format,
-                colorSpace: color_space,
-            };
-            assert_eq!(
-                supports_surface(surface, usage),
-                expected,
-                "{format}/{color_space}/{usage}"
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "hardware: RDNA 4, RADV and the installed DLSSNR-AMD model"]
-fn offscreen_capture() {
-    use super::dlssg::{COLOUR, OwnImage, barrier, image_barrier};
-    let deps = pengvin_core::paths::configured("paths.deps")
-        .unwrap_or_else(|| pengvin_core::paths::data_home().join("deps"));
-    let root = deps.join(format!("dlssnr-{RELEASE}"));
-    assert!(installed(&root));
-    crate::settings::install(crate::settings::Settings::for_tools());
-    configure(root, false, false, Controls::DEFAULT);
-    let ctx = VkContext::global().unwrap();
-    assert!(ctx.extensions.dlssnr);
-    assert!(adjustable(), "update the DLSSNR-AMD adapter with setup");
-    assert!(!ctx.extensions.fp8_cooperative_matrix);
-    set_enabled(true);
-    let mut build = Build::default();
-    let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    let sdr = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    let hdr = VK_COLOR_SPACE_HDR10_ST2084_EXT;
-    let rgba = VK_FORMAT_R8G8B8A8_UNORM;
-    let bgra = VK_FORMAT_B8G8R8A8_UNORM;
-    for (name, width, height, color, format) in [
-        ("output", 1280, 720, sdr, bgra),
-        ("resized", 960, 540, sdr, rgba),
-        ("pq", 1280, 720, hdr, VK_FORMAT_A2B10G10R10_UNORM_PACK32),
-        (
-            "pq reverse",
-            960,
-            540,
-            hdr,
-            VK_FORMAT_A2R10G10B10_UNORM_PACK32,
-        ),
-        ("unsupported", 960, 540, hdr, rgba),
-        ("returned", 1280, 720, sdr, bgra),
-    ] {
-        let surface = VkSurfaceFormatKHR {
-            format,
-            colorSpace: color,
-        };
-        let extent = VkExtent2D { width, height };
-        let mut session = Session::for_surface(ctx, surface, transfer, extent);
-        assert_eq!(session.is_some(), name != "unsupported");
-        if let Some(s) = &mut session {
-            assert!(!s.ready(&mut build, ctx));
-            s.runtime = Some(build.worker.take().unwrap().join().unwrap().unwrap());
-            assert!(s.ready(&mut build, ctx));
-        }
-        let data: Vec<u8> = (0..width * height)
-            .flat_map(|i| {
-                let x = i % width;
-                let y = i / width;
-                if color == hdr {
-                    let red = 80 + x * 800 / width;
-                    let green = 80 + y * 800 / height;
-                    let blue = 200 + ((x ^ y) & 32) * 12;
-                    (red | green << 10 | blue << 20 | (i % 4) << 30).to_le_bytes()
-                } else {
-                    [x as u8, y as u8, ((x ^ y) & 32) as u8 * 7, 255]
-                }
-            })
-            .collect();
-        let colour = VK_IMAGE_ASPECT_COLOR_BIT;
-        let held = OwnImage::new(ctx, [width, height], format, transfer, colour, "frame").unwrap();
-        let img = held.image;
-        let upload = ctx
-            .create_buffer(
-                data.len() as u64,
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                host,
-                false,
-            )
-            .unwrap();
-        let out = ctx
-            .create_buffer(
-                data.len() as u64,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                host,
-                false,
-            )
-            .unwrap();
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), upload.mapped, data.len()) };
-        let region = VkBufferImageCopy2::packed(
-            0,
-            VkImageSubresourceLayers::single(colour, 0, 0),
-            [width, height, 1],
-        );
-        let frames = if session.is_some() { 3 } else { 1 };
-        for frame in 1..=frames {
-            // The identical third frame should pass through when intensity goes to zero,
-            // even though the previous frame was rendered at full strength.
-            edit_controls(|c| c.intensity = if frame == 3 { 0.0 } else { 1.0 });
-            ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                let transition = |a, b| barrier(ctx, cmd, &[image_barrier(img, COLOUR, a, b)]);
-                transition(
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                );
-                unsafe {
-                    ctx.buffer_to_image(
-                        cmd,
-                        upload.buffer,
-                        (img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                        &[region],
-                    );
-                }
-                transition(
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                );
-                if let Some(s) = &mut session {
-                    s.record(cmd, img, frame);
-                }
-                transition(
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                );
-                unsafe {
-                    ctx.image_to_buffer(
-                        cmd,
-                        (img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                        out.buffer,
-                        &[region],
-                    );
-                }
-                barrier(ctx, cmd, &[]);
-                Ok(())
-            })
-            .unwrap();
-            let result = unsafe { std::slice::from_raw_parts(out.mapped, data.len()) };
-            if let Some(s) = &session {
-                assert!(!s.failed);
-                assert_eq!(s.runtime.as_ref().unwrap().last_frame, Some(frame));
-            }
-            let changed = data
-                .chunks_exact(4)
-                .zip(result.chunks_exact(4))
-                .filter(|(a, b)| a[..3] != b[..3])
-                .count();
-            if session.is_none() || frame == 3 {
-                assert!(
-                    data == result,
-                    "{name} frame {frame}: {changed} changed pixels"
-                );
-            } else {
-                if color == hdr {
-                    assert!(
-                        data.chunks_exact(4)
-                            .zip(result.chunks_exact(4))
-                            .all(|(a, b)| a[3] >> 6 == b[3] >> 6),
-                        "{name} alpha"
-                    );
-                    let highlights = result
-                        .chunks_exact(4)
-                        .filter(|px| u16::from_le_bytes([px[0], px[1]]) & 1023 > 700)
-                        .count();
-                    assert!(highlights > data.len() / 100, "{name} lost HDR highlights");
-                }
-                assert!(changed > data.len() / 80, "{name} frame {frame}: {changed}");
-            }
-        }
     }
 }

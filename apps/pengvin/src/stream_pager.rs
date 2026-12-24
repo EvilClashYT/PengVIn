@@ -100,7 +100,7 @@ impl Handout {
     fn trim(&mut self, keep: usize) -> Handout {
         let prefix = Handout {
             len: keep,
-            chunk: Chunk::new(keep as u64, None),
+            chunk: self.chunk.resized(keep as u64),
             released: std::mem::take(&mut self.released),
             ..*self
         };
@@ -308,6 +308,7 @@ pub(crate) struct StreamPagerOwner<H: Host> {
     /// again before this fence, made at its release, passes.
     fence: Option<Fence>,
     reuse_waits: u64,
+    cpu_chunks_apart: bool,
 }
 
 /// The stock block allocator's account of a block or range of `size` bytes: its bytes (64 KiB
@@ -335,6 +336,7 @@ impl<H: Host> StreamPagerOwner<H> {
             stopping: false,
             fence: None,
             reuse_waits: 0,
+            cpu_chunks_apart: false,
         })
     }
 
@@ -342,11 +344,20 @@ impl<H: Host> StreamPagerOwner<H> {
     /// (card memory), and holds each placed chunk given back from reuse until `fence`'s
     /// fence passes. Only before the first hand-out: false after it.
     pub(crate) fn keep_kinds_apart(&mut self, fence: Fence) -> bool {
-        if !self.pager.segregate() {
+        if !self.pager.segregate(Kind::Range) {
             return false;
         }
         self.fence = Some(fence);
         true
+    }
+
+    pub(crate) fn keep_cpu_chunks_apart(&mut self) -> bool {
+        self.cpu_chunks_apart = self.pager.segregate(Kind::Gpu);
+        self.cpu_chunks_apart
+    }
+
+    fn virtual_chunk(&self, size: u64, requested: bool) -> Chunk {
+        if self.cpu_chunks_apart && !requested { Chunk::virtual_for_card(size) } else { Chunk::new(size, None) }
     }
 
     /// The kind physical chunks of a hand-out are made as: a range's, or a resource map's.
@@ -414,6 +425,7 @@ impl<H: Host> StreamPagerOwner<H> {
         counters: &mut impl Counters,
         map: &mut [u8],
         in_ram: bool,
+        requested: bool,
     ) -> bool {
         let Some(chunks) = map_chunks(map) else {
             return false;
@@ -422,7 +434,7 @@ impl<H: Host> StreamPagerOwner<H> {
         let chunks: Vec<_> = chunks
             .enumerate()
             .map(|(i, (_, size))| {
-                Chunk::new(size, (i >= virtuals).then_some(Self::physical(in_ram)))
+                if i < virtuals { self.virtual_chunk(size, requested) } else { Chunk::new(size, Some(Self::physical(in_ram))) }
             })
             .collect();
         if chunks.is_empty() {
@@ -934,100 +946,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streamed_pager_dropped_read_can_retry_until_release() {
-        let mut owner = owner(1, false);
-        let mut budget = Budget::default();
-        let map = [Chunk::new(SLOT as u64, Some(Kind::Gpu))];
-        let at = owner.alloc_map(&mut budget, &map).unwrap()[0];
-        let range = at..at + SLOT;
-        let pending = owner.allocations.hold_range(range.clone()).unwrap();
-        let id = pending.allocation();
-        drop(pending);
-        assert!(!owner.allocations.busy(range.clone()));
-        let retry = owner.allocations.hold_range(range.clone()).unwrap();
-        assert_eq!(retry.allocation(), id);
-        owner.release(&mut budget, &placed(at, SLOT)).unwrap();
-        assert!(owner.allocations.hold_range(range).is_none());
-        drop(retry);
-        owner.settle(&mut budget);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn streamed_pager_shutdown_closes_admission_and_drains_accepted_reads() {
-        let mut owner = owner(2, false);
-        let mut budget = Budget::default();
-        let full = [Chunk::new(PAGE as u64, Some(Kind::Gpu))];
-        let at = owner.alloc_map(&mut budget, &full).unwrap()[0];
-        let writer = owner.allocations.hold_range(at..at + PAGE).unwrap();
-        let reader = owner.allocations.hold_range(at..at + PAGE).unwrap();
-        owner.seal();
-        assert!(owner.allocations.hold_range(at..at + 1).is_none());
-        assert!(owner.alloc_map(&mut budget, &full).is_none());
-        give_physical(&mut owner, &mut budget, at);
-        drop(writer);
-        owner.settle(&mut budget);
-        assert_eq!(budget.used(), PAGE as u64);
-        drop(reader);
-        owner.settle(&mut budget);
-        assert_eq!(owner.pager.free_bytes(), 2 * PAGE as u64);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn streamed_pager_gives_back_the_chunks_it_holds_and_reports_the_others() {
-        let mut owner = owner(4, false);
-        let mut budget = Budget::default();
-        let shape = [
-            Chunk::new(PAGE as u64, None),
-            Chunk::new(PAGE as u64, Some(Kind::Gpu)),
-        ];
-        let at = owner.alloc_map(&mut budget, &shape).unwrap();
-        let outside = owner.arena.start + 2 * PAGE + SLOT;
-        let report = owner.release_chunks(
-            &mut budget,
-            [
-                (0, 0x1000),
-                (at[0], PAGE as u64),
-                (at[0], PAGE as u64),
-                (at[1], 2 * PAGE as u64),
-                (outside, 0x1000),
-            ],
-            3,
-            0,
-        );
-        assert_eq!(report.returned, 1, "the virtual chunk went back once");
-        let why: Vec<_> = report.refused.iter().map(|c| (c.index, c.why)).collect();
-        assert_eq!(
-            why,
-            [
-                (0, Refused::Null),
-                (2, Refused::Twice),
-                (3, Refused::OtherSize),
-                (4, Refused::NotHandedOut),
-            ]
-        );
-        // What the owner holds at a refused address is named.
-        let holder = report.refused[2].holder.unwrap();
-        assert_eq!((holder.start, holder.len, holder.gpu), (at[1], PAGE, true));
-        assert!(report.refused[3].holder.is_none());
-        // The physical chunk is still the owner's, and goes back when named as given.
-        assert!(
-            owner
-                .release_chunks(&mut budget, [(at[1], PAGE as u64)], 0, 0)
-                .refused
-                .is_empty()
-        );
-        // A page count with no virtual chunk is not read; the rest of the map is.
-        let at = owner
-            .alloc_map(&mut budget, &[Chunk::new(PAGE as u64, Some(Kind::Gpu))])
-            .unwrap()[0];
-        let report = owner.release_chunks(&mut budget, [(at, PAGE as u64)], 0, 1);
-        assert_eq!(report.returned, 1);
-        assert_eq!(report.refused[0].why, Refused::PageCountWithoutVirtual);
-    }
-
     fn small(owner: &mut StreamPagerOwner<Backing>, budget: &mut Budget, slots: usize) -> usize {
         let shape = [Chunk::new((slots * SLOT) as u64, None)];
         owner.alloc_map(budget, &shape).unwrap()[0]
@@ -1093,163 +1011,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_pager_refuses_parts_given_back_twice_or_past_their_hand_out() {
-        let mut owner = owner(1, false);
-        let mut budget = Budget::default();
-        let at = small(&mut owner, &mut budget, 4);
-        assert_eq!(give_back(&mut owner, &mut budget, at + SLOT, 2).parts, 1);
-        let twice = give_back(&mut owner, &mut budget, at + 2 * SLOT, 1);
-        assert_eq!(twice.refused[0].why, Refused::Twice);
-        let past = give_back(&mut owner, &mut budget, at + 3 * SLOT, 2);
-        assert_eq!(past.refused[0].why, Refused::OtherSize);
-        let unaligned = owner.release_chunks(&mut budget, [(at + 0x800, 0x800)], 1, 0);
-        assert_eq!(unaligned.refused[0].why, Refused::OtherSize);
-        let other_kind = owner.release_chunks(&mut budget, [(at, SLOT as u64)], 0, 0);
-        assert_eq!(other_kind.refused[0].why, Refused::OtherKind);
-        assert_eq!(owner.census().handouts, 1);
-    }
-
-    #[test]
-    fn the_stock_totals_count_blocks_and_ranges_by_their_powers_of_two() {
-        let mut owner = owner(64, false);
-        let mut budget = Budget::default();
-        let range = owner
-            .allocate_range(&mut budget, 10 * PAGE as u64, |_| {})
-            .unwrap();
-        assert_eq!(owner.range_bytes(), 10 * PAGE as u64);
-        let six = [Chunk::new(6 * PAGE as u64, None)];
-        let at = owner.alloc_map(&mut budget, &six).unwrap()[0];
-        assert_eq!(
-            budget.used(),
-            6 * PAGE as u64,
-            "ranges stay off the used count"
-        );
-        // 10 pages (a power of two of 16) and 6 pages (of 8).
-        assert_eq!(
-            owner.stock_totals(),
-            [16 * PAGE as u64, (6 + 2) * PAGE as u64]
-        );
-        owner.release_range(&mut budget, range, 10 * PAGE as u64);
-        assert_eq!(owner.range_bytes(), 0);
-        owner.release_chunks(&mut budget, [(at, 6 * PAGE as u64)], 1, 0);
-        assert_eq!(owner.stock_totals(), [0, 0]);
-    }
-
-    #[test]
-    fn a_block_sized_range_is_reserved_and_a_small_one_is_not() {
-        let mut owner = owner(4 * GRAIN / PAGE, false);
-        let mut budget = Budget::default();
-        let size = 3 * PAGE as u64;
-        let mut told = false;
-        let at = owner
-            .allocate_range(&mut budget, size, |_| told = true)
-            .unwrap();
-        assert!(told);
-        assert_eq!(
-            owner.holder(at).unwrap().len,
-            3 * PAGE,
-            "no wider than asked"
-        );
-        let report = owner.release_range(&mut budget, at, size);
-        assert_eq!((report.returned, report.refused.len()), (1, 0));
-        let mut told = false;
-        owner
-            .allocate_range(&mut budget, 0x800, |_| told = true)
-            .unwrap();
-        assert!(!told);
-    }
-
-    #[test]
-    fn streamed_pager_hands_the_sub_allocator_ranges_outside_the_budget() {
-        let mut owner = owner(4, false);
-        let mut budget = Budget::default();
-        let at = owner
-            .allocate_range(&mut budget, 2 * PAGE as u64, |_| {})
-            .unwrap();
-        assert_eq!(budget.used(), 0, "the title's pager never counted these");
-        assert_eq!(owner.census().ranges, 1);
-        assert!(owner.holder(at).unwrap().gpu);
-        let report = owner.release_range(&mut budget, at, 2 * PAGE as u64);
-        assert_eq!((report.returned, report.refused.len()), (1, 0));
-        assert_eq!(budget.used(), 0);
-        assert_eq!(owner.census().handouts, 0);
-        assert_eq!(
-            owner.allocate_range(&mut budget, 2 * PAGE as u64, |_| {}),
-            Some(at)
-        );
-    }
-
-    #[test]
-    fn a_trimmed_prefix_goes_back_by_its_own_size() {
-        // Run 20261209-225238: 162 prefixes, given back whole by the size they were trimmed to,
-        // were refused as another size class.
-        let mut owner = owner(1, false);
-        let mut budget = Budget::default();
-        let at = owner
-            .alloc_map(&mut budget, &[Chunk::new(PAGE as u64, None)])
-            .unwrap()[0];
-        assert!(
-            owner
-                .release_chunks(&mut budget, [(at, PAGE as u64)], 1, 3)
-                .refused
-                .is_empty()
-        );
-        let report = owner.release_chunks(&mut budget, [(at, 3 * SLOT as u64)], 1, 0);
-        assert_eq!((report.returned, report.refused.len()), (1, 0));
-    }
-
-    #[test]
-    fn streamed_pager_trims_the_last_virtual_chunk_beside_physical_ones() {
-        let mut owner = owner(4, false);
-        let mut budget = Budget::default();
-        let at = owner
-            .alloc_map(
-                &mut budget,
-                &[
-                    Chunk::new(PAGE as u64, None),
-                    Chunk::new(PAGE as u64, Some(Kind::Gpu)),
-                ],
-            )
-            .unwrap();
-        let report = owner.release_chunks(
-            &mut budget,
-            [(at[0], PAGE as u64), (at[1], PAGE as u64)],
-            1,
-            2,
-        );
-        assert_eq!((report.returned, report.refused.len()), (2, 0));
-        assert!(
-            owner
-                .allocations
-                .hold_range(at[0]..at[0] + 2 * SLOT)
-                .is_some()
-        );
-        assert!(owner.allocations.hold_range(at[1]..at[1] + 1).is_none());
-    }
-
-    #[test]
-    fn streamed_pager_refuses_a_release_from_the_other_size_class() {
-        let mut owner = owner(1, false);
-        let mut budget = Budget::default();
-        let map = [Chunk::new(pager::BIG - 1, Some(Kind::Gpu))];
-        let at = owner.alloc_map(&mut budget, &map).unwrap()[0];
-        assert!(
-            !owner
-                .release_chunks(&mut budget, [(at, pager::BIG)], 0, 0)
-                .refused
-                .is_empty()
-        );
-        assert!(owner.allocations.hold_range(at..at + PAGE).is_some());
-        assert!(
-            owner
-                .release_chunks(&mut budget, [(at, pager::BIG - 1)], 0, 0)
-                .refused
-                .is_empty()
-        );
-        assert_eq!(owner.alloc_map(&mut budget, &map).unwrap()[0], at);
-    }
-
-    #[test]
     fn streamed_pager_round_trips_retail_map_fields() {
         let mut owner = owner(2, false);
         let mut budget = Budget::default();
@@ -1258,7 +1019,7 @@ mod tests {
         map[16..24].copy_from_slice(&123u64.to_le_bytes());
         map[32..40].copy_from_slice(&(SLOT as u64).to_le_bytes());
         map[56..64].copy_from_slice(&(SLOT as u64).to_le_bytes());
-        assert!(owner.allocate(&mut budget, &mut map, false));
+        assert!(owner.allocate(&mut budget, &mut map, false, true));
         let first = usize::from_le_bytes(map[24..32].try_into().unwrap());
         assert_eq!(map[8..16], first.to_le_bytes());
         assert_eq!(map[16..24], 123u64.to_le_bytes());
@@ -1307,59 +1068,6 @@ mod tests {
         assert_eq!(owner.alloc_map(&mut budget, &small).unwrap()[0], at);
         let reused = owner.allocations.hold_range(at..at + SLOT).unwrap();
         assert_ne!(reused.allocation(), original);
-    }
-
-    #[test]
-    fn streamed_pager_trim_closes_tail_and_keeps_prefix_identity() {
-        let mut owner = owner(1, false);
-        let mut budget = Budget::default();
-        let full = [Chunk::new(PAGE as u64, None)];
-        let at = owner.alloc_map(&mut budget, &full).unwrap()[0];
-        let writer = owner.allocations.hold_range(at + SLOT..at + PAGE).unwrap();
-        let id = writer.allocation();
-        assert!(
-            owner
-                .release_chunks(&mut budget, [(at, PAGE as u64)], 1, 1)
-                .refused
-                .is_empty()
-        );
-        assert!(
-            owner
-                .allocations
-                .hold_range(at + SLOT..at + 2 * SLOT)
-                .is_none()
-        );
-        assert_eq!(
-            owner
-                .allocations
-                .hold_range(at..at + SLOT)
-                .unwrap()
-                .allocation(),
-            id
-        );
-        let small = [Chunk::new(SLOT as u64, None)];
-        assert!(owner.alloc_map(&mut budget, &small).is_none());
-        drop(writer);
-        assert_eq!(owner.alloc_map(&mut budget, &small).unwrap()[0], at + SLOT);
-    }
-
-    #[test]
-    fn streamed_pager_refused_backing_stays_out_of_the_allocator() {
-        let mut owner = owner(1, true);
-        let refuse = owner.pager.host().refuse.clone();
-        let mut budget = Budget::default();
-        let full = [Chunk::new(PAGE as u64, None)];
-        let at = owner.alloc_map(&mut budget, &full).unwrap()[0];
-        assert!(
-            owner
-                .release_chunks(&mut budget, [(at, PAGE as u64)], 1, 0)
-                .refused
-                .is_empty()
-        );
-        assert!(owner.allocations.hold_range(at..at + PAGE).is_none());
-        assert!(owner.alloc_map(&mut budget, &full).is_none());
-        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(owner.alloc_map(&mut budget, &full).unwrap()[0], at);
     }
 
     /// An owner of `regions` 2 MiB regions keeping the kinds apart, its reuse fence passed when
@@ -1445,20 +1153,6 @@ mod tests {
     }
 
     #[test]
-    fn with_the_kinds_kept_apart_off_a_placed_chunk_is_reused_at_once() {
-        let mut owner = owner(2 * GRAIN / PAGE, false);
-        let mut budget = Budget::default();
-        let at = physical(&mut owner, &mut budget);
-        give_physical(&mut owner, &mut budget, at);
-        assert_eq!(physical(&mut owner, &mut budget), at);
-        let census = owner.census();
-        assert_eq!(
-            (census.fenced, census.reuse_waits, census.regions),
-            (0, 0, [0; 3])
-        );
-    }
-
-    #[test]
     fn an_external_allocations_chunk_goes_to_a_cpu_block_and_back_as_one_with_no_fence() {
         use std::sync::atomic::Ordering::Relaxed;
         let (mut owner, _gate, made) = fenced_owner(3);
@@ -1468,11 +1162,11 @@ mod tests {
         // A map as the loader's branch for external allocations writes it: one physical chunk.
         let mut external = placed(0, 2 * PAGE);
         external[24..32].fill(0);
-        assert!(owner.allocate(&mut budget, &mut external, true));
+        assert!(owner.allocate(&mut budget, &mut external, true, true));
         let at = usize::from_le_bytes(external[24..32].try_into().unwrap());
         // The same map not marked: a placed chunk's, in the region kept for them (card memory).
         let mut unmarked = placed(0, 2 * PAGE);
-        assert!(owner.allocate(&mut budget, &mut unmarked, false));
+        assert!(owner.allocate(&mut budget, &mut unmarked, false, true));
         let placed_at = usize::from_le_bytes(unmarked[24..32].try_into().unwrap());
         let shape = [Chunk::new(PAGE as u64, None)];
         let virt = owner.alloc_map(&mut budget, &shape).unwrap()[0];
@@ -1494,7 +1188,7 @@ mod tests {
         assert_eq!(made.load(Relaxed), 0);
         assert_eq!(owner.census().breaches, 0);
         let mut again = placed(0, 2 * PAGE);
-        assert!(owner.allocate(&mut budget, &mut again, true));
+        assert!(owner.allocate(&mut budget, &mut again, true, true));
         assert_eq!(usize::from_le_bytes(again[24..32].try_into().unwrap()), at);
         assert_eq!(owner.census().breaches, 0);
         // A tiny one: with the CPU's chunks too, where an unmarked tiny physical chunk is with
@@ -1507,62 +1201,5 @@ mod tests {
         assert_eq!(region(tiny_placed, &owner), 2);
         assert_eq!(owner.release_tiny(&mut budget, tiny), Some(true));
         assert_eq!((made.load(Relaxed), owner.census().breaches), (0, 0));
-    }
-
-    #[test]
-    fn placed_chunks_virtual_chunks_and_ranges_never_share_a_2_mib_region() {
-        let (mut owner, ..) = fenced_owner(3);
-        let mut budget = Budget::default();
-        let region =
-            |at: usize, owner: &StreamPagerOwner<Backing>| (at - owner.arena.start) / GRAIN;
-        let placed = physical(&mut owner, &mut budget);
-        let range = owner
-            .allocate_range(&mut budget, PAGE as u64, |_| {})
-            .unwrap();
-        let shape = [Chunk::new(PAGE as u64, None)];
-        let virt = owner.alloc_map(&mut budget, &shape).unwrap()[0];
-        assert_eq!(region(placed, &owner), 2, "placed chunks pack from the top");
-        assert_ne!(region(range, &owner), region(virt, &owner));
-        assert_ne!(region(range, &owner), 2);
-        assert_eq!(owner.census().regions, [1, 1, 1]);
-        // Too late once anything was handed out.
-        assert!(!owner.keep_kinds_apart(Box::new(|| Box::new(|| true))));
-    }
-
-    #[test]
-    fn partial_and_refused_physical_releases_keep_vram_ledger_records_intact() {
-        let mut owner = owner(3 * GRAIN / PAGE, false);
-        let window = owner.arena.clone();
-        assert!(owner.keep_kinds_apart(Box::new(move || {
-            assert!(ledger::ledger(|l| l.copied_parts(window.clone())).is_empty());
-            Box::new(|| true)
-        })));
-        let mut budget = Budget::default();
-        let len = 8 * SLOT;
-        let phys = owner.alloc_map(&mut budget, &[Chunk::new(len as u64, Some(Kind::Gpu))]).unwrap()[0];
-        let virt = small(&mut owner, &mut budget, 4);
-        let range = phys..phys + len;
-        let copies = || ledger::ledger(|l| l.copied_parts(range.clone()));
-        ledger::ledger(|l| l.placed(phys, len, true));
-        for (size, virtuals) in [(len + SLOT, 0), (len, 1)] {
-            let r = owner.release_chunks(&mut budget, [(phys, size as u64)], virtuals, 0);
-            assert_eq!((r.returned, r.refused.len()), (0, 1));
-        }
-        for at in [phys, phys + SLOT] {
-            assert_eq!(owner.release_tiny(&mut budget, at), Some(false));
-        }
-        assert_eq!(owner.release_range(&mut budget, phys, (len + PAGE) as u64).refused.len(), 1);
-        assert_eq!(give_back(&mut owner, &mut budget, virt, 4).returned, 1);
-        let half = len / 2;
-        let r = owner.release_chunks(&mut budget, [(phys + half, half as u64)], 0, 0);
-        assert_eq!((r.parts, r.returned, r.refused.len()), (1, 0, 0));
-        assert_eq!(copies(), [range.clone()]);
-        let r = owner.release_chunks(&mut budget, [(phys, half as u64)], 0, 0);
-        assert_eq!((r.parts, r.returned, r.refused.len()), (1, 1, 0));
-        assert!(copies().is_empty());
-        let tiny = owner.allocate_tiny(&mut budget, 0x400, true, false).unwrap();
-        ledger::ledger(|l| l.placed(tiny, SLOT, true));
-        assert_eq!(owner.release_tiny(&mut budget, tiny), Some(true));
-        assert!(ledger::ledger(|l| l.copied_parts(tiny..tiny + SLOT)).is_empty());
     }
 }

@@ -1,6 +1,7 @@
 use super::{
-    App, FrameBand, LogItem, Page, RunFact, RunStat, benchmark, details, post, s, short, view,
+    App, FrameBand, LogItem, Page, RunFact, RunStat, benchmark, details, post, s, short, view, worded,
 };
+use pengvin_gui::locale::en;
 use crate::light::{self, Capture};
 use std::{path::PathBuf, sync::Arc};
 
@@ -19,9 +20,9 @@ impl App {
                     .unwrap_or_default();
                 LogItem {
                     name: s(if automatic {
-                        "Last minute"
+                        en("Last minute")
                     } else {
-                        "Manual capture"
+                        en("Manual capture")
                     }),
                     path: s(path.to_string_lossy()),
                     when: s(when),
@@ -35,8 +36,8 @@ impl App {
         } else {
             app.set_capture_path(s(""));
             self.capture_message(
-                "No captures yet",
-                "Open a .pvlight file or record one during play.",
+                en("No captures yet"),
+                en("Open a .pvlight file or record one during play."),
             );
         }
     }
@@ -55,7 +56,7 @@ impl App {
 
     pub(super) fn read_capture(&self, path: PathBuf, offscreen: bool) {
         self.app().set_capture_path(s(path.to_string_lossy()));
-        self.capture_message("Opening capture…", "");
+        self.capture_message(en("Opening capture…"), "");
         if offscreen {
             self.show_capture(Capture::open(&path));
         } else {
@@ -75,15 +76,19 @@ impl App {
     fn show_capture(&self, result: anyhow::Result<Capture>) {
         let clip = match result {
             Ok(clip) => clip,
-            Err(error) => return self.capture_message("Couldn’t open capture", &error.to_string()),
+            Err(error) => return self.capture_message(en("Couldn’t open capture"), &error.to_string()),
         };
         let app = self.app();
-        let report = clip.report();
+        let mut report = clip.report();
         app.set_capture_title(s(report.headline));
-        app.set_capture_evidence(s(report.evidence));
-        if !report.confidence.is_empty() {
-            app.set_capture_confidence(s(format!("{} confidence", report.confidence)));
-        }
+        let values: Vec<_> = report.wording.1.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        app.set_capture_evidence(s(worded(&self.ui, report.wording.0, &values)));
+        app.set_capture_confidence(s(match report.confidence.as_str() {
+            "High" => en("High confidence"),
+            "Moderate" => en("Moderate confidence"),
+            "Low" => en("Low confidence"),
+            _ => "",
+        }));
         if let Some(fps) = report.fps {
             let stat = |label: &str, value: String, hero| RunStat {
                 label: s(label),
@@ -93,14 +98,14 @@ impl App {
             let millis = |v: f64| format!("{v:.1} ms");
             let peak = report.max_ms.unwrap_or_default();
             app.set_capture_stats(view::model(vec![
-                stat("Native FPS", format!("{fps:.1}"), true),
+                stat(en("Native FPS"), format!("{fps:.1}"), true),
                 stat(
-                    "P99 frame time",
+                    en("P99 frame time"),
                     report.p99_ms.map_or_else(|| "N/A".into(), millis),
                     false,
                 ),
-                stat("Worst frame", millis(peak), false),
-                stat("Hitches", report.hitches.to_string(), false),
+                stat(en("Worst frame"), millis(peak), false),
+                stat(en("Hitches"), report.hitches.to_string(), false),
             ]));
             let facts = |rows: Vec<(&str, String)>| {
                 view::model(
@@ -112,6 +117,11 @@ impl App {
                         .collect(),
                 )
             };
+            for (label, text, value) in &report.units {
+                if let Some((_, fact)) = report.facts.iter_mut().find(|(known, _)| known == label) {
+                    *fact = worded(&self.ui, text, &[("value", value)]);
+                }
+            }
             app.set_capture_facts(facts(report.facts));
             app.set_capture_settings(facts(report.settings));
             let graph = details::capture_graph(clip.intervals(), peak, report.p99_ms);
@@ -119,7 +129,11 @@ impl App {
             let mut note = format!("{duration:.1} s");
             let mut trigger = -1.;
             if let Some(lead) = clip.lead_seconds().filter(|v| *v > 0.1 && *v < duration) {
-                note = format!("Triggered at {lead:.1} s of {duration:.1} s");
+                note = worded(
+                    &self.ui,
+                    en("Triggered at {lead} s of {duration} s"),
+                    &[("lead", &format!("{lead:.1}")), ("duration", &format!("{duration:.1}"))],
+                );
                 trigger = (lead / duration) as f32;
             }
             app.set_capture_trigger(trigger);
@@ -148,17 +162,17 @@ impl App {
             return;
         };
         let Some(path) =
-            pengvin_gui::pick_save_file("Export performance capture", "performance.pvlight")
+            pengvin_gui::pick_save_file(&worded(&self.ui, en("Export performance capture"), &[]), "performance.pvlight")
         else {
             return;
         };
         std::thread::spawn(move || {
             let result = clip.export(&path);
             post(move |app| match result {
-                Ok(()) => app.success(format!("Capture saved to {}", short(&path))),
+                Ok(()) => app.success(worded(&app.ui, en("Capture saved to {path}"), &[("path", &short(&path))])),
                 Err(error) => app
                     .app()
-                    .set_message(s(format!("Couldn’t export capture: {error}"))),
+                    .set_message(s(worded(&app.ui, en("Couldn’t export capture: {error}"), &[("error", &error.to_string())]))),
             });
         });
     }

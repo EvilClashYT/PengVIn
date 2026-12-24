@@ -1,14 +1,15 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pengvin_core::diagnostics::{Baseline, Environment, Payload, perf::Performance};
+use pengvin_core::diagnostics::{Baseline, Environment, Mod, Payload, crash::mod_name, perf::Performance};
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+use pengvin_runtime::mods::DiscoveredMod;
 use serde::{Deserialize, Serialize};
 
 use super::storage;
 use crate::benchmark::provenance;
-use crate::run::driver::{AMD, Gpu, NVIDIA};
+use crate::run::driver::{Driver, Gpu, NVIDIA};
 use crate::run::{Session, bus::Bus, channel::Message};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,7 +20,7 @@ pub enum Runtime {
         vendor: u32,
         device: u32,
         model: String,
-        driver: u32,
+        driver: String,
         integrated: bool,
         vram_mib: u64,
         wayland: Option<bool>,
@@ -44,7 +45,7 @@ pub(super) fn install() {
     });
 }
 
-fn device(adapter: &Adapter, driver: u32) {
+fn device(adapter: &Adapter, driver: String) {
     if let Some(channel) = crate::CHANNEL.get() {
         channel.send(&Message::Diagnostic(Runtime::Device {
             vendor: adapter.vendor,
@@ -132,24 +133,42 @@ fn ram() -> u32 {
 pub(super) fn initial(session: &Session) -> Environment {
     let plan = &session.plan;
     let settings = &plan.settings;
-    let mut env = system(settings, plan.driver.family);
+    let mut env = system(settings, &plan.driver);
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
-    env.mods = Some(settings.title.mods.as_ref().map_or(0, |path| {
-        pengvin_runtime::mods::discover_packages(path)
-            .load_order
-            .len()
-            .min(u16::MAX as usize) as u16
-    }));
+    env.mods = Some(mods(settings).len().min(u16::MAX as usize) as u16);
     env
+}
+
+pub(super) fn mods(settings: &crate::settings::Settings) -> Vec<DiscoveredMod> {
+    let Some(path) = &settings.title.mods else {
+        return Vec::new();
+    };
+    let plan = pengvin_runtime::mods::discover_packages(path);
+    plan.load_order
+        .iter()
+        .map(|&index| plan.all[index].clone())
+        .collect()
+}
+
+pub(super) fn shared(found: &DiscoveredMod) -> Mod {
+    let name = mod_name(found.name());
+    Mod {
+        name: if name.is_empty() {
+            "mod".to_owned()
+        } else {
+            name
+        },
+        version: mod_name(&found.version),
+    }
 }
 
 #[cfg(feature = "launcher")]
 pub fn manual(
     settings: &crate::settings::Settings,
-    family: crate::settings::Family,
+    driver: &Driver,
     adapter: Option<&Adapter>,
 ) -> Environment {
-    let mut env = system(settings, family);
+    let mut env = system(settings, driver);
     if let Some(adapter) = adapter {
         env.gpu = provenance::adapter(&adapter.name);
         env.vendor = Some(adapter.vendor);
@@ -165,7 +184,7 @@ pub fn manual(
     env
 }
 
-fn system(settings: &crate::settings::Settings, family: crate::settings::Family) -> Environment {
+fn system(settings: &crate::settings::Settings, driver: &Driver) -> Environment {
     let display = &settings.display;
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let (cores, threads) = topology(&cpuinfo);
@@ -210,7 +229,7 @@ fn system(settings: &crate::settings::Settings, family: crate::settings::Family)
         threads,
         ram_gib: ram(),
         kernel,
-        driver: label(family),
+        driver: Some(driver.label(settings).into()),
         window_system: label(display.window_system),
         vsync: display.vsync,
         hdr: Some(display.hdr),
@@ -243,22 +262,7 @@ pub(super) fn observe(env: &mut Environment, message: &Message, cards: &[Gpu]) {
             env.gpu_arch = architecture(*vendor, *device);
             env.integrated = Some(*integrated);
             env.vram_mib = u32::try_from(*vram_mib).ok();
-            env.driver = Some(match *vendor {
-                NVIDIA => format!(
-                    "nvidia {}.{}.{}.{}",
-                    driver >> 22,
-                    (driver >> 14) & 255,
-                    (driver >> 6) & 255,
-                    driver & 63
-                ),
-                AMD => format!(
-                    "radv {}.{}.{}",
-                    driver >> 22,
-                    (driver >> 12) & 1023,
-                    driver & 4095
-                ),
-                _ => format!("vulkan {driver}"),
-            });
+            env.driver = Some(driver.clone());
             if let Some(card) = cards
                 .iter()
                 .find(|c| c.vendor == *vendor && c.device_id() == Some(*device))

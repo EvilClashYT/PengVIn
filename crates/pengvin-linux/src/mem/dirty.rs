@@ -7,8 +7,10 @@ use super::table::{PAGE, State, Table, transact};
 
 mod faults;
 pub(crate) mod kernel;
+mod own;
 
 pub use faults::{unprotected, unprotected_why};
+pub use own::Own;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Faults {
@@ -153,6 +155,7 @@ pub fn watch(base: usize, faults: Faults) -> Result<(), Refusal> {
             .set_watch(base, faults)
             .ok()
             .ok_or(Refusal::NotWatched)?;
+        own::give_back(&range);
         if faults == Faults::Every {
             faults::activate_every();
         }
@@ -569,9 +572,6 @@ pub(super) fn replace_prefix(
 ) -> usize {
     faults::replace(at, end, method == Method::Faults, replace)
 }
-
-#[cfg(test)]
-pub(crate) use faults::pause_mprotect_fault_before_give;
 
 pub(super) fn protect(
     at: usize,

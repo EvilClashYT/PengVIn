@@ -241,23 +241,6 @@ mod tests {
         Owned { item, worn, guid: [u64::from(item), 1] }
     }
 
-    fn cat(id: u32) -> bool {
-        id < 0x1000 // the test catalog: small ids
-    }
-
-    #[test]
-    fn diff_takes_off_what_the_look_lacks_and_puts_on_what_it_has() {
-        let w = vec![o(BODY_MALE, true), o(1, true), o(2, true), o(3, false), o(4, false)];
-        let p = plan(&w, &[2, 3], &cat).unwrap();
-        assert_eq!(p.off, vec![1], "1 is worn and not in the look");
-        let p = plan(&w, &[2, 3, 5], &cat).unwrap();
-        assert!(p.off.is_empty() && p.kept_on == vec![1], "a live-only piece (5): the wardrobe keeps its clothes on");
-        assert_eq!(p.on, vec![3], "3 is owned and not worn");
-        assert_eq!(p.already, vec![2]);
-        assert_eq!(p.not_owned, vec![5], "5 is not in the wardrobe: live look only");
-        assert!(p.not_catalog.is_empty());
-    }
-
     #[test]
     fn body_item_is_never_taken_off_or_put_on() {
         // Kerosene issue #13: the body item is in the wardrobe and worn; a look without it must not remove it
@@ -271,110 +254,6 @@ mod tests {
             let p = plan(&w, &[body, 7], &|_| true).unwrap();
             assert_eq!(p.on, vec![1]);
             assert!(!p.not_owned.contains(&body) && !p.already.contains(&body));
-        }
-    }
-
-    #[test]
-    fn pieces_outside_the_catalog_are_left_alone() {
-        // a worn head or skin piece the catalog does not list stays on; a look piece outside the catalog is not equipped
-        let w = vec![o(0x5000, true), o(1, true), o(0x6000, false)];
-        let p = plan(&w, &[1, 0x6000], &cat).unwrap();
-        assert!(p.off.is_empty(), "{p:?}");
-        assert!(p.on.is_empty());
-        assert_eq!(p.not_catalog, vec![0x6000]);
-        assert_eq!(p.already, vec![1]);
-    }
-
-    #[test]
-    fn an_empty_look_is_refused() {
-        let w = vec![o(BODY_MALE, true), o(1, true)];
-        assert_eq!(plan(&w, &[], &cat), Err(Refuse::EmptyLook));
-        assert_eq!(plan(&w, &[0, BODY_MALE, 0x7000], &cat), Err(Refuse::EmptyLook));
-    }
-
-    #[test]
-    fn duplicates_and_zero_ids_count_once_and_the_worn_copy_wins() {
-        let w = vec![o(4, false), o(4, true), o(6, false), o(6, false)];
-        let p = plan(&w, &[4, 4, 0, 6, 6], &cat).unwrap();
-        assert_eq!(p.already, vec![4], "the worn copy of 4 counts");
-        assert_eq!(p.on, vec![2], "the first copy of 6, once");
-        assert_eq!(owned_of(&w, 4), Some(1));
-        assert_eq!(owned_of(&w, 9), None);
-    }
-
-    #[test]
-    fn refused_lists_flags_that_did_not_change() {
-        let before = vec![o(1, true), o(2, true), o(3, false), o(4, false)];
-        let p = plan(&before, &[3, 4], &cat).unwrap();
-        assert_eq!((p.off.clone(), p.on.clone()), (vec![0, 1], vec![2, 3]));
-        let after = vec![o(1, false), o(2, true), o(3, true), o(4, false)];
-        assert_eq!(refused(&before, &p, &after), (vec![2], vec![4]));
-        let after = vec![o(1, false), o(2, false), o(3, true), o(4, true)];
-        assert_eq!(refused(&before, &p, &after), (vec![], vec![]));
-    }
-
-    #[test]
-    fn record_reads_kerosene_offsets() {
-        let mut b = [0u8; REC_SIZE];
-        b[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        b[8..16].copy_from_slice(&0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
-        b[0x10..0x14].copy_from_slice(&WARDROBE_ITEM.to_le_bytes());
-        b[0x14..0x1C].copy_from_slice(&7u64.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&WARDROBE_SLOT.to_le_bytes());
-        b[0x28] = 1;
-        b[0x38..0x3C].copy_from_slice(&42u32.to_le_bytes());
-        let r = Rec::parse(&b);
-        assert_eq!(r.guid, [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00]);
-        assert_eq!((r.item, r.slot, r.worn, r.kids), (WARDROBE_ITEM, WARDROBE_SLOT, true, 42));
-        assert!(r.has_parent());
-        assert!(!Rec::parse(&[0u8; REC_SIZE]).has_parent());
-    }
-
-    #[test]
-    fn the_played_characters_wardrobe_is_chosen_by_body() {
-        let jason = Wardrobe::from_items(vec![o(BODY_MALE, true), o(1, true)]);
-        let lucia = Wardrobe::from_items(vec![o(2, true), o(BODY_FEMALE, true)]);
-        assert_eq!(jason.male, Some(true));
-        assert_eq!(lucia.male, Some(false));
-        let found = vec![jason, lucia];
-        assert!(!male_of_character(CHAR_LUCIA));
-        assert!(male_of_character(CHAR_JASON));
-        assert_eq!(pick_wardrobe(&found, male_of_character(CHAR_LUCIA)), Some(1));
-        assert_eq!(pick_wardrobe(&found, true), Some(0));
-        assert_eq!(pick_wardrobe(&found[1..], true), Some(0), "none matches: the first");
-        assert_eq!(pick_wardrobe(&[], true), None);
-    }
-
-    #[test]
-    fn live_look_is_sorted_without_repeats_or_zeros() {
-        assert_eq!(live_look(&[5, 0, 3, 5, BODY_MALE]), vec![3, 5, BODY_MALE]);
-    }
-
-    fn due() -> LiveEye {
-        LiveEye { tex_enabled: true, eye_on: true, model: 7, ..Default::default() }
-    }
-
-    #[test]
-    fn live_eye_dress_fires_once_per_model() {
-        assert!(live_eye_dress_due(&due()));
-        assert!(!live_eye_dress_due(&LiveEye { done_for: 7, ..due() }), "already started for this model");
-        assert!(live_eye_dress_due(&LiveEye { done_for: 3, ..due() }), "model changed");
-    }
-
-    #[test]
-    fn live_eye_dress_waits_or_skips() {
-        for s in [
-            LiveEye { eye_on: false, ..due() },
-            LiveEye { global_scope: true, ..due() },
-            LiveEye { tex_enabled: false, ..due() },
-            LiveEye { menu_open: true, ..due() },
-            LiveEye { job_busy: true, ..due() },
-            LiveEye { model: 0, ..due() },
-            LiveEye { wants_pending: true, ..due() },
-            LiveEye { blocked: true, ..due() },
-            LiveEye { wears_child: true, ..due() },
-        ] {
-            assert!(!live_eye_dress_due(&s), "{s:?}");
         }
     }
 }

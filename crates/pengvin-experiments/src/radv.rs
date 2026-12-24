@@ -4,7 +4,7 @@ use crate::{
     model, sandbox, storage,
 };
 use anyhow::{Result, ensure};
-use pengvin_core::radv::{COMMIT, options};
+use pengvin_core::mesa::{COMMIT, Driver};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -18,11 +18,11 @@ use tokio::{process::Command, sync::watch};
 const BINARY_LIMIT: u64 = 128 << 20;
 
 pub fn recipe() -> String {
-    model::digest(format!("radv-1 {COMMIT} {}", options()).as_bytes())
+    model::digest(format!("radv-1 {COMMIT} {}", Driver::Radv.options()).as_bytes())
 }
 
 pub fn available(profile: &sandbox::Profile) -> bool {
-    !profile.nvidia
+    profile.mesa == Some(Driver::Radv)
         && profile.deps.join("mesa/.git/objects").is_dir()
         && profile.deps.join("venv/bin/python").is_file()
 }

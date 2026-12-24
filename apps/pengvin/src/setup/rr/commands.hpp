@@ -11,11 +11,17 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
         device.error = "Incomplete compute pass";
         return;
     }
-    Dispatch job{pass, x, y, z};
+    Dispatch job{pass, list->network, x, y, z};
+    job.layer = list->layer;
+    job.clears = device.matrices && clears(*pass);
     for (u32 i = 0; i < pass->bindings.size(); ++i) {
         auto &binding = pass->bindings[i];
         auto slot = binding.index;
         if (binding.space == DXIL_SPV_RESOURCE_CLASS_SAMPLER) continue;
+        if (binding.mask) {
+            job.resources[binding.first] = device.mask;
+            continue;
+        }
         if (binding.space == DXIL_SPV_RESOURCE_CLASS_CBV) {
             if (binding.count != 1 || slot >= 2 || !list->constants[slot]) {
                 device.error = "Missing root constant buffer";
@@ -45,6 +51,13 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             job.constants[slot] = offset;
         } else {
             u32 table = binding.space == DXIL_SPV_RESOURCE_CLASS_UAV ? 0 : 1;
+            auto *given = list->held ? list->held->find(binding.space, slot) : nullptr;
+            // The slots mean the same to every pass.
+            if (!given && list->state->step && commands.first) given = commands.first->find(binding.space, slot);
+            if (given) {
+                std::copy_n(given, binding.count, &job.resources[binding.first]);
+                continue;
+            }
             auto count = list->root->counts[table];
             if (slot >= count || binding.count > count - slot || !device.contains(list->tables[table], slot + binding.count)) {
                 device.error = "Invalid denoiser binding range";
@@ -52,7 +65,8 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             }
             for (u32 j = 0; j < binding.count; ++j) {
                 auto *r = list->tables[table][slot + j];
-                if (!r || bool(r->buffer) != (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+                if (!r || bool(r->buffer) != (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+                    (binding.wide && !r->wide)) {
                     device.error = "Missing denoiser resource";
                     return;
                 }
@@ -60,7 +74,18 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             }
         }
     }
-    device.create([&] { commands.dispatches.push_back(job); });
+    if (list->state->step && !list->state->step->code) {
+        (commands.dispatches.empty() ? commands.first : list->held) = job;
+        return;
+    }
+    list->held.reset();
+    device.create([&] {
+        if (!list->state->code.empty()) {
+            list->state->finish(job.resources);
+            if (pass->gated) job.resources[pass->bindings.back().first] = device.mask;
+        }
+        commands.dispatches.push_back(job);
+    });
 }
 
 inline Methods listMethods() {
@@ -72,7 +97,15 @@ inline Methods listMethods() {
             l->device->error = "Unsupported buffer copy";
             return;
         }
-        l->device->create([&] { l->commands.copies.push_back({src, dst, from, to, bytes}); });
+        l->device->create([&] {
+            if (!l->device->matrices) {
+                if (dst->wide || to || bytes < weightBytes) throw std::runtime_error("Unexpected denoiser weights");
+                ResourceDesc wide = dst->desc;
+                wide.width = wideBytes;
+                dst->wide = l->device->allocate(wide);
+            }
+            l->commands.copies.push_back({src, dst, from, to, bytes});
+        });
     });
     m.set(16, [] WIN(List *l, const Location *dst, u32, u32, u32, const Location *src, const void *) {
         if (!dst || !src || !dst->resource || !src->resource) {
@@ -85,9 +118,17 @@ inline Methods listMethods() {
             l->device->error = "Unsupported initial texture";
             return;
         }
-        l->device->create([&] { l->commands.copies.push_back({src->resource, dst->resource, 0, 0, 8}); });
+        l->device->create([&] {
+            dst->resource->seeded = true;
+            l->commands.copies.push_back({src->resource, dst->resource, 0, 0, 8});
+        });
     });
-    m.set(25, [] WIN(List *l, State *p) { l->pass = p ? &p->pipeline : nullptr; });
+    m.set(25, [] WIN(List *l, State *p) {
+        l->state = p;
+        l->pass = p ? &p->pipeline : nullptr;
+        l->network = p && p->network.layer ? &p->network : nullptr;
+        l->layer = p ? p->layer : nullptr;
+    });
     m.set(26, [] WIN(List *, u32, const void *) {});
     m.set(28, [] WIN(List *, u32, const void *) {});
     m.set(29, [] WIN(List *l, Root *root) {
@@ -106,7 +147,8 @@ inline Methods listMethods() {
     return m;
 }
 
-inline Device::Device(VkPhysicalDevice gpu, VkDevice vk) : vk(vk), list{nullptr, this} {
+inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool)
+    : vk(vk), matrices(matrices), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
     static const Methods deviceTable = deviceMethods();
     static const Methods commands = listMethods();
     methods = &deviceTable;

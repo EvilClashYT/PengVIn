@@ -1,31 +1,29 @@
-//! RADV can make single-level D16 and R16 images with the same uncompressed layout.
-//! There is no cross-format guarantee from VK_IMAGE_CREATE_ALIAS_BIT alone.
 use super::*;
 
 type CreatePair =
     unsafe extern "system" fn(VkDevice, *const VkImageCreateInfo, *mut VkImage) -> VkResult;
 
-struct Unbound(&'static VkContext, [VkImage; 2]);
+struct Pair {
+    ctx: &'static VkContext,
+    images: [VkImage; 2],
+    descs: [NativeImageDesc; 2],
+    info: [FormatInfo; 2],
+    params: [CreateParams; 2],
+    reqs: [VkMemoryRequirements; 2],
+}
 
-impl Drop for Unbound {
+impl Drop for Pair {
     fn drop(&mut self) {
-        for &image in &self.1 {
+        for &image in &self.images {
             if image != VK_NULL_HANDLE {
-                unsafe { (self.0.dev.destroy_image)(self.0.device, image, std::ptr::null()) };
+                unsafe { (self.ctx.dev.destroy_image)(self.ctx.device, image, std::ptr::null()) };
             }
         }
     }
 }
 
-impl NativeImage {
-    pub fn shadow_pair(
-        ctx: &'static VkContext,
-        descs: [NativeImageDesc; 2],
-        memory: VkDeviceMemory,
-        offset: u64,
-        room: u64,
-        kind: u32,
-    ) -> Option<[Self; 2]> {
+impl Pair {
+    fn create(ctx: &'static VkContext, descs: [NativeImageDesc; 2]) -> Option<Self> {
         if descs[0].dxgi_format != 55
             || descs[1].dxgi_format != 56
             || descs[0].image_type != VK_IMAGE_TYPE_2D
@@ -45,13 +43,13 @@ impl NativeImage {
             dxgi_format_info(descs[1].dxgi_format)?,
         ];
         let params: [_; 2] =
-            std::array::from_fn(|i| Self::compute_create_params(&descs[i], info[i], true));
+            std::array::from_fn(|i| NativeImage::compute_create_params(&descs[i], info[i], true));
         if params.iter().any(|p| p.view_format_count != 0) {
             return None;
         }
         let ci: [_; 2] = std::array::from_fn(|i| {
             let p = params[i];
-            Self::make_image_create_info(
+            NativeImage::make_image_create_info(
                 &descs[i],
                 info[i],
                 p.flags,
@@ -72,45 +70,91 @@ impl NativeImage {
                     width = descs[0].width,
                     height = descs[0].height,
                     layers = descs[0].array_layers,
-                    "RADV declined a D16/R16 shadow pair, keeping separate images"
+                    "the driver declined a D16/R16 shadow pair, keeping separate images"
                 );
             });
             return None;
         }
-        let mut unbound = Unbound(ctx, images);
         let reqs = images.map(|image| {
             let mut r = VkMemoryRequirements::default();
             unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut r) };
             r
         });
-        if reqs.iter().any(|r| {
+        Some(Self { ctx, images, descs, info, params, reqs })
+    }
+
+    fn bind(
+        mut self,
+        memory: VkDeviceMemory,
+        offset: u64,
+        allocation: Option<ImageMemory>,
+    ) -> Option<[NativeImage; 2]> {
+        let ctx = self.ctx;
+        let mut owned = [allocation.clone(), allocation];
+        let mut bind = |i: usize| {
+            if unsafe { (ctx.dev.bind_image_memory)(ctx.device, self.images[i], memory, offset) }
+                != VK_SUCCESS
+            {
+                return None;
+            }
+            // finish_init destroys the image on failure.
+            let image = std::mem::replace(&mut self.images[i], VK_NULL_HANDLE);
+            NativeImage::finish_init(
+                ctx,
+                image,
+                memory,
+                offset,
+                self.reqs[i].size,
+                owned[i].take(),
+                self.descs[i],
+                self.info[i],
+                self.params[i],
+            )
+            .ok()
+        };
+        Some([bind(0)?, bind(1)?])
+    }
+}
+
+impl NativeImage {
+    pub fn shadow_pair(
+        ctx: &'static VkContext,
+        descs: [NativeImageDesc; 2],
+        memory: VkDeviceMemory,
+        offset: u64,
+        room: u64,
+        kind: u32,
+    ) -> Option<[Self; 2]> {
+        let pair = Pair::create(ctx, descs)?;
+        if pair.reqs.iter().any(|r| {
             r.memoryTypeBits & (1 << kind) == 0
                 || !offset.is_multiple_of(r.alignment.max(1))
                 || r.size > room
         }) {
             return None;
         }
-        let mut bind = |i: usize| {
-            if unsafe { (ctx.dev.bind_image_memory)(ctx.device, images[i], memory, offset) }
-                != VK_SUCCESS
-            {
-                return None;
-            }
-            // finish_init destroys the image on failure.
-            unbound.1[i] = VK_NULL_HANDLE;
-            Self::finish_init(
-                ctx,
-                images[i],
-                memory,
-                offset,
-                reqs[i].size,
-                None,
-                descs[i],
-                info[i],
-                params[i],
-            )
-            .ok()
+        pair.bind(memory, offset, None)
+    }
+
+    pub fn held_shadow_pair(
+        ctx: &'static VkContext,
+        descs: [NativeImageDesc; 2],
+    ) -> Option<[Self; 2]> {
+        let pair = Pair::create(ctx, descs)?;
+        let [depth, storage] = &pair.reqs;
+        let both = VkMemoryRequirements {
+            size: depth.size.max(storage.size),
+            alignment: depth.alignment.max(storage.alignment),
+            memoryTypeBits: depth.memoryTypeBits & storage.memoryTypeBits,
         };
-        Some([bind(0)?, bind(1)?])
+        if both.memoryTypeBits == 0 {
+            return None;
+        }
+        let usage = spill_use(&descs[1], &pair.params[1]);
+        let mut allocation = super::super::memory::allocate(ctx, &both, usage).ok()?;
+        allocation.mark_aliasable();
+        let tally = Tally::record(false, allocation.size, || layout_sum(&descs[1], pair.info[1], storage));
+        let block = ImageMemory::new(allocation, tally);
+        pair.bind(block.memory, block.offset, Some(block))
     }
 }

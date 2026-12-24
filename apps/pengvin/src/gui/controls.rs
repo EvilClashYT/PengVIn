@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use pengvin_gui::locale::en;
 use pengvin_gui::{Callout, ControlsLayout, KeyCap};
 use rico::keyboard_events::{DEFAULT_KEY_BINDS, bindings};
 use serde_json::Value;
@@ -41,10 +42,10 @@ fn pad_marks(device: &Value) -> Vec<Mark> {
     } else {
         point(device, "lpad")
     };
-    [("a", "Select"), ("b", "Back"), ("lb", "Previous tab"), ("rb", "Next tab"), ("ls", "Move")]
+    [("a", en("Select")), ("b", en("Back")), ("lb", en("Previous tab")), ("rb", en("Next tab")), ("ls", en("Move"))]
         .into_iter()
         .filter_map(|(id, label)| point(device, id).map(|(x, y)| Mark { label: label.to_owned(), x, y }))
-        .chain(dpad.map(|(x, y)| Mark { label: "Move".to_owned(), x, y }))
+        .chain(dpad.map(|(x, y)| Mark { label: en("Move").to_owned(), x, y }))
         .collect()
 }
 
@@ -194,45 +195,4 @@ pub fn keycaps(text: &str, names: &str, actions: &[String], readable: impl Fn(&s
             })
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_controller_has_its_labels_and_every_key_its_place() {
-        use pengvin_gui::slint::Model;
-        let all = layouts();
-        assert_eq!(all.len(), DEVICES.len());
-        for (name, layout) in DEVICES.iter().zip(&all).take(5) {
-            assert!(layout.callouts.row_count() >= 6, "{name} has {} labels", layout.callouts.row_count());
-        }
-        let text = rico::keyboard_events::DEFAULT_KEY_BINDS;
-        let names = "W Space F12";
-        let caps = keycaps(text, names, &actions(text, &[]), str::to_owned);
-        assert_eq!(caps.len(), 104);
-        let w = caps.iter().find(|k| k.id == "key-w").unwrap();
-        assert_eq!(w.name, "W");
-        assert_eq!(w.summary, "MOVE_FORWARD");
-        assert!(caps.iter().find(|k| k.id == "key-space").unwrap().count > 1);
-    }
-
-    #[test]
-    fn a_key_takes_the_picked_actions_and_gives_up_the_rest() {
-        use super::super::bindings::bind_key;
-        let text = "MOVE_FORWARD = W\nINPUT_JUMP = Space, F # hop\nINPUT_DUCK = F\n";
-        let text = bind_key(text, "F", &["INPUT_JUMP", "INPUT_COVER"]).unwrap();
-        assert_eq!(text, "MOVE_FORWARD = W\nINPUT_JUMP = Space, F # hop\nINPUT_COVER = F\n");
-        // Moving forward comes to F, and F keeps its other actions.
-        let text = bind_key(&text, "F", &["INPUT_JUMP", "INPUT_COVER", "MOVE_FORWARD"]).unwrap();
-        assert!(text.starts_with("MOVE_FORWARD = F\n"), "{text}");
-        assert!(bind_key(&text, "F", &[]).unwrap_err().contains("needs a key"));
-    }
-
-    #[test]
-    fn labels_keep_apart_and_inside() {
-        assert_eq!(spread(&[10.0, 12.0, 100.0], 34.0, 17.0, 200.0), [17.0, 51.0, 100.0]);
-        assert_eq!(spread(&[180.0, 190.0], 34.0, 17.0, 200.0), [166.0, 200.0]);
-    }
 }

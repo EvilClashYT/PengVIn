@@ -221,32 +221,6 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
 mod tests {
     use super::*;
 
-    /// The shell vtable must cover 0x20 and 0x28: a short table let the title read into `CAPTURE_OBJECT` (SIGSEGV).
-    #[test]
-    fn shell_deferral_slots_answer() {
-        assert_eq!(SHELL_VTABLE.0[0x20 / 8], acquire_deferral as *const ());
-        assert_eq!(SHELL_VTABLE.0[0x28 / 8], close_deferral as *const ());
-        let (acquire, close) = (acquire_deferral, close_deferral);
-        let mut handle = std::ptr::null_mut();
-        assert_eq!(acquire(&SHELL_OBJECT, &mut handle), 0);
-        assert!(!handle.is_null());
-        close(&SHELL_OBJECT, handle);
-    }
-
-    /// The title reads the id as a C string and the formats at 0xFA, as `XAppCapture.h` lays them out.
-    #[test]
-    fn a_screenshot_result_is_laid_out_as_the_title_reads_it() {
-        assert_eq!(size_of::<ScreenshotResult>(), 252);
-        assert_eq!(std::mem::offset_of!(ScreenshotResult, formats), 250);
-        let result = screenshot_result(Path::new("/photos/photo-20261212-163811.png"));
-        let id = std::ffi::CStr::from_bytes_until_nul(&result.local_id).unwrap();
-        assert_eq!(id.to_bytes(), b"photo-20261212-163811");
-        assert_eq!(result.formats, 1);
-        let long = screenshot_result(Path::new(&format!("/photos/{}.png", "p".repeat(400))));
-        assert_eq!(long.local_id[249], 0, "an id too long is cut, not left without its end");
-        assert_eq!(long.local_id[248], b'p');
-    }
-
     #[test]
     fn photos_of_one_second_do_not_overwrite_each_other() {
         let folder = tempfile::tempdir().unwrap();

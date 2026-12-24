@@ -168,6 +168,9 @@ pub const VK_MEMORY_ALIAS_IDENTITY_BIT_RADV: u32 = 0x0400_0000;
 pub const VK_MEMORY_ALIAS_CARD_BIT_RADV: u32 = 0x0200_0000;
 pub const VK_MEMORY_ALIAS_RAW_INFO_BIT_RADV: u32 = 0x0100_0000;
 
+pub const VK_MEMORY_ALIAS_PLACE_BIT_RADV: u32 = 0x0080_0000;
+pub const VK_MEMORY_ALIAS_GIVE_BIT_RADV: u32 = 0x0040_0000;
+pub const VK_MEMORY_ALIAS_TAKE_BIT_RADV: u32 = 0x0020_0000;
 pub const VK_MEMORY_ALIAS_READ_WRITE_RADV: u32 = 3;
 
 
@@ -406,6 +409,8 @@ pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub const VK_RESOLVE_MODE_NONE: u32 = 0;
 
 pub const VK_ACCESS_2_NONE: VkFlags64 = 0;
+pub const VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT: VkPipelineStageFlags2 = 0x0002_0000;
+pub const VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT: VkAccessFlags2 = 0x0002_0000;
 pub const VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT: VkAccessFlags2 = 1 << 0;
 pub const VK_ACCESS_2_INDEX_READ_BIT: VkAccessFlags2 = 1 << 1;
 pub const VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT: VkAccessFlags2 = 1 << 2;
@@ -606,6 +611,7 @@ const _: () = assert!(size_of::<VkPhysicalDeviceProperties2>() == 840);
 
 pub const VK_DRIVER_ID_MESA_RADV: u32 = 3;
 pub const VK_DRIVER_ID_NVIDIA_PROPRIETARY: u32 = 4;
+pub const VK_DRIVER_ID_MESA_NVK: u32 = 24;
 
 #[repr(C)]
 pub struct VkPhysicalDeviceFeatures2 {
@@ -777,13 +783,15 @@ pub struct VkUnifiedMemoryFactsPENGVIN {
     pub bvh64: VkBool32,
     pub givePages: VkBool32,
     pub lowHalfStructures: VkBool32,
+    pub shaderModule: u32,
 }
 
-const _: () = assert!(size_of::<VkUnifiedMemoryFactsPENGVIN>() == 64);
+const _: () = assert!(size_of::<VkUnifiedMemoryFactsPENGVIN>() == 72);
 
-pub const VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN: u32 = 3;
+pub const VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN: u32 = 4;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MeshBatchDraw {
     pub address: u64,
     pub tag: u32,
@@ -874,6 +882,92 @@ pub type PFN_vkMakeUnifiedMemoryPagesPENGVIN =
 pub type PFN_vkGetUnifiedMemoryPagesPENGVIN =
     unsafe extern "system" fn(VkDevice, u64, u32, u32, *mut VkUnifiedMemoryPagePENGVIN) -> VkResult;
 pub type PFN_vkFreeUnifiedMemoryPagesPENGVIN = unsafe extern "system" fn(VkDevice, u64, *mut u32) -> VkResult;
+
+pub const VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN: u32 = 1;
+pub const VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN: u32 = 2;
+pub const VK_UNIFIED_MEMORY_RESERVE_PENGVIN: u32 = 0;
+pub const VK_UNIFIED_MEMORY_MOVE_PENGVIN: u32 = 1;
+pub const VK_UNIFIED_MEMORY_RELEASE_PENGVIN: u32 = 2;
+pub const VK_UNIFIED_MEMORY_RESTORE_PENGVIN: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkUnifiedMemoryUpdatePENGVIN {
+    pub pool: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub operation: u32,
+    pub card: VkBool32,
+    pub result: VkResult,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkUnifiedMemoryPointPENGVIN {
+    pub semaphore: VkSemaphore,
+    pub value: u64,
+}
+
+pub type PFN_vkUpdateUnifiedMemoryPENGVIN =
+    unsafe extern "system" fn(VkDevice, u32, *mut VkUnifiedMemoryUpdatePENGVIN) -> VkResult;
+pub type PFN_vkGetUnifiedMemoryBufferPENGVIN =
+    unsafe extern "system" fn(VkDevice, u64, u64, *mut VkBuffer, *mut u64) -> VkResult;
+pub type PFN_vkGetUnifiedMemoryLevelsPENGVIN =
+    unsafe extern "system" fn(VkImage, u32, *mut u64) -> VkResult;
+pub type PFN_vkCreateUnifiedMemoryWindowPENGVIN =
+    unsafe extern "system" fn(VkDevice, u64, u64, u32, *mut VkDeviceMemory) -> VkResult;
+pub type PFN_vkCmdWaitUnifiedMemoryPENGVIN =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkUmWaitTagRADV) -> VkResult;
+pub type PFN_vkQueueUnifiedMemoryBindsPENGVIN = unsafe extern "system" fn(
+    VkDevice,
+    u32,
+    *const VkUnifiedMemoryBindPENGVIN,
+    u32,
+    *const VkUnifiedMemoryPointPENGVIN,
+    *mut VkUnifiedMemoryPointPENGVIN,
+    *mut u32,
+) -> VkResult;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkUnifiedMemoryControlPENGVIN {
+    pub flags: u32,
+    pub _pad: u32,
+    pub update: Option<PFN_vkUpdateUnifiedMemoryPENGVIN>,
+    pub buffer: Option<PFN_vkGetUnifiedMemoryBufferPENGVIN>,
+    pub queue: Option<PFN_vkQueueUnifiedMemoryBindsPENGVIN>,
+    pub window: Option<PFN_vkCreateUnifiedMemoryWindowPENGVIN>,
+    pub wait: Option<PFN_vkCmdWaitUnifiedMemoryPENGVIN>,
+    pub levels: Option<PFN_vkGetUnifiedMemoryLevelsPENGVIN>,
+}
+
+const _: () = assert!(size_of::<VkUnifiedMemoryUpdatePENGVIN>() == 40);
+const _: () = assert!(size_of::<VkUnifiedMemoryPointPENGVIN>() == 16);
+const _: () = assert!(size_of::<VkUnifiedMemoryControlPENGVIN>() == 56);
+
+pub type PFN_vkGetUnifiedMemoryControlPENGVIN =
+    unsafe extern "system" fn(VkDevice, u32, *mut VkUnifiedMemoryControlPENGVIN) -> VkResult;
+
+pub fn unified_memory_control(
+    get: PFN_vkGetDeviceProcAddr,
+    device: VkDevice,
+) -> Option<VkUnifiedMemoryControlPENGVIN> {
+    let query: PFN_vkGetUnifiedMemoryControlPENGVIN = unsafe {
+        load_device_fn(get, device, c"vkGetUnifiedMemoryControlPENGVIN")?
+    };
+    let full = size_of::<VkUnifiedMemoryControlPENGVIN>();
+    let legacy = std::mem::offset_of!(VkUnifiedMemoryControlPENGVIN, window);
+    for size in [full, legacy] {
+        let mut ops = VkUnifiedMemoryControlPENGVIN::default();
+        match unsafe { query(device, size as u32, &mut ops) } {
+            VK_ERROR_FEATURE_NOT_PRESENT => continue,
+            VK_SUCCESS if ops.update.is_some() && ops._pad == 0 => return Some(ops),
+            _ => return None,
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy)]
 pub struct UnifiedMemoryPages {
@@ -1230,6 +1324,8 @@ pub struct VkFormatProperties {
 
 pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT: VkFlags = 0x0000_0001;
 pub const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: VkFlags = 0x0000_0002;
+pub const VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT: VkFlags = 0x0000_0008;
+pub const VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT: VkFlags = 0x0000_0010;
 pub const VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0080;
 pub const VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT: VkFlags = 0x0000_0100;
 pub const VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT: VkFlags = 0x0000_0200;
@@ -2415,6 +2511,9 @@ pub type PFN_vkGetShaderBinaryDataEXT =
 pub type PFN_vkCmdSetVertexInputEXT =
     unsafe extern "system" fn(VkCommandBuffer, u32, *const c_void, u32, *const c_void);
 pub type PFN_vkCmdSetLineWidth = unsafe extern "system" fn(VkCommandBuffer, f32);
+pub const VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR: u32 = 0;
+pub type PFN_vkCmdSetFragmentShadingRateKHR =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const [u32; 2]);
 
 pub type PFN_vkCreateSwapchainKHR = unsafe extern "system" fn(
     VkDevice,
@@ -2927,6 +3026,7 @@ macro_rules! dispatch {
                         }))?;
                         #[cfg(feature = "frame-work")]
                         let found = crate::vk::recorded::observe!(found, SYMBOL, $ty);
+                        let found = crate::vk::tape::laid(found, SYMBOL);
                         dispatch!(@value $mode found, format!(concat!("missing Vulkan ", $scope, " function {:?}"), SYMBOL))
                     },)+
                 })

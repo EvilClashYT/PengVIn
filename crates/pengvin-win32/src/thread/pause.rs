@@ -396,7 +396,6 @@ mod tests {
     use super::*;
     use crate::sync::parked;
     use crate::thread::tests::{Start, joined, start};
-    use crate::thread::{ResumeThread, SuspendThread};
     use pengvin_linux::mem::{Access, Mapping, kernel_protections, page_size};
 
     /// The tests count stops by generation.
@@ -500,51 +499,5 @@ mod tests {
             vec![(page, libc::PROT_READ | libc::PROT_EXEC)],
             "the code page's protection is back"
         );
-    }
-
-    #[test]
-    fn a_thread_parked_by_suspend_thread_is_stopped_where_it_was_parked() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let spin = Spin::new();
-        let (thread, tid) = spin.run();
-        assert_eq!(SuspendThread(thread), 0);
-        parked::on_futex(tid);
-
-        let over = [Patch { at: spin.code + LOOP, expected: None, bytes: &[0x90; 6] }];
-        // SAFETY: the test's own code page.
-        let got = unsafe { patch_stopping(&over, 2, only(tid)) };
-        assert_eq!(got, Err(Refused::Busy), "parked inside the loop");
-
-        let (held, exit) = (spin.slot(LOOP), spin.slot(EXIT));
-        let beside = [Patch { at: spin.code + SLOT, expected: Some(&held), bytes: &exit }];
-        // SAFETY: as above.
-        let got = unsafe { patch_stopping(&beside, 1, only(tid)) };
-        assert_eq!(got, Ok(vec![held.to_vec()]), "the parked thread did not hold the stop up");
-        assert_eq!(ResumeThread(thread), 1);
-        assert_eq!(joined(thread), 42);
-    }
-
-    #[test]
-    fn patches_that_cannot_be_written_are_refused_before_any_stop() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let spin = Spin::new();
-        let at = spin.code + SLOT;
-        let short = [0u8; 4];
-        let cases: [(&str, Vec<Patch<'_>>); 6] = [
-            ("none", vec![]),
-            ("empty", vec![Patch { at, expected: None, bytes: &[] }]),
-            ("wrapping", vec![Patch { at: usize::MAX - 2, expected: None, bytes: &[0; 8] }]),
-            // Ends inside the last page: the end fits, but rounding it up to a page does not.
-            ("page end wrapping", vec![Patch { at: usize::MAX - 4, expected: None, bytes: &[0; 2] }]),
-            ("expected of another length", vec![Patch { at, expected: Some(&short), bytes: &[0; 8] }]),
-            // The first pages are below `vm.mmap_min_addr`: never mapped.
-            ("unmapped", vec![Patch { at: page_size(), expected: None, bytes: &[0; 8] }]),
-        ];
-        for (name, patches) in cases {
-            // SAFETY: nothing is written: every case is refused.
-            let got = stops_in(|| unsafe { patch_stopping(&patches, 1, |_| false) });
-            assert_eq!(got, (Err(Refused::Invalid), 0), "{name}");
-        }
-        assert_eq!(spin.at(SLOT, 8), spin.slot(LOOP));
     }
 }

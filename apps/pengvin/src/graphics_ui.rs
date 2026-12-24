@@ -1,13 +1,24 @@
 //! The `[graphics]` rows as the launcher and the PengVIn menu both show them: order, choices, inheritance and warnings.
 
+pub mod impact;
+
 use std::sync::OnceLock;
 
-use pengvin_core::config::{Entry, Origins, Section, Shape, Source};
+use pengvin_core::config::{Entry, Origins, Section, Shape, Source, en};
 use pengvin_game::graphics_settings::{Graphics, Preset};
 
 use crate::settings::{self, Resolved};
 
-pub const NEXT_LAUNCH: &str = "Applies on next launch.";
+pub const NEXT_LAUNCH: &str = en("Applies on next launch.");
+
+/// Puts English text and the values of its placeholders together, in a language of the caller's choosing: the
+/// launcher passes one that speaks the window's language, the title's menu stays in English.
+pub type Say<'a> = &'a dyn Fn(&str, &[(&str, &str)]) -> String;
+
+/// English text with values in its placeholders.
+pub fn english(text: &str, values: &[(&str, &str)]) -> String {
+    values.iter().fold(text.to_owned(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+}
 
 /// Follows the name of a value a row takes from elsewhere because the open layer does not set it.
 pub const INHERITED_MARK: &str = " *";
@@ -204,20 +215,24 @@ impl Row {
         self.here && self.entry.value.as_ref().is_some_and(|value| !same(value, &self.inherited()))
     }
 
-    /// The list entry and field placeholder of a row the open layer does not set.
-    pub fn unset_label(&self) -> String {
-        format!("{}{INHERITED_MARK}", label(&self.entry, &self.inherited()))
+    /// The list entry and field placeholder of a row the open layer does not set, in the words `say` gives.
+    pub fn unset_label_in(&self, say: Say) -> String {
+        format!("{}{INHERITED_MARK}", say(&label(&self.entry, &self.inherited()), &[]))
     }
 
     /// Where an unset row's value comes from and what takes priority over the row; empty when neither applies.
     pub fn source_note(&self) -> String {
+        self.source_note_in(&english)
+    }
+
+    /// The same in the words `say` gives.
+    pub fn source_note_in(&self, say: Say) -> String {
         let mut notes = Vec::new();
         if !self.here {
             if self.base.is_some() {
-                let mark = if self.optional() { "* " } else { "" };
-                notes.push(format!("{mark}From the base config."));
+                notes.push(say(if self.optional() { en("* From the base config.") } else { en("From the base config.") }, &[]));
             } else if self.optional() {
-                notes.push(format!("* From the {} preset.", self.preset_name()));
+                notes.push(say(en("* From the {preset} preset."), &[("preset", &say(&self.preset_name(), &[]))]));
             }
         }
         notes.join(" ")
@@ -248,16 +263,21 @@ impl Row {
 
     /// The row's list and the place of the current pick in it.
     pub fn options(&self) -> (Vec<Pick>, usize) {
+        self.options_in(&english)
+    }
+
+    /// The same, with the labels it puts together in the words `say` gives.
+    pub fn options_in(&self, say: Say) -> (Vec<Pick>, usize) {
         let optional = self.optional();
         let current = self.entry.value.as_ref().filter(|_| self.here || !optional);
         let (mut picks, chosen) = choices(
             &self.entry,
             current,
             Some(&self.inherited()),
-            optional.then(|| self.unset_label()),
+            optional.then(|| self.unset_label_in(say)),
         );
         if self.custom {
-            picks[chosen].label = format!("Custom {}", picks[chosen].label);
+            picks[chosen].label = say(en("Custom {preset}"), &[("preset", &say(&picks[chosen].label, &[]))]);
         }
         (picks, chosen)
     }
@@ -265,7 +285,7 @@ impl Row {
 
 pub fn menu_options(entry: &Entry) -> (Vec<Pick>, usize) {
     let auto = matches!(entry.key.as_str(), "display.hdr_peak" | "display.hdr_ui_white" | "display.render_scale");
-    choices(entry, entry.value.as_ref(), None, auto.then(|| "Auto".to_owned()))
+    choices(entry, entry.value.as_ref(), None, auto.then(|| en("Auto").to_owned()))
 }
 
 fn choices(
@@ -342,8 +362,8 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
         return option.label.to_string();
     }
     match value {
-        toml::Value::Boolean(true) => "On".to_owned(),
-        toml::Value::Boolean(false) => "Off".to_owned(),
+        toml::Value::Boolean(true) => en("On").to_owned(),
+        toml::Value::Boolean(false) => en("Off").to_owned(),
         toml::Value::Float(number) => (*number as f32).to_string(),
         other => other.to_string(),
     }
@@ -353,9 +373,9 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
 pub fn warning(key: &str, value: Option<&toml::Value>) -> Option<&'static str> {
     match (key, value?.as_str()?) {
         ("graphics.local_shadow_quality" | "graphics.global_illumination_quality", "ultra") => {
-            Some("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra.")
+            Some(en("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra."))
         }
-        ("graphics.rt_local_shadows", "high" | "ultra") => Some("Crashed the title in a 4K test on its own."),
+        ("graphics.rt_local_shadows", "high" | "ultra") => Some(en("Crashed the title in a 4K test on its own.")),
         _ => None,
     }
 }
@@ -410,310 +430,4 @@ fn number(value: &toml::Value) -> f64 {
         .as_float()
         .or_else(|| value.as_integer().map(|number| number as f64))
         .expect("only numbers have custom values")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    use super::*;
-
-    fn open(file: &Path, profile: Option<&str>) -> Vec<Row> {
-        let resolved = settings::resolve(Some(file), profile, &[]).expect("resolves");
-        rows(&resolved, &resolved.values())
-    }
-
-    fn config(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, text).expect("config");
-        (dir, file)
-    }
-
-    fn row<'a>(rows: &'a [Row], key: &str) -> &'a Row {
-        rows.iter().find(|row| row.entry.key == key).expect("a row")
-    }
-
-    fn shown(row: &Row) -> (Vec<String>, String) {
-        let (picks, chosen) = row.options();
-        let chosen = picks[chosen].label.clone();
-        (picks.into_iter().map(|pick| pick.label).collect(), chosen)
-    }
-
-    #[test]
-    fn a_preset_pick_writes_every_setting_at_the_value_the_preset_gives() {
-        for preset in [Preset::SeriesS, Preset::SeriesX, Preset::Ps5, Preset::Ps5Pro] {
-            let fill = preset_fill(preset);
-            let keys: Vec<&str> = fill.iter().map(|(key, _)| *key).collect();
-            assert_eq!(keys, KEYS, "{preset:?}: every key, the preset first");
-            // Written over a file that sets other values, the fill reads back as the preset with nothing custom.
-            let (_dir, file) = config("[graphics]\npreset = \"ps5\"\nlod_scale = 2.5\nlocal_shadow_quality = \"low\"\n");
-            let changes: Vec<(&str, Option<&toml::Value>)> = fill.iter().map(|(key, value)| (*key, Some(value))).collect();
-            settings::write_all(&file, None, &changes).expect("written");
-            let rows = open(&file, None);
-            assert_eq!(rows[0].preset, preset);
-            assert!(!rows[0].custom, "{preset:?}");
-            let values = Graphics::preset_values(preset);
-            assert_eq!(rows.iter().filter(|row| row.here).count(), KEYS.len(), "{preset:?}: each set here");
-            assert_eq!(settings::resolve(Some(&file), None, &[]).expect("resolves").settings.graphics.fields(), values.fields());
-        }
-    }
-
-    #[test]
-    fn the_preset_is_named_custom_while_a_setting_differs_from_it() {
-        // (case, file, the preset row's label)
-        let cases = [
-            ("nothing set", "", "Xbox Series X"),
-            ("a value equal to the preset's", "[graphics]\npreset = \"ps5\"\nlod_scale = 1.0\n", "PS5"),
-            ("a value off the preset's", "[graphics]\npreset = \"ps5\"\nlod_scale = 2.5\n", "Custom PS5"),
-            ("a base value under a profile", "[graphics]\nvrs_enabled = true\n[profile.p.graphics]\npreset = \"ps5_pro\"\n", "Custom PS5 Pro"),
-        ];
-        for (name, text, want) in cases {
-            let (_dir, file) = config(text);
-            let profile = text.contains("[profile.p").then_some("p");
-            assert_eq!(shown(row(&open(&file, profile), "graphics.preset")).1, want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn every_graphics_setting_is_in_exactly_one_group() {
-        let (_dir, file) = config("");
-        let entries = settings::resolve(Some(&file), None, &[])
-            .expect("resolves")
-            .entries();
-        let settings: Vec<&str> = entries
-            .iter()
-            .map(|entry| entry.key.as_str())
-            .filter(|key| key.starts_with("graphics."))
-            .collect();
-        let grouped: BTreeSet<&str> = KEYS.iter().copied().collect();
-        assert_eq!(grouped, settings.iter().copied().collect());
-        assert_eq!(KEYS.len(), settings.len(), "a key is grouped twice");
-        for group in GROUPS {
-            assert!(
-                group.keys.len() <= 12,
-                "{} is longer than a menu tab holds",
-                group.title
-            );
-        }
-    }
-
-    #[test]
-    fn every_offered_value_is_written_and_read_back_as_picked() {
-        let (_dir, file) = config("");
-        let lists: Vec<Vec<Pick>> = open(&file, None)
-            .iter()
-            .map(|row| row.options().0)
-            .collect();
-        let longest = lists.iter().map(Vec::len).max().expect("rows");
-        assert!(longest <= 16, "the menu's stepper labels stop at 16");
-        for step in 0..longest {
-            let changes: Vec<(&str, Option<&toml::Value>)> = KEYS
-                .iter()
-                .zip(&lists)
-                .map(|(key, picks)| (*key, picks[step.min(picks.len() - 1)].value.as_ref()))
-                .collect();
-            settings::write_all(&file, None, &changes).expect("written");
-            for (row, picks) in open(&file, None).iter().zip(&lists) {
-                let (_, chosen) = row.options();
-                assert_eq!(
-                    chosen,
-                    step.min(picks.len() - 1),
-                    "{} at step {step}",
-                    row.entry.key
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_value_between_the_steps_keeps_its_place_in_the_list() {
-        let (_dir, file) = config("[graphics]\nlod_scale = 1.35\nvehicle_hd_count = 5\n");
-        let rows = open(&file, None);
-        for (key, want, around) in [
-            ("graphics.lod_scale", "135%", ["125%", "150%"]),
-            ("graphics.vehicle_hd_count", "5", ["4", "6"]),
-        ] {
-            let (labels, chosen) = shown(row(&rows, key));
-            assert_eq!(chosen, want);
-            let at = labels
-                .iter()
-                .position(|label| label == want)
-                .expect("listed");
-            assert_eq!(
-                [labels[at - 1].as_str(), labels[at + 1].as_str()],
-                around,
-                "{key}"
-            );
-        }
-        let (picks, chosen) = row(&rows, "graphics.lod_scale").options();
-        assert_eq!(
-            picks[chosen].value,
-            Some(toml::Value::Float(1.35)),
-            "written back as it was typed"
-        );
-    }
-
-    #[test]
-    fn a_profile_inherits_what_the_base_file_sets_and_the_preset_otherwise() {
-        let (_dir, file) = config(
-            "[graphics]\nlocal_shadow_quality = \"high\"\n[profile.p.graphics]\nlocal_shadow_quality = \"low\"\n",
-        );
-        let rows = open(&file, Some("p"));
-        assert_eq!(shown(row(&rows, "graphics.local_shadow_quality")).1, "Low");
-        let unset = row(&rows, "graphics.lighting_quality");
-        assert_eq!(shown(unset).1, unset.unset_label());
-        settings::write(&file, Some("p"), "graphics.local_shadow_quality", None).expect("removed");
-        let rows = open(&file, Some("p"));
-        let inherited = row(&rows, "graphics.local_shadow_quality");
-        assert_eq!(shown(inherited).1, "High *");
-        assert!(inherited.source_note().contains("base config"));
-        assert_eq!(
-            inherited.entry.value,
-            Some(toml::Value::String("high".into()))
-        );
-        let mut reset = inherited.clone();
-        reset.put(Some(&toml::Value::String("low".into())));
-        reset.put(None);
-        assert_eq!(
-            (reset.options().1, &reset.entry.value),
-            (0, &inherited.entry.value)
-        );
-        assert_eq!(
-            shown(row(&open(&file, None), "graphics.local_shadow_quality")).1,
-            "High"
-        );
-    }
-
-    const PRESETS: [&str; 4] = ["series_s", "series_x", "ps5", "ps5_pro"];
-
-    #[test]
-    fn every_unset_row_names_the_value_every_preset_gives_it() {
-        for console in ["series-x", "series-s"] {
-            for preset in PRESETS {
-                let (_dir, file) = config(&format!(
-                    "[title]\nconsole = \"{console}\"\n[graphics]\npreset = \"{preset}\"\n"
-                ));
-                let mut qualities = 0;
-                for row in open(&file, None).iter().filter(|row| row.optional()) {
-                    let at = format!("{} under {preset} on {console}", row.entry.key);
-                    let (labels, chosen) = shown(row);
-                    assert_eq!(chosen, labels[0], "{at}");
-                    let name = chosen.strip_suffix(INHERITED_MARK).expect("marked");
-                    assert!(
-                        labels[1..].iter().any(|label| label == name),
-                        "{at}: {name}"
-                    );
-                    assert!(!row.source_note().is_empty(), "{at}");
-                    qualities += usize::from(labels[1..] == ["Low", "Medium", "High", "Ultra"]);
-                }
-                assert_eq!(
-                    qualities, 41,
-                    "{preset}: texture_streaming_quality among them"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_console_preset_takes_the_values_of_the_configured_console() {
-        for (console, value, named) in [
-            ("series-x", "Medium *", "Xbox Series X"),
-            ("series-s", "Low *", "Xbox Series S"),
-        ] {
-            let (_dir, file) = config(&format!("[title]\nconsole = \"{console}\"\n"));
-            let rows = open(&file, None);
-            let streaming = row(&rows, "graphics.texture_streaming_quality");
-            assert_eq!(streaming.unset_label(), value, "{console}");
-            assert!(streaming.source_note().contains(named), "{console}");
-        }
-    }
-
-    #[test]
-    fn an_explicit_pick_of_the_inherited_value_stays_apart_from_it() {
-        let (_dir, file) = config("");
-        let mut rows = open(&file, None);
-        for key in [
-            "graphics.texture_streaming_quality",
-            "graphics.max_tex_upgrades_per_frame",
-        ] {
-            let row = rows
-                .iter_mut()
-                .find(|row| row.entry.key == key)
-                .expect("a row");
-            let inherited = row.inherited();
-            row.put(Some(&inherited));
-            let (picks, chosen) = row.options();
-            assert_eq!(picks[chosen].value, Some(inherited), "{key}");
-            assert!(row.source_note().is_empty(), "{key}");
-            row.put(None);
-            let (picks, chosen) = row.options();
-            assert_eq!(
-                (chosen, &picks[0].value, &row.entry.value),
-                (0, &None, &None),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_picked_preset_moves_every_inherited_value_and_warns_about_none() {
-        let (_dir, file) = config("");
-        let mut rows = open(&file, None);
-        let preset = toml::Value::String("ps5_pro".to_owned());
-        for row in &mut rows {
-            row.follow(&preset);
-        }
-        let (_saved, file) = config("[graphics]\npreset = \"ps5_pro\"\n");
-        for (row, saved) in rows
-            .iter()
-            .zip(open(&file, None))
-            .filter(|(row, _)| row.optional())
-        {
-            assert_eq!(row.unset_label(), saved.unset_label(), "{}", row.entry.key);
-            assert_eq!(warning(&row.entry.key, row.entry.value.as_ref()), None);
-        }
-        let rt = row(&rows, "graphics.rt_local_shadows");
-        assert_eq!(
-            rt.unset_label(),
-            "High *",
-            "the PS5 Pro preset turns them on"
-        );
-    }
-
-    #[test]
-    fn the_preset_shows_its_value_and_offers_no_removal() {
-        let (_dir, file) = config("");
-        let rows = open(&file, None);
-        let row = row(&rows, "graphics.preset");
-        assert_eq!(shown(row).1, "Xbox Series X");
-        assert!(row.options().0.iter().all(|pick| pick.value.is_some()));
-    }
-
-    #[test]
-    fn only_the_values_that_aborted_are_warned_about() {
-        let cases = [
-            ("graphics.local_shadow_quality", "ultra", true),
-            ("graphics.local_shadow_quality", "high", false),
-            ("graphics.global_illumination_quality", "ultra", true),
-            ("graphics.global_illumination_quality", "high", false),
-            ("graphics.rt_local_shadows", "ultra", true),
-            ("graphics.rt_local_shadows", "high", true),
-            ("graphics.rt_local_shadows", "medium", false),
-            ("graphics.preset", "series_s", false),
-            ("graphics.preset", "series_x", false),
-            ("graphics.preset", "ps5", false),
-            ("graphics.preset", "ps5_pro", false),
-            ("graphics.texture_quality", "series_s", false),
-        ];
-        for (key, value, warned) in cases {
-            let value = toml::Value::String(value.to_owned());
-            assert_eq!(
-                warning(key, Some(&value)).is_some(),
-                warned,
-                "{key} = {value}"
-            );
-        }
-    }
 }

@@ -52,6 +52,28 @@ pub(super) fn unfinished(why: &str, card: Option<(BudgetSample, bool)>) -> Title
     title
 }
 
+pub(super) fn frozen() -> Title {
+    let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
+    let mut title = unfinished("", Some((card, false)));
+    if let Some(memory) = &mut title.memory {
+        memory.budget = budget();
+    }
+    let execution = execution();
+    for (lane, told) in execution.lanes.iter().enumerate() {
+        tracing::error!(lane, queue = ?told.queue, submitted = told.submitted, completed = ?told.completed, "title froze: the card's queue");
+    }
+    let working = execution
+        .lanes
+        .iter()
+        .any(|lane| lane.completed.is_some_and(|completed| completed < lane.submitted));
+    if working {
+        title.shaders = super::last_binds::tell("title froze", "the card had work left");
+    }
+    title.execution = Some(execution);
+    title.finished = true;
+    title
+}
+
 pub(super) fn budget() -> Option<Budget> {
     accounts::device_budget().map(|(used, budget)| Budget {
         used_mib: mib(used),

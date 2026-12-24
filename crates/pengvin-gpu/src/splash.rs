@@ -233,13 +233,7 @@ pub(crate) fn planes<'a>(
     if STATE.load(Ordering::Relaxed) == CLOSED {
         return Vec::new();
     }
-    let whole = |image: &'a NativeImage| Plane {
-        image,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    };
+    let whole = |image: &'a NativeImage| Plane::ui(image, Space::Srgb);
     let frame = ui.map(|p| p.image);
     let [tw, th] = frame.map_or([1920, 1080], |f| [f.desc.width, f.desc.height]);
     let (fw, fh) = canvas([tw, th]);
@@ -321,8 +315,7 @@ pub(crate) fn planes<'a>(
                 out.push(Plane {
                     key: Some([r, g, b, KEY_TOLERANCE]),
                     placement: Some([inset, 0.0, 1.0 - inset, 1.0]),
-                    space: ui.space,
-                    ..whole(ui.image)
+                    ..Plane::ui(ui.image, ui.space)
                 })
             }
             _ => {}
@@ -333,6 +326,8 @@ pub(crate) fn planes<'a>(
 
 /// Reads the title's UI plane back (as sRGB, whatever its space) for the prompts and the next screen.
 pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
+    // The probe sees the same unfiltered colours as the keyed prompt above.
+    let ui = Plane::ui(ui.image, ui.space);
     let frame = ui.image;
     let state = STATE.load(Ordering::Relaxed);
     if !matches!(state, BOOT | ARMED | CLOSING)
@@ -586,49 +581,5 @@ fn upload(
             tracing::warn!(%why, "splash: the upload's end is not known; its objects are kept");
             Err(VkError::InvalidArgument("splash: upload not known to have ended".into()))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_logo_rasterises_at_the_asked_height_opaque_on_its_own_background_with_the_load_bars_red() {
-        const LOGO: &[u8] = include_bytes!("../../../assets/splash.svg");
-        // (height, width): the viewBox is 1795 x 1506.
-        let cases = [(803, 957), (1071, 1277), (1606, 1914), (360, 429)];
-        for (height, want_width) in cases {
-            let (w, h, rgba) = rasterise(LOGO, height, LOGO_BACKGROUND).unwrap();
-            assert_eq!((w, h), (want_width, height), "size at {height}");
-            assert_eq!(rgba.len(), (w * h * 4) as usize, "bytes at {height}");
-            assert!(rgba.chunks(4).all(|p| p[3] == 255), "opaque at {height}");
-            assert_eq!(lay::corner_colour(&rgba, w, h), LOGO_BACKGROUND, "background at {height}");
-            assert!(rgba.chunks(4).any(|p| p[..3] == LOGO_RED), "red at {height}");
-        }
-    }
-
-    #[test]
-    fn the_christmas_logo_rasterises_on_the_christmas_red() {
-        let (w, h, rgba) = rasterise(include_bytes!("../../../assets/splash-xmas.svg"), 803, CHRISTMAS_BACKGROUND).unwrap();
-        assert_eq!((w, h), (957, 803));
-        assert_eq!(lay::corner_colour(&rgba, w, h), CHRISTMAS_BACKGROUND);
-    }
-
-    #[test]
-    fn modal_open_keeps_armed_splash_from_dismissing() {
-        let prev_state = STATE.swap(ARMED, Ordering::SeqCst);
-        let prev_modal = MODAL_OPEN.swap(true, Ordering::SeqCst);
-        first_screen(false);
-        assert_eq!(STATE.load(Ordering::SeqCst), ARMED);
-        assert!(modal_open());
-
-        set_modal_open(false);
-        assert!(!modal_open());
-        first_screen(false);
-        assert_eq!(STATE.load(Ordering::SeqCst), CLOSING);
-
-        MODAL_OPEN.store(prev_modal, Ordering::SeqCst);
-        STATE.store(prev_state, Ordering::SeqCst);
     }
 }

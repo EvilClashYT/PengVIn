@@ -2,6 +2,7 @@ mod cli;
 mod crash;
 mod environment;
 pub(crate) mod gpu;
+mod lost;
 pub(crate) mod marker;
 mod perf;
 mod session;
@@ -30,7 +31,9 @@ pub use environment::manual;
 pub use environment::{Runtime, display};
 pub use pengvin_core::diagnostics::{Category, FILE_BYTES, MAX_FILES, TOTAL_BYTES};
 pub use session::{Handoff, Recorder};
-pub use transport::{Delivery, deliver_after_exit, retry_in};
+pub use transport::{Delivery, deliver_after_exit};
+#[cfg(feature = "launcher")]
+pub use transport::retry_in;
 
 pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "pvlight", "pvprof", "json", "dmp", "log", "txt",
@@ -41,6 +44,7 @@ pub const EXTENSIONS: &[&str] = &[
 pub struct Consent {
     pub performance: bool,
     pub stability: bool,
+    pub mods: bool,
     pub dumps: bool,
 }
 
@@ -283,6 +287,10 @@ fn manifest() -> &'static Manifest {
                         .into_iter()
                         .flat_map(|o| o.keys())
                     {
+                        let permission = match (name, key.as_str()) {
+                            ("Mod", _) | ("Stability", "mods") => "mods",
+                            _ => permission,
+                        };
                         fields.insert((permission.into(), format!("{name}.{key}")));
                     }
                 }

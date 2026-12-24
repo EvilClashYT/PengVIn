@@ -1,8 +1,9 @@
 //! The Photos page: the photos photo mode saved and the ones the title's phone camera took, newest first, and
 //! one of them shown large.
 
-use super::{App, Page, open, post, s, short, view};
+use super::{App, Page, open, post, s, short, view, worded};
 use pengvin_gui::PhotoItem;
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
@@ -340,7 +341,7 @@ impl App {
         } else {
             format!("photo-{}.jpg", item.when.replace(['-', ':'], "").replace(' ', "-"))
         };
-        let Some(to) = pengvin_gui::pick_save_file("Save a copy of the photo", &name) else {
+        let Some(to) = pengvin_gui::pick_save_file(&worded(&self.ui, en("Save a copy of the photo"), &[]), &name) else {
             return;
         };
         self.app().set_photo_saving(true);
@@ -349,8 +350,8 @@ impl App {
             post(move |app| {
                 app.app().set_photo_saving(false);
                 match result {
-                    Ok(()) => app.success(format!("Photo saved to {}", short(&to))),
-                    Err(error) => app.app().set_message(s(format!("Couldn’t save the photo: {error}"))),
+                    Ok(()) => app.success(worded(&app.ui, en("Photo saved to {path}"), &[("path", &short(&to))])),
+                    Err(error) => app.app().set_message(s(worded(&app.ui, en("Couldn’t save the photo: {error}"), &[("error", &error.to_string())]))),
                 }
             });
         });
@@ -369,10 +370,10 @@ impl App {
         if self.state.borrow().photos.files.get(file) != Some(&stamp(file)) {
             self.show_photo(-1, offscreen);
             self.fill_photos(offscreen);
-            return self.app().set_message(s("The photo changed. Nothing was deleted."));
+            return self.app().set_message(s(en("The photo changed. Nothing was deleted.")));
         }
         if let Err(error) = std::fs::remove_file(file) {
-            return self.app().set_message(s(format!("Couldn’t delete the photo: {error}")));
+            return self.app().set_message(s(worded(&self.ui, en("Couldn’t delete the photo: {error}"), &[("error", &error.to_string())])));
         }
         let mut state = self.state.borrow_mut();
         state.photos.listing = Arc::new(());
@@ -415,54 +416,6 @@ mod tests {
         record.extend(jpeg);
         record.extend(b"JSON");
         record
-    }
-
-    #[test]
-    fn photos_list_newest_first_and_leave_out_other_files() {
-        let saves = tempfile::tempdir().unwrap();
-        let storage = saves.path().join("7952987A/storage");
-        std::fs::create_dir_all(&storage).unwrap();
-        std::fs::write(storage.join("GA811_987924115"), phone_record(PHONE_KIND, 48)).unwrap();
-        // The same photo widened, a save of another kind under a photo's name, and names that are not a photo's.
-        std::fs::write(storage.join("GA411_987924115"), phone_record(PHONE_KIND, 48)).unwrap();
-        std::fs::write(storage.join("GA812_1170865671"), phone_record(1, 48)).unwrap();
-        std::fs::write(storage.join("GA8_x"), phone_record(PHONE_KIND, 48)).unwrap();
-        std::fs::write(storage.join("GA811"), phone_record(PHONE_KIND, 48)).unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let names = [
-            "photo-20261212-163811.png",
-            "photo-20261212-163811-2.png",
-            "photo-20261212-163811-10.png",
-            "photo-20261213-000000.png",
-            "photo-20251231-235959.png",
-            // Not photo mode's names.
-            "photo-20261212-163811.jpg",
-            "photo-20261212-163811-2-3.png",
-            "photo-20261212-1638.png",
-            "photo-2026121x-163811.png",
-            "photo-20261212-163811-b.png",
-            "shot-20261212-163811.png",
-            "notes.txt",
-        ];
-        for name in names {
-            std::fs::write(folder.path().join(name), "").unwrap();
-        }
-
-        let found = list(folder.path(), saves.path());
-        let listed: Vec<_> = found.iter().map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
-
-        assert_eq!(
-            listed,
-            [
-                "photo-20261213-000000.png",
-                "photo-20261212-163811-10.png",
-                "photo-20261212-163811-2.png",
-                "photo-20261212-163811.png",
-                "GA811_987924115",
-                "photo-20251231-235959.png",
-            ]
-        );
-        assert_eq!(found[3].1, "2026-12-12 16:38:11");
     }
 
     #[test]

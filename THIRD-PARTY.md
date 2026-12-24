@@ -52,6 +52,18 @@ weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene
 The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
+## Phone apps
+
+The layout of the phone's home, its grid and its events, the steps that change the grid, and the
+title functions in `crates/pengvin-runtime/src/phone` follow the phone research and code of
+[VISE](https://github.com/letilav0/VISE). Copyright (c) 2026 letilav0. The MIT permission notice
+reproduced above applies to this work with letilav0 as the copyright holder in place of the holder
+named there.
+
+The texture store reader in `crates/pengvin-formats/src/ttpf.rs` follows the container's layout in
+[Kerosene](https://github.com/ACDevkit/Kerosene) (MIT, Copyright (c) 2026 ACDevkit and the Kerosene
+contributors) and bcpack-rs (MIT OR Apache-2.0, Ahmet Dedeler); no source code copied.
+
 ## VISE native catalog
 
 `crates/pengvin-loader/src/native_catalog.rs` is generated from VISE's
@@ -372,6 +384,8 @@ misrepresented as being the original software.
 `splash.svg` is the project's own logo, and `logo-light.svg` (the README's on a
 light page) is the same with dark lettering. The earlier `splash.png` and `logo.jpg`
 are in the history (`logo.jpg` added in `6e9162f1`).
+The phone's folder icons in `crates/pengvin-runtime/assets/penguins` are drawn from
+that logo.
 
 ## Cal Sans
 
@@ -552,7 +566,7 @@ Copyright (C) Valve Corporation
 
 ## DLSSNR-AMD
 
-Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from the user's NVIDIA DLL.
+Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
 
 ## Spotify Radio
 
@@ -580,7 +594,8 @@ are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility
 `mods/vise-bridge/sdk/` vendors the public VISE ABI 1.7 C/C++ headers (`include/vise.h`,
 `include/vise.hpp`, `include/vise_game.hpp`, `include/vise_natives.hpp`, `include/vise_story.hpp`)
 and clean-room compatibility headers (`compat/shvi/*`, `compat/vicehook/*`, `compat/vise_compat.hpp`)
-from VISE (<https://github.com/letilav0/VISE>, MIT license).
+from VISE (<https://github.com/letilav0/VISE>, Copyright (c) 2026 letilav0, MIT license; full text
+in `mods/vise-bridge/sdk/LICENSE`).
 
 ## Fluxer
 
@@ -614,3 +629,19 @@ daniel's Radicle patch `93c508efe121` ("Refuse 2 MiB pages to textures smaller t
 commit `d4e4040e2c9a9aeb26aa9022571a32876c5b9371`, GPL-3.0-or-later, on
 `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main with the one conflict
 against the host-window rework resolved by keeping both guards.
+
+## Experimental FP8 frame generation on GFX11.0 (sn0w's Radicle patch)
+
+The FP8 emulation for ML frame generation on RDNA 3 in `patches/mesa.patch`
+(the FP8 exposure and FP8-to-FP16 widening, here behind the `radv_fp8_emulation` option) and in
+`crates/pengvin-gpu/src/external.rs`, `crates/pengvin-hle/src/modules/fidelityfx.rs`, and
+`crates/pengvin-win32/src/vk_thunk.rs` (hiding emulated FP8 from the upscaler so it keeps
+its INT8 network) is adapted from sn0w's Radicle patch
+`bae89ce03068c7d73ac6de677cda543c420435f9` ("Enable experimental FSR ML frame generation on
+GFX11.0 with patched RADV", latest commit
+`5d9677481598947df389784e5af9d29ccf9f8362`, GPL-3.0-or-later, on
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` at
+<https://iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b>), based on PengVIn main at
+`23376d0` and ported onto current main here: the host conflicts are resolved as unions with
+main's swapchain hooks and model reporting, and the six Mesa files' sections in
+`patches/mesa.patch` are regenerated from the merged Mesa tree.

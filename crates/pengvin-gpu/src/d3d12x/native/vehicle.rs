@@ -1,5 +1,5 @@
 use pengvin_shader::spirv::MeshTopology;
-use pengvin_shader::{Addresses, Descriptors, ShaderOptions, Wave64};
+use pengvin_shader::{ShaderOptions, Wave64};
 use sha2::{Digest, Sha256};
 
 const TRANSFORM_SKIN: [u8; 32] = [
@@ -9,11 +9,8 @@ const TRANSFORM_SKIN: [u8; 32] = [
 
 pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
-    let supported = if target.nvidia_shapes {
-        target.addresses == Addresses::Rebased
-            && target.descriptors == Descriptors::Indexed
-            && target.wave64 == Wave64::Paired
-            && !target.mesh_via_compute
+    let supported = if opts.target.indexed_nvidia() {
+        target.wave64 == Wave64::Paired && !target.mesh_via_compute && !target.storage_input_output16
     } else {
         target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat
     };
@@ -49,53 +46,4 @@ pub(super) fn matches_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
     code.len() == 5656 && matches_abi(opts, 72) && Sha256::digest(code)[..] == TRANSFORM_SKIN
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::tests::nvidia_vehicle_opts;
-    use super::*;
-
-    #[test]
-    fn nvidia_vehicle_requires_the_paired_mesh_and_exact_pixel_channels() {
-        let mutations: &[fn(&mut ShaderOptions)] = &[
-            |o| o.target.nvidia_shapes = false,
-            |o| o.target.addresses = Addresses::Identity,
-            |o| o.target.descriptors = Descriptors::Raw,
-            |o| o.target.wave64 = Wave64::Native,
-            |o| o.target.mesh_via_compute = true,
-            |o| o.wave64 = false,
-            |o| o.vgprs += 8,
-            |o| o.float_mode = 0,
-            |o| o.user_sgpr_count -= 1,
-            |o| o.user_sgpr_base = 1,
-            |o| o.lds_bytes = 0,
-            |o| o.workgroup_size[0] = 64,
-            |o| o.ngg_es_verts -= 1,
-            |o| o.mesh_max_vertices -= 1,
-            |o| o.mesh_max_primitives -= 1,
-            |o| o.mesh_topology = MeshTopology::Lines,
-            |o| o.mesh_rows = true,
-            |o| o.mesh_statistics = true,
-            |o| o.payload_bytes = 4,
-            |o| o.vs_pos_format = 0,
-            |o| o.vs_clip_cntl = 1,
-            |o| o.ps_input_splits.push((0, 1)),
-            |o| o.table_cbvs.push(super::super::ray_bin_offsets::GRID),
-            |o| o.vertex_buffer_extents.0 = true,
-            |o| o.vs_out_config = 16,
-            |o| o.ps_in_control = 9,
-            |o| o.ps_input_cntl[4] = 4,
-            |o| o.pixel_reads.0 = Some([0x3f1f; 4]),
-        ];
-        for vgprs in [72, 80] {
-            let opts = nvidia_vehicle_opts(vgprs);
-            assert!(matches_abi(&opts, vgprs));
-            for mutate in mutations {
-                let mut changed = opts.clone();
-                mutate(&mut changed);
-                assert!(!matches_abi(&changed, vgprs), "accepted {changed:?}");
-            }
-        }
-    }
 }

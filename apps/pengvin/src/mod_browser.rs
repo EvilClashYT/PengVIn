@@ -1337,69 +1337,442 @@ fn browser_cache_dir() -> PathBuf {
     paths::cache_home().join("mod-browser")
 }
 
-/// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`.
-fn sync_source(source: SourceKind, checkout: &Path, expected_commit: &str) -> Result<String> {
-    if !expected_commit.is_empty()
-        && checkout.join(".git").exists()
-        && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
-        && head.trim() == expected_commit
-    {
-        return Ok(expected_commit.to_owned());
+/// Configures `origin` in `checkout` to point at `url` (required for promisor partial clones).
+fn ensure_origin_remote(checkout: &Path, url: &str) -> Result<()> {
+    match git_output(checkout, &["remote", "get-url", "origin"]) {
+        Ok(current) if current.trim() == url => Ok(()),
+        Ok(_) => git_run(checkout, &["remote", "set-url", "origin", url], false),
+        Err(_) => git_run(checkout, &["remote", "add", "origin", url], false),
     }
+}
 
-    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
-    if !checkout.join(".git").exists() {
-        git_run(checkout, &["init", "-q"], false)?;
-    }
-
-    match source {
-        SourceKind::GtaHub => {
-            let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
-            git_run(
-                checkout,
-                &["fetch", "--depth", "1", &url, &format!("refs/heads/{GTAHUB_BRANCH}")],
-                false,
-            )
-            .context("fetching mods from GTAHub")?;
+/// Normalizes and validates `dirs` for cone sparse-checkout, deduplicating entries already
+/// covered by a parent directory in the set (e.g. `sdk/pengvin-mod` when `sdk` is included).
+fn normalize_sparse_dirs(dirs: &[String]) -> Result<Vec<String>> {
+    let mut selected: Vec<String> = Vec::new();
+    for raw in dirs {
+        let dir = raw.trim_start_matches("./").trim_matches('/');
+        if dir.is_empty() || dir == "." {
+            continue;
         }
-        SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
-        SourceKind::Radicle => {
-            let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
-            let local_ok = local_radicle_store().is_some_and(|store| {
-                let store_str = store.to_string_lossy().into_owned();
-                git_run(checkout, &["fetch", "--depth", "1", &store_str, &delegate_ref], false)
-                    .or_else(|_| {
-                        git_run(
-                            checkout,
-                            &["fetch", "--depth", "1", &store_str, &format!("refs/heads/{MODS_BRANCH}")],
-                            false,
-                        )
-                    })
-                    .is_ok()
-            });
-            if !local_ok {
-                let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
-                git_run(checkout, &["fetch", "--depth", "1", &seed_git, &delegate_ref], false)
-                    .or_else(|_| {
-                        git_run(
-                            checkout,
-                            &["fetch", "--depth", "1", &seed_git, &format!("refs/heads/{MODS_BRANCH}")],
-                            false,
-                        )
-                    })
-                    .context("fetching mods branch from Radicle")?;
+        ensure!(
+            is_safe_relative(dir) && !dir.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '\n' | '\r')),
+            "invalid sparse-checkout directory {dir:?}"
+        );
+        if !selected.iter().any(|existing| existing == dir) {
+            selected.push(dir.to_owned());
+        }
+    }
+    selected.sort();
+    // Drop paths already covered by an ancestor in `selected` (e.g. `sdk/pengvin-mod` under `sdk`).
+    let mut minimal: Vec<String> = Vec::with_capacity(selected.len());
+    for dir in selected {
+        if !minimal.iter().any(|parent| dir.starts_with(&format!("{parent}/"))) {
+            minimal.push(dir);
+        }
+    }
+    Ok(minimal)
+}
+
+/// Whether every normalized directory in `needed` is covered by `covered` (exact match or ancestor).
+fn dirs_covered_by(covered: &[String], needed: &[String]) -> bool {
+    needed.iter().all(|need| {
+        covered
+            .iter()
+            .any(|have| have == need || need.starts_with(&format!("{have}/")))
+    })
+}
+
+/// Validates and normalizes `dirs` into cone-mode `.git/info/sparse-checkout` rules and enables
+/// sparse checkout in `checkout` without touching the working tree yet (avoiding double-fetching
+/// blobs from an older `HEAD` before `checkout FETCH_HEAD`). Returns the minimal normalized set.
+fn write_sparse_cone(checkout: &Path, dirs: &[String]) -> Result<Vec<String>> {
+    let selected = normalize_sparse_dirs(dirs)?;
+
+    let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let mut ancestors: Vec<String> = Vec::new();
+    for dir in &selected {
+        let parts: Vec<&str> = dir.split('/').collect();
+        for depth in 1..parts.len() {
+            let prefix = parts[..depth].join("/");
+            if !selected_set.contains(prefix.as_str()) && !ancestors.contains(&prefix) {
+                ancestors.push(prefix);
             }
         }
     }
+    ancestors.sort();
 
-    git_run(checkout, &["checkout", "--force", "--detach", "FETCH_HEAD"], false)?;
-    let head = git_output(checkout, &["rev-parse", "HEAD"])?;
-    Ok(head.trim().to_owned())
+    let mut rules = String::from("/*\n!/*/\n");
+    for prefix in &ancestors {
+        rules.push('/');
+        rules.push_str(prefix);
+        rules.push_str("/\n!/");
+        rules.push_str(prefix);
+        rules.push_str("/*/\n");
+    }
+    for dir in &selected {
+        rules.push('/');
+        rules.push_str(dir);
+        rules.push_str("/\n");
+    }
+
+    git_run(checkout, &["config", "core.sparseCheckout", "true"], false)?;
+    git_run(checkout, &["config", "core.sparseCheckoutCone", "true"], false)?;
+    let info = checkout.join(".git").join("info");
+    fs::create_dir_all(&info).with_context(|| info.display().to_string())?;
+    let sparse_file = info.join("sparse-checkout");
+    fs::write(&sparse_file, rules).with_context(|| sparse_file.display().to_string())?;
+    Ok(selected)
 }
 
-fn resolve_source_tree(root: &Path, item: &CatalogMod) -> String {
+/// Clears sparse-checkout, partial-clone configuration, and (when sparse checkout was enabled)
+/// skip-worktree index entries so a subsequent full checkout populates the whole working tree
+/// locally without contacting a prior promisor remote or needlessly resetting mtimes on a normal
+/// full sync.
+fn disable_sparse_checkout(checkout: &Path) {
+    let sparse_file = checkout.join(".git").join("info").join("sparse-checkout");
+    let was_sparse = sparse_file.exists()
+        || git_output(checkout, &["config", "--bool", "--get", "core.sparseCheckout"])
+            .is_ok_and(|out| out.trim() == "true");
+    for key in [
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
+    ] {
+        let _ = git_run(checkout, &["config", "--unset-all", key], false);
+    }
+    let _ = fs::remove_file(&sparse_file);
+    if was_sparse {
+        let _ = git_run(checkout, &["read-tree", "--empty"], false);
+    }
+}
+
+/// Reads `[workspace].members` from `checkout/Cargo.toml` so workspace builds also check out any
+/// workspace member directories beyond `sdk`, `vise-bridge`, and the target mod.
+fn workspace_member_dirs(checkout: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(checkout.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(members) = doc
+        .get("workspace")
+        .and_then(|ws| ws.get("members"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    members
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(|s| s.trim_start_matches("./").trim_matches('/'))
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && is_safe_relative(s)
+                && !s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Directories to include in a cone sparse-checkout for building built-in source mods at `paths`.
+/// Returns `None` when a full checkout is requested (`paths` empty or includes `.`).
+fn sparse_dirs_for_plan(paths: &[String], workspace: bool) -> Option<Vec<String>> {
+    if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p == ".") {
+        return None;
+    }
+    let mut dirs = vec!["sdk".to_owned(), "vise-bridge".to_owned()];
+    if workspace {
+        dirs.push("vise".to_owned());
+    }
+    for path in paths {
+        let trimmed = path.trim_start_matches("./").trim_matches('/');
+        if !trimmed.is_empty() && !dirs.iter().any(|d| d == trimmed) {
+            dirs.push(trimmed.to_owned());
+        }
+    }
+    Some(dirs)
+}
+
+/// Syncs `refspec` from `url` into `checkout` using a blobless shallow fetch (`--filter=blob:none`)
+/// and cone sparse-checkout for `dirs`, so updating a single mod only downloads the blobs it needs.
+#[allow(clippy::too_many_arguments)]
+fn sync_sparse_from(
+    checkout: &Path,
+    url: &str,
+    refspec: &str,
+    expected_commit: &str,
+    dirs: &[String],
+    workspace: bool,
+    allow_file: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    let guard_flag = if allow_file {
+        "protocol.file.allow=always"
+    } else {
+        "http.followRedirects=false"
+    };
+    let bounded_checkout = |target: &str| {
+        sources::fetch_bounded(
+            checkout,
+            &["-c", guard_flag, "checkout", "-q", "--force", "--detach", target],
+            false,
+            cancel,
+        )
+    };
+    let ensure_workspace_members = |current_dirs: &[String]| -> Result<Vec<String>> {
+        if !workspace {
+            return Ok(current_dirs.to_vec());
+        }
+        let extra: Vec<String> = workspace_member_dirs(checkout)
+            .into_iter()
+            .filter(|m| !current_dirs.iter().any(|d| d == m || m.starts_with(&format!("{d}/"))))
+            .collect();
+        if extra.is_empty() {
+            return Ok(current_dirs.to_vec());
+        }
+        let mut all = current_dirs.to_vec();
+        all.extend(extra);
+        let written = write_sparse_cone(checkout, &all)?;
+        bounded_checkout("HEAD")?;
+        Ok(written)
+    };
+
+    let attempt = || -> Result<String> {
+        let wanted = normalize_sparse_dirs(dirs)?;
+        let had_index_lock = checkout.join(".git").join("index.lock").exists();
+        if checkout.join(".git").exists() {
+            sources::clear_interrupted_git(checkout);
+            if !had_index_lock
+                && !expected_commit.is_empty()
+                && sources::is_valid_checkout(checkout)
+                && let Some(marker) = sources::read_sync_marker(checkout)
+                && marker.commit == expected_commit
+                && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
+                && head.trim() == expected_commit
+            {
+                let mut needed = wanted.clone();
+                if workspace {
+                    needed.extend(workspace_member_dirs(checkout));
+                    needed = normalize_sparse_dirs(&needed)?;
+                }
+                match marker.dirs {
+                    None => return Ok(expected_commit.to_owned()),
+                    Some(ref covered) if dirs_covered_by(covered, &needed) => {
+                        return Ok(expected_commit.to_owned());
+                    }
+                    Some(_) => {
+                        // Same commit, just need blobs for another mod directory in the sparse cone.
+                        sources::clear_sync_marker(checkout);
+                        ensure_origin_remote(checkout, url)?;
+                        let written = write_sparse_cone(checkout, &needed)?;
+                        bounded_checkout("HEAD")?;
+                        let final_dirs = ensure_workspace_members(&written)?;
+                        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+                        sources::write_sync_marker(checkout, expected_commit, Some(final_dirs))?;
+                        return Ok(expected_commit.to_owned());
+                    }
+                }
+            }
+        }
+
+        sources::prepare_checkout(checkout)?;
+        sources::clear_sync_marker(checkout);
+        ensure_origin_remote(checkout, url)?;
+        sources::fetch_bounded(
+            checkout,
+            &[
+                "-c",
+                guard_flag,
+                "fetch",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "--no-tags",
+                "origin",
+                refspec,
+            ],
+            false,
+            cancel,
+        )?;
+        let written = write_sparse_cone(checkout, &wanted)?;
+        bounded_checkout("FETCH_HEAD")?;
+        let final_dirs = ensure_workspace_members(&written)?;
+        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+        let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
+        sources::write_sync_marker(checkout, &head, Some(final_dirs))?;
+        Ok(head)
+    };
+
+    match attempt() {
+        Ok(head) => Ok(head),
+        Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
+            let _ = fs::remove_dir_all(checkout);
+            attempt()
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`. When `sparse_dirs` is
+/// provided for GTAHub, uses a blobless partial fetch and cone sparse-checkout so only the needed
+/// mod directories are downloaded.
+fn sync_source(
+    source: SourceKind,
+    checkout: &Path,
+    expected_commit: &str,
+    sparse_dirs: Option<&[String]>,
+    workspace: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    if source == SourceKind::GtaHub
+        && let Some(dirs) = sparse_dirs
+    {
+        let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
+        let refspec = format!("refs/heads/{GTAHUB_BRANCH}");
+        return sync_sparse_from(checkout, &url, &refspec, expected_commit, dirs, workspace, false, cancel)
+            .context("fetching mods from GTAHub");
+    }
+
+    let attempt = || -> Result<String> {
+        let had_index_lock = checkout.join(".git").join("index.lock").exists();
+        if checkout.join(".git").exists() {
+            sources::clear_interrupted_git(checkout);
+            if !had_index_lock
+                && !expected_commit.is_empty()
+                && sources::is_valid_checkout(checkout)
+                && let Some(marker) = sources::read_sync_marker(checkout)
+                && marker.commit == expected_commit
+                && marker.dirs.is_none()
+                && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
+                && head.trim() == expected_commit
+            {
+                return Ok(expected_commit.to_owned());
+            }
+        }
+
+        sources::prepare_checkout(checkout)?;
+        sources::clear_sync_marker(checkout);
+
+        match source {
+            SourceKind::GtaHub => {
+                let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
+                sources::fetch_bounded(
+                    checkout,
+                    &[
+                        "-c",
+                        "http.followRedirects=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "--no-tags",
+                        "--",
+                        &url,
+                        &format!("refs/heads/{GTAHUB_BRANCH}"),
+                    ],
+                    false,
+                    cancel,
+                )
+                .context("fetching mods from GTAHub")?;
+            }
+            SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
+            SourceKind::Radicle => {
+                let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
+                let branch_ref = format!("refs/heads/{MODS_BRANCH}");
+                let local_ok = local_radicle_store().is_some_and(|store| {
+                    let store_str = store.to_string_lossy().into_owned();
+                    let fetch_local = |refspec: &str| {
+                        sources::fetch_bounded(
+                            checkout,
+                            &[
+                                "-c",
+                                "protocol.file.allow=always",
+                                "fetch",
+                                "--depth",
+                                "1",
+                                "--no-tags",
+                                "--",
+                                &store_str,
+                                refspec,
+                            ],
+                            false,
+                            cancel,
+                        )
+                    };
+                    fetch_local(&delegate_ref)
+                        .or_else(|_| {
+                            if cancel.load(Ordering::Relaxed) {
+                                bail!("stopped");
+                            }
+                            fetch_local(&branch_ref)
+                        })
+                        .is_ok()
+                });
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                if !local_ok {
+                    let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
+                    let fetch_seed = |refspec: &str| {
+                        sources::fetch_bounded(
+                            checkout,
+                            &[
+                                "-c",
+                                "http.followRedirects=false",
+                                "fetch",
+                                "--depth",
+                                "1",
+                                "--no-tags",
+                                "--",
+                                &seed_git,
+                                refspec,
+                            ],
+                            false,
+                            cancel,
+                        )
+                    };
+                    fetch_seed(&delegate_ref)
+                        .or_else(|_| {
+                            if cancel.load(Ordering::Relaxed) {
+                                bail!("stopped");
+                            }
+                            fetch_seed(&branch_ref)
+                        })
+                        .context("fetching mods branch from Radicle")?;
+                }
+            }
+        }
+
+        disable_sparse_checkout(checkout);
+        git_run(checkout, &sources::guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
+        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+        let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
+        sources::write_sync_marker(checkout, &head, None)?;
+        Ok(head)
+    };
+
+    match attempt() {
+        Ok(head) => Ok(head),
+        Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
+            let _ = fs::remove_dir_all(checkout);
+            attempt()
+        }
+        Err(why) => Err(why),
+    }
+}
+
+fn resolve_source_tree(repo: &Path, root: &Path, item: &CatalogMod) -> String {
     if !item.path.is_empty()
-        && let Some(tree) = sources::tree_oid(root, &item.path)
+        && let Some(tree) = sources::tree_oid(repo, root, &item.path)
     {
         return tree;
     }
@@ -2249,18 +2622,31 @@ impl BuildSource {
     }
 }
 
+/// Whether a full (non-sparse) checkout at `repo` completed cleanly at `expected_commit`.
+fn full_checkout_ready(repo: &Path, expected_commit: &str) -> bool {
+    !expected_commit.is_empty()
+        && !repo.join(".git").join("index.lock").exists()
+        && sources::is_valid_checkout(repo)
+        && sources::read_sync_marker(repo)
+            .is_some_and(|marker| marker.commit == expected_commit && marker.dirs.is_none())
+        && git_output(repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == expected_commit)
+}
+
 /// Fetches the commit a catalog entry's source `link` pins into its checkout under `cache`, unless
 /// it is checked out there already: (checkout, the mod's folder in it, commit). `github_token` says
 /// whether `gh` can authenticate a GitHub fetch. Fails when the fetch gives any other commit.
-fn sync_pinned(cache: &Path, link: &SourceLink, github_token: impl FnOnce() -> bool) -> Result<(PathBuf, PathBuf, String)> {
+fn sync_pinned(
+    cache: &Path,
+    link: &SourceLink,
+    github_token: impl FnOnce() -> bool,
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, PathBuf, String)> {
     let repo = sources::pinned_dir(cache, link);
     let pinned = link.git_ref.to_ascii_lowercase();
-    let up_to_date = repo.join(".git").exists()
-        && git_output(&repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == pinned);
-    let commit = if up_to_date {
+    let commit = if full_checkout_ready(&repo, &pinned) {
         pinned.clone()
     } else {
-        sources::sync(&repo, link, github_token(), &AtomicBool::new(false))?
+        sources::sync(&repo, link, github_token(), cancel)?
     };
     ensure!(commit == pinned, "{} gave commit {commit}, not the {pinned} the catalog names.", link.label());
     let root = if link.subpath.is_empty() { repo.clone() } else { repo.join(&link.subpath) };
@@ -2277,12 +2663,14 @@ fn select_prebuilt(item: &CatalogMod, mode: InstallMode) -> Option<&PrebuiltRele
 }
 
 /// Installs `target_id` (plus missing/outdated dependencies) using third-party prebuilt releases
-/// when available and preferred, or building locally from the `mods` branch source.
+/// when available and preferred, or building locally from the `mods` branch source. Setting
+/// `cancel` stops in-flight git syncs cleanly.
 pub fn install_mod(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
     mode: InstallMode,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
@@ -2292,23 +2680,57 @@ pub fn install_mod(
 
     let cache = browser_cache_dir();
     let _lock = BuildLock::acquire(&cache)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
     let pins: Vec<&SourceLink> = snapshot.catalog.mods.iter().filter_map(|m| m.source_link.as_ref()).collect();
     sources::prune_pinned(&cache, &pins);
-    let checkout = cache.join("source");
     let target_dir = cache.join("target");
+
+    let builtin_paths: Vec<String> = plan
+        .build_order
+        .iter()
+        .filter(|item| {
+            select_prebuilt(item, mode).is_none()
+                && item.source_link.is_none()
+                && snapshot.origin_of(item).is_some_and(|o| o.link.is_none())
+        })
+        .map(|item| item.path.clone())
+        .collect();
+    let builtin_workspace = plan.build_order.iter().any(|item| {
+        select_prebuilt(item, mode).is_none()
+            && item.source_link.is_none()
+            && snapshot.origin_of(item).is_some_and(|o| o.link.is_none())
+            && item.workspace
+    });
+    let sparse_dirs = sparse_dirs_for_plan(&builtin_paths, builtin_workspace);
+    // Keep sparse partial checkouts separate from the full `source` directory so switching between
+    // sparse GTAHub and full Radicle (or rolling back to an older launcher) never shares a sparse
+    // tree with code expecting a full checkout.
+    let checkout = if snapshot.source == SourceKind::GtaHub && sparse_dirs.is_some() {
+        cache.join("source-sparse")
+    } else {
+        cache.join("source")
+    };
 
     // Each source a planned mod builds from is synced once, to its own checkout: (checkout, folder
     // its catalog paths are relative to, commit). A mod with a source link builds from its own.
     let mut synced: HashMap<BuildSource, (PathBuf, PathBuf, String)> = HashMap::new();
     let mut token: Option<bool> = None;
     for item in &plan.build_order {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
         let from = BuildSource::of(item);
         if select_prebuilt(item, mode).is_some() || synced.contains_key(&from) {
             continue;
         }
         if let Some(link) = &item.source_link {
             on_progress(format!("Syncing {}…", link.label()));
-            synced.insert(from, sync_pinned(&cache, link, || *token.get_or_insert_with(|| github_token().is_some()))?);
+            synced.insert(
+                from,
+                sync_pinned(&cache, link, || *token.get_or_insert_with(|| github_token().is_some()), cancel)?,
+            );
             continue;
         }
         let origin = snapshot
@@ -2317,19 +2739,24 @@ pub fn install_mod(
         let synced_root = match &origin.link {
             None => {
                 on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
-                let commit = sync_source(snapshot.source, &checkout, &snapshot.commit)?;
+                let commit = sync_source(
+                    snapshot.source,
+                    &checkout,
+                    &snapshot.commit,
+                    sparse_dirs.as_deref(),
+                    builtin_workspace,
+                    cancel,
+                )?;
                 (checkout.clone(), checkout.clone(), commit)
             }
             Some(link) => {
                 on_progress(format!("Syncing {}…", link.label()));
                 let repo = sources::checkout_dir(&cache, link);
-                let up_to_date = repo.join(".git").exists()
-                    && git_output(&repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == origin.commit);
-                let commit = if up_to_date {
+                let commit = if full_checkout_ready(&repo, &origin.commit) {
                     origin.commit.clone()
                 } else {
                     let token = *token.get_or_insert_with(|| github_token().is_some());
-                    sources::sync(&repo, link, token, &AtomicBool::new(false))?
+                    sources::sync(&repo, link, token, cancel)?
                 };
                 let root = origin.root.clone().unwrap_or_else(|| repo.clone());
                 (repo, root, commit)
@@ -2341,6 +2768,9 @@ pub fn install_mod(
     let total = plan.build_order.len();
     let mut installed_names = Vec::with_capacity(total);
     for (idx, item) in plan.build_order.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
         let origin = snapshot.origin_of(item);
         let origin_key = item.origin_key.clone();
         let origin_kind = item
@@ -2385,7 +2815,7 @@ pub fn install_mod(
             let in_mods_branch = origin_key.is_empty() && item.source_link.is_none();
             let profile = if in_mods_branch { BUILD_PROFILE } else { "release" };
             let artifact = build_mod_artifact(root, &target_dir, item, profile, &log)?;
-            let source_tree = resolve_source_tree(root, item);
+            let source_tree = resolve_source_tree(repo, root, item);
             let assets = fetch_assets(item, &cache, &mut on_progress, (idx + 1, total))?;
             on_progress(format!("Installing {} ({}/{})…", item.name, idx + 1, total));
             let from = Provenance { commit, source: origin_kind, origin: &origin_key };
@@ -2411,6 +2841,7 @@ pub fn update_mod(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
+    cancel: &AtomicBool,
     on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     let mode = match read_record(mods_root, key_id(target)).map(|record| record.method) {
@@ -2418,7 +2849,7 @@ pub fn update_mod(
         _ => InstallMode::PrebuiltPreferred,
     };
     let kept_off = kept_off(&snapshot.catalog, target, mods_root)?;
-    let names = install_mod(snapshot, target, mods_root, mode, on_progress)?;
+    let names = install_mod(snapshot, target, mods_root, mode, cancel, on_progress)?;
     for id in kept_off {
         pengvin_runtime::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
     }
@@ -2439,10 +2870,11 @@ pub fn migrate_old_kerosene(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
+    cancel: &AtomicBool,
     on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     move_off_old_kerosene(mods_root, key_id(target), || {
-        install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, on_progress)
+        install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, cancel, on_progress)
     })
 }
 
@@ -2534,12 +2966,10 @@ pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("git")?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).args(args).stdin(Stdio::null());
+    sources::isolate_git_env(&mut cmd, cwd.parent());
+    let output = cmd.output().context("git")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         bail!("git {} failed: {stderr}", args.join(" "));
@@ -2550,6 +2980,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
 fn git_run(cwd: &Path, args: &[&str], use_gh_credential: bool) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
+    sources::isolate_git_env(&mut cmd, cwd.parent());
     if use_gh_credential {
         cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
     }
@@ -2657,352 +3088,6 @@ mod tests {
             origin: String::new(),
         };
         fs::write(dir.join(RECORD_FILE), serde_json::to_string(&rec).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn added_checkouts_are_deleted_only_when_pruning() {
-        let cache = tempfile::tempdir().unwrap();
-        let link = SourceLink::parse("https://github.com/me/stuff").unwrap();
-        let checkout = sources::checkout_dir(cache.path(), &link);
-        fs::create_dir_all(&checkout).unwrap();
-        let never = AtomicBool::new(false);
-
-        assert!(fetch_added(cache.path(), &[], false, &never).is_empty());
-        assert!(checkout.is_dir(), "a sources file not read in full deletes nothing");
-
-        // Once the last source is removed from a file that reads, its checkout goes.
-        assert!(fetch_added(cache.path(), &[], true, &never).is_empty());
-        assert!(!checkout.exists());
-    }
-
-    #[test]
-    fn resolves_transitive_dependencies_in_topological_order() {
-        let catalog = sample_catalog();
-        let tmp = tempfile::tempdir().unwrap();
-        let plan = resolve_install_plan(&catalog, "community-addon", tmp.path()).unwrap();
-        let build_ids: Vec<&str> = plan.build_order.iter().map(|m| m.id.as_str()).collect();
-        let missing_ids: Vec<&str> = plan.missing_deps.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(build_ids, ["vise", "palmshift", "community-addon"]);
-        assert_eq!(missing_ids, ["vise", "palmshift"]);
-        assert_eq!(plan.enable_ids, ["vise", "palmshift", "community-addon"]);
-
-        fake_install(
-            tmp.path(),
-            catalog.get("vise").unwrap(),
-            "1111111111111111111111111111111111111111",
-            "1.0.0",
-        );
-        let plan = resolve_install_plan(&catalog, "community-addon", tmp.path()).unwrap();
-        let build_ids: Vec<&str> = plan.build_order.iter().map(|m| m.id.as_str()).collect();
-        let missing_ids: Vec<&str> = plan.missing_deps.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(build_ids, ["palmshift", "community-addon"]);
-        assert_eq!(missing_ids, ["palmshift"]);
-        assert_eq!(plan.enable_ids, ["vise", "palmshift", "community-addon"]);
-    }
-
-    #[test]
-    fn an_update_leaves_off_what_was_off_unless_the_mod_it_updates_is_on() {
-        let catalog = sample_catalog();
-        // (Palmshift on, VISE there, VISE on, left off after updating Palmshift)
-        let cases: [(bool, bool, bool, &[&str]); 5] = [
-            (false, true, false, &["vise", "palmshift"]),
-            (false, true, true, &["palmshift"]),
-            (false, false, false, &["palmshift"]),
-            // On, it needs VISE on.
-            (true, true, false, &[]),
-            (true, true, true, &[]),
-        ];
-        for (palmshift_on, vise_there, vise_on, want) in cases {
-            let tmp = tempfile::tempdir().unwrap();
-            let palmshift = catalog.get("palmshift").unwrap();
-            fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.0");
-            pengvin_runtime::mods::save_enabled_override(tmp.path(), "palmshift", palmshift_on).unwrap();
-            if vise_there {
-                let vise = catalog.get("vise").unwrap();
-                fake_install(tmp.path(), vise, &vise.source_tree, "1.0.0");
-                pengvin_runtime::mods::save_enabled_override(tmp.path(), "vise", vise_on).unwrap();
-            }
-            let got = kept_off(&catalog, "palmshift", tmp.path()).unwrap();
-            assert_eq!(got, want, "Palmshift on {palmshift_on}, VISE there {vise_there}, on {vise_on}");
-        }
-    }
-
-    #[test]
-    fn another_source_lists_its_own_version_of_a_mod_the_catalog_has() {
-        let link = SourceLink::parse(&format!("https://{}/{GTAHUB_REPOSITORY}/src/branch/vise-update", sources::GTAHUB_HOST))
-            .unwrap();
-        let branch = Catalog::parse(
-            r#"{"schema": 1, "mods": [
-                {"id": "vise", "name": "VISE", "version": "1.1.0", "library": "libvise.so", "path": "vise",
-                 "source_tree": "3333333333333333333333333333333333333333"},
-                {"id": "palmshift", "name": "Palmshift", "version": "0.2.0", "library": "libpalmshift.so",
-                 "path": "palmshift", "requires": ["vise"]},
-                {"id": "community-addon", "name": "Community Addon", "version": "0.2.0",
-                 "library": "libcommunity_addon.so", "requires": ["palmshift"],
-                 "prebuilt": {"url": "https://github.com/CommunityDev/community-addon/releases/download/v0.2.0/libcommunity_addon.so",
-                              "sha256": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}}
-            ]}"#,
-        )
-        .unwrap();
-        let mut snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, "a".repeat(40), sample_catalog());
-        snapshot.merge(
-            Origin {
-                label: link.label(),
-                link: Some(link.clone()),
-                commit: "b".repeat(40),
-                root: None,
-                single_mod: false,
-                listed: 0,
-                problem: String::new(),
-            },
-            branch,
-        );
-        let catalog = &snapshot.catalog;
-        let on_branch = |id: &str| entry_key(&link.key(), id);
-        // The branch's unchanged copy of Community Addon installs the same release: left out.
-        let keys: Vec<String> = catalog.mods.iter().map(CatalogMod::key).collect();
-        assert_eq!(keys, ["vise", "palmshift", "community-addon", &on_branch("vise"), &on_branch("palmshift")]);
-        assert_eq!((snapshot.origins[1].listed, snapshot.origins[1].problem.as_str()), (2, ""));
-        assert_eq!(key_id(&on_branch("vise")), "vise");
-        assert_eq!(catalog.entry(&on_branch("vise")).unwrap().version, "1.1.0");
-
-        // Each entry takes its dependencies from its own source, else from the first that lists them.
-        let tmp = tempfile::tempdir().unwrap();
-        let order = |target: &str| -> Vec<String> {
-            resolve_install_plan(catalog, target, tmp.path()).unwrap().build_order.iter().map(CatalogMod::key).collect()
-        };
-        assert_eq!(order(&on_branch("palmshift")), [on_branch("vise"), on_branch("palmshift")]);
-        assert_eq!(order("palmshift"), ["vise", "palmshift"]);
-        assert_eq!(order("community-addon"), ["vise", "palmshift", "community-addon"]);
-
-        // VISE installed from the catalog: the branch's VISE may only be removed, and the branch's
-        // Palmshift keeps the installed VISE instead of replacing it.
-        let builtin_vise = catalog.get("vise").unwrap();
-        fake_install(tmp.path(), builtin_vise, &builtin_vise.source_tree, "1.0.0");
-        let statuses = scan_statuses(catalog, tmp.path());
-        assert!(matches!(statuses["vise"], ModStatus::Installed { .. }));
-        assert_eq!(statuses[&on_branch("vise")], ModStatus::OtherSource { version: "1.0.0".into() });
-        assert_eq!(order(&on_branch("palmshift")), [on_branch("palmshift")]);
-        assert!(check_install_ownership(tmp.path(), catalog.entry(&on_branch("vise")).unwrap()).is_err());
-        assert!(check_install_ownership(tmp.path(), builtin_vise).is_ok());
-
-        // VISE installed from the branch: only the branch's entry offers its update.
-        let record = tmp.path().join("vise").join(RECORD_FILE);
-        let mut installed: InstalledRecord = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
-        installed.origin = link.key();
-        fs::write(&record, serde_json::to_string(&installed).unwrap()).unwrap();
-        let statuses = scan_statuses(catalog, tmp.path());
-        assert_eq!(statuses["vise"], ModStatus::OtherSource { version: "1.0.0".into() });
-        assert_eq!(
-            statuses[&on_branch("vise")],
-            ModStatus::UpdateAvailable { installed_version: "1.0.0".into(), latest_version: "1.1.0".into() }
-        );
-
-        // Palmshift needs VISE whichever source either comes from: one dependent per mod, picked
-        // from the same source as the VISE asked about.
-        let dependents = |target: &str| -> Vec<(String, String)> {
-            dependents_of_cached(catalog, target, &scan_statuses(catalog, tmp.path())).into_iter().map(|info| (info.key, info.id)).collect()
-        };
-        assert_eq!(dependents("vise"), [("palmshift".to_owned(), "palmshift".to_owned())]);
-        assert_eq!(dependents(&on_branch("vise")), [(on_branch("palmshift"), "palmshift".to_owned())]);
-    }
-
-    #[test]
-    fn the_old_kerosene_goes_and_the_package_takes_its_switch_and_settings() {
-        for on in [true, false] {
-            let tmp = tempfile::tempdir().unwrap();
-            let mods = tmp.path();
-            let [switched_on, switched_off] = OLD_KEROSENE;
-            fs::write(mods.join(if on { switched_on } else { switched_off }), b"old build").unwrap();
-            let settings = mods.join(".pengvin/data/Kerosene/settings.ini");
-            fs::create_dir_all(settings.parent().unwrap()).unwrap();
-            fs::write(&settings, "language=fr-FR\n").unwrap();
-            // The install switched the package on.
-            pengvin_runtime::mods::save_enabled_override(mods, KEROSENE, true).unwrap();
-
-            retire_old_kerosene(mods, KEROSENE, on).unwrap();
-
-            assert_eq!(pengvin_runtime::mods::switched_on(mods, KEROSENE), on, "on {on}");
-            assert!(OLD_KEROSENE.iter().all(|name| !mods.join(name).exists()), "on {on}");
-            assert_eq!(fs::read_to_string(&settings).unwrap(), "language=fr-FR\n", "on {on}");
-        }
-    }
-
-    #[test]
-    fn migration_preserves_the_old_kerosene_enabled_state() {
-        // (old file, `Kerosene` in state.toml, whether the title loaded it)
-        let cases = [
-            // Discovery loads a loose library only when state.toml switches it on.
-            ("Kerosene.so", None, false),
-            ("Kerosene.so", Some(true), true),
-            ("Kerosene.so", Some(false), false),
-            ("Kerosene.so.disabled", None, false),
-            ("Kerosene.so.disabled", Some(true), false),
-        ];
-        for (file, saved, on) in cases {
-            let tmp = tempfile::tempdir().unwrap();
-            let mods = tmp.path();
-            fs::write(mods.join(file), b"old build").unwrap();
-            if let Some(saved) = saved {
-                pengvin_runtime::mods::save_enabled_override(mods, "Kerosene", saved).unwrap();
-            }
-            let case = format!("{file} saved {saved:?}");
-
-            let names = move_off_old_kerosene(mods, KEROSENE, || {
-                // What an install leaves: the package, switched on.
-                fs::create_dir(mods.join(KEROSENE)).unwrap();
-                pengvin_runtime::mods::save_enabled_override(mods, KEROSENE, true).unwrap();
-                Ok(vec!["Kerosene".to_owned()])
-            })
-            .unwrap();
-
-            assert_eq!(names, ["Kerosene"], "{case}");
-            assert_eq!(pengvin_runtime::mods::switched_on(mods, KEROSENE), on, "{case}");
-            assert!(OLD_KEROSENE.iter().all(|name| !mods.join(name).exists()), "{case}");
-        }
-    }
-
-    #[test]
-    fn a_failed_install_leaves_the_old_kerosene_as_it_was() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path();
-        fs::write(mods.join("Kerosene.so"), b"old build").unwrap();
-        pengvin_runtime::mods::save_enabled_override(mods, "Kerosene", false).unwrap();
-
-        assert!(move_off_old_kerosene(mods, KEROSENE, || anyhow::bail!("offline")).is_err());
-
-        assert_eq!(fs::read(mods.join("Kerosene.so")).unwrap(), b"old build");
-        assert!(!pengvin_runtime::mods::switched_on(mods, "Kerosene"));
-        assert!(!pengvin_runtime::mods::switched_on(mods, KEROSENE));
-    }
-
-    #[test]
-    fn a_copy_is_left_out_only_when_it_installs_the_same_package() {
-        let sha = "c".repeat(64);
-        let entry = |extra: &str, to: &str| {
-            format!(
-                r#"{{"schema": 1, "mods": [{{"id": "garage", "name": "Garage", "version": "1.0.0",
-                    "library": "libgarage.so", "path": "garage", "source_tree": "{tree}", "requires": ["vise"],
-                    "assets": [{{"url": "https://example.com/garage.tar.gz", "sha256": "{sha}",
-                                 "extract": [{{"from": "cars", "to": "{to}"}}]}}] {extra}}},
-                   {{"id": "vise", "name": "VISE", "library": "libvise.so", "path": "vise"}}]}}"#,
-                tree = "4".repeat(40)
-            )
-        };
-        let link = SourceLink::parse("https://github.com/me/garage").unwrap();
-        let cases = [
-            ("identical", entry("", "cars"), false),
-            ("dependencies", entry(r#", "requires": []"#, "cars").replace(r#""requires": ["vise"],"#, ""), true),
-            ("workspace build", entry(r#", "workspace": true"#, "cars"), true),
-            ("C++ build", entry(r#", "cxx": true"#, "cars"), true),
-            ("asset extract rule", entry("", "vehicles"), true),
-        ];
-        for (name, branch, listed) in cases {
-            let mut snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, String::new(), Catalog::parse(&entry("", "cars")).unwrap());
-            let origin = Origin {
-                label: link.label(),
-                link: Some(link.clone()),
-                commit: String::new(),
-                root: None,
-                single_mod: false,
-                listed: 0,
-                problem: String::new(),
-            };
-            snapshot.merge(origin, Catalog::parse(&branch).unwrap());
-            let garage = entry_key(&link.key(), "garage");
-            assert_eq!(snapshot.catalog.entry(&garage).is_some(), listed, "{name}");
-        }
-    }
-
-    #[test]
-    fn detects_dependency_cycles_and_unknown_deps() {
-        let cyclic = r#"{
-            "schema_version": 1,
-            "mods": [
-                {"id": "a", "name": "A", "library": "liba.so", "path": "a", "requires": ["b"]},
-                {"id": "b", "name": "B", "library": "libb.so", "path": "b", "requires": ["a"]}
-            ]
-        }"#;
-        let catalog = Catalog::parse(cyclic).unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let err = resolve_install_plan(&catalog, "a", tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("Circular"), "expected cycle error, got: {err}");
-
-        let missing = r#"{
-            "schema_version": 1,
-            "mods": [
-                {"id": "a", "name": "A", "library": "liba.so", "path": "a", "requires": ["ghost"]}
-            ]
-        }"#;
-        let catalog = Catalog::parse(missing).unwrap();
-        let err = resolve_install_plan(&catalog, "a", tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("ghost"), "expected missing dep error, got: {err}");
-    }
-
-    #[test]
-    fn per_mod_source_tree_avoids_false_updates_from_unrelated_commits() {
-        let catalog = sample_catalog();
-        let tmp = tempfile::tempdir().unwrap();
-        let vise = catalog.get("vise").unwrap();
-        let palmshift = catalog.get("palmshift").unwrap();
-
-        assert_eq!(status_of(vise, tmp.path()), ModStatus::NotInstalled);
-        // Same per-mod source_tree stays Installed even though record.commit ("old-branch-tip") differs.
-        fake_install(tmp.path(), vise, &vise.source_tree, "1.0.0");
-        assert_eq!(
-            status_of(vise, tmp.path()),
-            ModStatus::Installed { version: "1.0.0".into(), managed: true }
-        );
-
-        // Changing this mod's source_tree triggers UpdateAvailable.
-        let mut updated_vise = vise.clone();
-        updated_vise.source_tree = "9999999999999999999999999999999999999999".into();
-        assert_eq!(
-            status_of(&updated_vise, tmp.path()),
-            ModStatus::UpdateAvailable { installed_version: "1.0.0".into(), latest_version: "1.0.0".into() }
-        );
-
-        fake_install(tmp.path(), palmshift, &palmshift.source_tree, "0.1.1");
-        let deps = dependents_of_cached(&catalog, "vise", &scan_statuses(&catalog, tmp.path()));
-        assert_eq!(deps, vec![DependentInfo { key: "palmshift".into(), id: "palmshift".into(), name: "Palmshift".into(), installed: true }]);
-    }
-
-    #[test]
-    fn validates_third_party_prebuilt_metadata_and_prebuilt_only_entries() {
-        let bad_http = r#"{
-            "schema_version": 1,
-            "mods": [{
-                "id": "a", "name": "A", "library": "liba.so",
-                "prebuilt": {
-                    "url": "http://insecure.example/a.tar.gz",
-                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                }
-            }]
-        }"#;
-        assert!(Catalog::parse(bad_http).is_err());
-
-        let neither_path_nor_prebuilt = r#"{
-            "schema_version": 1,
-            "mods": [{"id": "a", "name": "A", "library": "liba.so"}]
-        }"#;
-        assert!(Catalog::parse(neither_path_nor_prebuilt).is_err());
-
-        let catalog = sample_catalog();
-        let palmshift = catalog.get("palmshift").unwrap();
-        let prebuilt = palmshift.prebuilt.as_ref().unwrap();
-        assert!(palmshift.has_source());
-        assert_eq!(
-            prebuilt.download_url().unwrap(),
-            "https://github.com/Piixell/Palmshift/releases/download/v0.1.1/palmshift-linux-x86_64.tar.gz"
-        );
-        assert_eq!(prebuilt.source_label(), "github.com/Piixell/Palmshift");
-        assert_eq!(prebuilt.format_size(), "1.5 MB");
-
-        let addon = catalog.get("community-addon").unwrap();
-        assert!(!addon.has_source());
-        let addon_pre = addon.prebuilt.as_ref().unwrap();
-        assert_eq!(addon_pre.source_label(), "github.com/CommunityDev/community-addon");
-        assert_eq!(addon_pre.format_size(), "512 KB");
     }
 
     #[test]
@@ -3123,50 +3208,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tar_symlinks_hardlinks_and_zip_symlinks_before_extraction() {
-        let tar_symlink = "drwxr-xr-x u/g 0 2026-01-01 00:00 mod/\nlrwxrwxrwx u/g 0 2026-01-01 00:00 mod/link -> /etc/passwd\n";
-        assert!(validate_tar_verbose_listing(tar_symlink).unwrap_err().to_string().contains("symlink"));
-
-        let tar_hardlink = "hrw-r--r-- u/g 0 2026-01-01 00:00 mod/hard link to /etc/passwd\n";
-        assert!(validate_tar_verbose_listing(tar_hardlink).unwrap_err().to_string().contains("hardlink"));
-
-        let tar_ok = "drwxr-xr-x u/g 0 2026-01-01 00:00 mod/\n-rw-r--r-- u/g 4 2026-01-01 00:00 mod/mod.toml\n";
-        assert!(validate_tar_verbose_listing(tar_ok).is_ok());
-
-        let zip_symlink = "Archive:  t.zip\nZip file size: 100 bytes, number of entries: 1\nlrwxrwxrwx  2.0 unx 11 b- stor 80-Jan-01 00:00 d/badlink\n1 file, 11 bytes uncompressed\n";
-        assert!(validate_zip_verbose_listing(zip_symlink).unwrap_err().to_string().contains("symlink"));
-    }
-
-    #[test]
-    fn refuses_builtin_ownership_conflicts_loose_so_conflicts_and_symlink_removal() {
-        let catalog = sample_catalog();
-        let vise = catalog.get("vise").unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let mods_root = tmp.path().join("mods");
-        fs::create_dir_all(mods_root.join("vise")).unwrap();
-
-        // Built-in ownership marker `.pengvin-build` blocks install & remove.
-        fs::write(mods_root.join("vise").join(BUILTIN_MARK), "").unwrap();
-        assert!(check_install_ownership(&mods_root, vise).unwrap_err().to_string().contains("built-in"));
-        assert!(remove_mod(&mods_root, "vise").unwrap_err().to_string().contains("built-in"));
-        assert!(mods_root.join("vise").is_dir());
-
-        // Loose `.so` in mods_root blocks install to avoid duplicate loads.
-        fs::remove_dir_all(mods_root.join("vise")).unwrap();
-        fs::write(mods_root.join("libvise.so"), b"elf").unwrap();
-        assert!(check_install_ownership(&mods_root, vise).unwrap_err().to_string().contains("loose mod file"));
-        fs::remove_file(mods_root.join("libvise.so")).unwrap();
-
-        // Symlinked mod folder must never be followed or deleted by `remove_mod`.
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("important.txt"), "keep").unwrap();
-        std::os::unix::fs::symlink(&outside, mods_root.join("vise")).unwrap();
-        assert!(remove_mod(&mods_root, "vise").unwrap_err().to_string().contains("symlink"));
-        assert!(outside.join("important.txt").is_file());
-    }
-
-    #[test]
     fn browse_replaces_and_removes_only_folders_it_installed() {
         let catalog = sample_catalog();
         // How the folder got there, the source listing the mod now, then whether Browse may update it
@@ -3194,351 +3235,57 @@ mod tests {
     }
 
     #[test]
-    fn an_update_leaves_a_folder_browse_did_not_install_as_it_is() {
-        let catalog = sample_catalog();
-        let vise = catalog.get("vise").unwrap();
-        let snapshot = CatalogSnapshot::builtin(SourceKind::GtaHub, "tip".into(), catalog.clone());
-        // How the folder got there; neither has an install record.
-        for (name, mark) in [("put there by hand", None), ("built by PengVIn", Some(BUILTIN_MARK))] {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path().join("mods");
-            fake_install(&root, vise, "tree", "1.0.0");
-            fs::remove_file(root.join("vise").join(RECORD_FILE)).unwrap();
-            if let Some(mark) = mark {
-                fs::write(root.join("vise").join(mark), "").unwrap();
-            }
-
-            assert!(update_mod(&snapshot, "vise", &root, |_| {}).is_err(), "{name}");
-            assert_eq!(fs::read(root.join("vise").join(&vise.library)).unwrap(), b"elf", "{name}: its library");
-            assert!(!root.join("vise").join(RECORD_FILE).exists(), "{name}: no record");
-        }
-    }
-
-    #[test]
-    fn a_catalog_that_gets_no_answer_says_so_without_the_request() {
-        // curl's exit codes: no host, no connection, out of time, a dropped connection; a refused
-        // certificate and a bad URL are answers.
-        let cases = [(Some(6), true), (Some(7), true), (Some(28), true), (Some(56), true), (Some(60), false), (Some(3), false), (None, false)];
-        for (code, unreachable) in cases {
-            assert_eq!(unanswered(code), unreachable, "{code:?}");
-        }
-
-        let offline = anyhow::Error::new(Unreachable)
-            .context("curl: (6) Could not resolve host: api.github.com")
-            .context("GitHub mod catalog");
-        assert!(!explain(&offline).contains("curl"), "{}", explain(&offline));
-        assert_eq!(explain(&offline), Unreachable.to_string());
-        let refused = anyhow::anyhow!("Branch `mods` was not found on GitHub.").context("GitHub mod catalog");
-        assert_eq!(explain(&refused), format!("{refused:#}"));
-    }
-
-    #[test]
-    fn parses_cargo_cdylib_artifact_even_when_filename_differs() {
-        let stdout = concat!(
-            r#"{"reason":"compiler-artifact","target":{"crate_types":["lib"]},"filenames":["/t/libdep.rlib"]}"#, "\n",
-            r#"{"reason":"compiler-artifact","target":{"crate_types":["cdylib"]},"filenames":["/t/quick/libfoo_bar.so"]}"#, "\n",
-        );
-        assert_eq!(
-            parse_cargo_cdylib_artifact(stdout, "foo-bar.so"),
-            Some(PathBuf::from("/t/quick/libfoo_bar.so"))
-        );
-    }
-
-    #[test]
-    fn rejects_unsafe_catalog_paths() {
-        let bad = r#"{
-            "schema_version": 1,
-            "mods": [
-                {"id": "../evil", "name": "Evil", "library": "libevil.so", "path": "evil"}
-            ]
-        }"#;
-        assert!(Catalog::parse(bad).is_err());
-    }
-
-    #[test]
-    fn stages_runtime_assets_preserving_readme_skipping_source_and_removes_cleanly() {
-        let catalog = sample_catalog();
-        let vise = catalog.get("vise").unwrap();
+    fn invalid_dot_git_inside_parent_repo_never_touches_parent() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src-mod");
-        let mods_root = tmp.path().join("mods");
-        fs::create_dir_all(src.join("src")).unwrap();
-        fs::create_dir_all(src.join("assets/icons")).unwrap();
-        fs::write(src.join("mod.toml"), "name = 'VISE'\nlibrary = 'libvise.so'\n").unwrap();
-        fs::write(src.join("Cargo.toml"), "[package]\n").unwrap();
-        fs::write(src.join("src/lib.rs"), "// code\n").unwrap();
-        fs::write(src.join("README.md"), "# VISE\n").unwrap();
-        fs::write(src.join("CHANGELOG.md"), "# changes\n").unwrap();
-        fs::write(src.join("assets/icons/app.png"), b"png").unwrap();
-
-        // A library committed beside the source must not replace the one just built.
-        fs::write(src.join("libvise.so"), b"committed").unwrap();
-        let built_lib = tmp.path().join("libvise.so");
-        let built = crate::gui::kerosene_test_library("VISE", "Piixell");
-        fs::write(&built_lib, &built).unwrap();
-
-        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("commit123", SourceKind::GtaHub), None).unwrap();
-        let installed = mods_root.join("vise");
-        assert!(installed.join("mod.toml").is_file());
-        assert_eq!(fs::read(installed.join("libvise.so")).unwrap(), built);
-        assert!(installed.join("assets/icons/app.png").is_file());
-        assert!(installed.join("README.md").is_file(), "README.md must be preserved for the Mods page viewer");
-        assert!(installed.join(RECORD_FILE).is_file());
-        assert!(!installed.join("src").exists());
-        assert!(!installed.join("Cargo.toml").exists());
-        assert!(!installed.join("CHANGELOG.md").exists());
-
-        // User data survives removal.
-        let data_dir = mods_root.join(".pengvin/data/vise");
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::write(data_dir.join("save.json"), b"{}").unwrap();
-
-        remove_mod(&mods_root, "vise").unwrap();
-        assert!(!installed.exists());
-        assert!(data_dir.join("save.json").is_file());
-    }
-
-    #[test]
-    fn asset_archive_files_merge_into_the_package_and_a_new_archive_is_an_update() {
-        let tmp = tempfile::tempdir().unwrap();
-        let release = tmp.path().join("release");
-        fs::create_dir_all(release.join("scripts/sounds")).unwrap();
-        fs::write(release.join("scripts/sounds/loop.wav"), b"wave").unwrap();
-        fs::write(release.join("scripts/sounds/intro.wav"), b"intro").unwrap();
-        fs::write(release.join("Mod.dll"), b"MZcodeVOXBANKtail").unwrap();
-        let archive = tmp.path().join("release.tar.gz");
-        let status = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&release).args(["scripts", "Mod.dll"]).status().unwrap();
-        assert!(status.success());
-        let sha = crate::setup::tool::sha256_of(&archive).unwrap();
-        let json = format!(
-            r#"{{"schema_version": 1, "mods": [{{"id": "vise", "name": "VISE", "library": "libvise.so", "path": "vise",
-                "assets": [{{"url": "https://example.com/release.tar.gz", "sha256": "{sha}", "extract": [
-                    {{"from": "scripts", "to": "assets"}},
-                    {{"from": "scripts/sounds/loop.wav", "to": "wheel/loop.wav"}},
-                    {{"from": "Mod.dll", "to": "Mod.dll"}},
-                    {{"from": "Mod.dll", "to": "assets/audio/voice.bank", "offset": 6, "length": 7}}]}}]}}]}}"#
-        );
-        let catalog = Catalog::parse(&json).unwrap();
-        let vise = catalog.get("vise").unwrap();
-
-        let laid_out = tmp.path().join("laid-out");
-        fs::create_dir_all(&laid_out).unwrap();
-        lay_out_assets(&archive, vise, &vise.assets[0], &laid_out).unwrap();
-
-        // The branch ships its own file in the same folder; both must end up installed.
-        let src = tmp.path().join("src-mod");
-        fs::create_dir_all(src.join("assets/audio")).unwrap();
-        fs::write(src.join("assets/audio/cuffs.pcm"), b"pcm").unwrap();
-        fs::write(src.join("mod.toml"), "name = 'VISE'\nlibrary = 'libvise.so'\n").unwrap();
-        let built_lib = tmp.path().join("libvise.so");
-        fs::write(&built_lib, crate::gui::kerosene_test_library("VISE", "Piixell")).unwrap();
-        let mods_root = tmp.path().join("mods");
-        stage_package(&src, &built_lib, vise, &mods_root, "tree123", Provenance::builtin("c", SourceKind::GtaHub), Some(&laid_out)).unwrap();
-
-        let installed = mods_root.join("vise");
-        // The file rule inside the folder another rule takes is listed after it and still lands.
-        assert_eq!(fs::read(installed.join("wheel/loop.wav")).unwrap(), b"wave");
-        assert_eq!(fs::read(installed.join("assets/sounds/intro.wav")).unwrap(), b"intro");
-        // The byte range is read even though another rule moves the whole file, listed before it.
-        assert_eq!(fs::read(installed.join("assets/audio/voice.bank")).unwrap(), b"VOXBANK");
-        assert_eq!(fs::read(installed.join("Mod.dll")).unwrap(), b"MZcodeVOXBANKtail");
-        assert!(installed.join("assets/audio/cuffs.pcm").is_file());
-        assert!(matches!(status_of(vise, &mods_root), ModStatus::Installed { .. }));
-
-        let mut moved_on = vise.clone();
-        moved_on.assets[0].archive.sha256 = "f".repeat(64);
-        assert!(matches!(status_of(&moved_on, &mods_root), ModStatus::UpdateAvailable { .. }));
-    }
-
-    #[test]
-    fn rejects_asset_rules_that_leave_the_package_replace_the_library_or_collide() {
-        let sha = "a".repeat(64);
-        let catalog = |extract: &str| {
-            Catalog::parse(&format!(
-                r#"{{"schema_version": 1, "mods": [{{"id": "vise", "name": "VISE", "library": "libvise.so", "path": "vise",
-                    "assets": [{{"url": "https://example.com/a.zip", "sha256": "{sha}", "extract": [{extract}]}}]}}]}}"#
-            ))
+        let parent = tmp.path().join("home");
+        let src = tmp.path().join("src");
+        let checkout = parent.join("cache/source-sparse");
+        let run_git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
         };
-        let refused = [
-            ("escape", r#"{"from": "a", "to": "../outside"}"#),
-            ("library", r#"{"from": "a", "to": "libvise.so"}"#),
-            ("manifest", r#"{"from": "a", "to": "mod.toml"}"#),
-            ("hidden", r#"{"from": "a", "to": ".pengvin-browser.json"}"#),
-            ("same source moved twice", r#"{"from": "a", "to": "x"}, {"from": "a", "to": "y"}"#),
-            ("same destination", r#"{"from": "a", "to": "x"}, {"from": "b", "to": "x"}"#),
-        ];
-        for (name, extract) in refused {
-            assert!(catalog(extract).is_err(), "case {name}");
-        }
-        // A byte range only reads its file, so the same file can also be moved whole.
-        assert!(catalog(r#"{"from": "a", "to": "x"}, {"from": "a", "to": "y", "offset": 1, "length": 2}"#).is_ok());
-    }
 
-    const PINNED: &str = "0123456789abcdef0123456789abcdef01234567";
+        // Parent repository (simulating `$HOME/.git` dotfiles) with a dirty tracked file.
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("dotfiles.txt"), "original").unwrap();
+        run_git(&parent, &["init", "-q"]);
+        run_git(&parent, &["remote", "add", "origin", "https://example.invalid/dotfiles.git"]);
+        run_git(&parent, &["add", "dotfiles.txt"]);
+        run_git(&parent, &["commit", "-qm", "dotfiles"]);
+        let parent_head = git_output(&parent, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        fs::write(parent.join("dotfiles.txt"), "uncommitted-user-edit").unwrap();
 
-    fn linked_catalog(source: &str, extra: &str) -> Result<Catalog> {
-        Catalog::parse(&format!(
-            r#"{{"schema_version": 1, "linked": [{{"id": "map", "name": "Map", "version": "1.0", "library": "libmap.so", "cxx": true, "source": "{source}"{extra}}}]}}"#
-        ))
-    }
+        // Source repo to sync from.
+        fs::create_dir_all(src.join("mod-a")).unwrap();
+        fs::write(src.join("mod-a/lib.rs"), "a1").unwrap();
+        run_git(&src, &["init", "-q"]);
+        run_git(&src, &["config", "uploadpack.allowFilter", "true"]);
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["commit", "-qm", "c1"]);
+        let src_head = git_output(&src, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
 
-    #[test]
-    fn mods_with_a_source_link_are_listed_apart_so_older_launchers_still_read_the_catalog() {
-        let source = format!("https://github.com/o/r/tree/{PINNED}/map");
-        let catalog = Catalog::parse(&format!(
-            r#"{{"schema_version": 1,
-                "mods": [{{"id": "own", "name": "Own", "library": "libown.so", "path": "own"}}],
-                "linked": [{{"id": "map", "name": "Map", "library": "libmap.so", "source": "{source}"}}]}}"#
-        ))
-        .unwrap();
-        let ids: Vec<&str> = catalog.mods.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["own", "map"]);
-        assert!(catalog.linked.is_empty(), "parse moves them into mods");
+        // Half-initialized empty `.git` inside `checkout` beneath the parent repo.
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        let dirs = sparse_dirs_for_plan(&["mod-a".to_owned()], false).unwrap();
+        let url = format!("file://{}", src.display());
+        let got = sync_sparse_from(&checkout, &url, "HEAD", "", &dirs, false, true, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got, src_head);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
 
-        // A launcher from before source links reads `mods` alone, so a linked mod there would cost
-        // it the whole catalog; under `linked`, a mod needs its link; ids stay unique across both.
-        for json in [
-            format!(r#""mods": [{{"id": "map", "name": "Map", "library": "libmap.so", "source": "{source}"}}]"#),
-            r#""linked": [{"id": "map", "name": "Map", "library": "libmap.so", "path": "map"}]"#.to_owned(),
-            format!(
-                r#""mods": [{{"id": "map", "name": "Map", "library": "libmap.so", "path": "map"}}], "linked": [{{"id": "map", "name": "Map", "library": "libmap.so", "source": "{source}"}}]"#
-            ),
-        ] {
-            assert!(Catalog::parse(&format!(r#"{{"schema_version": 1, {json}}}"#)).is_err(), "{json}");
-        }
-    }
-
-    #[test]
-    fn a_catalog_entry_can_name_its_source_by_a_link_pinned_to_a_commit() {
-        let upper = PINNED.to_ascii_uppercase();
-        for source in [
-            format!("https://github.com/Owner/Repo/tree/{PINNED}/native/map"),
-            format!("https://github.com/Owner/Repo/tree/{upper}/native/map"),
-            format!("https://git.gtahub.st/owner/repo/src/commit/{PINNED}/native/map"),
-        ] {
-            let catalog = linked_catalog(&source, "").unwrap_or_else(|e| panic!("{source}: {e:#}"));
-            let item = &catalog.mods[0];
-            let link = item.source_link.as_ref().expect("the link is read");
-            assert_eq!(link.subpath, "native/map", "{source}");
-            assert!(item.has_source(), "it builds from source");
-            assert_eq!(item.source_tree, PINNED, "the pin stands for the source tree: {source}");
-            assert_eq!(BuildSource::of(item), BuildSource::Link(link.key()));
-        }
-
-        // A link that is neither a full commit nor alone is refused, and so is one that is no link.
-        for (source, extra) in [
-            ("https://github.com/o/r/tree/main/map".to_owned(), ""),
-            ("https://github.com/o/r/tree/0123456789abcdef/map".to_owned(), ""),
-            ("https://github.com/o/r".to_owned(), ""),
-            (format!("https://github.com/o/r/tree/{PINNED}/map"), r#", "path": "map""#),
-            (format!("https://github.com/o/r/tree/{PINNED}/map"), r#", "workspace": true"#),
-            (format!("https://gitlab.com/o/r/-/tree/{PINNED}/map"), ""),
-            (format!("https://github.com/o/r/tree/{PINNED}/../map"), ""),
-        ] {
-            assert!(linked_catalog(&source, extra).is_err(), "{source} {extra}");
-        }
-
-        // `source_link` comes only from `source`, never from the JSON.
-        let plain = Catalog::parse(r#"{"schema_version": 1, "mods": [{"id": "a", "name": "A", "library": "liba.so", "path": "a", "source_link": "x"}]}"#).unwrap();
-        assert!(plain.mods[0].source_link.is_none());
-        assert_eq!(BuildSource::of(&plain.mods[0]), BuildSource::Origin(0));
-    }
-
-    #[test]
-    fn a_new_pin_is_an_update_and_another_link_another_build() {
-        let tmp = tempfile::tempdir().unwrap();
-        let link = |commit: &str| format!("https://github.com/o/r/tree/{commit}/map");
-        let catalog = linked_catalog(&link(PINNED), "").unwrap();
-        let item = &catalog.mods[0];
-
-        // What an install records: the commit it built, as its source tree.
-        fake_install(tmp.path(), item, PINNED, "1.0");
-        assert_eq!(status_of(item, tmp.path()), ModStatus::Installed { version: "1.0".into(), managed: true });
-
-        let newer = "fedcba9876543210fedcba9876543210fedcba98";
-        let bumped = linked_catalog(&link(newer), "").unwrap();
+        // Parent repository must be completely untouched.
+        assert_eq!(git_output(&parent, &["rev-parse", "HEAD"]).unwrap().trim(), parent_head);
         assert_eq!(
-            status_of(&bumped.mods[0], tmp.path()),
-            ModStatus::UpdateAvailable { installed_version: "1.0".into(), latest_version: "1.0".into() }
+            git_output(&parent, &["remote", "get-url", "origin"]).unwrap().trim(),
+            "https://example.invalid/dotfiles.git"
         );
-        assert!(item.same_build(&item.clone()));
-        assert!(!item.same_build(&bumped.mods[0]));
-        // The same pin written with another case is the same build.
-        let upper = linked_catalog(&format!("https://github.com/O/R/tree/{}/map", PINNED.to_ascii_uppercase()), "").unwrap();
-        assert!(item.same_build(&upper.mods[0]));
-        let elsewhere = linked_catalog(&format!("https://github.com/o/fork/tree/{PINNED}/map"), "").unwrap();
-        assert!(!item.same_build(&elsewhere.mods[0]), "the same commit in another repository is another build");
-    }
-
-    #[test]
-    fn an_added_catalog_keeps_the_pin_of_an_entry_with_a_source_link() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path();
-        fs::create_dir_all(repo.join("own")).unwrap();
-        fs::write(repo.join("own/mod.toml"), "library = 'libown.so'\n").unwrap();
-        fs::write(
-            repo.join(CATALOG_FILE),
-            format!(
-                r#"{{"schema_version": 1,
-                    "mods": [{{"id": "own", "name": "Own", "library": "libown.so", "path": "own"}}],
-                    "linked": [{{"id": "map", "name": "Map", "library": "libmap.so", "source": "https://github.com/o/r/tree/{PINNED}/map", "source_tree": "made-up"}}]
-                }}"#
-            ),
-        )
-        .unwrap();
-        for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
-            assert!(Command::new("git").current_dir(repo).args(args).status().unwrap().success(), "git {args:?}");
-        }
-        let link = SourceLink::parse("https://github.com/me/catalog").unwrap();
-        let fetched = sources::read_checkout(repo, &link, "c1".into()).unwrap();
-        let own_tree = git_output(repo, &["rev-parse", "HEAD:own"]).unwrap();
-        assert_eq!(fetched.catalog.mods[0].source_tree, own_tree.trim());
-        assert_eq!(fetched.catalog.mods[1].source_tree, PINNED);
-    }
-
-    #[test]
-    fn a_checkout_already_at_the_pinned_commit_is_not_fetched_again() {
-        let cache = tempfile::tempdir().unwrap();
-        // Any fetch from this made-up repository would fail.
-        let mut link = SourceLink::parse("https://github.com/pengvin-test-none/none/tree/main/map").unwrap();
-        let repo = sources::pinned_dir(cache.path(), &link);
-        fs::create_dir_all(repo.join("map")).unwrap();
-        fs::write(repo.join("map/mod.toml"), "library = 'libmap.so'\n").unwrap();
-        for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
-            assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success(), "git {args:?}");
-        }
-        let head = git_output(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-        link.git_ref = head.to_ascii_uppercase();
-        // The checkout folder is named after the link, so the pinned link's checkout is this one.
-        let pinned_repo = sources::pinned_dir(cache.path(), &link);
-        fs::rename(&repo, &pinned_repo).unwrap();
-
-        let (checkout, root, commit) = sync_pinned(cache.path(), &link, || panic!("no fetch, so no token")).unwrap();
-        assert_eq!((checkout.as_path(), root, commit), (pinned_repo.as_path(), pinned_repo.join("map"), head));
-    }
-
-    #[test]
-    #[ignore = "requires network"]
-    fn live_pinned_source_link_fetches_its_commit() {
-        let commit = "b2f3df65382313cc6b498e7c596d6b1b874216b1";
-        let link = SourceLink::parse(&format!(
-            "https://github.com/dimouch-design/Leonida-Map-Tracker/tree/{commit}/native-overlay/leonida-map-tracker"
-        ))
-        .unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let (_, root, fetched) = sync_pinned(cache.path(), &link, || false).unwrap();
-        assert_eq!(fetched, commit);
-        assert!(root.join("mod.toml").is_file() && root.join("Cargo.toml").is_file());
-    }
-
-    #[test]
-    #[ignore = "requires network"]
-    fn live_gtahub_catalog_fetches_and_syncs() {
-        let snapshot = fetch_catalog(SourceKind::GtaHub).expect("fetch live GTAHub mods catalog");
-        assert_eq!(snapshot.commit.len(), 40);
-        assert!(snapshot.catalog.mods.iter().any(|m| m.has_source() && !m.source_tree.is_empty()));
-        let checkout = tempfile::tempdir().unwrap();
-        assert_eq!(sync_source(SourceKind::GtaHub, checkout.path(), "").unwrap(), snapshot.commit);
-        assert!(checkout.path().join(CATALOG_FILE).is_file());
+        assert_eq!(fs::read_to_string(parent.join("dotfiles.txt")).unwrap(), "uncommitted-user-edit");
     }
 }

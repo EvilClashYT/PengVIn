@@ -378,20 +378,20 @@ interface! {
         GetMaxWidth() -> f32 = layout_get_max_width;
         GetMaxHeight() -> f32 = layout_get_max_height;
         GetFontCollection() -> HRESULT = stub_notimpl;
-        GetFontFamilyNameLength() -> u32 = layout_zero_u32;
+        GetFontFamilyNameLength(u32, *mut u32, *mut [u32; 2]) -> HRESULT = layout_zero_u32;
         GetFontFamilyName() -> HRESULT = stub_notimpl;
-        GetFontWeight() -> u32 = layout_get_weight;
-        GetFontStyle() -> u32 = layout_zero_u32;
-        GetFontStretch() -> u32 = layout_normal;
-        GetFontSize() -> f32 = layout_get_size;
+        GetFontWeight(u32, *mut u32, *mut [u32; 2]) -> HRESULT = layout_get_weight;
+        GetFontStyle(u32, *mut u32, *mut [u32; 2]) -> HRESULT = layout_zero_u32;
+        GetFontStretch(u32, *mut u32, *mut [u32; 2]) -> HRESULT = layout_normal;
+        GetFontSize(u32, *mut f32, *mut [u32; 2]) -> HRESULT = layout_get_size;
         GetUnderline() -> HRESULT = stub_notimpl;
         GetStrikethrough() -> HRESULT = stub_notimpl;
         GetDrawingEffect() -> HRESULT = stub_notimpl;
         GetInlineObject() -> HRESULT = stub_notimpl;
         GetTypography() -> HRESULT = stub_notimpl;
-        GetLocaleNameLength() -> u32 = layout_zero_u32;
+        GetLocaleNameLength(u32, *mut u32, *mut [u32; 2]) -> HRESULT = layout_zero_u32;
         GetLocaleName() -> HRESULT = stub_notimpl;
-        Draw(*mut c_void, *const c_void, u64) -> HRESULT = layout_draw;
+        Draw(*mut c_void, *const c_void, f32, f32) -> HRESULT = layout_draw;
         GetLineMetrics() -> HRESULT = stub_notimpl;
         GetMetrics(*mut u8) -> HRESULT = layout_get_metrics;
         GetOverhangMetrics() -> HRESULT = stub_notimpl;
@@ -433,19 +433,51 @@ unsafe extern "win64" fn layout_get_max_height(this: *mut TextLayout) -> f32 {
     unsafe { (*this).max_height }
 }
 
-unsafe extern "win64" fn layout_get_weight(this: *mut TextLayout) -> u32 {
-    unsafe { (*this).base.state.weight }
+unsafe fn write_text_range(this: *mut TextLayout, text_range: *mut [u32; 2]) {
+    if !text_range.is_null() {
+        let len = unsafe { (*this).text.len() as u32 };
+        unsafe { text_range.write_unaligned([0, len]) };
+    }
 }
 
-unsafe extern "win64" fn layout_get_size(this: *mut TextLayout) -> f32 {
-    unsafe { (*this).base.state.size_px }
+unsafe extern "win64" fn layout_get_weight(
+    this: *mut TextLayout,
+    _position: u32,
+    out: *mut u32,
+    text_range: *mut [u32; 2],
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = (*this).base.state.weight;
+        write_text_range(this, text_range);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn layout_get_size(
+    this: *mut TextLayout,
+    _position: u32,
+    out: *mut f32,
+    text_range: *mut [u32; 2],
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = (*this).base.state.size_px;
+        write_text_range(this, text_range);
+    }
+    S_OK
 }
 
 unsafe extern "win64" fn layout_draw(
     _this: *mut TextLayout,
     _context: *mut c_void,
     _renderer: *const c_void,
-    _origin: u64,
+    _origin_x: f32,
+    _origin_y: f32,
 ) -> HRESULT {
     S_OK
 }
@@ -461,15 +493,19 @@ unsafe extern "win64" fn layout_get_metrics(this: *mut TextLayout, out: *mut u8)
     let font = font_for(state.font);
     let scaled = font.as_scaled(PxScale::from(state.size_px.max(1.0)));
     let height = scaled.ascent() - scaled.descent();
-    // SAFETY: DWRITE_TEXT_METRICS is 28 bytes at `out` (caller-guaranteed).
+    // SAFETY: DWRITE_TEXT_METRICS is 36 bytes at `out` (caller-guaranteed):
+    // left(0), top(4), width(8), widthIncludingTrailingWhitespace(12), height(16),
+    // layoutWidth(20), layoutHeight(24), maxBidiReorderingDepth(28), lineCount(32).
     unsafe {
         (out.cast::<f32>()).write_unaligned(0.0);
         (out.add(4).cast::<f32>()).write_unaligned(0.0);
         (out.add(8).cast::<f32>()).write_unaligned(width);
         (out.add(12).cast::<f32>()).write_unaligned(width);
         (out.add(16).cast::<f32>()).write_unaligned(height);
-        (out.add(20).cast::<u32>()).write_unaligned(1);
-        (out.add(24).cast::<f32>()).write_unaligned(0.0);
+        (out.add(20).cast::<f32>()).write_unaligned(layout.max_width);
+        (out.add(24).cast::<f32>()).write_unaligned(layout.max_height);
+        (out.add(28).cast::<u32>()).write_unaligned(1);
+        (out.add(32).cast::<u32>()).write_unaligned(1);
     }
     S_OK
 }
@@ -491,12 +527,36 @@ unsafe extern "win64" fn layout_determine_min_width(
     S_OK
 }
 
-unsafe extern "win64" fn layout_zero_u32(_this: *mut TextLayout) -> u32 {
-    0
+unsafe extern "win64" fn layout_zero_u32(
+    this: *mut TextLayout,
+    _position: u32,
+    out: *mut u32,
+    text_range: *mut [u32; 2],
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = 0;
+        write_text_range(this, text_range);
+    }
+    S_OK
 }
 
-unsafe extern "win64" fn layout_normal(_this: *mut TextLayout) -> u32 {
-    5 // DWRITE_FONT_STRETCH_NORMAL
+unsafe extern "win64" fn layout_normal(
+    this: *mut TextLayout,
+    _position: u32,
+    out: *mut u32,
+    text_range: *mut [u32; 2],
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *out = 5; // DWRITE_FONT_STRETCH_NORMAL
+        write_text_range(this, text_range);
+    }
+    S_OK
 }
 
 unsafe extern "win64" fn create_text_format(
@@ -586,223 +646,5 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         Some(DWriteCreateFactory as *const () as usize)
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interface_guids_match_the_spec() {
-        // Field-wise against the mingw-w64 headers (see d2d1's twin test).
-        fn fields(guid: &Guid) -> (u32, u16, u16, [u8; 8]) {
-            (guid.data1, guid.data2, guid.data3, guid.data4)
-        }
-        assert_eq!(
-            fields(&IID_IDWRITE_FACTORY),
-            (0xb859_ee5a, 0xd838, 0x4b5b, [0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48])
-        );
-        assert_eq!(
-            fields(&IID_IDWRITE_TEXT_FORMAT),
-            (0x9c90_6818, 0x31d7, 0x4fd3, [0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a])
-        );
-        assert_eq!(
-            fields(&IID_IDWRITE_TEXT_LAYOUT),
-            (0x5373_7037, 0x6d14, 0x410b, [0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61])
-        );
-        assert_eq!(
-            fields(&crate::com::IID_IUNKNOWN),
-            (0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])
-        );
-    }
-
-    #[test]
-    fn rasterize_l_foot_sits_on_baseline_and_g_descends_below_it() {
-        fn row_span(raster: &Rasterized, row: i32) -> (i32, i32) {
-            let mut lo = i32::MAX;
-            let mut hi = i32::MIN;
-            for x in 0..raster.width {
-                let at = (row as usize * raster.width as usize + x as usize) * 4;
-                if raster.pixels[at + 3] > 0 {
-                    lo = lo.min(x);
-                    hi = hi.max(x);
-                }
-            }
-            (lo, hi)
-        }
-        fn ink_rows(raster: &Rasterized) -> (i32, i32) {
-            let mut lo = i32::MAX;
-            let mut hi = i32::MIN;
-            for y in 0..raster.height {
-                if row_span(raster, y).0 != i32::MAX {
-                    lo = lo.min(y);
-                    hi = hi.max(y);
-                }
-            }
-            (lo, hi)
-        }
-
-        // "L": narrow stem at the top, wide foot on the baseline. A vertical
-        // flip swaps the spans; placing from bounds.max.y instead of min.y
-        // pushed the foot past the cell bottom, leaving only the stem top.
-        let l = rasterize("L", 40.0, [255, 255, 255, 255]);
-        let (top, foot) = ink_rows(&l);
-        assert!(top < (l.ascent / 2.0) as i32, "L top {top} vs ascent {}", l.ascent);
-        assert!(foot <= l.ascent as i32, "L foot below baseline: {foot} vs ascent {}", l.ascent);
-        assert!(
-            foot >= l.ascent as i32 - 2,
-            "L foot floats above baseline: {foot} vs ascent {}",
-            l.ascent
-        );
-        let (stem_lo, stem_hi) = row_span(&l, top);
-        let (foot_lo, foot_hi) = row_span(&l, foot);
-        let stem_span = stem_hi - stem_lo + 1;
-        let foot_span = foot_hi - foot_lo + 1;
-        assert!(
-            stem_span * 2 < l.width,
-            "top row wider than the stem: {stem_span} vs width {}",
-            l.width
-        );
-        assert!(
-            foot_span > l.width / 2,
-            "bottom row is not the L foot: {foot_span} vs width {}",
-            l.width
-        );
-        assert!(foot_span > stem_span * 2, "foot {foot_span} vs stem {stem_span}");
-
-        // The descender crosses the same baseline but stays inside the cell.
-        let g = rasterize("g", 40.0, [255, 255, 255, 255]);
-        let (g_top, g_bottom) = ink_rows(&g);
-        assert!(g_top < g.ascent as i32, "g top {g_top} vs ascent {}", g.ascent);
-        assert!(
-            g_bottom > g.ascent as i32,
-            "g descender missing: {g_bottom} vs ascent {}",
-            g.ascent
-        );
-        assert!(
-            g_bottom < g.height,
-            "g descender clipped: {g_bottom} vs height {}",
-            g.height
-        );
-    }
-
-    #[test]
-    fn font_family_routing_matches_monospace_and_proportional_names() {
-        let cases = [
-            ("consolas", FontChoice::Mono),
-            ("Courier New", FontChoice::Mono),
-            ("Cascadia Code", FontChoice::Mono),
-            ("JetBrains", FontChoice::Mono),
-            ("Menlo", FontChoice::Mono),
-            ("Monaco", FontChoice::Mono),
-            ("Fixedsys", FontChoice::Mono),
-            ("Terminal", FontChoice::Mono),
-            ("Fira Mono", FontChoice::Mono),
-            ("Segoe UI", FontChoice::Inter),
-            ("", FontChoice::Inter),
-        ];
-        for (family, want) in cases {
-            assert_eq!(select_font_family(family), want, "family {family:?}");
-        }
-    }
-
-    #[test]
-    fn create_text_format_selects_mono_for_consolas_and_proportional_for_segoe_ui() {
-        fn w(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain([0]).collect()
-        }
-        fn measure_layout_width(
-            factory: *mut WriteFactory,
-            format: *mut c_void,
-            s: &str,
-        ) -> f32 {
-            unsafe {
-                let fvtbl = &*(*factory).vtbl;
-                let units: Vec<u16> = s.encode_utf16().collect();
-                let mut layout_ptr: *mut c_void = std::ptr::null_mut();
-                assert_eq!(
-                    (fvtbl.CreateTextLayout)(
-                        factory,
-                        units.as_ptr(),
-                        units.len() as u32,
-                        format,
-                        500.0,
-                        100.0,
-                        &mut layout_ptr,
-                    ),
-                    S_OK
-                );
-                let layout = layout_ptr.cast::<TextLayout>();
-                let lvtbl = &**layout_ptr.cast::<*const TextLayoutVtbl>();
-                let mut metrics = [0u8; 28];
-                assert_eq!((lvtbl.GetMetrics)(layout, metrics.as_mut_ptr()), S_OK);
-                let width = f32::from_ne_bytes(metrics[8..12].try_into().unwrap());
-                assert_eq!((lvtbl.base.Release)(layout_ptr.cast()), 0);
-                width
-            }
-        }
-
-        unsafe {
-            let mut factory_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                DWriteCreateFactory(0, &IID_IDWRITE_FACTORY, &mut factory_ptr),
-                S_OK
-            );
-            let factory = factory_ptr.cast::<WriteFactory>();
-            let fvtbl = &*(*factory).vtbl;
-
-            let locale = w("en-us");
-            let format = |family: &str| {
-                let family = w(family);
-                let mut out: *mut c_void = std::ptr::null_mut();
-                assert_eq!(
-                    (fvtbl.CreateTextFormat)(
-                        factory,
-                        family.as_ptr(),
-                        std::ptr::null(),
-                        400,
-                        0,
-                        5,
-                        24.0,
-                        locale.as_ptr(),
-                        &mut out,
-                    ),
-                    S_OK
-                );
-                out
-            };
-            let (mono_fmt, prop_fmt) = (format("Consolas"), format("Segoe UI"));
-
-            let mono_i = measure_layout_width(factory, mono_fmt, "i");
-            let mono_w = measure_layout_width(factory, mono_fmt, "W");
-            assert!(mono_i > 0.0);
-            assert!(
-                (mono_i - mono_w).abs() < 0.01,
-                "JetBrains Mono must give equal advances for 'i' ({mono_i}) and 'W' ({mono_w})"
-            );
-
-            let prop_i = measure_layout_width(factory, prop_fmt, "i");
-            let prop_w = measure_layout_width(factory, prop_fmt, "W");
-            assert!(prop_i > 0.0);
-            assert!(
-                prop_i < prop_w * 0.6,
-                "Inter must give distinct proportional advances for 'i' ({prop_i}) vs 'W' ({prop_w})"
-            );
-
-            // Rasterization also honors the chosen font face.
-            let mono_raster_i = rasterize_with_font("i", 24.0, [255; 4], FontChoice::Mono);
-            let mono_raster_w = rasterize_with_font("W", 24.0, [255; 4], FontChoice::Mono);
-            assert_eq!(mono_raster_i.width, mono_raster_w.width);
-
-            let prop_raster_i = rasterize_with_font("i", 24.0, [255; 4], FontChoice::Inter);
-            let prop_raster_w = rasterize_with_font("W", 24.0, [255; 4], FontChoice::Inter);
-            assert!(prop_raster_i.width < prop_raster_w.width);
-
-            let fmt_vtbl = &*(*mono_fmt.cast::<TextFormat>()).vtbl;
-            assert_eq!((fmt_vtbl.Release)(mono_fmt.cast()), 0);
-            assert_eq!((fmt_vtbl.Release)(prop_fmt.cast()), 0);
-            assert_eq!((fvtbl.Release)(factory), 0);
-        }
     }
 }

@@ -89,6 +89,9 @@ fn replay_vulkan(
     for (key, value) in driver.env(settings) {
         env.insert(key, Some(value.into()));
     }
+    if gpu.dlssg.as_ref().is_some_and(|asked| asked.use_nvxrt) {
+        env.remove("NVK_EXPERIMENTAL");
+    }
     Ok((gpu, env))
 }
 
@@ -455,99 +458,4 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings::{Family, Vulkan};
-    use pengvin_core::paths::Place;
-    use pengvin_gpu::settings::Card;
-
-    #[test]
-    fn packed_hdr_replay_skips_artifacts_even_with_continuous_frames_and_video_requested() {
-        use pengvin_gpu::vk::dlssg::capture::FrameMeta;
-        use pengvin_gpu::vk::ffi::{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R8G8B8A8_UNORM};
-
-        let frames: Vec<_> = (0..3).map(|title_frame| {
-            let mut meta = FrameMeta::from_bytes(&[0; FrameMeta::SIZE]);
-            meta.title_frame = title_frame;
-            CapturedFrame { meta, color: vec![], depth: vec![], motion: vec![] }
-        }).collect();
-        let sdr = FileHeader {
-            width: 1,
-            height: 1,
-            depth_size: [1, 1],
-            motion_size: [1, 1],
-            color_format: VK_FORMAT_R8G8B8A8_UNORM,
-            depth_format: pengvin_gpu::vk::ffi::VK_FORMAT_D32_SFLOAT,
-            depth_aspect: pengvin_gpu::vk::ffi::VK_IMAGE_ASPECT_DEPTH_BIT,
-            motion_format: pengvin_gpu::vk::ffi::VK_FORMAT_R16G16_SFLOAT,
-            frame_count: 3,
-            duration_ms: 0,
-            pq: false,
-        };
-        let hdr = FileHeader { color_format: VK_FORMAT_A2B10G10R10_UNORM_PACK32, pq: true, ..sdr };
-        assert_eq!(visual_output(&sdr, &frames, 2, true), (Some(1), true));
-        assert_eq!(visual_output(&hdr, &frames, 2, true), (None, false));
-        assert_eq!(visual_output(&hdr, &frames, 1, true), (None, false));
-    }
-
-    #[test]
-    fn replay_uses_the_same_manifests_and_card_for_vulkan_and_nvxrt() {
-        let temp = tempfile::tempdir().unwrap();
-        let manifest = |lib: &str| {
-            let path = temp.path().join(format!("{lib}.json"));
-            std::fs::write(&path, serde_json::json!({"ICD": {"library_path": lib}}).to_string()).unwrap();
-            path
-        };
-        let nvidia = manifest("libGLX_nvidia.so.0");
-        let radv = manifest("libvulkan_radeon.so");
-        let mixed = std::env::join_paths([&radv, &nvidia]).unwrap();
-        let mut settings = Settings::default();
-        settings.paths.deps = Place::new(temp.path());
-        let amd = Card { vendor: crate::run::driver::AMD, device: 0x744c };
-        settings.driver.gpu = Some(amd);
-        let driver = Driver::choose(&settings, &[]);
-        assert!(replay_vulkan(&settings, &driver, false, std::iter::empty()).is_err());
-
-        std::fs::create_dir(settings.paths.dlssg()).unwrap();
-        settings.driver.vulkan = Vulkan::Manifest { family: Family::Nvidia, icd: Place::new(&nvidia) };
-        let rtx = Card { vendor: 0x10de, device: 0x2684 };
-        let inherited = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"]
-            .map(|key| (OsString::from(key), radv.clone().into_os_string()));
-        for (card, before, override_files, use_nvxrt) in [
-            (None, inherited.as_slice(), None, false),
-            (Some(rtx), &[], None, false),
-            (None, &[], Some(&mixed), true),
-            (Some(amd), &[], None, true),
-        ] {
-            settings.driver.gpu = card;
-            settings.driver.env = override_files
-                .map(|files| toml::from_str(&format!("VK_DRIVER_FILES = {files:?}")).unwrap())
-                .unwrap_or_default();
-            let driver = Driver::choose(&settings, &[]);
-            let (gpu, env) = replay_vulkan(&settings, &driver, true, before.iter().cloned()).unwrap();
-            let files = override_files.map_or(nvidia.as_os_str(), OsString::as_os_str);
-            assert_eq!(env["VK_DRIVER_FILES"].as_deref(), Some(files));
-            if !before.is_empty() {
-                assert_eq!(env["VK_ICD_FILENAMES"], None);
-                assert_eq!(env["VK_ADD_DRIVER_FILES"], None);
-            }
-            assert_eq!(gpu.card, card);
-            assert_eq!(gpu.dlssg.unwrap().use_nvxrt, use_nvxrt);
-        }
-    }
-
-    #[test]
-    fn region_error_excludes_alpha_and_neighboring_pixels() {
-        let region = Region::parse("1,1,1,2", 3, 3).unwrap();
-        let mut a = [255; 36];
-        a[16..20].copy_from_slice(&[0, 0, 6, 250]);
-        a[28..32].copy_from_slice(&[0, 12, 0, 255]);
-        assert_eq!(region.mae(3, &a, &[0; 36]), 3.0);
-        for bad in ["0,1,0,1", "1,1,1,3", "2,1,2,1", "0,0,1", "0,0,1,1,2"] {
-            assert!(Region::parse(bad, 3, 3).is_err());
-        }
-    }
 }

@@ -177,9 +177,7 @@ impl<'a> LoweringCtx<'a> {
                         ctx.uses_raw_desc = true;
                         let uvec8_ty = ctx.b.ty_uvec8();
                         let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
-                        let flags_c = ctx.b.const_u32(flags);
-                        let ext = ctx.b.radv_raw_desc_ext();
-                        let args = [flags_c, t_sharp, s_sharp, coords_v, aux_v, ddx_v, ddy_v, offset_packed];
+                        let args = [flags, t_sharp, s_sharp, coords_v, aux_v, ddx_v, ddy_v, offset_packed];
                         if ctx.opts.separate_sun_depth
                             && ctx.opts.stage == super::ShaderStage::Compute
                             && ctx.opts.harness.is_none()
@@ -190,9 +188,9 @@ impl<'a> LoweringCtx<'a> {
                             && let Some(center) = super::c2::atlas_center(&ctx.plan.program, inst.offset, rsrc)
                         {
                             let xy = [ctx.read_vgpr(center), ctx.read_vgpr(center + 1)];
-                            return super::c2::sample(&mut ctx.b, ext, args, coord_arr, xy);
+                            return super::c2::sample(&mut ctx.b, args, coord_arr, xy);
                         }
-                        ctx.b.ext_inst(res_ty, ext, RADV_RAW_DESC_SAMPLE, &args)
+                        ctx.b.emit_res(OP_TEX_SAMPLE, res_ty, &args)
                     })
                 }
                 ImageDesc::Indexed(bound) => self.indexed_sample(&bound, s),
@@ -241,9 +239,7 @@ impl<'a> LoweringCtx<'a> {
                         ctx.uses_raw_desc = true;
                         let uvec8_ty = ctx.b.ty_uvec8();
                         let t_sharp = ctx.b.composite_construct(uvec8_ty, &host8);
-                        let flags_c = ctx.b.const_u32(flags);
-                        let ext = ctx.b.radv_raw_desc_ext();
-                        ctx.b.ext_inst(ret_spirv_ty, ext, RADV_RAW_DESC_QUERY, &[flags_c, t_sharp, s_sharp, coords_v])
+                        ctx.b.emit_res(OP_TEX_QUERY, ret_spirv_ty, &[flags, t_sharp, s_sharp, coords_v])
                     })
                 }
                 ImageDesc::Indexed(bound) if is_lod => self.indexed_lod(&bound, coords),
@@ -291,21 +287,17 @@ impl<'a> LoweringCtx<'a> {
                         self.uses_raw_desc = true;
                         let uvec8_ty = self.b.ty_uvec8();
                         let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                        let flags_c = self.b.const_u32(flags);
-                        let ext = self.b.radv_raw_desc_ext();
                         if (has_mip || is_ms) && !self.coherent {
-                            self.b.ext_inst(
+                            self.b.emit_res(
+                                OP_TEX_FETCH,
                                 res_ty,
-                                ext,
-                                RADV_RAW_DESC_FETCH,
-                                &[flags_c, t_sharp, coords_v, lod_or_sample, zero_u],
+                                &[flags, t_sharp, coords_v, lod_or_sample, zero_u],
                             )
                         } else {
-                            self.b.ext_inst(
+                            self.b.emit_res(
+                                OP_UAV_LOAD,
                                 res_ty,
-                                ext,
-                                RADV_RAW_DESC_UAV_LOAD,
-                                &[flags_c, t_sharp, coords_v, lod_or_sample],
+                                &[flags, t_sharp, coords_v, lod_or_sample],
                             )
                         }
                     }
@@ -349,14 +341,11 @@ impl<'a> LoweringCtx<'a> {
                         let uvec8_ty = self.b.ty_uvec8();
                         let void_ty = self.b.ty_void();
                         let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                        let flags_c = self.b.const_u32(flags);
-                        let ext = self.b.radv_raw_desc_ext();
                         self.emit_guarded(|ctx| {
-                            let _ = ctx.b.ext_inst(
+                            let _ = ctx.b.emit_res(
+                                OP_UAV_STORE,
                                 void_ty,
-                                ext,
-                                RADV_RAW_DESC_UAV_STORE,
-                                &[flags_c, t_sharp, coords_v, lod_or_sample, data_v4],
+                                &[flags, t_sharp, coords_v, lod_or_sample, data_v4],
                             );
                         });
                     }
@@ -389,7 +378,7 @@ impl<'a> LoweringCtx<'a> {
                 }
             };
             // In GFX10 image_atomic_cmpswap: vdata[0]=src(swap), vdata[1]=cmp.
-            // In RADV.raw_desc case 6 (nir_bindless_image_atomic_swap): data0=cmp, data1=swap.
+            // OP_UAV_ATOMIC takes the compare first, then the value to store.
             let operands = |ctx: &mut Self, zero_v: u32| {
                 if is_cmpswap {
                     (value(ctx, words), value(ctx, 0))
@@ -414,14 +403,11 @@ impl<'a> LoweringCtx<'a> {
                         self.uses_raw_desc = true;
                         let uvec8_ty = self.b.ty_uvec8();
                         let t_sharp = self.b.composite_construct(uvec8_ty, &host8);
-                        let flags_c = self.b.const_u32(flags);
-                        let ext = self.b.radv_raw_desc_ext();
                         self.emit_guarded(|ctx| {
-                            let r = ctx.b.ext_inst(
+                            let r = ctx.b.emit_res(
+                                OP_UAV_ATOMIC,
                                 value_ty,
-                                ext,
-                                RADV_RAW_DESC_UAV_ATOMIC,
-                                &[flags_c, t_sharp, coords_v, sample, data0, data1],
+                                &[flags, t_sharp, coords_v, sample, data0, data1],
                             );
                             ctx.b.assign(res_var, r);
                         });
@@ -582,11 +568,9 @@ impl<'a> LoweringCtx<'a> {
             self.b.const_null(uvec4_ty)
         } else {
             self.uses_bvh64 = true;
-            let ext = self.b.radv_bvh64_ext();
-            self.b.ext_inst(
+            self.b.emit_res(
+                OP_BVH64_INTERSECT_RAY,
                 uvec4_ty,
-                ext,
-                RADV_BVH64_INTERSECT_RAY,
                 &[desc, node_u64, tmax_f, origin, dir, inv_dir],
             )
         };
@@ -855,12 +839,10 @@ impl<'a> LoweringCtx<'a> {
         if non_uniform {
             flags |= RAW_DESC_FLAG_NON_UNIFORM;
         }
-        let flags = self.b.const_u32(flags);
         let t_sharp = self.b.composite_construct(uvec8_ty, t8);
         let s_sharp = self.b.const_null(uvec4_ty);
         let first = self.b.composite_construct(vec4_ty, &[zero_f; 4]);
-        let ext = self.b.radv_raw_desc_ext();
-        let base = self.b.ext_inst(uvec4_ty, ext, RADV_RAW_DESC_QUERY, &[flags, t_sharp, s_sharp, first]);
+        let base = self.b.emit_res(OP_TEX_QUERY, uvec4_ty, &[flags, t_sharp, s_sharp, first]);
 
         let half = self.b.const_f32(0.5);
         let nearest = self.b.emit_res(OP_F_ADD, f32_ty, &[lod, half]);

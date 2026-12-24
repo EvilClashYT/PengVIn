@@ -738,7 +738,8 @@ impl Executor {
                 Some(Precompile::First) => true,
                 Some(Precompile::All | Precompile::Off) => false,
                 None => {
-                    mode == Mode::FirstUse || (mode == Mode::Performance && self.profile.nvidia)
+                    mode == Mode::FirstUse
+                        || (mode == Mode::Performance && self.hardware.vendor == model::Vendor::Nvidia)
                 }
             },
             timeout: study.timeout,
@@ -845,7 +846,7 @@ impl Executor {
                     .map(|path| path.join("PengVIn"))
                     .or_else(|| build.radv.is_none().then(|| self.profile.shader_cache.clone()));
                 let cache = store
-                    .select(&key, &build.revision, seed, self.profile.nvidia, cancel)
+                    .select(&key, &build.revision, seed, self.profile.mesa.is_none(), cancel)
                     .await?;
                 let phase = if !exp.config(v).precompile_off()
                     && caches.values().any(|p| p == &cache)

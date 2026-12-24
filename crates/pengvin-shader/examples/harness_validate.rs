@@ -22,7 +22,7 @@ fn val(bytes: &[u8]) -> Result<(), String> {
 fn main() {
     let limit: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let trace = std::env::args().nth(2).is_some();
-    let mut dirs = corpus::psos("/mnt/Games/pengvin-data/pso-dump").unwrap();
+    let mut dirs = corpus::psos("pso-dump").unwrap();
     dirs.truncate(limit);
     let (ok, bad, refused) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let errors: Mutex<std::collections::BTreeMap<String, (usize, String)>> = Mutex::new(Default::default());

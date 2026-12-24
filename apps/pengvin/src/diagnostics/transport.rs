@@ -130,6 +130,7 @@ pub(super) fn drain(delivery: Delivery) -> Result<()> {
         );
         return Ok(());
     }
+    super::lost::settle();
     let mut db = storage::open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if running() {
@@ -185,6 +186,7 @@ fn pending(db: &Connection) -> Result<bool> {
     )?)
 }
 
+#[cfg(feature = "launcher")]
 pub fn retry_in() -> Option<Duration> {
     if !storage::exists() || running() || Access::current() == Access::Blocked {
         return None;

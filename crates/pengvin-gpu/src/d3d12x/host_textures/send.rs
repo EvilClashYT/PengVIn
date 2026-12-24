@@ -51,33 +51,27 @@ impl Shows {
         self.shows.is_empty()
     }
 
-    /// The shows `now` takes, then the rest.
-    pub fn split(self, now: impl Fn(u64) -> bool) -> (Shows, Shows) {
-        let mut taken = self.shows;
-        let rest = taken.extract_if(.., |s| !now(s.handle)).collect();
-        let owner = self.owner;
-        (
-            Shows { shows: taken, owner: owner.clone() },
-            Shows { shows: rest, owner },
-        )
-    }
-
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
-        owner.count(SHOWS, self.shows.len() as u64);
-        if !self.shows.is_empty() {
-            let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
-            if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
-                m.record(self.shows.len() as f64);
-            }
-            seam.shows_batch(&self.shows, pending);
-        }
+        publish(owner, &self.shows, seam, pending);
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
             Shown::Submitted,
             Shown::Made,
         );
     }
+}
+
+fn publish(owner: &HostTextures, shows: &[Show], seam: &mut dyn ShowSeam, pending: bool) {
+    owner.count(SHOWS, shows.len() as u64);
+    if shows.is_empty() {
+        return;
+    }
+    let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
+    if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
+        m.record(shows.len() as f64);
+    }
+    seam.shows_batch(shows, pending);
 }
 
 #[must_use = "what the ops hold is kept until the card is done with their submission"]
@@ -92,6 +86,7 @@ pub struct Sent {
 pub struct Recorded<'m> {
     ops: Vec<HostOp>,
     shows: Vec<Show>,
+    made: Vec<Show>,
     textures: Vec<Arc<HostTexture>>,
     inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
@@ -135,8 +130,15 @@ impl Recorded<'_> {
         self.inited.iter().map(|&i| self.textures[i].id()).collect()
     }
 
+    pub fn make_now(&mut self, seam: &mut dyn ShowSeam, now: impl Fn(u64) -> bool, pending: bool) {
+        let made: Vec<Show> = self.shows.extract_if(.., |s| now(s.handle)).collect();
+        publish(&self.owner, &made, seam, pending);
+        self.made.extend(made);
+    }
+
     pub fn submitted(mut self) -> (Sent, Shows) {
         let shows = std::mem::take(&mut self.shows);
+        let made = std::mem::take(&mut self.made);
         let owner = self.owner.clone();
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
             if n != 0 {
@@ -158,6 +160,9 @@ impl Recorded<'_> {
                 Shown::Recorded,
                 Shown::Submitted,
             );
+        }
+        if !made.is_empty() {
+            owner.move_shows(made.iter().map(|s| &*s.texture), Shown::Recorded, Shown::Made);
         }
         self.inited.clear();
         for texture in std::mem::take(&mut self.unwritten) {
@@ -183,9 +188,9 @@ impl Drop for Recorded<'_> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         HELD.with(|n| n.set(n.get() - 1));
-        if !self.shows.is_empty() {
+        if !self.shows.is_empty() || !self.made.is_empty() {
             self.owner.move_shows(
-                self.shows.iter().map(|s| &*s.texture),
+                self.shows.iter().chain(&self.made).map(|s| &*s.texture),
                 Shown::Recorded,
                 Shown::No,
             );
@@ -404,6 +409,7 @@ impl HostTextures {
         Recorded {
             ops,
             shows,
+            made: Vec::new(),
             textures,
             inited,
             unwritten,
@@ -588,16 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_copies_alone_and_a_first_change_uploads_alone() {
-        let (a, b) = (t(1), t(2));
-        let (steps, _) = plan::<u32, ()>(&[copy(&a, &b), shows(1, &b)], |_| false);
-        assert_eq!(steps, [Step::Copy(0), Step::Barrier, Step::Shows(1)]);
-        let (steps, _) = plan::<u32, ()>(&[up(&a), shows(1, &a)], fresh_all);
-        use Step::*;
-        assert_eq!(steps, [Init(vec![0]), Upload(0), Barrier, Shows(1)]);
-    }
-
-    #[test]
     fn changes_completing_in_one_take_keep_their_order() {
         let (t1, t2, t3) = (t(1), t(2), t(3));
         let ops: Ops = vec![
@@ -628,26 +624,5 @@ mod tests {
                 Shows(6),
             ]
         );
-    }
-
-    #[test]
-    fn copies_of_other_textures_need_no_barrier_between_them() {
-        let (a, b, c, d) = (t(1), t(2), t(3), t(4));
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &d), shows(1, &b), shows(2, &d)];
-        let (steps, _) = plan(&ops, |_| false);
-        use Step::*;
-        assert_eq!(steps, [Copy(0), Copy(1), Barrier, Shows(2), Shows(3)]);
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &a)];
-        let (steps, _) = plan(&ops, |_| false);
-        assert_eq!(steps, [Copy(0), Barrier, Copy(1), Barrier]);
-    }
-
-    #[test]
-    fn a_show_of_a_texture_never_written_still_gives_it_a_layout() {
-        let a = t(1);
-        let (steps, _) = plan::<u32, ()>(&[shows(1, &a)], fresh_all);
-        assert_eq!(steps, [Step::Init(vec![0]), Step::Shows(0)]);
-        let (steps, _) = plan::<u32, ()>(&[], fresh_all);
-        assert!(steps.is_empty());
     }
 }

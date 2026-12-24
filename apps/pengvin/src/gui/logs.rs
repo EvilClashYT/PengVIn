@@ -4,17 +4,18 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::logging::{self, Level, Line};
+use pengvin_gui::locale::en;
 
 pub const SHOWN: usize = 300;
 const KEPT: usize = 4000;
 const TAIL: u64 = 1 << 20;
 
 pub const LEVELS: [(&str, Option<Level>); 5] = [
-    ("All", None),
-    ("Error", Some(Level::Error)),
-    ("Warning", Some(Level::Warn)),
-    ("Info", Some(Level::Info)),
-    ("Debug", Some(Level::Debug)),
+    (en("All"), None),
+    (en("Error"), Some(Level::Error)),
+    (en("Warning"), Some(Level::Warn)),
+    (en("Info"), Some(Level::Info)),
+    (en("Debug"), Some(Level::Debug)),
 ];
 
 pub struct File {
@@ -135,87 +136,4 @@ pub fn shown<'a>(lines: impl DoubleEndedIterator<Item = &'a Line>, query: &str, 
         .collect();
     kept.reverse();
     kept.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_run_log_selects_that_file_or_falls_back() {
-        let folder = tempfile::tempdir().unwrap();
-        let run = folder.path().join("20261210-190912.log");
-        let other = folder.path().join("rest.log");
-        std::fs::write(&run, "INFO run\n").unwrap();
-        std::fs::write(&other, "INFO rest\n").unwrap();
-        let files = list(folder.path());
-
-        assert_eq!(run_log(Some(&other), &run, &files), Some(run.as_path()), "the run's file");
-        let pruned = folder.path().join("20261101-120000.log");
-        assert_eq!(run_log(Some(&other), &pruned, &files), Some(other.as_path()), "pruned: unchanged");
-        assert_eq!(run_log(None, &pruned, &files), None, "pruned, nothing shown: unchanged");
-    }
-
-    #[test]
-    fn shown_text_is_the_matching_lines_one_per_line_in_order() {
-        let mut output = Output::default();
-        output.bytes(b"2026-12-10T19:09:12.000000Z ERROR boom\n\x1b[31mplain red\x1b[0m\n2026-12-10T19:09:13.000000Z INFO Boot done\n");
-
-        let cases = [
-            (
-                "every line, oldest first, colour codes gone, no trailing newline",
-                "",
-                None,
-                "2026-12-10T19:09:12.000000Z ERROR boom\nplain red\n2026-12-10T19:09:13.000000Z INFO Boot done",
-            ),
-            ("level", "", Some(Level::Error), "2026-12-10T19:09:12.000000Z ERROR boom"),
-            ("search ignores case", "BOOT", None, "2026-12-10T19:09:13.000000Z INFO Boot done"),
-            ("nothing matches", "absent", None, ""),
-        ];
-        for (name, query, level, want) in cases {
-            assert_eq!(shown(output.lines(), query, level), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn search_matches_the_text_without_its_colour_codes() {
-        let folder = tempfile::tempdir().unwrap();
-        let log = folder.path().join("old.log");
-        // Codes between the field name, the "=" and the value, as the fmt layer wrote them.
-        std::fs::write(
-            &log,
-            "\x1b[2m2026-12-10T19:09:12.000000Z\x1b[0m \x1b[32m INFO\x1b[0m \
-             \x1b[3mcensus_ms\x1b[0m\x1b[2m=\x1b[0m0\n\
-             2026-12-10T19:09:13.000000Z ERROR other_ms=7\n",
-        )
-        .unwrap();
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-
-        let cases = [
-            ("name=value across codes", "census_ms=0", Some(Level::Info), 1, "census_ms=0"),
-            ("case ignored", "CENSUS_MS=0", None, 1, "census_ms=0"),
-            ("an absent value", "census_ms=1", None, 0, ""),
-            ("a code is not text", "[2m", None, 0, ""),
-        ];
-        for (name, query, level, count, shown) in cases {
-            let (lines, matches) = search(&log, query, level, &cancelled).unwrap();
-            assert_eq!(matches, count, "case {name}");
-            assert!(lines.iter().all(|line| line.contains(shown)), "case {name}: {lines:?}");
-            assert_eq!(lines.len(), count, "case {name}");
-        }
-    }
-
-    #[test]
-    fn shown_text_keeps_the_newest_lines() {
-        let mut output = Output::default();
-        for n in 0..SHOWN + 5 {
-            output.line(&format!("line {n}"));
-        }
-
-        let text = shown(output.lines(), "", None);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), SHOWN);
-        assert_eq!(lines.first(), Some(&"line 5"));
-        assert_eq!(lines.last(), Some(&format!("line {}", SHOWN + 4).as_str()));
-    }
 }

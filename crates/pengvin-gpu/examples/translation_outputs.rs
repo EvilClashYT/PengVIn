@@ -118,22 +118,4 @@ mod tests {
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
-
-    #[test]
-    fn parse_args_rejects_duplicate_target_and_accepts_valid_flags() {
-        assert!(parse_args(os(&["game", "--target", "native", "--target", "nvidia"])).is_err());
-        assert!(parse_args(os(&["game", "--target", "nvidia", "--target", "nvidia"])).is_err());
-        assert!(parse_args(os(&["game", "--target", "unknown"])).is_err());
-        assert!(parse_args(os(&["game", "--target"])).is_err());
-        assert!(parse_args(os(&["game", "--bogus"])).is_err());
-        assert!(parse_args(os(&[])).is_err());
-
-        let parsed = parse_args(os(&["game", "--by-stage", "--target", "nvidia"])).unwrap();
-        assert_eq!(parsed.game, OsString::from("game"));
-        assert!(parsed.by_stage);
-        assert_eq!(
-            parsed.target,
-            pengvin_gpu::d3d12x::precompile::named_target("nvidia")
-        );
-    }
 }

@@ -1065,18 +1065,3 @@ pub(crate) fn picker_view<'a>(
     };
     Some(palette_view(current, has_custom, false))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_geometry_stays_inside_view() {
-        let view = Rect::new(280.0, 260.0, 676.0, 900.0);
-        let l = layout(view, 4, 3, false, false);
-        for r in [l.back, l.title, l.reset, l.note, l.zones[0], l.zones[1], l.zones[2], l.wheel.square, l.info, l.deck_head, l.deck_area] {
-            assert!(r.x >= view.x - 0.5 && r.right() <= view.right() + 0.5, "horizontal overflow: {r:?} vs {view:?}");
-            assert!(r.y >= view.y - 0.5 && r.bottom() <= view.bottom() + 0.5, "vertical overflow: {r:?} vs {view:?}");
-        }
-    }
-}

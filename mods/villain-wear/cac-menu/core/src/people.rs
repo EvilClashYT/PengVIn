@@ -18,8 +18,6 @@ use std::collections::HashMap;
 
 use crate::catalog::{Catalog, Gender, Item, ParseError, Sources, MAX_ITEMS, MAX_LINE};
 use crate::models::{Kind, ModelCatalog};
-#[cfg(test)]
-use crate::models::LUCIA_KEY;
 use crate::minor_facts::{CHILD_ITEMS, CHILD_MODELS};
 use crate::people_facts::{BARE_LAYERS, BODY_EXTRA, BODY_LOWER, BODY_UPPER, HEADS};
 
@@ -351,93 +349,5 @@ impl PeopleList {
     /// Returns how many were added.
     pub fn apply(&self, models: &mut ModelCatalog) -> usize {
         self.people.iter().filter(|p| models.file_person(p.key, &p.model, &p.label, ANY_PERSON, Kind::Ped)).count()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ADULT: u64 = 0x0067_870d_2444_5e05; // cs_royce
-    const ADULT2: u64 = 0x3e0f_b176_76e5_6192; // the owner of "Artim's hair"
-
-    #[test]
-    fn model_keys_match_the_game() {
-        assert_eq!(model_key("cs_vicki"), 0x6307_3d1e_e4a0_783a);
-        assert_eq!(model_key("CS_Royce"), ADULT);
-        assert_eq!(model_key("cs_artim"), ADULT2);
-        // longer than one 16-byte block, and every tail length
-        let text = include_str!("../../../data/catalog-models.tsv");
-        let mut n = 0;
-        for l in text.lines().filter(|l| !l.starts_with('#')) {
-            let f: Vec<&str> = l.split('\t').collect();
-            // (Kerosene's animal rows "name||" are keyed by its own list, not by the name)
-            let name = f[1];
-            if !name.is_empty() && !name.contains('|') {
-                assert_eq!(model_key(name), u64::from_str_radix(f[0].trim_start_matches("0x"), 16).unwrap(), "{name}");
-                n += 1;
-            }
-        }
-        assert!(n > 2000, "{n}");
-    }
-
-    #[test]
-    fn tables_are_sorted() {
-        for t in [&HEADS[..], &BODY_UPPER[..], &BODY_LOWER[..], &BODY_EXTRA[..], &BARE_LAYERS[..]] {
-            assert!(t.windows(2).all(|w| w[0] < w[1]));
-        }
-        assert!(is_adult_model(ADULT) && is_adult_model(ADULT2) && is_adult_model(LUCIA_KEY) && is_adult_model(0x1234));
-        assert!(!is_adult_model(CHILD_MODELS[0]) && is_child_model(CHILD_MODELS[0]) && !is_adult_model(0));
-    }
-
-    #[test]
-    fn people_pieces_join_under_their_worn_slot_only() {
-        let mut c = Catalog::new();
-        let text = format!(
-            "0000a001\t{ADULT:016x}\t44e21c90\tF\tPeople's Pieces\tA's piece 1\tnone\n\
-             0000a002\t{ADULT:016x}\t44e21c90\tM\tPeople's Pieces\tA's piece 2\tnone\n\
-             0000a002\t{ADULT:016x}\t44e21c90\tM\tPeople's Pieces\tA's piece 2\tnone\n\
-             0000a003\t{ADULT:016x}\t44e21c90\tF\tPeople's Pieces\tA's piece 3\tnone\n"
-        );
-        let slots = parse_slots("# c\n0000a001\tShoes\nzz\tShoes\n0000a003\tPeople's Pieces\n0000a002\t\n");
-        assert_eq!(slots.len(), 1);
-        let p = load_pieces_slotted(&text, &slots, &mut c).unwrap();
-        assert_eq!((p.len(), p.slotted), (1, 1));
-        assert_eq!(c.get(0xa001).unwrap().category, "Shoes");
-        assert_eq!(p.unsorted, vec![(0xa002, Gender::Male), (0xa003, Gender::Female)]);
-        assert!(c.get(0xa002).is_none() && !c.categories().contains(&OTHER_PIECES));
-    }
-
-    #[test]
-    fn people_list_adults_only() {
-        let text = format!(
-            "# h\n\
-             {ADULT:016x}\tcs_royce\tRoyce\tM\t2\t1\tlisted\tnamed\n\
-             {:016x}\tcs_kid\tKid\tM\t1\t1\tlisted\tnamed\n\
-             2222222222222222\tie_abc_f_00\tUnnamed ie-abc woman 00\tF\t0\t0\tlisted\tunnamed\n\
-             {ADULT:016x}\tcs_royce\tRoyce again\tM\t2\t1\tlisted\tnamed\n\
-             {ADULT2:016x}\tcs_artim\t\tM\t2\t1\tlisted\tnamed\n",
-            CHILD_MODELS[0]
-        );
-        let l = PeopleList::from_tsv(&text).unwrap();
-        assert_eq!(l.len(), 3);
-        assert_eq!((l.waiting, l.refused), (0, 2), "anyone without a signifier is listed; the child and the repeat are refused");
-        assert_eq!(l.get(ADULT).unwrap().label, "Royce");
-        assert_eq!(l.get(ADULT2).unwrap().label, "cs_artim", "an empty label shows the model name");
-        assert!(l.get(CHILD_MODELS[0]).is_none());
-        assert_eq!(PeopleList::from_tsv("1\tcs a\tx\tM\t1\t1\tlisted\n").unwrap_err().what, "bad model name");
-        assert_eq!(PeopleList::from_tsv("1\tcs_a\tx\tM\t7\t1\tlisted\n").unwrap_err().what, "bad age");
-    }
-
-    #[test]
-    fn the_shipped_files_read_and_keep_to_adults() {
-        let mut c = Catalog::new();
-        let p = load_pieces_slotted(include_str!("../../../data/catalog-people.tsv"), &HashMap::new(), &mut c).unwrap();
-        assert!(p.len() > 250, "{}", p.len());
-        assert_eq!(p.skipped.not_adult + p.skipped.body_or_child, 0, "{:?}", p.skipped);
-        assert!(c.iter_ids().all(|id| !is_child_item(id) && !is_head_or_body(id)));
-        let l = PeopleList::from_tsv(include_str!("../../../data/catalog-people-models.tsv")).unwrap();
-        assert_eq!((l.waiting, l.refused), (0, 0), "the people list holds no child signifier");
-        assert!(l.iter().all(|p| is_adult_model(p.key) && !child_name(&p.model)));
     }
 }

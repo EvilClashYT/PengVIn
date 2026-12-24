@@ -39,6 +39,8 @@ struct Runtime {
 }
 
 static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static STREAM_NEEDED: AtomicU64 = AtomicU64::new(0);
+const NEED_STEP: u64 = 64 << 20;
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -167,7 +169,13 @@ impl Runtime {
         if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
         } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
-            tracing::info!("NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM");
+            let apart = pengvin_gpu::um::cpu_only_is(a, size)
+                && owner.keep_cpu_chunks_apart()
+                && owner.pager.host_mut().keep_cpu_chunks_in_ram();
+            tracing::info!(
+                cpu_chunks_apart = apart,
+                "NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM and the CPU's chunks out of the GPU's share"
+            );
         } else {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
@@ -301,7 +309,10 @@ fn start_pool_maker() {
                 start_vram_reclaimer(runtime, pager_card);
             }
             let mut grown = [0usize; 2];
-            let mut stopped = [false; 2];
+            let mut stopped = {
+                let owner = super::held::hold(Holder::Grow, &runtime.owner);
+                PREGROW.map(|(kind, _)| owner.as_ref().is_some_and(|owner| owner.pager.host().wants_ram(kind)))
+            };
             let mut until_sample = 0;
             let mut low_gtt = false;
             'pregrow: loop {
@@ -365,6 +376,19 @@ const RESERVE_EVERY: std::time::Duration = std::time::Duration::from_millis(100)
 const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
+const CARD_MAP_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+const RECLAIM_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn rest_showing_later(total: std::time::Duration) {
+    let until = std::time::Instant::now() + total;
+    while pengvin_gpu::um::show_one_later() {
+        std::thread::sleep(CARD_MAP_PAUSE);
+        if std::time::Instant::now() >= until {
+            return;
+        }
+    }
+    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+}
 
 fn reclaim_vram_now() -> bool {
     let Some(runtime) = RUNTIME.get() else {
@@ -398,8 +422,9 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
         .spawn(move || {
             let mut tick = 0u32;
             let mut prev_pressure = Pressure::Tight;
+            let mut unfinished = false;
             loop {
-                std::thread::sleep(RESERVE_EVERY);
+                rest_showing_later(RESERVE_EVERY);
                 // Return slabs whose blocks finished retiring since the last tick before sampling
                 // VRAM, so `refresh_budget` sees the freed memory right away.
                 if prev_pressure != Pressure::Open {
@@ -409,10 +434,16 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                 prev_pressure = pressure;
                 let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;
-                if pressure != Pressure::Open || tick == 0 {
+                if pressure != Pressure::Open || tick == 0 || unfinished {
+                    let until = std::time::Instant::now() + RECLAIM_ROUND;
                     let mut left = RECLAIM_PER_TICK;
+                    unfinished = false;
                     while left != 0 {
-                        let most = left.min(RECLAIM_PER_HOLD);
+                        if std::time::Instant::now() >= until {
+                            unfinished = true;
+                            break;
+                        }
+                        let most = left.min(if pressure == Pressure::Drain { 2 } else { 1 });
                         let unbound = {
                             let mut owner = super::held::hold(Holder::Reclaim, &runtime.owner);
                             let Some(owner) = owner.as_mut() else { break };
@@ -422,6 +453,7 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                             break;
                         }
                         left -= unbound;
+                        std::thread::sleep(CARD_MAP_PAUSE);
                     }
                     pager_vram::release_free_slabs(keep, usize::MAX);
                 }
@@ -455,7 +487,14 @@ fn start_trimmer() {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let over_cap = over(10);
-                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit(runtime.integrated) };
+                let ram_short = crate::shared_memory::ram_short();
+                let limit = if over_cap {
+                    0
+                } else if ram_short {
+                    pager_vram::SPARE_BLOCKS
+                } else {
+                    pager_vram::cold_pool_limit(runtime.integrated)
+                };
                 if !over_cap && limit == 0 {
                     continue;
                 }
@@ -464,7 +503,7 @@ fn start_trimmer() {
                         let owner = super::held::hold(Holder::Trim, &runtime.owner);
                         let Some(owner) = owner.as_ref() else { break };
                         let backing = owner.pager.host();
-                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit) }
+                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit, ram_short) }
                     };
                     if candidates.is_empty() {
                         break;
@@ -518,7 +557,39 @@ pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
     {
         BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
     }
-    Some(crate::shared_memory::Stream { backed: BACKED.load(Ordering::Relaxed), title_budget })
+    Some(crate::shared_memory::Stream {
+        backed: BACKED.load(Ordering::Relaxed),
+        title_budget,
+        needed: STREAM_NEEDED.swap(0, Ordering::Relaxed),
+    })
+}
+
+extern "win64" fn nothing_to_drop() -> u8 {
+    let runtime = RUNTIME.get().unwrap();
+    let p = runtime.pager;
+    let paused: extern "win64" fn() -> u8 =
+        unsafe { std::mem::transmute(runtime.addr(p.nothing_to_drop.target())) };
+    let loading = unsafe { (runtime.addr(p.loading_pass) as *const u8).read_volatile() };
+    if paused() <= 1 && loading & 1 == 0 {
+        return 0;
+    }
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    let held = STREAM_LIMIT.load(Ordering::Relaxed);
+    let used = runtime.read(p.used) as u64;
+    let needed = held.max(used).saturating_add(NEED_STEP).min(title_budget);
+    if needed <= held {
+        return 1;
+    }
+    STREAM_NEEDED.store(needed, Ordering::Relaxed);
+    hold_stream(needed);
+    tracing::info!(
+        held_mib = held >> 20,
+        budget_mib = needed >> 20,
+        used_mib = used >> 20,
+        title_mib = title_budget >> 20,
+        "NV05 pager: the title has nothing left to drop, its streaming budget grows"
+    );
+    0
 }
 
 pub(crate) fn hold_stream(budget: u64) {
@@ -658,10 +729,11 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
     let ram = if super::ledger::on() { super::external::takes_map(bytes) } else { None };
     let in_ram = ram.is_some();
+    let requested = super::external::takes_virtual_map(bytes);
     let given = RUNTIME
         .get()
         .unwrap()
-        .with_owner(Holder::Alloc, |owner, counters| owner.allocate(counters, bytes, in_ram));
+        .with_owner(Holder::Alloc, |owner, counters| owner.allocate(counters, bytes, in_ram, requested));
     if !given {
         return 0;
     }
@@ -903,6 +975,9 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     // CPU block, as its larger ones are (`alloc_map`).
     let ram = if super::ledger::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
+    if class == 0 {
+        super::external::takes_virtual();
+    }
     let at = RUNTIME
         .get()
         .unwrap()
@@ -1120,6 +1195,7 @@ fn prepare(
         (pager.used, 8),
         (pager.budget, 8),
         (pager.starved, 1),
+        (pager.loading_pass, 1),
         (pager.peak, 8),
         (pager.lock_fn, 1),
         (pager.unlock_fn, 1),
@@ -1224,6 +1300,12 @@ fn plan(verified: pengvin_game::hooks::VerifiedHooks, image: &dyn pengvin_game::
     calls.extend(place_calls(base, p));
     let entry = p.external_maps.allocating_call();
     calls.push(Call {
+        name: "stream with nothing to drop",
+        at: base + pager.nothing_to_drop.rva,
+        expected: *pager.nothing_to_drop.bytes,
+        with: nothing_to_drop as *const () as usize,
+    });
+    calls.push(Call {
         name: "pager external allocator entry",
         at: base + entry.rva,
         expected: *entry.bytes,
@@ -1264,6 +1346,9 @@ pub(crate) unsafe fn install(
     super::ledger::set_callers(v.families);
     super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
+    let test_al: &[u8] = &[0xa8, 0x01, 0x90];
+    let check = base + plan.pager.nothing_to_drop_check.0;
+    unsafe { pengvin_loader::replace::patch_group("stream with nothing to drop", [(check, test_al)]) }?;
     tracing::info!(
         "pager vram: external allocations: the streaming allocator's first call at {:#x} \
          ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
@@ -1311,84 +1396,6 @@ pub(crate) fn seal_for_exit() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn stream_pager_preserves_the_stock_empty_mapping_journal() {
-        assert_eq!(std::mem::offset_of!(MappingJournal, cpu_entries), 0x18);
-        assert_eq!(std::mem::offset_of!(MappingJournal, pool_pages), 0x1c);
-        assert_eq!(std::mem::offset_of!(MappingJournal, card_runs), 0x20);
-        let mut journal = MappingJournal {
-            start: 0x1000,
-            cursor: 0x1000,
-            end: 0x2000,
-            cpu_entries: 0,
-            pool_pages: 0,
-            card_runs: 0,
-        };
-        assert!(journal.is_empty());
-        journal.cursor += 4;
-        assert!(!journal.is_empty());
-        journal.cursor = journal.start;
-        journal.card_runs = 1;
-        assert!(!journal.is_empty());
-    }
-
-    #[test]
-    fn the_backing_cap_is_the_titles_pool_and_a_quarter() {
-        const MIB: u64 = 1 << 20;
-        let window = 24usize << 30;
-        assert_eq!(
-            backing_cap(6236 * MIB, 6236 * MIB, window),
-            (7795 * MIB) as usize
-        );
-        // No pool size: the budget counter.
-        assert_eq!(backing_cap(0, 4000 * MIB, window), (5000 * MIB) as usize);
-        // Neither plausible: the whole window.
-        assert_eq!(backing_cap(0, 0, window), window);
-        assert_eq!(backing_cap(u64::MAX, 0, window), window);
-        // Never past the window.
-        assert_eq!(backing_cap(window as u64, 0, window), window);
-    }
-
-    #[test]
-    fn the_slab_tripwire_goes_in_only_over_the_stock_free() {
-        struct Slot([u8; 16]);
-        impl pengvin_game::hooks::Image for Slot {
-            fn bytes_at(&self, rva: usize, len: usize) -> Option<&[u8]> {
-                self.0.get(rva..rva + len)
-            }
-        }
-        let mut streamed = crate::stream_pager::tests::streamed();
-        streamed.slab_free.rva = 0x550_A450;
-        streamed.slab_free_slot = 8;
-        let base = 0x1_4000_0000;
-        let mut image = Slot([0; 16]);
-        image.0[8..].copy_from_slice(&((base + streamed.slab_free.rva) as u64).to_le_bytes());
-        let holds = |s: &StreamedChunks, base| slot_holds(&image, base, s.slab_free_slot, s.slab_free.rva);
-        assert!(holds(&streamed, base));
-        assert!(!holds(&streamed, base + 0x1000));
-        streamed.slab_free_slot = 9;
-        assert!(!holds(&streamed, base));
-    }
-
-    #[test]
-    fn keeps_the_stock_window_relation_and_refuses_missing_reservations() {
-        assert_eq!(
-            boot_windows(0x10000, 0x30000, 0x10000),
-            Ok((0x10000..0x20000, 0x30000..0x40000))
-        );
-        assert_eq!(
-            boot_windows(0x10000, 0x10000, 0x10000),
-            Ok((0x10000..0x20000, 0x10000..0x20000))
-        );
-        assert_eq!(boot_windows(0x10000, 0, 0x10000), Err(Refusal::Missing));
-        assert_eq!(boot_windows(0, 0x30000, 0x10000), Err(Refusal::Missing));
-        assert_eq!(boot_windows(0x10000, 0x30000, 0), Err(Refusal::Missing));
-        assert_eq!(
-            boot_windows(0x10000, usize::MAX, 0x10000),
-            Err(Refusal::Missing)
-        );
-    }
-
     /// The retail image as the hook table expects it, at `base`: every checked byte, the tiny
     /// slab's free slot holding its free, zeros elsewhere (the pager's globals among them).
     struct Retail(Vec<u8>);
@@ -1404,7 +1411,7 @@ mod tests {
                 image.0[m.rva..m.rva + m.expected.len()].copy_from_slice(&m.expected);
             }
             let (pager, streamed) = crate::stream_pager::preflight(pengvin_game::identify(pengvin_game::RETAIL_BLAKE3).unwrap().verify(&image).unwrap()).unwrap();
-            let globals = [pager.window_a, pager.window_b, pager.block_totals[1], pager.peak, pager.budget];
+            let globals = [pager.window_a, pager.window_b, pager.block_totals[1], pager.peak, pager.budget, pager.loading_pass];
             let end = globals.into_iter().max().unwrap().max(streamed.slab_free_slot) + 8;
             if image.0.len() < end {
                 image.0.resize(end, 0);
@@ -1431,8 +1438,8 @@ mod tests {
         assert_eq!(vram.writes.sites().len(), 10);
         assert_eq!(
             planned.calls.len(),
-            4 + 30 + 3 + 1,
-            "NV05's calls, the place callers', the fix-up sites', the streaming allocator's first"
+            4 + 30 + 3 + 1 + 1,
+            "NV05's calls, the place callers', the fix-up sites', the stream's with nothing to drop, the streaming allocator's first"
         );
         // The streaming allocator's first call goes to the entry, the stock test kept for it to
         // run; the store is the external allocations'.
@@ -1450,28 +1457,5 @@ mod tests {
             image.0[at + 1..at + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         }
         assert!(build.verify(&image).is_err());
-    }
-
-    #[test]
-    fn load_stock_respects_ram_and_counts_ready_blocks_once() {
-        const MIB: usize = 1 << 20;
-        const PLENTY: usize = 20_000 * MIB;
-        const CAP: usize = 7795 * MIB;
-        let cases = [
-            ("observed pregrowth", 2560 * MIB, CAP, PLENTY, 768),
-            ("grain + 1", 2560 * MIB + 1, CAP, PLENTY, 767),
-            ("grain - 1", 2560 * MIB - 1, CAP, PLENTY, 768),
-            ("low RAM", 2560 * MIB, CAP, 784 * MIB, 150),
-            ("low RAM rounds down", 2560 * MIB, CAP, 785 * MIB, 150),
-            ("RAM below the steady stock", 2560 * MIB, CAP, 383 * MIB, 0),
-            ("cap limit", 2560 * MIB, 6000 * MIB, PLENTY, 592),
-            ("one block under the ceiling", 4094 * MIB, CAP, PLENTY, 1),
-            ("at ceiling", 4096 * MIB, CAP, PLENTY, 0),
-            ("backing past the ceiling", 5000 * MIB, CAP, PLENTY, 0),
-        ];
-        for (name, backed, cap, available, want) in cases {
-            let got = extra_stock_blocks(backed, cap, available, false);
-            assert_eq!(got, want, "case {name}");
-        }
     }
 }

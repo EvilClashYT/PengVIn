@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 bytemuck.workspace = true
 md-5 = { version = "0.11", default-features = false }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 zstd = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pengvin-probe.workspace = true
@@ -34,9 +34,11 @@ zlib-rs.workspace = true
 resvg.workspace = true
 tempfile.workspace = true
 
+[build-dependencies]
+jobserver = "0.1.35"
+
 [dev-dependencies]
 libc.workspace = true
-pengvin-pe.workspace = true
 pengvin-game = { workspace = true, features = ["testing"] }
 
 [features]

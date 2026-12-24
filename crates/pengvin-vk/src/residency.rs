@@ -1,20 +1,44 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::d3d12x::accounts::{BudgetSample, margin};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
+static LENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn lend(bytes: u64) {
+    LENT.store(bytes, Relaxed);
+}
+
+fn lent() -> u64 {
+    LENT.load(Relaxed)
+}
+
+/// How much of the card's memory stays free. A 4 GB card keeps less: 1280 MiB is a third of it, and a run
+/// needs more than the rest, so memory would always count as low.
 pub fn reserve(total: u64) -> u64 {
     if total == 0 {
         return 0;
     }
-    (total / 8).max(if total >= 15 * GIB { 2 * GIB } else { 1280 * MIB })
+    let least = if total >= 15 * GIB {
+        2 * GIB
+    } else if (3 * GIB..5 * GIB).contains(&total) {
+        512 * MIB
+    } else {
+        1280 * MIB
+    };
+    (total / 8).max(least)
 }
 
 impl BudgetSample {
     pub fn card_free(self, heap_free: u64) -> u64 {
+        self.card_unused(heap_free).saturating_add(lent())
+    }
+
+    fn card_unused(self, heap_free: u64) -> u64 {
         if self.vram_total == 0 {
             heap_free
         } else {
@@ -49,6 +73,16 @@ impl BudgetSample {
             total => (3 * GIB).saturating_sub(total.saturating_sub(self.gtt_used))
                 .max(self.gtt_used.saturating_sub(12 * GIB)),
         }
+    }
+
+    pub fn gtt_ease(self) -> u64 {
+        const CLEAR: u64 = 512 * MIB;
+        let most = match self.gtt_total {
+            0 => return u64::MAX,
+            total if total <= 16 * GIB => total.saturating_sub(4 * GIB),
+            total => total.saturating_sub(3 * GIB).min(12 * GIB),
+        };
+        most.saturating_sub(self.gtt_used + CLEAR)
     }
 
     pub fn displaced(self) -> u64 {
@@ -96,8 +130,15 @@ impl HeapBudget {
         sample.card_free(self.free).saturating_sub(self.reserve)
     }
 
+    pub fn lendable(self, sample: BudgetSample) -> u64 {
+        if sample.evicted_vram != 0 || sample.gtt_deficit() != 0 {
+            return 0;
+        }
+        sample.card_unused(self.free).saturating_sub(self.reserve + RESIDENCY_STEP)
+    }
+
     pub fn reclaim(self, sample: BudgetSample) -> u64 {
-        self.reserve.saturating_add(self.over).saturating_sub(sample.card_free(self.free))
+        self.reserve.saturating_add(self.over).saturating_sub(sample.card_unused(self.free))
             .max(sample.displaced())
     }
 }
@@ -137,7 +178,7 @@ impl ImageBudget {
             (total / 2).max(4 * GIB)
         };
         let slack = 512 * MIB;
-        let other = sample.vram_used.saturating_sub(resident);
+        let other = sample.vram_used.saturating_sub(resident).saturating_sub(lent());
         let room = total.saturating_sub(reserve(total)).saturating_sub(other).saturating_sub(slack);
         let debt = sample.reclaim();
         let tight = sample.vram_low() || debt != 0;

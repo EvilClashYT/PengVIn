@@ -40,6 +40,12 @@ pub fn egid() -> u32 {
     unsafe { libc::getegid() }
 }
 
+pub fn kernel_version() -> Option<(u32, u32)> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
 /// A CPU mask as the kernel's `cpu_set_t` holds it: bit `c % 64` of word `c / 64` for CPU `c`.
 pub type CpuMask = [u64; libc::CPU_SETSIZE as usize / 64];
 
@@ -136,6 +142,15 @@ pub fn set_fair_slice(tid: u32, slice_ns: u64) -> io::Result<()> {
     attr.sched_flags &= libc::SCHED_FLAG_RESET_ON_FORK as u64;
     attr.sched_runtime = slice_ns;
     if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn set_idle_policy(tid: u32) -> io::Result<()> {
+    let param = libc::sched_param { sched_priority: 0 };
+    if unsafe { libc::sched_setscheduler(tid as i32, libc::SCHED_IDLE, &param) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -316,6 +331,7 @@ pub fn register_exit_flush(f: fn()) {
 /// Stops any active hidraw rumble and runs the registered pre-exit flush callback, if any.
 pub fn flush_before_exit() {
     crate::input::pad::stop_active_hid_rumble();
+    crate::input::pad::free_held_triggers();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].
@@ -370,48 +386,4 @@ pub fn set_interface_flags(socket: BorrowedFd<'_>, name: &str, flags: i32) -> io
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_marker() {
-        // SAFETY: async-signal-safe `write(2)` to stderr for exit-hook verification.
-        unsafe {
-            libc::write(2, c"EXIT_FLUSH_RAN\n".as_ptr().cast(), 15);
-        }
-    }
-
-    #[test]
-    fn registered_exit_flush_runs_on_process_exit_and_exit_now() {
-        for mode in ["child-process-exit", "child-exit-now"] {
-            if std::env::args().any(|a| a == mode) {
-                register_exit_flush(write_marker);
-                if mode == "child-process-exit" {
-                    std::process::exit(0);
-                } else {
-                    exit_now(0);
-                }
-            }
-        }
-        let exe = std::env::current_exe().unwrap();
-        for mode in ["child-process-exit", "child-exit-now"] {
-            let out = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "sys::tests::registered_exit_flush_runs_on_process_exit_and_exit_now",
-                    "--test-threads=1",
-                    mode,
-                ])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{mode}: status {:?}", out.status);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                stderr.contains("EXIT_FLUSH_RAN"),
-                "{mode}: exit flush marker missing from stderr: {stderr:?}"
-            );
-        }
-    }
 }

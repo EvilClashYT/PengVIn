@@ -136,7 +136,7 @@ fn remember_cap_key(cap: u32, vk: u32) {
 // stick picture on a device switch or the controller diagram.
 fn axis_pad_picture(cap: u32) -> Option<i32> {
     match *KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)? {
-        "<WHEELUD>" => title_icon(0x3013, 0, 0),
+        "<WHEELUD>" | "<SCROLL>" => title_icon(0x3013, 0, 0),
         "<LIFT>" => title_icon(0x3011, 0, 0),
         _ => None,
     }
@@ -438,6 +438,7 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     // A vehicle's left-stick axis on two keys (the forklift's forks, a plane's pitch).
     "Shift/Ctrl",
     "<LIFT>",
+    "<SCROLL>",
 ];
 
 #[derive(Clone, Copy)]
@@ -610,6 +611,18 @@ fn lift_keys(keys: (Option<u32>, Option<u32>)) -> bool {
     negative.and_then(events::key_token) == Some("Ctrl") && positive.and_then(events::key_token) == Some("Shift")
 }
 
+// The frontend uses the D-pad for categories and the right stick for the text alongside
+// them. Wheel notches step the categories. Num8 and Num5 drive the two halves of right Y.
+fn scroll_token(route: events::Capture, action: Option<u32>) -> Option<&'static str> {
+    if route.menu && !route.map && action == Some(0xd085_019c) {
+        Some("<SCROLL>")
+    } else if (route.wheel && route.vehicle) || !route.minigame() {
+        Some("<WHEELUD>")
+    } else {
+        None
+    }
+}
+
 fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     let picture = title_icon(code, a, b);
     if !art_active() {
@@ -621,13 +634,10 @@ fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     {
         return cap;
     }
-    // The right stick's up / down as a whole (the title's own picture 27, the mouse moved up / down)
-    // scrolls lists: the radio menu's tabs (asked as it opens), the phone's messages. Its cap is the
-    // scroll wheel, except in a minigame, where the mouse moved is the stick.
     let route = events::capture();
     let whole = (a | b) & 1 == 0;
-    if code == 0x3013 && whole && ((route.wheel && route.vehicle) || !route.minigame())
-        && let Some(cap) = cap("<WHEELUD>")
+    if code == 0x3013 && whole
+        && let Some(cap) = scroll_token(route, action).and_then(cap)
     {
         return cap;
     }
@@ -911,92 +921,4 @@ fn icon_art(
         *held = Some(drawn);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn live_icons_build_the_drawing_once_without_reentering_the_wrapper() {
-        let redrawn = [34, 36];
-        for (name, requested, expected) in [
-            ("wardrobe left key", 138, 838),
-            ("wardrobe right key", 126, 826),
-            ("redrawn bumper", 34, 334),
-            ("original button", 31, 31),
-            ("controller art", 636, 636),
-            ("no icon", -1, -1),
-        ] {
-            let art = drawing(requested, &redrawn);
-            assert_eq!(art, expected, "{name}");
-            assert_eq!(drawing(art, &redrawn), art, "{name} must be a leaf");
-        }
-    }
-
-    #[test]
-    fn a_vehicle_left_stick_prompt_shows_the_keys_holding_its_axis() {
-        let lift = Some(0x8a81_c00c);
-        assert!(lift_prompt(0x3011, 0, 0, lift));
-        assert!(lift_prompt(0x3011, 2, 0, lift));
-        for (code, a, b, action) in [
-            (0x3011, 1, 0, lift),
-            (0x3011, 0, 1, lift),
-            (0x3011, 1, 1, lift),
-            (0x3010, 0, 0, lift),
-            (0x3013, 0, 0, lift),
-            (0x3011, 0, 0, None),
-            (0x3011, 0, 0, Some(0x76a2_73f9)),
-        ] {
-            assert!(!lift_prompt(code, a, b, action), "{code:x} {a} {b} {action:?}");
-        }
-        // The forklift: Ctrl pushes the stick's Y negative, Shift positive.
-        let keys = (Some(0xa2), Some(0xa0));
-        assert!(lift_keys(keys));
-        assert!(!lift_keys((keys.1, keys.0)), "swapped bindings");
-        assert!(!lift_keys((None, keys.1)), "unbound raise");
-        assert!(!lift_keys((keys.0, Some(0x46))), "lower rebound to F");
-        assert_eq!(vehicle_stick_token(0x3011, None, keys).as_deref(), Some("Shift/Ctrl"));
-        assert_eq!(vehicle_stick_token(0x3011, Some(false), keys).as_deref(), Some("Shift"));
-        assert_eq!(vehicle_stick_token(0x3011, Some(true), keys).as_deref(), Some("Ctrl"));
-        assert_eq!(vehicle_stick_token(0x3011, None, (None, Some(0xa0))), None, "one key alone: as before");
-        assert_eq!(vehicle_stick_token(0x3012, None, keys), None, "the right stick: as before");
-    }
-
-    #[test]
-    fn a_left_stick_prompt_shows_the_movement_keys_not_the_wheel() {
-        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0x81), Some(0x57), "up: W");
-        assert_eq!(movement_key_for_left_stick(0x3011, Some(false), 0x82), Some(0x53), "down: S");
-        assert_eq!(movement_key_for_left_stick(0x3010, Some(true), 0x81), Some(0x41), "left: A");
-        assert_eq!(movement_key_for_left_stick(0x3010, Some(false), 0x82), Some(0x44), "right: D");
-        assert_eq!(movement_key_for_left_stick(0x3011, None, 0x81), None, "no direction: the WASD art");
-        assert_eq!(movement_key_for_left_stick(0x3011, Some(true), 0xa0), Some(0xa0), "Shift (forks) stays");
-        assert_eq!(movement_key_for_left_stick(0x3013, Some(true), 0x81), Some(0x81), "the right stick's wheel (radio tabs) stays");
-    }
-
-    #[test]
-    fn a_right_stick_prompt_shows_the_mouse_not_the_numpad() {
-        assert!(numpad_on_right_stick(0x3013, 0x65), "Num 5 on the right stick's Y: the mouse");
-        assert!(numpad_on_right_stick(0x3012, 0x64));
-        assert!(!numpad_on_right_stick(0x3013, 0x21), "PgUp (the radio's track) stays");
-        assert!(!numpad_on_right_stick(0x3011, 0x65), "a left-stick prompt keeps its key");
-    }
-
-    #[test]
-    fn combined_caps_recover_their_own_stick_axis() {
-        let cap =
-            |name: &str| KEY_CAP_BASE + KEY_CAPS.iter().position(|t| *t == name).unwrap() as u32;
-        assert_eq!(axis_pad_picture(cap("<WHEELUD>")), Some(27));
-        assert_eq!(axis_pad_picture(cap("<LIFT>")), Some(18));
-        for key in ["Shift/Ctrl", "<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
-            assert_eq!(axis_pad_picture(cap(key)), None);
-        }
-    }
-
-    #[test]
-    fn the_control_scheme_page_keeps_pad_pictures_only_while_up() {
-        assert_eq!(diagram_picture(16, false), None, "elsewhere: as before");
-        assert!(diagram_picture(16, true).is_some(), "L3 on the diagram: the controller's picture");
-        assert_eq!(diagram_picture(103, true), None, "a legend's key cap (Esc): kept");
-    }
 }

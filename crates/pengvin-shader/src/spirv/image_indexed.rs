@@ -21,6 +21,7 @@ struct DecodedImgHandle {
 
 #[derive(Clone, Copy)]
 pub(super) struct IndexedImage {
+    storage: Option<bool>,
     handle: [u32; 2],
     decoded: DecodedImgHandle,
     non_uniform: bool,
@@ -99,6 +100,7 @@ impl<'a> LoweringCtx<'a> {
             };
 
         ImageDesc::Indexed(IndexedImage {
+            storage: self.table_views.images.get(&inst.offset).copied(),
             handle,
             decoded: img_h,
             non_uniform: rsrc_is_vgpr,
@@ -223,7 +225,7 @@ impl<'a> LoweringCtx<'a> {
         let uvec4_ty = self.b.ty_uvec4();
         let zero_u = self.b.const_u32(0);
         let raw_x = addr_words.first().copied().unwrap_or(zero_u);
-        let fn_id = self.get_or_emit_indexed_img_resinfo_fn(bound.dim & 7, bound.non_uniform);
+        let fn_id = self.get_or_emit_indexed_img_resinfo_fn(bound.dim & 7, bound.non_uniform, bound.storage);
         self.b.func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], raw_x])
     }
 
@@ -232,8 +234,7 @@ impl<'a> LoweringCtx<'a> {
         let vec4_ty = self.b.ty_vec4_f32();
         let ivec4_ty = self.b.ty_ivec4();
         let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
-        let is_ms = matches!(bound.dim & 7, 6 | 7);
-        let fn_id = self.get_or_emit_indexed_img_load_fn(bound.dim & 7, has_mip, is_ms, bound.non_uniform);
+        let fn_id = self.get_or_emit_indexed_img_load_fn(bound.dim & 7, has_mip, bound.non_uniform, bound.storage);
         let res_u4 = self
             .b
             .func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], coord4, lod_or_sample]);
@@ -295,8 +296,8 @@ impl<'a> LoweringCtx<'a> {
         res_var
     }
 
-    fn get_or_emit_indexed_img_resinfo_fn(&mut self, dim_kind: u8, non_uniform: bool) -> u32 {
-        let key = (dim_kind, non_uniform);
+    fn get_or_emit_indexed_img_resinfo_fn(&mut self, dim_kind: u8, non_uniform: bool, storage: Option<bool>) -> u32 {
+        let key = (dim_kind, non_uniform, storage);
         if let Some(&fn_id) = self.indexed_img_resinfo_fns.get(&key) {
             return fn_id;
         }
@@ -338,7 +339,8 @@ impl<'a> LoweringCtx<'a> {
         let srv_lbl = self.b.alloc_id();
         let inner_merge = self.b.alloc_id();
         self.b.selection_merge(inner_merge);
-        self.b.branch_cond(img_h.is_uav, uav_lbl, srv_lbl);
+        let use_storage = storage.map_or(img_h.is_uav, |uav| self.b.const_bool(uav));
+        self.b.branch_cond(use_storage, uav_lbl, srv_lbl);
 
         self.b.label(uav_lbl);
         self.invalidate_cache();
@@ -395,10 +397,12 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         dim_kind: u8,
         has_mip: bool,
-        is_ms: bool,
         non_uniform: bool,
+        storage: Option<bool>,
     ) -> u32 {
-        let key = (dim_kind, has_mip, is_ms, non_uniform);
+        let is_ms = matches!(dim_kind, 6 | 7);
+        let storage = if has_mip || is_ms { Some(false) } else { storage };
+        let key = (dim_kind, has_mip, non_uniform, storage);
         if let Some(&fn_id) = self.indexed_img_load_fns.get(&key) {
             return fn_id;
         }
@@ -416,8 +420,8 @@ impl<'a> LoweringCtx<'a> {
         );
 
         let zero_i = self.b.const_i32(0);
-        let need_uav = !has_mip && !is_ms;
-        let img_h = self.decode_indexed_image_handle([p[0], p[1]], true, need_uav, false, true, false);
+        let need_uav = storage != Some(false);
+        let img_h = self.decode_indexed_image_handle([p[0], p[1]], storage != Some(true), need_uav, false, true, false);
         let fetch_sdim = match dim_kind {
             3 => SDIM_2D_ARRAY,
             _ => gfx10_dim_to_sdim(dim_kind, false),
@@ -437,16 +441,18 @@ impl<'a> LoweringCtx<'a> {
         let zero_u4 = self.b.const_null(uvec4_ty);
         let res_var = self.b.temp_var(uvec4_ty, zero_u4);
 
-        if has_mip || is_ms {
+        if storage == Some(false) {
             self.indexed_emit_fetch_dispatch(
                 fetch_sdim,
                 &img_h,
                 non_uniform,
                 coord_arr,
-                lod_or_sample,
+                if has_mip || is_ms { lod_or_sample } else { zero_i },
                 is_ms,
                 res_var,
             );
+        } else if storage == Some(true) {
+            self.indexed_emit_uav_read_dispatch(udim, &img_h, non_uniform, coord_arr, zero_i, false, res_var);
         } else {
             let uav_lbl = self.b.alloc_id();
             let srv_lbl = self.b.alloc_id();
@@ -542,15 +548,27 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(write_lbl);
         self.invalidate_cache();
-        self.indexed_emit_uav_write_dispatch(
-            udim,
-            &img_h,
-            non_uniform,
-            coord_arr,
-            p[4],
-            is_ms,
-            p[5],
-        );
+        if udim == UDIM_2D_ARRAY {
+            // The title fills its lamps' shadow maps with array stores through plain 2D views, and each shape has its
+            // own table: the view's slot in the array table is another image.
+            let shape_mask = self.b.const_u32(0xF);
+            let shape = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[p[1], shape_mask]);
+            let sdim_2d = self.b.const_u32(SDIM_2D);
+            let plain = self.b.emit_res(OP_I_EQUAL, bool_ty, &[shape, sdim_2d]);
+            let [plain_lbl, array_lbl, merge_lbl] = [(); 3].map(|()| self.b.alloc_id());
+            self.b.selection_merge(merge_lbl);
+            self.b.branch_cond(plain, plain_lbl, array_lbl);
+            for (label, udim) in [(plain_lbl, UDIM_2D), (array_lbl, UDIM_2D_ARRAY)] {
+                self.b.label(label);
+                self.invalidate_cache();
+                self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+                self.b.branch(merge_lbl);
+            }
+            self.b.label(merge_lbl);
+            self.invalidate_cache();
+        } else {
+            self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+        }
         self.b.branch(done_lbl);
 
         self.b.label(done_lbl);
@@ -693,18 +711,57 @@ impl<'a> LoweringCtx<'a> {
         id
     }
 
+    fn indexed_classes(&mut self, class: u32, storage: bool, packed: bool, mut emit: impl FnMut(&mut Self, u32)) {
+        let native = self.opts.nvk_constants();
+        if native && !packed {
+            emit(self, NUM_F32);
+            return;
+        }
+        let float = self.b.alloc_id();
+        let mut cases = Vec::with_capacity(3);
+        if !native {
+            cases.push((NUM_U32, self.b.alloc_id()));
+            cases.push((NUM_I32, self.b.alloc_id()));
+        }
+        if packed {
+            cases.push((UAV_B5G5R5A1, self.b.alloc_id()));
+        } else if storage {
+            cases.push((UAV_B5G5R5A1, cases[0].1));
+        }
+        let merge = self.b.alloc_id();
+        self.b.selection_merge(merge);
+        self.b.switch(class, float, &cases);
+        if storage && !packed {
+            cases.pop();
+        }
+        for (kind, label) in std::iter::once((NUM_F32, float)).chain(cases) {
+            self.b.label(label);
+            self.invalidate_cache();
+            emit(self, kind);
+            self.b.branch(merge);
+        }
+        self.b.label(merge);
+        self.invalidate_cache();
+    }
+
     fn indexed_load_sampled_image(
         &mut self,
         num_class: u32,
         sdim: u32,
-        slot: u32,
+        image: &DecodedImgHandle,
         non_uniform: bool,
     ) -> (u32, u32) {
+        let slot = image.srv_slot;
         let u32_ty = self.b.ty_u32();
         let mask = self.b.const_u32(IMG_SLOT_MASK);
         let slot = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, mask]);
         let max_srv = self.b.const_u32(sampled_binding_capacity(num_class, sdim) - 1);
         let slot = self.b.glsl(u32_ty, GLSL_U_MIN, &[slot, max_srv]);
+        let slot = if self.opts.nvk_constants() {
+            self.b.nvk_image_slot(slot, image.num_class, NUM_F32)
+        } else {
+            slot
+        };
         let (arr_var, img_ty) = self.b.indexed_sampled_image_array_var(num_class, sdim);
         let idx = if non_uniform {
             self.b.add_capability(CAP_SHADER_NON_UNIFORM);
@@ -797,9 +854,14 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         ufam: u32,
         udim: u32,
-        slot: u32,
+        image: &DecodedImgHandle,
         non_uniform: bool,
     ) -> u32 {
+        let slot = if self.opts.nvk_constants() && ufam == UFAM_F32_UNKNOWN {
+            self.b.nvk_image_slot(image.uav_slot, image.num_class, NUM_U32)
+        } else {
+            image.uav_slot
+        };
         let (ptr, img_ty) = self.indexed_storage_image_ptr(ufam, udim, slot, non_uniform);
         let img = self.b.load(img_ty, ptr);
         if non_uniform {
@@ -889,32 +951,10 @@ impl<'a> LoweringCtx<'a> {
             self.b.store(res_var, texel);
             return;
         }
-
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            bound.decoded.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32)],
-        );
-
-        for (lbl, nc) in [
-            (lbl_f32, NUM_F32),
-            (lbl_u32, NUM_U32),
-            (lbl_i32, NUM_I32),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let texel = self.indexed_emit_sample_typed_val(nc, sdim, bound, s);
-            self.b.store(res_var, texel);
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+        self.indexed_classes(bound.decoded.num_class, false, false, |ctx, nc| {
+            let texel = ctx.indexed_emit_sample_typed_val(nc, sdim, bound, s);
+            ctx.b.store(res_var, texel);
+        });
     }
 
     fn indexed_emit_sample_typed_val(&mut self, num_class: u32, sdim: u32, bound: &IndexedImage, s: &Sample) -> u32 {
@@ -934,7 +974,7 @@ impl<'a> LoweringCtx<'a> {
         let uvec4_ty = self.b.ty_uvec4();
         let vec4_ty = self.b.ty_vec4_f32();
         let (img, img_ty) =
-            self.indexed_load_sampled_image(num_class, sdim, bound.decoded.srv_slot, bound.non_uniform);
+            self.indexed_load_sampled_image(num_class, sdim, &bound.decoded, bound.non_uniform);
 
         let spatial = sdim_spatial_count(sdim);
         let coord_n = sdim_sample_coord_count(sdim);
@@ -1175,16 +1215,6 @@ impl<'a> LoweringCtx<'a> {
         non_uniform: bool,
         res_var: u32,
     ) {
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            img_h.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32)],
-        );
 
         let u32_ty = self.b.ty_u32();
         let uvec4_ty = self.b.ty_uvec4();
@@ -1192,35 +1222,24 @@ impl<'a> LoweringCtx<'a> {
         let is_ms = matches!(sdim, SDIM_2DMS | SDIM_2DMS_ARRAY);
         let sz_n = sdim_query_size_count(sdim);
         let sz_ty = self.indexed_uvec_ty(sz_n);
-
-        for (lbl, nc) in [
-            (lbl_f32, NUM_F32),
-            (lbl_u32, NUM_U32),
-            (lbl_i32, NUM_I32),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let (img, _) = self.indexed_load_sampled_image(nc, sdim, img_h.srv_slot, non_uniform);
+        self.indexed_classes(img_h.num_class, false, false, |ctx, nc| {
+            let (img, _) = ctx.indexed_load_sampled_image(nc, sdim, img_h, non_uniform);
             let sz = if is_ms {
-                self.b.emit_res(OP_IMAGE_QUERY_SIZE, sz_ty, &[img])
+                ctx.b.emit_res(OP_IMAGE_QUERY_SIZE, sz_ty, &[img])
             } else {
-                self.b.emit_res(OP_IMAGE_QUERY_SIZE_LOD, sz_ty, &[img, lod_u])
+                ctx.b.emit_res(OP_IMAGE_QUERY_SIZE_LOD, sz_ty, &[img, lod_u])
             };
             let w_comp = if is_ms {
-                self.b.emit_res(OP_IMAGE_QUERY_SAMPLES, u32_ty, &[img])
+                ctx.b.emit_res(OP_IMAGE_QUERY_SAMPLES, u32_ty, &[img])
             } else {
-                self.b.emit_res(OP_IMAGE_QUERY_LEVELS, u32_ty, &[img])
+                ctx.b.emit_res(OP_IMAGE_QUERY_LEVELS, u32_ty, &[img])
             };
-            let c0 = if sz_n == 1 { sz } else { self.b.composite_extract(u32_ty, sz, 0) };
-            let c1 = if sz_n > 1 { self.b.composite_extract(u32_ty, sz, 1) } else { zero };
-            let c2 = if sz_n > 2 { self.b.composite_extract(u32_ty, sz, 2) } else { zero };
-            let v4 = self.b.composite_construct(uvec4_ty, &[c0, c1, c2, w_comp]);
-            self.b.store(res_var, v4);
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+            let c0 = if sz_n == 1 { sz } else { ctx.b.composite_extract(u32_ty, sz, 0) };
+            let c1 = if sz_n > 1 { ctx.b.composite_extract(u32_ty, sz, 1) } else { zero };
+            let c2 = if sz_n > 2 { ctx.b.composite_extract(u32_ty, sz, 2) } else { zero };
+            let v4 = ctx.b.composite_construct(uvec4_ty, &[c0, c1, c2, w_comp]);
+            ctx.b.store(res_var, v4);
+        });
     }
 
     fn indexed_emit_uav_resinfo(
@@ -1230,16 +1249,6 @@ impl<'a> LoweringCtx<'a> {
         non_uniform: bool,
         res_var: u32,
     ) {
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            img_h.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32), (UAV_B5G5R5A1, lbl_u32)],
-        );
 
         let u32_ty = self.b.ty_u32();
         let uvec4_ty = self.b.ty_uvec4();
@@ -1248,31 +1257,25 @@ impl<'a> LoweringCtx<'a> {
         let is_ms = matches!(udim, UDIM_2DMS | UDIM_2DMS_ARRAY);
         let sz_n = udim_coord_count(udim);
         let sz_ty = self.indexed_uvec_ty(sz_n);
-
-        for (lbl, ufam) in [
-            (lbl_f32, UFAM_F32_UNKNOWN),
-            (lbl_u32, UFAM_U32_UNKNOWN),
-            (lbl_i32, UFAM_I32_UNKNOWN),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let img = self.indexed_load_storage_image(ufam, udim, img_h.uav_slot, non_uniform);
-            let sz = self.b.emit_res(OP_IMAGE_QUERY_SIZE, sz_ty, &[img]);
+        self.indexed_classes(img_h.num_class, true, false, |ctx, kind| {
+            let ufam = match kind {
+                NUM_U32 | UAV_B5G5R5A1 => UFAM_U32_UNKNOWN,
+                NUM_I32 => UFAM_I32_UNKNOWN,
+                _ => UFAM_F32_UNKNOWN,
+            };
+            let img = ctx.indexed_load_storage_image(ufam, udim, img_h, non_uniform);
+            let sz = ctx.b.emit_res(OP_IMAGE_QUERY_SIZE, sz_ty, &[img]);
             let w_comp = if is_ms {
-                self.b.emit_res(OP_IMAGE_QUERY_SAMPLES, u32_ty, &[img])
+                ctx.b.emit_res(OP_IMAGE_QUERY_SAMPLES, u32_ty, &[img])
             } else {
                 one
             };
-            let c0 = if sz_n == 1 { sz } else { self.b.composite_extract(u32_ty, sz, 0) };
-            let c1 = if sz_n > 1 { self.b.composite_extract(u32_ty, sz, 1) } else { zero };
-            let c2 = if sz_n > 2 { self.b.composite_extract(u32_ty, sz, 2) } else { zero };
-            let v4 = self.b.composite_construct(uvec4_ty, &[c0, c1, c2, w_comp]);
-            self.b.store(res_var, v4);
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+            let c0 = if sz_n == 1 { sz } else { ctx.b.composite_extract(u32_ty, sz, 0) };
+            let c1 = if sz_n > 1 { ctx.b.composite_extract(u32_ty, sz, 1) } else { zero };
+            let c2 = if sz_n > 2 { ctx.b.composite_extract(u32_ty, sz, 2) } else { zero };
+            let v4 = ctx.b.composite_construct(uvec4_ty, &[c0, c1, c2, w_comp]);
+            ctx.b.store(res_var, v4);
+        });
     }
 
     fn indexed_emit_query_lod(&mut self, sdim: u32, bound: &IndexedImage, mut coord_arr: [u32; 4], res_var: u32) {
@@ -1282,7 +1285,7 @@ impl<'a> LoweringCtx<'a> {
         let z_f = self.b.const_f32(0.0);
         let non_uniform = bound.non_uniform || bound.sampler_non_uniform;
 
-        let (img, img_ty) = self.indexed_load_sampled_image(NUM_F32, sdim, bound.decoded.srv_slot, bound.non_uniform);
+        let (img, img_ty) = self.indexed_load_sampled_image(NUM_F32, sdim, &bound.decoded, bound.non_uniform);
         if bound.texels {
             self.indexed_normalize_texels(img, sdim, &mut coord_arr, None, None);
         }
@@ -1308,53 +1311,32 @@ impl<'a> LoweringCtx<'a> {
         is_ms: bool,
         res_var: u32,
     ) {
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            img_h.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32)],
-        );
 
         let coord_n = sdim_fetch_coord_count(sdim);
         let u32_ty = self.b.ty_u32();
         let i32_ty = self.b.ty_i32();
         let f32_ty = self.b.ty_f32();
         let uvec4_ty = self.b.ty_uvec4();
-
-        for (lbl, nc) in [
-            (lbl_f32, NUM_F32),
-            (lbl_u32, NUM_U32),
-            (lbl_i32, NUM_I32),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let (img, _) = self.indexed_load_sampled_image(nc, sdim, img_h.srv_slot, non_uniform);
-            let coord_v = self.indexed_pack_ivec(&coord_arr[..coord_n]);
+        self.indexed_classes(img_h.num_class, false, false, |ctx, nc| {
+            let (img, _) = ctx.indexed_load_sampled_image(nc, sdim, img_h, non_uniform);
+            let coord_v = ctx.indexed_pack_ivec(&coord_arr[..coord_n]);
             let ret_elem = match nc {
                 NUM_U32 => u32_ty,
                 NUM_I32 => i32_ty,
                 _ => f32_ty,
             };
-            let ret_ty = self.b.ty_vec(ret_elem, 4);
+            let ret_ty = ctx.b.ty_vec(ret_elem, 4);
             let mask = if is_ms { IMG_OP_SAMPLE } else { IMG_OP_LOD };
-            let r = self
+            let r = ctx
                 .b
                 .emit_res(OP_IMAGE_FETCH, ret_ty, &[img, coord_v, mask, lod_or_sample]);
             let r_u4 = if ret_ty == uvec4_ty {
                 r
             } else {
-                self.b.bitcast(uvec4_ty, r)
+                ctx.b.bitcast(uvec4_ty, r)
             };
-            self.b.store(res_var, r_u4);
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+            ctx.b.store(res_var, r_u4);
+        });
     }
 
     fn pack_b5g5r5a1(&mut self, rgba: u32) -> u32 {
@@ -1414,54 +1396,41 @@ impl<'a> LoweringCtx<'a> {
         res_var: u32,
     ) {
         self.b.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
-        let lbl_packed = self.b.alloc_id();
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            img_h.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32), (UAV_B5G5R5A1, lbl_packed)],
-        );
 
         let coord_n = udim_coord_count(udim);
         let u32_ty = self.b.ty_u32();
         let i32_ty = self.b.ty_i32();
         let f32_ty = self.b.ty_f32();
         let uvec4_ty = self.b.ty_uvec4();
-
-        for (lbl, ufam, ret_elem) in [
-            (lbl_f32, UFAM_F32_UNKNOWN, f32_ty),
-            (lbl_u32, UFAM_U32_UNKNOWN, u32_ty),
-            (lbl_i32, UFAM_I32_UNKNOWN, i32_ty),
-            (lbl_packed, UFAM_U32_UNKNOWN, u32_ty),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let img = self.indexed_load_storage_image(ufam, udim, img_h.uav_slot, non_uniform);
-            let coord_v = self.indexed_pack_ivec(&coord_arr[..coord_n]);
-            let ret_ty = self.b.ty_vec(ret_elem, 4);
+        self.indexed_classes(img_h.num_class, true, true, |ctx, kind| {
+            let ufam = match kind {
+                NUM_U32 | UAV_B5G5R5A1 => UFAM_U32_UNKNOWN,
+                NUM_I32 => UFAM_I32_UNKNOWN,
+                _ => UFAM_F32_UNKNOWN,
+            };
+            let ret_elem = match ufam {
+                UFAM_U32_UNKNOWN => u32_ty,
+                UFAM_I32_UNKNOWN => i32_ty,
+                _ => f32_ty,
+            };
+            let img = ctx.indexed_load_storage_image(ufam, udim, img_h, non_uniform);
+            let coord_v = ctx.indexed_pack_ivec(&coord_arr[..coord_n]);
+            let ret_ty = ctx.b.ty_vec(ret_elem, 4);
             let r = if is_ms {
-                self.b
+                ctx.b
                     .emit_res(OP_IMAGE_READ, ret_ty, &[img, coord_v, IMG_OP_SAMPLE, sample])
             } else {
-                self.b.emit_res(OP_IMAGE_READ, ret_ty, &[img, coord_v])
+                ctx.b.emit_res(OP_IMAGE_READ, ret_ty, &[img, coord_v])
             };
-            let r_u4 = if lbl == lbl_packed {
-                self.unpack_b5g5r5a1(r)
+            let r_u4 = if kind == UAV_B5G5R5A1 {
+                ctx.unpack_b5g5r5a1(r)
             } else if ret_ty == uvec4_ty {
                 r
             } else {
-                self.b.bitcast(uvec4_ty, r)
+                ctx.b.bitcast(uvec4_ty, r)
             };
-            self.b.store(res_var, r_u4);
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+            ctx.b.store(res_var, r_u4);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1476,49 +1445,31 @@ impl<'a> LoweringCtx<'a> {
         data_f4: u32,
     ) {
         self.b.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
-        let lbl_packed = self.b.alloc_id();
-        let lbl_f32 = self.b.alloc_id();
-        let lbl_u32 = self.b.alloc_id();
-        let lbl_i32 = self.b.alloc_id();
-        let merge = self.b.alloc_id();
-        self.b.selection_merge(merge);
-        self.b.switch(
-            img_h.num_class,
-            lbl_f32,
-            &[(NUM_U32, lbl_u32), (NUM_I32, lbl_i32), (UAV_B5G5R5A1, lbl_packed)],
-        );
 
         let coord_n = udim_coord_count(udim);
         let uvec4_ty = self.b.ty_uvec4();
         let ivec4_ty = self.b.ty_ivec4();
-
-        for (lbl, ufam, kind) in [
-            (lbl_f32, UFAM_F32_UNKNOWN, NUM_F32),
-            (lbl_u32, UFAM_U32_UNKNOWN, NUM_U32),
-            (lbl_i32, UFAM_I32_UNKNOWN, NUM_I32),
-            (lbl_packed, UFAM_U32_UNKNOWN, UAV_B5G5R5A1),
-        ] {
-            self.b.label(lbl);
-            self.invalidate_cache();
-            let img = self.indexed_load_storage_image(ufam, udim, img_h.uav_slot, non_uniform);
-            let coord_v = self.indexed_pack_ivec(&coord_arr[..coord_n]);
+        self.indexed_classes(img_h.num_class, true, true, |ctx, kind| {
+            let ufam = match kind {
+                NUM_U32 | UAV_B5G5R5A1 => UFAM_U32_UNKNOWN,
+                NUM_I32 => UFAM_I32_UNKNOWN,
+                _ => UFAM_F32_UNKNOWN,
+            };
+            let img = ctx.indexed_load_storage_image(ufam, udim, img_h, non_uniform);
+            let coord_v = ctx.indexed_pack_ivec(&coord_arr[..coord_n]);
             let val = match kind {
-                UAV_B5G5R5A1 => self.pack_b5g5r5a1(data_f4),
-                NUM_U32 => self.b.bitcast(uvec4_ty, data_f4),
-                NUM_I32 => self.b.bitcast(ivec4_ty, data_f4),
+                UAV_B5G5R5A1 => ctx.pack_b5g5r5a1(data_f4),
+                NUM_U32 => ctx.b.bitcast(uvec4_ty, data_f4),
+                NUM_I32 => ctx.b.bitcast(ivec4_ty, data_f4),
                 _ => data_f4,
             };
             if is_ms {
-                self.b
+                ctx.b
                     .emit(OP_IMAGE_WRITE, &[img, coord_v, val, IMG_OP_SAMPLE, sample]);
             } else {
-                self.b.emit(OP_IMAGE_WRITE, &[img, coord_v, val]);
+                ctx.b.emit(OP_IMAGE_WRITE, &[img, coord_v, val]);
             }
-            self.b.branch(merge);
-        }
-
-        self.b.label(merge);
-        self.invalidate_cache();
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

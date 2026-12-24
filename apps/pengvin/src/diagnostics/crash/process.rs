@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -94,7 +96,7 @@ pub fn read(pid: i32, from: u64, len: u64) -> Vec<u8> {
     let mut remote = Vec::new();
     let (mut at, end) = (from, from.saturating_add(len));
     while at < end {
-        let next = ((at / PAGE + 1) * PAGE).min(end);
+        let next = (at / PAGE + 1).saturating_mul(PAGE).min(end);
         remote.push(libc::iovec {
             iov_base: at as *mut libc::c_void,
             iov_len: (next - at) as usize,
@@ -125,6 +127,30 @@ pub fn read(pid: i32, from: u64, len: u64) -> Vec<u8> {
     }
     out.truncate(done);
     out
+}
+
+pub struct Memory(File);
+
+impl Memory {
+    pub fn of(pid: i32) -> Option<Self> {
+        File::open(format!("/proc/{pid}/mem")).ok().map(Self)
+    }
+
+    fn bytes<const N: usize>(&self, at: u64, offset: u64) -> Option<[u8; N]> {
+        let mut bytes = [0u8; N];
+        self.0
+            .read_exact_at(&mut bytes, at.wrapping_add(offset))
+            .ok()?;
+        Some(bytes)
+    }
+
+    pub fn u32(&self, at: u64, offset: u64) -> Option<u32> {
+        self.bytes(at, offset).map(u32::from_le_bytes)
+    }
+
+    pub fn u64(&self, at: u64, offset: u64) -> Option<u64> {
+        self.bytes(at, offset).map(u64::from_le_bytes)
+    }
 }
 
 #[derive(Clone, Debug)]

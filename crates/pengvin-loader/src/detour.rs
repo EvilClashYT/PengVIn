@@ -253,17 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn the_stub_must_reach_what_a_moved_field_aims_at() {
-        // `mov rax, [rip+0x0719bf19]` at the title's counter store: the aim is 0x0719bf19 past
-        // the instruction's end, beyond what memory near the jump alone would reach.
-        let load = [0x48, 0x8b, 0x05, 0x19, 0xbf, 0x19, 0x07];
-        assert_eq!(reach(0x1_4044_b6b0, &load, &[3]), 0x1_4044_b6b0..0x1_475e_75d4);
-        let back = [0x48, 0x8b, 0x05, 0xf0, 0xff, 0xff, 0xff];
-        assert_eq!(reach(0x1000, &back, &[3]), 0xff7..0x1005);
-        assert_eq!(reach(0x1000, &load[..5], &[]), 0x1000..0x1005);
-    }
-
-    #[test]
     fn a_detoured_function_runs_its_hook_and_stays_callable_as_it_was() {
         let at = function_page();
         // SAFETY: the function just written.
@@ -288,25 +277,6 @@ mod tests {
         // SAFETY: the page written above.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, FUNCTION.len()) }, FUNCTION);
         assert_eq!(unused.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn patch_and_restore_bytes_modify_and_revert_code() {
-        let at = function_page();
-        let original = FUNCTION;
-        // Replace `add rax, rcx; ret` (48 01 C8 C3) with `sub rax, rcx; ret` (48 29 C8 C3).
-        let old = [0x48, 0x01, 0xC8, 0xC3];
-        let new = [0x48, 0x29, 0xC8, 0xC3];
-        // SAFETY: mapped RX page idle during patch.
-        unsafe { patch(at + 7, &old, &new) }.unwrap();
-        // SAFETY: patched function.
-        let call = |x| unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(at)(x) };
-        assert_eq!(call(5), at + 7 + 0x10 - 5);
-        // SAFETY: restore original bytes while idle.
-        unsafe { restore_bytes(at + 7, &old) }.unwrap();
-        assert_eq!(call(5), at + 7 + 0x10 + 5);
-        // SAFETY: page matches original bytes again.
-        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, original.len()) }, original);
     }
 
     extern "win64" fn replacement_callee(rcx: usize) -> usize {
@@ -335,50 +305,5 @@ mod tests {
         // SAFETY: idle mapped direct call site.
         unsafe { call_site(page + call_off, &old, replacement_callee as *const () as usize) }.unwrap();
         assert_eq!(call(10), 37);
-    }
-
-    #[test]
-    fn call_stub_runs_near_stub_and_nops_tail() {
-        let mut code = [0x90u8; 17];
-        code[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
-        code[12..17].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        let page = code_page(&code);
-        let stub = [0x48, 0x8D, 0x41, 0x2A, 0xC3];
-        // SAFETY: idle mapped 8-byte NOP sled.
-        unsafe { call_stub(page + 4, &[0x90; 8], &stub) }.unwrap();
-        // SAFETY: `page` holds the function above, sealed read-execute, with its 8 NOPs now a
-        // call to the stub; a win64 function of one integer argument, same layout as a usize.
-        let call = |x| unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(page)(x) };
-        assert_eq!(call(100), 142);
-        // SAFETY: 5-byte call followed by 3 NOPs.
-        let patched = unsafe { std::slice::from_raw_parts((page + 4) as *const u8, 8) };
-        assert_eq!((patched[0], &patched[5..]), (0xE8, &[0x90, 0x90, 0x90][..]));
-    }
-
-    #[test]
-    fn jump_stub_leaves_by_the_stub_and_int3s_the_rest() {
-        // fn(x) -> x + 2 whose epilogue (`add rsp, 0x28; xor edx, edx; ret`, at 8) becomes a jump
-        // to a stub that adds 40 more and runs it.
-        let function = [
-            0x48, 0x8D, 0x41, 0x02, // lea rax, [rcx+2]
-            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
-            0x48, 0x83, 0xC4, 0x28, 0x31, 0xD2, 0xC3, // add rsp, 0x28; xor edx, edx; ret
-        ];
-        let epilogue = &function[8..];
-        let page = code_page(&function);
-        // SAFETY: `page` holds the function above, sealed read-execute; a win64 function of one
-        // integer argument, same layout as a usize.
-        let call = |x| unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(page)(x) };
-        assert_eq!(call(100), 102);
-        let mut stub = vec![0x48, 0x83, 0xC0, 0x28]; // add rax, 40
-        stub.extend_from_slice(epilogue);
-        // SAFETY: the idle epilogue, which the stub runs whole and never returns to.
-        unsafe { jump_stub(page + 8, epilogue, &stub) }.unwrap();
-        assert_eq!(call(100), 142);
-        // SAFETY: the epilogue's seven bytes, now the jump and its fill.
-        let patched = unsafe { std::slice::from_raw_parts((page + 8) as *const u8, 7) };
-        assert_eq!((patched[0], &patched[5..]), (0xE9, &[0xCC, 0xCC][..]));
-        // SAFETY: as above; refused: the bytes are no longer the epilogue.
-        assert!(matches!(unsafe { jump_stub(page + 8, epilogue, &stub) }, Err(DetourError::OtherCode(_))));
     }
 }

@@ -8,6 +8,7 @@ mod perf;
 mod sink;
 mod streams;
 mod system;
+mod turns;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ pub struct Knobs {
     pub sample_hz: u32,
     pub stack_bytes: u32,
     pub ops: bool,
+    pub in_turns: bool,
     pub gpus: Vec<PathBuf>,
     pub names: Names,
 }
@@ -130,6 +132,62 @@ struct Sampled {
     ended: u64,
 }
 
+impl Sampled {
+    fn join(&mut self, more: Self) {
+        self.ops += more.ops;
+        self.samples += more.samples;
+        if more.why_off.is_none() {
+            self.said = more.said;
+            self.period = more.period;
+        }
+        self.why_off = more.why_off.or(self.why_off.take()).filter(|_| self.samples == 0);
+        self.lost += more.lost;
+        self.lost_switches += more.lost_switches;
+        self.faults += more.faults;
+        self.busy += more.busy;
+        self.ended = self.ended.max(more.ended);
+    }
+}
+
+struct Instruments {
+    pid: i32,
+    hz: u32,
+    stack: u32,
+    readers: usize,
+    ops: Option<u32>,
+    in_turns: bool,
+    kept: Arc<kernel::Kept>,
+}
+
+impl Instruments {
+    fn open(&self, named: bool) -> (Result<perf::Opened, String>, Result<kernel::Opened, String>) {
+        let plan = |kernel: bool, ops| perf::Plan::new(self.pid, self.hz, self.stack, kernel, ops);
+        let here = || {
+            let plan = plan(false, None);
+            let fds = plan.open_here();
+            plan.sampler(fds, self.readers)
+        };
+        let wanted = (self.hz > 0).then(|| match self.in_turns {
+            true => perf::Plan::wide(self.pid, self.hz, self.stack),
+            false => plan(kernel::helper().is_some(), self.ops),
+        });
+        let mut held = kernel::open(self.pid, &wanted.as_ref().map(perf::Plan::bytes).unwrap_or_default(), named);
+        let handed = held.as_mut().map(|held| std::mem::take(&mut held.perf)).unwrap_or_default();
+        let samples = match wanted {
+            None => Err("profiling.sample_hz = 0".to_owned()),
+            Some(plan) if self.in_turns => match &held {
+                Ok(_) => plan.sampler(handed, self.readers),
+                Err(why) => Err(why.clone()),
+            },
+            Some(plan) if handed.iter().any(Option::is_some) => {
+                plan.sampler(handed, self.readers).or_else(|why| here().map_err(|again| format!("{why}; {again}")))
+            }
+            Some(_) => here(),
+        };
+        (samples, held)
+    }
+}
+
 pub struct Finished {
     pub path: PathBuf,
     pub bytes: u64,
@@ -161,7 +219,10 @@ fn sites() -> Rows {
 }
 
 impl Recorder {
-    pub fn start(path: &Path, meta: &[(String, String)], knobs: Knobs) -> Result<Self, String> {
+    pub fn start(path: &Path, meta: &[(String, String)], mut knobs: Knobs) -> Result<Self, String> {
+        if knobs.in_turns {
+            knobs.sample_hz = perf::unthrottled(knobs.sample_hz);
+        }
         let region = Region::create()?;
         let mut writer = Writer::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let clock = clock::Clock::new();
@@ -173,12 +234,14 @@ impl Recorder {
         rows.row(&[], &["started_unix_ns", &wall.as_nanos().to_string()]);
         rows.row(&[], &["sample_hz", &knobs.sample_hz.to_string()]);
         rows.row(&[], &["stack_bytes", &knobs.stack_bytes.to_string()]);
+        rows.row(&[], &["sampled", if knobs.in_turns { schema::IN_TURNS } else { "throughout" }]);
         let topology: Vec<_> = perf::cpus().into_iter().filter_map(|cpu| {
             let read = |key| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{key}")).ok()?.trim().parse::<u32>().ok();
             Some((cpu, read("physical_package_id")?, read("core_id")?))
         }).collect();
         rows.row(&[], &["machine.topology", &serde_json::to_string(&topology).unwrap_or_default()]);
         region.control().bare_every.store(knobs.bare_every, Relaxed);
+        region.control().quiet.store(u32::from(knobs.in_turns), Relaxed);
         let sites = sites();
         let wrote = writer.rows(&rows, 0, 0, 0).and_then(|()| writer.rows(&sites, 0, 0, 0));
         wrote.map_err(|error| format!("{}: {error}", path.display()))?;
@@ -232,38 +295,28 @@ impl Recorder {
         let (hz, stack, names) = (knobs.sample_hz, knobs.stack_bytes, knobs.names);
         let readers = std::thread::available_parallelism().map_or(2, |cpus| (cpus.get() / 6).clamp(2, 6));
         let ops = if knobs.ops { perf::ops_pmu() } else { None };
-        let with_kernel = kernel::helper().is_some();
-        let plan = (hz > 0).then(|| perf::Plan::new(pid, hz, stack, with_kernel, ops));
-        let mut symbols = Vec::new();
-        let mut handed: Vec<Option<std::os::fd::OwnedFd>> = Vec::new();
-        match kernel::open(pid, &plan.as_ref().map(perf::Plan::bytes).unwrap_or_default()) {
-            Ok(mut opened) => {
-                self.kernel_said = opened.said.clone();
-                symbols = std::mem::take(&mut opened.symbols);
-                handed = std::mem::take(&mut opened.perf);
-                let (shared, kept) = (self.shared.clone(), self.kept.clone());
-                self.kernel = std::thread::Builder::new()
-                    .name("pengvin-kernel".to_owned())
-                    .spawn(move || {
-                        pin();
-                        kernel::run(&shared, opened, pid, &kept)
-                    })
-                    .ok();
-            }
-            Err(why) => self.kernel_said = format!("off: {why}"),
-        }
+        let instruments = Instruments { pid, hz, stack, readers, ops, in_turns: knobs.in_turns, kept: self.kept.clone() };
         let _ = self.shared.modules.set(Arc::new(modules::Modules::new(pid, names)));
-        let opened = match plan {
-            None => Err("profiling.sample_hz = 0".to_owned()),
-            Some(plan) if handed.iter().any(Option::is_some) => plan.sampler(handed, readers).or_else(|why| {
-                let here = perf::Plan::new(pid, hz, stack, false, None);
-                let fds = here.open_here();
-                here.sampler(fds, readers).map_err(|again| format!("{why}; {again}"))
-            }),
-            Some(_) => {
-                let here = perf::Plan::new(pid, hz, stack, false, None);
-                let fds = here.open_here();
-                here.sampler(fds, readers)
+        let (samples, held) = instruments.open(true);
+        let symbols = match held {
+            Ok(mut held) => {
+                self.kernel_said = held.said.clone();
+                let symbols = std::mem::take(&mut held.symbols);
+                if !knobs.in_turns {
+                    let (shared, kept) = (self.shared.clone(), self.kept.clone());
+                    self.kernel = std::thread::Builder::new()
+                        .name("pengvin-kernel".to_owned())
+                        .spawn(move || {
+                            pin();
+                            kernel::run(&shared, held, pid, &kept, &mut kernel::Heard::default(), &shared.stop)
+                        })
+                        .ok();
+                }
+                symbols
+            }
+            Err(why) => {
+                self.kernel_said = format!("off: {why}");
+                Vec::new()
             }
         };
         self.shared.region.control().recording.store(2, Release);
@@ -271,7 +324,15 @@ impl Recorder {
             .name("pengvin-samples".to_owned())
             .spawn(move || {
                 pin();
-                sample(&shared, opened, pid, start, symbols)
+                if let Some(modules) = shared.modules.get() {
+                    modules.kernel(symbols);
+                }
+                if knobs.in_turns {
+                    drop(samples);
+                    turns::follow(&shared, start, &instruments)
+                } else {
+                    sample(&shared, samples, pid, start)
+                }
             })
             .ok();
         let shared = self.shared.clone();
@@ -294,7 +355,9 @@ impl Recorder {
                 while !shared.stop.load(Acquire) {
                     let now = pengvin_probe::raw_ns().saturating_sub(start);
                     system.sample(now);
-                    mapped.sample(&shared, now);
+                    if shared.region.control().quiet.load(Relaxed) == 0 {
+                        mapped.sample(&shared, now);
+                    }
                     if system.rows.count >= 2048 {
                         shared.write(&system.rows, 0, system.first, system.last);
                         system.rows.clear();
@@ -526,17 +589,36 @@ fn unwind(shared: &Shared, modules: &modules::Modules, mut sampler: perf::Sample
     (sampled, faulted, sampler.lost, busy.as_nanos() as u64, ops)
 }
 
-fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, start: u64, symbols: Vec<(u64, String)>) -> Sampled {
+fn place(shared: &Shared, modules: &modules::Modules) {
+    let images = std::mem::take(&mut *shared.images.lock().unwrap_or_else(|e| e.into_inner()));
+    for image in images {
+        match image {
+            Image::Title(base, path) => modules.title(base, &path),
+            Image::Thunks(base, len) => modules.thunks(base, len),
+            Image::Code(base, len, site, what) => modules.code(base, len, site, &what),
+        }
+    }
+}
+
+fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, start: u64) -> Sampled {
     let opened = match opened {
         Ok(opened) => opened,
         Err(why) => return Sampled { why_off: Some(why), ..Sampled::default() },
     };
+    let out = sampled(shared, opened, pid, start, &shared.stop, None);
+    if let Some(modules) = shared.modules.get() {
+        shared.write(&modules.top(), 0, 0, out.ended);
+    }
+    out
+}
+
+fn sampled(shared: &Arc<Shared>, opened: perf::Opened, pid: i32, start: u64, stop: &AtomicBool, opens: Option<u64>) -> Sampled {
     shared.sampling.store(true, Release);
     let Some(modules) = shared.modules.get().cloned() else {
         return Sampled { why_off: Some("the recorder has no modules".to_owned()), ..Sampled::default() };
     };
     let modules = &*modules;
-    modules.kernel(symbols);
+    let mut seen = std::collections::HashSet::new();
     let counting = Counting { pid: pid as u32, period: opened.period, threads: Mutex::new(HashMap::new()) };
     let mut out = Sampled { period: opened.period, said: opened.said.clone(), ..Sampled::default() };
     let mut scheduling = opened.scheduling;
@@ -556,7 +638,7 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
         scope.spawn(move || {
             pin();
             loop {
-                let last = shared.stop.load(Acquire);
+                let last = stop.load(Acquire);
                 for pump in &pumps {
                     pump.collect(last);
                 }
@@ -572,18 +654,10 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
                 scope.spawn(move || unwind(shared, modules, sampler, start, counting))
             })
             .collect();
-        let mut images = Vec::new();
         loop {
             let read_at = pengvin_probe::raw_ns();
             let stopping = !scheduling.receive();
-            std::mem::swap(&mut *shared.images.lock().unwrap_or_else(|e| e.into_inner()), &mut images);
-            for image in images.drain(..) {
-                match image {
-                    Image::Title(base, path) => modules.title(base, &path),
-                    Image::Thunks(base, len) => modules.thunks(base, len),
-                    Image::Code(base, len, site, what) => modules.code(base, len, site, &what),
-                }
-            }
+            place(shared, modules);
             scheduling.drain(|record| match record {
                 perf::Record::Lost { time, cpu, count } => losses.push([time.saturating_sub(start), cpu as u64, count, 1]),
                 perf::Record::Named { tid, name } => {
@@ -603,6 +677,12 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
                     .or_insert_with(|| shared.streams.lock().unwrap_or_else(|e| e.into_inner()).of(tid, None, t))
                     .clone();
                 totals.ran.store(true, Relaxed);
+                if let Some(opens) = opens && seen.insert(tid) && left {
+                    let since = opens.min(t.saturating_sub(1));
+                    switches.push([since, u64::from(stream), u64::from(cpu), u64::from(SWITCH_IN)]);
+                    running.insert(tid, (since, cpu));
+                    on_cpu.insert(cpu, tid);
+                }
                 let how = match (left, preempted) {
                     (false, _) => SWITCH_IN,
                     (true, false) => SWITCH_OUT,
@@ -662,13 +742,16 @@ fn sample(shared: &Arc<Shared>, opened: Result<perf::Opened, String>, pid: i32, 
             counted(shared, &counting, tid, *stream, ended, 0, None);
         }
     }
-    modules.flush(true, |rows, first| shared.write(rows, first, 0, 0));
-    for (tid, (since, _)) in running {
-        if let Some((_, totals)) = known.get(&tid) {
+    modules.flush(opens.is_none(), |rows, first| shared.write(rows, first, 0, 0));
+    for (tid, (since, cpu)) in running {
+        if let Some((stream, totals)) = known.get(&tid) {
             totals.cpu.fetch_add(ended.saturating_sub(since), Relaxed);
+            if opens.is_some() {
+                switches.push([ended, u64::from(*stream), u64::from(cpu), u64::from(SWITCH_OUT)]);
+            }
         }
     }
-    shared.write(&modules.top(), 0, 0, ended);
+    flush_rows(shared, &schema::SWITCHES, &mut switches);
     out.lost_switches = scheduling.lost;
     out
 }

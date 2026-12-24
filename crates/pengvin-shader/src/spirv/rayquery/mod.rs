@@ -33,6 +33,7 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_AABBS: u32 = 0x200;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +309,17 @@ impl Plan {
             }
         }
         out
+    }
+
+    /// Which walk of a sun trace `qidx` is, where they come in near / continuation / far triples and only the far ones
+    /// have no code for a triangle.
+    pub(crate) fn sun_walk(&self, qidx: usize) -> Option<super::sun_alpha::SunWalk> {
+        let chooses = |q: &Query| q.callback.as_ref().is_some_and(|cb| matches!(cb.commit_decision, CommitDecision::Mask { .. }));
+        let (triples, rest) = self.query_list.as_chunks::<3>();
+        if !rest.is_empty() || !triples.iter().all(|[near, on, far]| chooses(near) && chooses(on) && far.callback.is_none()) {
+            return None;
+        }
+        [Some(super::sun_alpha::SunWalk::Near), Some(super::sun_alpha::SunWalk::Continuation), None][qidx % 3]
     }
 
     pub(crate) fn has_any_callback(&self) -> bool {

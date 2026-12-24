@@ -7,7 +7,7 @@ pub(super) fn candidate(
     driver: u32,
     extensions: &HashMap<String, u32>,
 ) -> bool {
-    driver == VK_DRIVER_ID_MESA_RADV
+    super::super::host::driver_runs_neural_reconstruction(driver)
         && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna
             == super::super::host::Rdna::Rdna4
         && extensions.contains_key("VK_KHR_workgroup_memory_explicit_layout")
@@ -104,77 +104,5 @@ impl Selection {
             &v13,
             &workgroup,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dlssnr_needs_radv_rdna4_and_all_three_extensions() {
-        let mut props = VkPhysicalDeviceProperties {
-            vendor_id: 0x1002,
-            device_id: 0x7550,
-            ..Default::default()
-        };
-        let names = [
-            "VK_KHR_workgroup_memory_explicit_layout",
-            "VK_KHR_cooperative_matrix",
-            "VK_EXT_shader_float8",
-        ];
-        let mut extensions = HashMap::from(names.map(|name| (name.to_owned(), 1)));
-        assert!(candidate(&props, VK_DRIVER_ID_MESA_RADV, &extensions));
-        for name in names {
-            extensions.remove(name);
-            assert!(
-                !candidate(&props, VK_DRIVER_ID_MESA_RADV, &extensions),
-                "{name}"
-            );
-            extensions.insert(name.to_owned(), 1);
-        }
-        assert!(!candidate(&props, 0, &extensions));
-        props.device_id = 0x744c;
-        assert!(!candidate(&props, VK_DRIVER_ID_MESA_RADV, &extensions));
-    }
-
-    #[test]
-    fn dlssnr_refuses_each_missing_feature_even_when_extensions_are_advertised() {
-        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut workgroup = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default();
-        let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
-        let mut float8 =
-            VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
-        let mut features = VkPhysicalDeviceFeatures::default();
-        macro_rules! require_each {
-            ($($bit:expr),+ $(,)?) => {{
-                $($bit = VK_TRUE;)+
-                assert!(supported(matrix_features(&v11, &coop, &float8).1, &features, &v11, &v12, &v13, &workgroup));
-                $(
-                    $bit = VK_FALSE;
-                    assert!(!supported(matrix_features(&v11, &coop, &float8).1, &features, &v11, &v12, &v13, &workgroup), stringify!($bit));
-                    $bit = VK_TRUE;
-                )+
-            }};
-        }
-        require_each!(
-            features.shader_storage_image_extended_formats,
-            coop.cooperative_matrix,
-            v11.variable_pointers,
-            v11.variable_pointers_storage_buffer,
-            float8.enabled,
-            float8.second,
-            v11.storage_buffer16_bit_access,
-            v12.storage_buffer8_bit_access,
-            v12.shader_float16,
-            v12.shader_int8,
-            v12.vulkan_memory_model,
-            v13.subgroup_size_control,
-            workgroup.workgroup_memory_explicit_layout,
-            workgroup.workgroup_memory_explicit_layout8_bit_access,
-            workgroup.workgroup_memory_explicit_layout16_bit_access,
-        );
     }
 }

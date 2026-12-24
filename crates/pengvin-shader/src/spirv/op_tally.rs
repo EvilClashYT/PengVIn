@@ -21,6 +21,7 @@ impl std::ops::AddAssign for Count {
     }
 }
 
+#[cfg(feature = "op-tally")]
 pub(crate) type Key = (Cond, &'static str);
 pub type Tally = HashMap<(std::borrow::Cow<'static, str>, &'static str), Count>;
 
@@ -92,7 +93,7 @@ pub(crate) fn current() -> Option<Key> {
 }
 
 #[cfg(feature = "op-tally")]
-pub(crate) fn record_module(words: &[u32], owners: &[Key]) {
+pub(crate) fn record_module(words: &[u32], owners: &[Option<Key>]) {
     use super::ops::{OP_BRANCH_CONDITIONAL, OP_FUNCTION_CALL, OP_LABEL, OP_SWITCH};
     on::TALLY.with(|t| {
         let mut t = t.borrow_mut();
@@ -101,7 +102,8 @@ pub(crate) fn record_module(words: &[u32], owners: &[Key]) {
         while at < words.len() {
             let opcode = words[at] & 0xffff;
             let len = (words[at] >> 16) as usize;
-            let count = t.entry(owners[k]).or_default();
+            let Some(owner) = owners[k] else { return };
+            let count = t.entry(owner).or_default();
             count.instructions += 1;
             match opcode {
                 OP_LABEL => count.blocks += 1,

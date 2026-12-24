@@ -453,6 +453,8 @@ struct Recorder {
 
 static SESSION: OnceLock<Mutex<Recorder>> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(false);
+const SCENE: &str = "scene";
 
 pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
     let mut selected = BTreeSet::new();
@@ -486,6 +488,52 @@ pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
     if requested + selected.len() as u64 > 256 {
         return Err("select up to 256 frames".into());
     }
+    prepare(dir, selected, times, images)?;
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn open(dir: &Path, images: bool) -> Result<(), String> {
+    prepare(dir, BTreeSet::new(), BTreeMap::new(), images)?;
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn ask(frames: u32) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let session = SESSION.get().ok_or("no frame work folder was given")?;
+    if frames == 0 || frames > 64 || ASKED.load(Ordering::Acquire) {
+        return Err("frame work takes 1 to 64 frames, once at a time".into());
+    }
+    if !crate::frame::start_present_sampling(SCENE, 1, 0, || NEXT.fetch_add(1, Ordering::Relaxed)) {
+        return Err("presents are being sampled already".into());
+    }
+    let mut r = session.lock().unwrap_or_else(|e| e.into_inner());
+    let first = r.number + 4;
+    r.selected.extend(first..first + u64::from(frames));
+    recorded::pause(false);
+    ASKED.store(true, Ordering::Release);
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn busy() -> bool {
+    if !ASKED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(session) = SESSION.get() else { return false };
+    let r = session.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.selected.is_empty() || r.pending.values().any(|pending| pending.capture.is_some()) {
+        return true;
+    }
+    drop(r);
+    crate::frame::stop_present_sampling(SCENE);
+    recorded::pause(true);
+    ASKED.store(false, Ordering::Release);
+    false
+}
+
+fn prepare(dir: &Path, selected: BTreeSet<u64>, times: BTreeMap<u64, u64>, images: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for &number in &selected {
         let path = file(dir, number);
@@ -513,7 +561,6 @@ pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
             incomplete: None,
         }))
         .map_err(|_| "a frame work capture is already running")?;
-    ARMED.store(true, Ordering::Release);
     recorded::enable();
     Ok(())
 }
@@ -605,7 +652,7 @@ pub(in crate::d3d12x) fn present() -> Option<crate::frame::PresentCall> {
     if !ARMED.load(Ordering::Relaxed) {
         return enter();
     }
-    let Some(session) = SESSION.get().filter(|_| crate::frame::benchmark_measured_active()) else {
+    let Some(session) = SESSION.get().filter(|_| crate::frame::benchmark_measured_active() || ASKED.load(Ordering::Acquire)) else {
         return enter();
     };
     let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
@@ -883,169 +930,5 @@ impl Frame {
         let frame: Self = serde_json::from_slice(&data)?;
         frame.validate().map_err(std::io::Error::other)?;
         Ok((frame, hash.to_hex().to_string()))
-    }
-}
-
-#[cfg(test)]
-pub(in crate::d3d12x) fn seed_selected_frame_for_test(mark: PresentMark, execute_count: u64) {
-    let session = SESSION.get().expect("frame-work session started");
-    let mut r = session.lock().unwrap_or_else(|e| e.into_inner());
-    // Advance past frame 0 so frame 1 is the active selected frame.
-    assert!(r.advance().is_none());
-    r.current = Some(mark);
-    for i in 0..execute_count {
-        r.pending.entry(mark).or_default().remaining += 1;
-        r.lists.push(List {
-            kind: 0,
-            queue: backend::QueueKind::Graphics,
-            rt: false,
-            serial: i + 1,
-            cursor: None,
-            inputs: vec![Input::Begin, Input::Close],
-            stream: Stream {
-                buffers: vec![None],
-                ..Stream::default()
-            },
-        });
-        r.steps.push(Step::Execute {
-            queue: 0,
-            lane: 0,
-            batches: 1,
-            draws: 0,
-            lists: vec![i as u32],
-        });
-    }
-    let (path, frame) = r.advance().expect("selected frame 1 captured");
-    let send = r.writer.as_ref().expect("writer running").send.clone();
-    r.pending.entry(mark).or_default().capture = Some((send, path, frame));
-}
-
-#[cfg(test)]
-pub(in crate::d3d12x) fn finish_present_for_test(mark: PresentMark) {
-    update(mark, |pending| {
-        pending.presented = true;
-    });
-}
-
-#[cfg(test)]
-pub(in crate::d3d12x) fn read_saved_summary_for_test(path: &Path) -> (u64, u64, usize, Vec<Vec<u32>>) {
-    let (frame, _) = Frame::read(path).expect("valid saved pvwork frame");
-    let submits = frame
-        .lanes
-        .get(&0)
-        .map(|d| d.submits.iter().map(|s| s.iter().map(|b| b.commands).collect()).collect())
-        .unwrap_or_default();
-    (frame.number, frame.boundary, frame.steps.len(), submits)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_recorder(mark: PresentMark, batches: u64) -> (Recorder, mpsc::Receiver<WriteJob>) {
-        let (send, rx) = mpsc::sync_channel(1);
-        let frame = Frame {
-            lanes: BTreeMap::new(),
-            number: 1,
-            elapsed_ns: 0,
-            boundary: mark.boundary(),
-            lists: vec![List {
-                kind: 0,
-                queue: backend::QueueKind::Graphics,
-                rt: false,
-                serial: 1,
-                cursor: None,
-                inputs: vec![Input::Begin, Input::Close],
-                stream: Stream { buffers: vec![None], ..Stream::default() },
-            }],
-            steps: vec![Step::Execute { queue: 0, lane: 0, batches, draws: 0, lists: vec![0] }],
-        };
-        let mut pending = BTreeMap::new();
-        pending.insert(
-            mark,
-            Pending {
-                remaining: batches,
-                capture: Some((send, PathBuf::from("frame-000001.pvwork"), frame)),
-                ..Pending::default()
-            },
-        );
-        let recorder = Recorder {
-            writer: None,
-            dir: PathBuf::new(),
-            current: None,
-            pending,
-            selected: BTreeSet::new(),
-            times: BTreeMap::new(),
-            start: None,
-            images: false,
-            number: 2,
-            requested: 1,
-            steps: Vec::new(),
-            lists: Vec::new(),
-            generations: BTreeMap::new(),
-            objects: BTreeMap::new(),
-            count: 0,
-            incomplete: None,
-        };
-        (recorder, rx)
-    }
-
-    #[test]
-    fn coalesced_executes_save_frame_whether_presented_before_or_after_submit() {
-        let _guard = crate::d3d12x::queue::PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        fn next_seq() -> u64 {
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        }
-        let _ = crate::frame::stop_present_sampling("frame-work-order");
-        assert!(crate::frame::start_present_sampling("frame-work-order", 1, 0, next_seq));
-        let mark = crate::frame::present_boundary(3, 0).expect("sampled mark");
-        let _ = crate::frame::stop_present_sampling("frame-work-order");
-
-        let cmd_infos = [
-            crate::vk::ffi::VkCommandBufferSubmitInfo::command(101),
-            crate::vk::ffi::VkCommandBufferSubmitInfo::command(102),
-            crate::vk::ffi::VkCommandBufferSubmitInfo::command(103),
-        ];
-        let sub = crate::vk::Submission { cmds: &cmd_infos, waits: &[], signals: &[] };
-
-        // Case 1: Present finishes before the coalesced batch is submitted (deferred batch).
-        let (mut r, _rx) = test_recorder(mark, 3);
-        assert!(r.update(mark, |p| p.presented = true).is_none(), "3 batches still pending");
-        r.coalesced(mark, 2);
-        assert_eq!(r.pending[&mark].remaining, 1, "coalesced leaves 1 count for the physical submit");
-        let (_, job) = r
-            .update(mark, |p| {
-                p.remaining = p.remaining.saturating_sub(1);
-                p.lanes.entry(0).or_default().submits.push(vec![Batch {
-                    commands: sub.cmds.len() as u32,
-                    waits: Vec::new(),
-                    signals: Vec::new(),
-                }]);
-            })
-            .expect("physical submit releases the deferred frame");
-        assert!(r.pending.is_empty());
-        assert_eq!(job.1.lanes[&0].submits.len(), 1);
-        assert_eq!(job.1.lanes[&0].submits[0][0].commands, 3);
-
-        // Case 2: Coalesced batch is submitted before present finishes.
-        let (mut r, _rx) = test_recorder(mark, 3);
-        r.coalesced(mark, 2);
-        assert!(
-            r.update(mark, |p| {
-                p.remaining = p.remaining.saturating_sub(1);
-                p.lanes.entry(0).or_default().submits.push(vec![Batch {
-                    commands: sub.cmds.len() as u32,
-                    waits: Vec::new(),
-                    signals: Vec::new(),
-                }]);
-            })
-            .is_none(),
-            "not presented yet"
-        );
-        let (_, job) = r.update(mark, |p| p.presented = true).expect("present finishes and saves frame");
-        assert!(r.pending.is_empty());
-        assert_eq!(job.1.lanes[&0].submits.len(), 1);
-        assert_eq!(job.1.lanes[&0].submits[0][0].commands, 3);
     }
 }

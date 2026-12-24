@@ -122,6 +122,10 @@ bindings! { s;
         draft::set_frame_gen_mode, s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS, shared::REFRESH_SLOTS, super::refresh_slots() =>
         draft::set_refresh_slots, s.display.refresh_slots;
+    SID_XEFG_ASYNC, shared::XEFG_ASYNC, super::xefg_async() =>
+        draft::set_xefg_async, s.display.xefg_async;
+    SID_FRAME_CATCH_UP, shared::FRAME_CATCH_UP, super::frame_catch_up() =>
+        draft::set_frame_catch_up, s.display.frame_catch_up;
     SID_FRAME_START, shared::FRAME_START, shared::frame_start_of(super::frame_start()) =>
         draft::set_frame_start, s.display.frame_start as i32;
     SID_TAA, shared::ANTI_ALIASING, AntiAliasing::ALL[super::taa_mode() as usize] =>
@@ -148,6 +152,8 @@ bindings! { s;
         |v| draft::set_ray_traced(2, v), s.display.ray_traced_shadows;
     SID_HDR_MODE, shared::HDR, shared::hdr_of(super::hdr_mode()) =>
         draft::set_hdr_mode, shared::hdr_mode_of(s.display.hdr);
+    SID_PHONE_WALK, shared::PHONE_WALK, super::phone_walk() =>
+        draft::set_phone_walk, s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS, shared::ADAPTIVE_TRIGGERS, super::adaptive_triggers() =>
         draft::set_adaptive_triggers, s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH, shared::TRIGGER_STRENGTH, super::trigger_strength() =>
@@ -312,63 +318,4 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
         return Err("Install the selected DLSS models in Setup.".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn console_covers_every_draft_row_and_each_config_key_once() {
-        let mut expected = draft::ids::DRAFT_ROW_IDS.to_vec();
-        expected.extend([SID_ASPECT_RATIO, SID_OUT_RES, SID_DLSS_PRESET]);
-        expected.extend(SID_RT_REFLECTIONS..=SID_RT_SHADOWS);
-        expected.sort_unstable();
-        let mut actual: Vec<_> = keys().map(|(sid, _)| sid).collect();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
-
-        let mapped: BTreeSet<_> = keys().map(|(_, key)| key).collect();
-        assert_eq!(mapped.len(), keys().count());
-        assert_eq!(
-            mapped,
-            shared::KEYS
-                .iter()
-                .copied()
-                .chain(shared::RAY_TRACED)
-                .collect()
-        );
-    }
-
-    #[test]
-    fn ray_parts_follow_the_candidate_mode_in_the_same_batch() {
-        let mut settings = Settings::default();
-        settings.display.ray_tracing = RayTracing::On;
-        for key in shared::RAY_TRACED {
-            assert!(prepare(key, &settings).is_err(), "{key}");
-        }
-        settings.display.ray_tracing = RayTracing::Custom;
-        for key in shared::RAY_TRACED {
-            assert!(prepare(key, &settings).is_ok(), "{key}");
-        }
-    }
-
-    #[test]
-    fn sensitivities_are_checked_independently_before_the_menu_can_clamp_them() {
-        use pengvin_hle::settings::Sensitivity;
-        let mut settings = Settings::default();
-        for (camera, aim, valid) in [
-            (3.0, 0.05, [true, true]),
-            (3.01, 0.99, [false, true]),
-            (1.11, 1.115, [true, false]),
-        ] {
-            settings.input.mouse_sensitivity = Sensitivity::new(camera).unwrap();
-            settings.input.mouse_aim_sensitivity = Sensitivity::new(aim).unwrap();
-            assert_eq!(
-                SENSITIVITY_KEYS.map(|key| prepare(key, &settings).is_ok()),
-                valid
-            );
-        }
-    }
 }

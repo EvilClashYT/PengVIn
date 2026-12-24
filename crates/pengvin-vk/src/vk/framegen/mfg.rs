@@ -195,7 +195,7 @@ impl Engine {
         let (transfer, luminance) = if self.hdr { (TRANSFER_PQ, [0.0, crate::vk::hdr_settings::settings().peak]) } else { (TRANSFER_SRGB, [0.0, 0.0]) };
         let mut dispatch = DispatchFrameGeneration {
             header: Header { kind: DISPATCH_FRAMEGENERATION, next: null_mut() },
-            command_buffer: cmd as *mut c_void,
+            command_buffer: crate::vk::tape::driver(cmd) as *mut c_void,
             present_color: texture(f.back, 0),
             outputs,
             count: count as u32,

@@ -18,7 +18,7 @@ pub fn recordings(dir: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == EXTENSION) && !path.is_symlink())
         .collect();
-    found.sort();
+    found.sort_by_cached_key(|path| (path.metadata().and_then(|file| file.modified()).ok(), path.clone()));
     found
 }
 
@@ -333,15 +333,7 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     if !recording.whole() {
         warnings.push("the recording was cut short: what is here is what reached the file".to_owned());
     }
-    if let Some(lost) = recording.sample_loss_ceiling() {
-        warnings.push(format!("up to {:.1}% of cpu samples lost across the run; the same ring also carries faults and tagged ops", lost * 100.0));
-    }
-    if recording.fact("lost_events") > 0 {
-        warnings.push(format!("{} events were lost over the run: spans and waits are short", grouped(recording.fact("lost_events"))));
-    }
-    if recording.fact("lost_switches") > 0 {
-        warnings.push(format!("{} scheduling records were lost over the run: the times on cpu and blocked are off around them", grouped(recording.fact("lost_switches"))));
-    }
+    warnings.extend(recording.losses());
     if whole_cpu > 0 && probes * 100.0 >= whole_cpu as f64 {
         warnings.push(format!("the probes cost {:.1}% of the cpu time recorded", probes * 100.0 / whole_cpu as f64));
     }

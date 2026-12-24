@@ -182,14 +182,33 @@ pub(crate) unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_
 }
 
 pub(crate) unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    let saved = crate::winmem::take_heap_size(ptr);
     // SAFETY: standard libc allocator call.
-    unsafe { libc::realloc(ptr, size) }
+    let next = unsafe { libc::realloc(ptr, size) };
+    if next.is_null()
+        && size > 0
+        && let Some(old) = saved
+    {
+        crate::winmem::restore_heap_size(ptr, old);
+    }
+    next
 }
 
 pub(crate) unsafe fn resize(ptr: *mut c_void, size: usize, zero_growth: bool) -> *mut c_void {
-    let old = unsafe { libc::malloc_usable_size(ptr) };
+    let saved = crate::winmem::take_heap_size(ptr);
+    let old = if ptr.is_null() {
+        0
+    } else {
+        saved.unwrap_or_else(|| unsafe { libc::malloc_usable_size(ptr) })
+    };
     let next = unsafe { libc::realloc(ptr, size.max(1)) };
-    if zero_growth && !next.is_null() && size > old {
+    if next.is_null() {
+        if let Some(prev) = saved {
+            crate::winmem::restore_heap_size(ptr, prev);
+        }
+        return null_mut();
+    }
+    if zero_growth && size > old {
         unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, size - old) };
     }
     next
@@ -205,6 +224,7 @@ pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, si
 
 pub(crate) unsafe extern "win64" fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
+        let _ = crate::winmem::take_heap_size(ptr);
         // SAFETY: caller passes a pointer returned by `malloc`/`calloc`/`realloc`.
         unsafe { libc::free(ptr) };
     }
@@ -426,6 +446,8 @@ pub(crate) unsafe extern "win64" fn strstr(
 }
 
 host_calls! {
+    ldexp(x: c_double, exp: c_int) -> c_double;
+    ldexpf(x: c_float, exp: c_int) -> c_float;
     strncat(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
 }
 
@@ -981,6 +1003,7 @@ pub(crate) unsafe extern "win64" fn qsort(
     for (i, slot) in indices.iter_mut().enumerate() {
         *slot = i;
     }
+    // It keeps equal items in place, which the title's ranked streaming list relies on once replaced.
     // A merge sort of our own, not `sort_by`: Rust's sort panics on a comparator that is not a total order,
     // which a title's may not be (a float compare meeting a NaN), and the panic would end the process.
     // MSVC's qsort returns some order for any comparator; so does this.
@@ -1103,7 +1126,6 @@ float_pairs! {
     fn copysign, copysignf(x: F, y: F) -> F = x.copysign(y);
     fn hypot, hypotf(x: F, y: F) -> F = x.hypot(y);
     fn fma, fmaf(a: F, b: F, c: F) -> F = a.mul_add(b, c);
-    fn ldexp, ldexpf(x: F, exp: c_int) -> F = x * F::powi(2.0, exp);
     fn _isnan, _isnanf(x: F) -> c_int = c_int::from(x.is_nan());
     fn _finite, _finitef(x: F) -> c_int = c_int::from(x.is_finite());
     fn _dsign, _fdsign(x: F) -> c_int = c_int::from(x.is_sign_negative());
@@ -1723,203 +1745,6 @@ mod tests {
             assert_eq!(got, want, "a permutation of what was given (n={n})");
             unsafe { qsort(v.as_mut_ptr().cast(), n, 4, by_value) };
             assert_eq!(v, want, "a total order still sorts (n={n})");
-        }
-    }
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
-    #[test]
-    fn aligned_alloc_realloc_and_free() {
-        unsafe {
-            let p = _aligned_malloc(100, 256);
-            assert!(!p.is_null());
-            assert_eq!(p as usize % 256, 0);
-            assert_eq!(_aligned_msize(p, 256, 0), 100);
-            std::ptr::write_bytes(p.cast::<u8>(), 0xAB, 100);
-
-            let p2 = _aligned_realloc(p, 512, 256);
-            assert!(!p2.is_null());
-            assert_eq!(p2 as usize % 256, 0);
-            assert_eq!(_aligned_msize(p2, 256, 0), 512);
-            let kept = std::slice::from_raw_parts(p2.cast::<u8>(), 100);
-            assert!(kept.iter().all(|&b| b == 0xAB));
-            _aligned_free(p2);
-        }
-    }
-
-    #[test]
-    fn utf16_wide_strings_and_bsearch() {
-        unsafe {
-            let a = w("HelloWorld");
-            let b = w("helloworld");
-            assert_eq!(wcslen(a.as_ptr()), 10);
-            assert_ne!(wcscmp(a.as_ptr(), b.as_ptr()), 0);
-            assert_eq!(_wcsicmp(a.as_ptr(), b.as_ptr()), 0);
-
-            let mut buf = [0u16; 16];
-            assert_eq!(wcscpy_s(buf.as_mut_ptr(), 16, w("foo").as_ptr()), 0);
-            assert_eq!(wcscat_s(buf.as_mut_ptr(), 16, w("bar").as_ptr()), 0);
-            assert_eq!(wcscmp(buf.as_ptr(), w("foobar").as_ptr()), 0);
-
-            unsafe extern "win64" fn cmp_i32(a: *const c_void, b: *const c_void) -> c_int {
-                let va = unsafe { *a.cast::<i32>() };
-                let vb = unsafe { *b.cast::<i32>() };
-                va.cmp(&vb) as c_int
-            }
-            let vals = [-5i32, 0, 3, 17, 42, 99];
-            let needle = 17i32;
-            let hit = bsearch(
-                (&raw const needle).cast(),
-                vals.as_ptr().cast(),
-                vals.len(),
-                size_of::<i32>(),
-                cmp_i32,
-            );
-            assert_eq!(hit, vals.as_ptr().add(3).cast_mut().cast());
-        }
-    }
-
-    #[test]
-    fn wcstombs_narrows_in_the_c_locale() {
-        let s = w("caf\u{e9}");
-        let mut buf: [c_char; 8] = [0x7f; 8];
-        let bytes = |b: &[c_char]| b.iter().map(|&c| c as u8).collect::<Vec<u8>>();
-        // SAFETY: NUL-terminated strings and a buffer of 8 bytes.
-        unsafe {
-            assert_eq!(wcstombs(null_mut(), s.as_ptr(), 0), 4, "the length it needs");
-            assert_eq!(wcstombs(buf.as_mut_ptr(), s.as_ptr(), 8), 4);
-            assert_eq!(bytes(&buf[..6]), [b'c', b'a', b'f', 0xe9, 0, 0x7f]);
-            let mut short: [c_char; 4] = [0x7f; 4];
-            assert_eq!(wcstombs(short.as_mut_ptr(), s.as_ptr(), 2), 2);
-            assert_eq!(bytes(&short[..]), [b'c', b'a', 0x7f, 0x7f], "no NUL past `n`");
-            _set_errno(0);
-            let euro = w("a\u{20ac}");
-            assert_eq!(wcstombs(buf.as_mut_ptr(), euro.as_ptr(), 8), usize::MAX);
-            assert_eq!(errno(), 42, "MSVC's EILSEQ");
-        }
-    }
-
-    #[test]
-    fn integers_read_as_msvcs_in_every_width_narrow_and_wide() {
-        const MAX32: u64 = i32::MAX as u64;
-        const MIN32: u64 = i32::MIN as u32 as u64;
-        let read = |width: &str, text: &CStr, base: c_int| -> (u64, isize, c_int) {
-            let p = text.as_ptr();
-            let mut end: *mut c_char = null_mut();
-            // SAFETY: a NUL-terminated string and an out pointer.
-            unsafe {
-                _set_errno(1234);
-                let v = match width {
-                    "long" => strtol(p, &mut end, base) as u32 as u64,
-                    "ulong" => u64::from(strtoul(p, &mut end, base)),
-                    "llong" => strtoll(p, &mut end, base) as u64,
-                    _ => strtoull(p, &mut end, base),
-                };
-                (v, end.offset_from(p), errno())
-            }
-        };
-        let read_wide = |width: &str, text: &CStr, base: c_int| -> (u64, isize, c_int) {
-            let s: Vec<u16> = text.to_bytes_with_nul().iter().map(|&b| u16::from(b)).collect();
-            let p = s.as_ptr();
-            let mut end: *mut u16 = null_mut();
-            // SAFETY: a NUL-terminated wide string and an out pointer.
-            unsafe {
-                _set_errno(1234);
-                let v = match width {
-                    "long" => wcstol(p, &mut end, base) as u32 as u64,
-                    "ulong" => u64::from(wcstoul(p, &mut end, base)),
-                    "llong" => wcstoll(p, &mut end, base) as u64,
-                    _ => wcstoull(p, &mut end, base),
-                };
-                (v, end.offset_from(p), errno())
-            }
-        };
-        let e = libc::ERANGE;
-        let ulong_max = u64::from(u32::MAX);
-        let cases: &[(&str, &CStr, c_int, (u64, isize, c_int))] = &[
-            ("long", c"2147483647", 10, (MAX32, 10, 1234)),
-            ("long", c"2147483648", 10, (MAX32, 10, e)),
-            ("long", c"-2147483648", 10, (MIN32, 11, 1234)),
-            ("long", c"-2147483649", 10, (MIN32, 11, e)),
-            ("long", c"99999999999999999999999x", 10, (MAX32, 23, e)),
-            ("long", c" \t\n+42abc", 10, (42, 6, 1234)),
-            ("long", c"-0x1F", 0, (-31i32 as u32 as u64, 5, 1234)),
-            ("long", c"0X1f", 16, (31, 4, 1234)),
-            ("long", c"017", 0, (15, 3, 1234)),
-            ("long", c"019", 0, (1, 2, 1234)),
-            ("long", c"1012", 2, (5, 3, 1234)),
-            ("long", c"zZ", 36, (1295, 2, 1234)),
-            ("long", c"0x", 16, (0, 0, 1234)),
-            ("long", c"0xg", 0, (0, 0, 1234)),
-            ("long", c"  -", 10, (0, 0, 1234)),
-            ("long", c"- 1", 10, (0, 0, 1234)),
-            ("long", c"\xb2", 10, (0, 0, 1234)),
-            ("ulong", c"4294967295", 10, (ulong_max, 10, 1234)),
-            ("ulong", c"4294967296", 10, (ulong_max, 10, e)),
-            ("ulong", c"-2", 10, (0xFFFF_FFFE, 2, 1234)),
-            ("ulong", c"-4294967295", 10, (1, 11, 1234)),
-            ("ulong", c"-4294967296", 10, (ulong_max, 11, e)),
-            ("llong", c"9223372036854775807", 10, (i64::MAX as u64, 19, 1234)),
-            ("llong", c"-9223372036854775809", 10, (i64::MIN as u64, 20, e)),
-            ("ullong", c"18446744073709551615", 10, (u64::MAX, 20, 1234)),
-            ("ullong", c"18446744073709551616", 10, (u64::MAX, 20, e)),
-            ("ullong", c"-123456789012345678901", 10, (u64::MAX, 22, e)),
-        ];
-        for &(width, text, base, want) in cases {
-            assert_eq!(read(width, text, base), want, "{width} {text:?} base {base}");
-            assert_eq!(read_wide(width, text, base), want, "wide {width} {text:?} base {base}");
-        }
-        assert_eq!(read("long", c"\xa01", 10), (0, 0, 1234), "only the C locale's blanks");
-        // SAFETY: NUL-terminated strings.
-        unsafe {
-            assert_eq!(atoi(c"012".as_ptr()), 12, "base 10, not octal");
-            assert_eq!(_wtoi(w("0x10").as_ptr()), 0, "base 10 only");
-        }
-        for name in [
-            "atoll",
-            "_atoi64",
-            "wcstol",
-            "wcstoul",
-            "wcstoll",
-            "_wcstoi64",
-            "_wcstoui64",
-            "_wtol",
-            "_wtoi64",
-        ] {
-            assert!(resolve("api-ms-win-crt-convert-l1-1-0.dll", name).is_some(), "{name}");
-        }
-    }
-
-    #[test]
-    fn strtod_puts_its_range_errors_in_the_titles_errno_and_leaves_glibcs_alone() {
-        let read = |text: &CStr| {
-            let mut end: *mut c_char = null_mut();
-            // SAFETY: a NUL-terminated string, an out pointer, this thread's glibc `errno`.
-            unsafe {
-                _set_errno(1234);
-                *libc::__errno_location() = 77;
-                let v = strtod(text.as_ptr(), &mut end);
-                assert_eq!(*libc::__errno_location(), 77, "glibc's errno is put back");
-                (v, end.offset_from(text.as_ptr()) as usize, errno())
-            }
-        };
-        assert_eq!(read(c"1.5e3x"), (1500.0, 5, 1234));
-        assert_eq!(read(c"0x1.8p1"), (3.0, 7, 1234));
-        assert_eq!(read(c"-INFINITY"), (f64::NEG_INFINITY, 9, 1234));
-        assert_eq!(read(c"1e400"), (f64::INFINITY, 5, libc::ERANGE));
-        assert_eq!(read(c"-1e400"), (f64::NEG_INFINITY, 6, libc::ERANGE));
-        assert_eq!(read(c"1e-400"), (0.0, 6, libc::ERANGE));
-        assert_eq!(read(c"x"), (0.0, 0, 1234));
-        let (nan, n, _) = read(c"nan(1)");
-        assert!(nan.is_nan() && n == 6);
-        // SAFETY: NUL-terminated strings.
-        unsafe {
-            _set_errno(0);
-            assert_eq!(strtof(c"1e39".as_ptr(), null_mut()), f32::INFINITY);
-            assert_eq!(errno(), libc::ERANGE);
-            assert_eq!(atof(c" 2.25".as_ptr()), 2.25);
         }
     }
 

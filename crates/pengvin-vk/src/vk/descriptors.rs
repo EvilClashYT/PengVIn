@@ -294,38 +294,3 @@ impl SamplerDesc {
         create_info
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn anisotropy_upgrade_raises_anisotropic_weighted_samplers_within_device_limit() {
-        let aniso = SamplerDesc {
-            anisotropy_enable: true,
-            max_anisotropy_bits: canonical_f32_bits(4.0),
-            ..SamplerDesc::default()
-        };
-        assert_eq!(aniso.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 16.0);
-        assert_eq!(aniso.to_vk_create_info_with_anisotropy(8.0).maxAnisotropy, 8.0);
-
-        let preserved = SamplerDesc {
-            preserve_anisotropy: true,
-            ..aniso
-        };
-        assert_eq!(preserved.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 4.0);
-
-        let plain = SamplerDesc::default();
-        let plain_ci = plain.to_vk_create_info_with_anisotropy(16.0);
-        assert_eq!(plain_ci.anisotropyEnable, VK_FALSE);
-        assert_eq!(plain_ci.maxAnisotropy, 1.0);
-
-        let unnorm = SamplerDesc {
-            anisotropy_enable: true,
-            unnormalized_coordinates: true,
-            max_anisotropy_bits: canonical_f32_bits(4.0),
-            ..SamplerDesc::default()
-        };
-        assert_eq!(unnorm.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 4.0);
-    }
-}

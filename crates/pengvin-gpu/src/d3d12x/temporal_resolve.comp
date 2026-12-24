@@ -379,6 +379,7 @@ struct Filter {
     float previousExposure;
 };
 
+#ifndef TEMPORAL_FAST
 // This second bilinear filter is at one eighth resolution. Keep the
 // horizontal sum intact on the top row when normalizing its weights.
 precise float localConfidence(vec2 uv, vec2 extent, float depth) {
@@ -397,6 +398,7 @@ precise float localConfidence(vec2 uv, vec2 extent, float depth) {
     v = fma(value.z, w.z, v);
     return any(greaterThan(w, vec4(0))) ? sat(v * (1.0 / sum)) : 1.0;
 }
+#endif
 
 Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
                vec2 limit, vec3 position, vec3 normal, float depth, uint surface,
@@ -412,7 +414,7 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
     uvec4 previous = floatBitsToUint(red(0x80, center, nearestClamp));
     result.farDepth = -max(max(abs(z.x), abs(z.y)), max(abs(z.z), abs(z.w)));
 
-#if !defined(NEURAL_DIFFUSE) && !defined(PENGVIN_GFX103)
+#ifndef PENGVIN_GFX103
     // Start the diffuse reads before computing their weights.
     LightTaps diffuse = gatherLight(0x120, center);
 #endif
@@ -486,6 +488,7 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         maxAge = 1 + toInt(fma(age, inv, 0.5));
     }
 
+#ifndef TEMPORAL_FAST
     // The confidence texture only participates for eligible materials.
     if (mass > 0.0 && (attributes & 128u) == 0u && (stencil & 7u) != 5u
             && (stencil & 23u) != 3u && scalar(settings, 0xdc) > 0.0) {
@@ -501,6 +504,7 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         quality = ((confidence * confidence) * quality) * sat(inv * delta)
                 * fma(params.z, current, 1.0 - params.z);
     }
+#endif
 
     bool special = surface == 1 || surface == 2;
     precise float retention = float(attributes & 15u) * (1.0 / 15.0);
@@ -518,14 +522,12 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
 
     // Diffuse, caustic and auxiliary history all use the same exposure.
     result.previousExposure = scalar(constants(scene, 0x4c0), 0);
-#ifndef NEURAL_DIFFUSE
 #ifdef PENGVIN_GFX103
     LightTaps diffuse = gatherLight(0x120, center);
 #endif
     vec3 old = previousLight(diffuse, result.weights, false);
     precise vec3 exposed = old * result.previousExposure;
     light = diffuseBlend(light, exposed, result.blend);
-#endif
     return result;
 }
 
@@ -624,43 +626,6 @@ void halfRes(ivec2 pixel, vec2 oldUV, vec2 oldPixel, float blend) {
     put(0x340, pixel, vec4(uintBitsToFloat(bits)));
 }
 
-#ifdef NEURAL_DIFFUSE
-vec3 signalAt(uint i, ivec2 p) {
-    TSharp view = makeImage(root.word[i], root.word[i+1], root.word[i+2], root.word[i+3],
-                            root.word[i+4], root.word[i+5], root.word[i+6], root.word[i+7]);
-    return read2D(1u, view, ivec4(p, 0, 0), 0).rgb;
-}
-
-vec3 reconstruct(ivec2 pixel, ivec2 limit, vec3 light, float d, vec3 normal) {
-    vec2 f = vec2(pixel & 3) * 0.25;
-    vec3 color = vec3(0);
-    float mass = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        ivec2 offset = ivec2(i & 1, i >> 1);
-        vec2 w = mix(1.0 - f, f, vec2(offset));
-        if (w.x * w.y == 0.0) continue;
-        ivec2 p = min((pixel >> 2) + offset, limit >> 2);
-        ivec2 q = p * 4;
-        float z = texel(scene, 0xac0, q).x;
-        if (abs(d - z) > 0.02 * d) continue;
-        float agreement = smoothstep(0.95, 1.0, dot(normal, surfaceNormal(q)));
-        if (agreement == 0.0) continue;
-        vec3 clean = signalAt(8, p);
-        if (!all(greaterThanEqual(clean, vec3(0))) || any(isinf(clean))) continue;
-        float weight = w.x * w.y * agreement;
-        color += clean * weight;
-        mass += weight;
-    }
-    // Only the geometry weighs the denoised samples. The light given here is the title's raw estimate for this one
-    // pixel, which is noise: weighing the samples by how far they are from it, and filling what they lacked with it,
-    // turned a pixel nearly black whenever its raw estimate came out dark, a different ~1% of the pixels every frame
-    // on surfaces lit only indirectly, which showed as flicker. It stays only where no sample lies on this surface.
-    if (mass == 0.0)
-        return light;
-    return mix(light, color / mass, min(1.0, mass * 4.0));
-}
-#endif
-
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     uvec4 settings = constants(pass, 0x380);
@@ -700,20 +665,7 @@ void main() {
         Filter h = history(settings, uv, oldUV, oldPixel, center, limit, position,
                            normal, depth, surface, stencil, attributes, light);
 
-#ifdef NEURAL_DIFFUSE
-        // The title's ray-traced light can lose most of a patch for one frame in its 32-frame cycle. Its own
-        // history takes such a frame in as one sample of up to 16, but the denoiser let most of it through, so
-        // the patch flashed dark once every 32 frames. The denoised light now goes through that history just
-        // as the title's own light does.
-        precise vec3 diffuse = reconstruct(pixel, ivec2(limit), incident, deviceDepth, normal) * scale.x;
-        if (h.blend > 0.0) {
-            vec3 old = previousLight(gatherLight(0x120, center), h.weights, false) * h.previousExposure;
-            diffuse = diffuseBlend(diffuse, old, h.blend);
-        }
-        diffuse *= scale.y;
-#else
         precise vec3 diffuse = light * scale.y;
-#endif
         writeLight(pixel, diffuse, compressed, 0x2c0, 0x2e0);
         put(0x200, pixel, vec4((mask & 4u) != 0 ? -depth : depth));
         put(0x240, pixel, vec4(encodeNormal(normal), 0, 0));
@@ -722,9 +674,7 @@ void main() {
         put(0x220, pixel, vec4(uintBitsToFloat(metadata)));
 
         indirectLight(pixel, oldUV, center, position, h, scale, settings, mask);
-#ifndef NO_HALF_RES
         halfRes(pixel, oldUV, oldPixel, h.blend);
-#endif
     } else {
         // The empty path writes only these four outputs. Preserve metadata,
         // both caustic images and the half-resolution image.

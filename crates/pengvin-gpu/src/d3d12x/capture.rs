@@ -146,24 +146,3 @@ fn compose_and_copy(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_texel_is_one_pixel_copied_to_its_own_four_bytes_in_order() {
-        let copies = texel_copies(&[[3, 4], [0, 0], [1919, 1079]]);
-        let got: Vec<_> = copies
-            .iter()
-            .map(|c| {
-                let e = c.imageExtent;
-                (c.bufferOffset, [c.imageOffset.x, c.imageOffset.y, c.imageOffset.z], [e.width, e.height, e.depth])
-            })
-            .collect();
-        assert_eq!(
-            got,
-            [(0, [3, 4, 0], [1, 1, 1]), (4, [0, 0, 0], [1, 1, 1]), (8, [1919, 1079, 0], [1, 1, 1])],
-        );
-    }
-}

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0
 // @NAME@: a function the host calls on the title's script thread.
 // To ship it with a name, an icon and a README, see Install in the SDK README (mods/sdk/README.md).
 #include <pengvin_mod.hpp>

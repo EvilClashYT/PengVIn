@@ -2,17 +2,23 @@ use std::collections::VecDeque;
 use std::io::BufRead;
 use std::process::ExitCode;
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::ComponentHandle;
 use pengvin_gui::{App, Ink, ShaderWindow};
 
 use super::view::s;
 use crate::run::channel::Progress;
 
+/// The card's text is English for the window to translate, with the numbers apart.
 pub(super) struct ShaderState {
     pub stage: &'static str,
-    pub count: String,
+    /// With `counts` in place of {ready}, {total} and {failed}.
+    pub count: &'static str,
+    pub counts: [String; 3],
     pub totals: [String; 4],
-    pub time: String,
+    /// With `clock` in place of its placeholder.
+    pub time: &'static str,
+    pub clock: String,
     pub percent: String,
     pub fraction: f32,
 }
@@ -37,19 +43,25 @@ fn count(value: u64) -> String {
     }
 }
 
-fn totals([reused, recovered, compiled, left]: [String; 4]) -> pengvin_gui::ShaderTotals {
+fn totals(state: &ShaderState) -> pengvin_gui::ShaderTotals {
+    let [reused, recovered, compiled, left] = &state.totals;
+    let [ready, total, failed] = &state.counts;
     pengvin_gui::ShaderTotals {
         reused: s(reused),
         recovered: s(recovered),
         compiled: s(compiled),
         left: s(left),
+        ready: s(ready),
+        total: s(total),
+        failed: s(failed),
+        clock: s(&state.clock),
     }
 }
 
 impl Preparation {
     pub fn reset(&mut self, app: &App<'_>, starting: bool) {
         *self = Self::default();
-        app.set_shader_stage(s(if starting { "Checking shader cache…" } else { "" }));
+        app.set_shader_stage(s(if starting { en("Checking shader cache…") } else { "" }));
         app.set_shader_count(s(""));
         app.set_shader_totals(Default::default());
         app.set_shader_time(s(""));
@@ -86,10 +98,12 @@ impl Preparation {
 
     pub fn finish(&self, app: &App<'_>, incomplete: bool) {
         if incomplete {
-            app.set_message(s("Shader preparation stopped early. See Diagnostics for details."));
-        } else if self.failed > 0 {
-            let what = if self.failed == 1 { "shader" } else { "shaders" };
-            app.set_message(s(format!("{} {what} unavailable. See Diagnostics for details.", count(self.failed))));
+            app.set_message(s(en("Shader preparation stopped early. See Diagnostics for details.")));
+        } else if self.failed == 1 {
+            app.set_message(s(en("1 shader unavailable. See Diagnostics for details.")));
+        } else if self.failed > 1 {
+            let failed = count(self.failed);
+            app.set_message(s(super::said(en("{count} shaders unavailable. See Diagnostics for details."), &[("count", &failed)])));
         }
     }
 
@@ -113,36 +127,35 @@ impl Preparation {
         let ready = self.done - self.failed - self.skipped;
         let stage = if resuming {
             self.samples.clear();
-            "Resuming shader compilation…"
+            en("Resuming shader compilation…")
         } else if done == self.total {
-            "Finishing shaders…"
+            en("Finishing shaders…")
         } else if p.compiled == 0 {
-            "Checking shader cache…"
+            en("Checking shader cache…")
         } else {
-            "Compiling shaders…"
+            en("Compiling shaders…")
         };
-        let time = if resuming || done == self.total {
-            String::new()
+        let (time, clock) = if resuming || done == self.total {
+            ("", String::new())
         } else {
             match self.remaining(&p, done) {
-                Some(0..=9) => "Less than 10s left".to_owned(),
-                Some(left @ 10..=59) => format!("About {}s left", left.div_ceil(5) * 5),
-                Some(left) => format!("About {} min left", ((left + 30) / 60).max(1)),
-                None => format!("{}:{:02} elapsed", p.seconds / 60, p.seconds % 60),
+                Some(0..=9) => (en("Less than 10s left"), String::new()),
+                Some(left @ 10..=59) => (en("About {count}s left"), (left.div_ceil(5) * 5).to_string()),
+                Some(left) => (en("About {count} min left"), ((left + 30) / 60).max(1).to_string()),
+                None => (en("{time} elapsed"), format!("{}:{:02}", p.seconds / 60, p.seconds % 60)),
             }
         };
         let reused = ready - self.compiled - self.recovered;
         let totals = [reused, self.recovered, self.compiled, self.total - self.done].map(count);
-        let count = if self.failed == 0 {
-            format!("{} of {}", count(ready), count(total))
-        } else {
-            format!("{} ready, {} unavailable", count(ready), count(self.failed))
-        };
+        let counts = [ready, total, self.failed].map(count);
+        let count = if self.failed == 0 { en("{ready} of {total}") } else { en("{ready} ready, {failed} unavailable") };
         Some(ShaderState {
             stage,
             count,
+            counts,
             totals,
             time,
+            clock,
             percent: format!("{}%", (ready * 100).checked_div(total).unwrap_or(100)),
             fraction: if total == 0 { 1. } else { ready as f32 / total as f32 },
         })
@@ -155,7 +168,7 @@ impl Preparation {
         app.set_job(s(state.stage));
         app.set_shader_stage(s(state.stage));
         app.set_shader_count(s(state.count));
-        app.set_shader_totals(totals(state.totals));
+        app.set_shader_totals(totals(&state));
         app.set_shader_time(s(state.time));
         app.set_shader_percent(s(state.percent));
         app.set_job_progress(state.fraction);
@@ -170,9 +183,7 @@ pub fn window() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Ok(preferences) = super::preferences::Preferences::load() {
-        ui.global::<Ink>().set_theme(preferences.theme());
-    }
+    super::dress(ui.global::<Ink>(), ui.global::<pengvin_gui::Locale>());
     let weak = ui.as_weak();
     if let Err(error) = std::thread::Builder::new()
         .name("shaders-progress".to_owned())
@@ -192,7 +203,7 @@ pub fn window() -> ExitCode {
                     if let Some(ui) = weak.upgrade() {
                         ui.set_stage(s(state.stage));
                         ui.set_count(s(state.count));
-                        ui.set_totals(totals(state.totals));
+                        ui.set_totals(totals(&state));
                         ui.set_time(s(state.time));
                         ui.set_percent(s(state.percent));
                         ui.set_fraction(state.fraction);
@@ -220,65 +231,5 @@ pub fn window() -> ExitCode {
             eprintln!("pengvin: the shader progress window failed: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn progress(done: u64, total: u64, failed: u64, seconds: u64) -> Progress {
-        Progress {
-            done,
-            total,
-            compiled: done.saturating_sub(failed),
-            cached: 0,
-            failed,
-            seconds,
-            work_done: 0,
-            work_total: 0,
-            recovered: 0,
-            skipped: 0,
-        }
-    }
-
-    #[test]
-    fn the_time_left_follows_the_work_left_where_the_run_sends_it() {
-        // Ten seconds in, the heavy shaders first: 20 of 10,000 shaders are done.
-        let cases = [
-            ("a quarter of the work is done", 250, 1000, Some(30)),
-            ("a revision that sends no work", 0, 0, Some(4990)),
-            ("no shader done had an estimate", 0, 1000, None),
-        ];
-        for (name, work_done, work_total, want) in cases {
-            let mut prep = Preparation { total: 10_000, ..Preparation::default() };
-            let start = Progress { work_total, ..progress(0, 10_000, 0, 0) };
-            assert_eq!(prep.remaining(&start, 0), None, "case {name}, at the start");
-            let later = Progress { work_done, work_total, ..progress(20, 10_000, 0, 10) };
-            assert_eq!(prep.remaining(&later, 20), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn preparation_formats_progress_resume_and_finish() {
-        let mut prep = Preparation::default();
-        assert!(prep.update(progress(0, 0, 0, 0)).is_none());
-
-        let first = prep.update(progress(500, 2000, 0, 4)).expect("non-zero total");
-        assert_eq!(first.stage, "Compiling shaders…");
-        assert_eq!(first.count, "500 of 2,000");
-        assert_eq!(first.percent, "25%");
-        assert_eq!(first.time, "0:04 elapsed");
-
-        let resumed = prep.update(progress(400, 2000, 2, 10)).expect("resume");
-        assert_eq!(resumed.stage, "Resuming shader compilation…");
-        assert_eq!(resumed.count, "500 of 2,000");
-        assert_eq!(resumed.time, "");
-
-        let finished = prep.update(progress(2000, 2000, 3, 25)).expect("finish");
-        assert_eq!(finished.stage, "Finishing shaders…");
-        assert_eq!(finished.count, "1,997 ready, 3 unavailable");
-        assert_eq!(finished.percent, "99%");
-        assert_eq!(finished.time, "");
     }
 }

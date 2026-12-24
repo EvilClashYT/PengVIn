@@ -92,15 +92,6 @@ impl Space {
         }
         n
     }
-
-    /// The kind of the region holding `page`, if a kind holds part of it (`Split` only).
-    #[cfg(test)]
-    pub(crate) fn region_kind(&self, page: u32) -> Option<Kind> {
-        match self {
-            Space::Plain(_) => None,
-            Space::Split(split) => split.regions.get(&(page / REGION_PAGES)).map(|r| r.kind),
-        }
-    }
 }
 
 /// A region a kind holds in part: its free pages, bit per page.

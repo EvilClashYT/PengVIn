@@ -1,3 +1,5 @@
+mod uniform;
+
 use crate::spirv::cfg::Cond;
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +46,7 @@ pub(crate) struct Wave64Plan {
     /// workgroup barriers and require every `OpControlBarrier(Workgroup)` to be in strictly
     /// workgroup-uniform control flow.
     pub coop_barrier: bool,
+    pub independent_pairs: bool,
     pub total_threads: u32,
     pub num_warps: u32,
     pub max_waves: u32,
@@ -53,6 +56,12 @@ pub(crate) struct Wave64Plan {
     pub needs_sync: bool,
     pub scalar_stride: u32,
     pub reserved_lds_bytes: u32,
+}
+
+impl Wave64Plan {
+    fn named_pairs(&self) -> bool {
+        self.independent_pairs && self.max_waves < 16
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,7 +367,11 @@ pub(crate) fn non_exec_ballot_dst(fields: &Fields, name: &str) -> Option<u8> {
     None
 }
 
-fn compute_local_ballots(cfg: &Cfg, lane_regs: &HashMap<u8, LaneReg>) -> HashSet<usize> {
+fn compute_local_ballots(
+    cfg: &Cfg,
+    lane_regs: &HashMap<u8, LaneReg>,
+    guards: Option<&HashSet<usize>>,
+) -> HashSet<usize> {
     let mut input = vec![LiveScalars::default(); cfg.blocks.len()];
     let edges = cfg.liveness_edges();
     let mut spills = HashMap::<(u8, u8), u8>::new();
@@ -368,6 +381,9 @@ fn compute_local_ballots(cfg: &Cfg, lane_regs: &HashMap<u8, LaneReg>) -> HashSet
         let mut changed = false;
         for (b, blk) in cfg.blocks.iter().enumerate().rev() {
             let (mut need, killed) = blk.term.scalars(true);
+            if guards.is_some_and(|g| g.contains(&b)) && blk.term.exec_edges().is_some() {
+                need.regs = Sgprs::NONE;
+            }
             if edges[b].is_empty() && matches!(blk.term, Terminator::IndirectJump { .. }) {
                 need = LiveScalars::ALL;
             }
@@ -399,6 +415,43 @@ fn compute_local_ballots(cfg: &Cfg, lane_regs: &HashMap<u8, LaneReg>) -> HashSet
                         need.regs = need.regs.or(e.sgpr.read);
                     }
                     continue;
+                }
+                if guards.is_some() {
+                    if (e.lanes.cross || e.lanes.quad || e.fence.message) && e.exec.masked {
+                        need.regs = need.regs.or(e.exec.regs);
+                    }
+                    if name.starts_with("v_cmpx_") {
+                        let local = !e.sgpr.write.overlaps(after.regs);
+                        if local {
+                            local_ballots.insert(inst.offset);
+                        }
+                        need.regs = need.regs.or(effects::operands(&fields, name).read);
+                        if let Fields::Valu(v) = &fields {
+                            if v.src.iter().any(|o| matches!(o, Operand::Const(251 | 252))) {
+                                need.regs = need.regs.or(e.sgpr.read);
+                            }
+                        }
+                        if !local && is_scalar_uniform_vcmp(&fields, name) {
+                            need.regs = need.regs.or(e.exec.regs);
+                        }
+                        continue;
+                    }
+                    if let Fields::Sop { dst, src, .. } = &fields
+                        && (is_safe_mask_b64_bitwise(name) || matches!(name, "s_mov_b64" | "s_cmov_b64" | "s_cselect_b64"))
+                        && sop_dst(dst).is_multiple_of(2)
+                        && src.iter().all(|o| !matches!(o, Operand::Const(251 | 252))
+                            && !matches!(o, Operand::Scalar { code, .. } if !code.is_multiple_of(2)))
+                        && !e.sgpr.write.overlaps(after.regs)
+                        && !(e.scc.write && after.scc)
+                    {
+                        if name == "s_wqm_b64" {
+                            local_ballots.insert(inst.offset);
+                        }
+                        continue;
+                    }
+                    if is_scalar_uniform_vcmp(&fields, name) && e.sgpr.write.overlaps(after.regs) {
+                        need.regs = need.regs.or(e.exec.regs);
+                    }
                 }
                 let wide = matches!(name, "s_mov_b64" | "s_cmov_b64" | "s_cselect_b64")
                     || (is_safe_mask_b64_bitwise(name) && !name.ends_with("exec_b64"));
@@ -4586,10 +4639,13 @@ pub(crate) struct CoopState {
 pub(crate) struct Wave64Vars {
     pub plan: Wave64Plan,
     pub halves: bool,
+    pub split_fences: bool,
     pub lds_in: Vec<(bool, bool)>,
     pub coop: Option<CoopState>,
     pub uniform_readfirstlanes: HashSet<usize>,
+    pub uniform_inputs: HashSet<usize>,
     pub local_ballots: HashSet<usize>,
+    pub guards: HashSet<usize>,
     ping_var: Option<u32>,
     epoch_var: Option<u32>,
     sync_var: Option<u32>,
@@ -4610,12 +4666,25 @@ impl Wave64Vars {
     pub fn analyze(cfg: &Cfg, opts: &ShaderOptions, rq: &super::rayquery::Plan) -> Self {
         let mut vars = Self::default();
         let harness = opts.harness.is_some();
+        if opts.nvk_ir() && opts.compute_ssa() {
+            vars.uniform_inputs = uniform::analyze(cfg, opts, rq);
+        }
         if opts.wave64 && opts.target.wave64 == Wave64::Paired && may_pair(opts.stage, harness) {
             vars.lds_in = lds_inputs(cfg, opts.wave64);
             if !harness {
                 vars.uniform_readfirstlanes = compute_uniform_readfirstlanes(cfg, opts, rq);
-                vars.halves = opts.stage == ShaderStage::Compute && !rq.is_active() && vars.lds_in.is_empty()
-                    && super::wave_plan::can_split(cfg, opts, &vars.uniform_readfirstlanes);
+                vars.uniform_readfirstlanes.extend(cfg.blocks.iter().flat_map(|b| &b.insts)
+                    .filter(|i| i.name() == Some("v_readfirstlane_b32") && vars.uniform_inputs.contains(&i.offset))
+                    .map(|i| i.offset));
+                let pair_fences = !vars.lds_in.is_empty();
+                let threads: u32 = opts.workgroup_size.iter().map(|n| (*n).max(1)).product();
+                let split_sync = opts.nvk_waves() && (64..=960).contains(&threads)
+                    && threads.is_multiple_of(64) && !opts.dispatch_threads
+                    && !cfg.uses_dynamic_vgprs;
+                vars.halves = opts.stage == ShaderStage::Compute && !rq.is_active()
+                    && (!pair_fences || split_sync)
+                    && super::wave_plan::can_split(cfg, opts, &vars.uniform_readfirstlanes, pair_fences);
+                vars.split_fences = vars.halves && pair_fences;
             }
         }
         vars
@@ -4675,7 +4744,7 @@ impl Wave64Vars {
         };
         let needs_lds_sync = active && !self.lds_in.is_empty();
         if active && !has_harness {
-            self.local_ballots = compute_local_ballots(cfg, lane_regs);
+            self.local_ballots = compute_local_ballots(cfg, lane_regs, None);
         }
 
         if active {
@@ -4698,12 +4767,9 @@ impl Wave64Vars {
         let exchanges = needs.any() || needs_lds_sync;
         let coop_barrier = is_paired_nonuniform_compute_bar
             || (is_paired_mesh_task && (has_s_barrier || exchanges));
-        let needs_sync = exchanges && !coop_barrier && max_waves > 1;
-        let base_lds_bytes = (if needs.ballot { max_waves * 4 * 4 } else { 0 })
+        let exchange_bytes = (if needs.ballot { max_waves * 4 * 4 } else { 0 })
             + (if needs.scalar { max_waves * 2 * 4 } else { 0 })
-            + (if needs.xfer { max_waves * 128 * 4 } else { 0 })
-            + (if needs_sync { max_waves * 4 } else { 0 })
-            + (if coop_barrier { 6 * 4 } else { 0 });
+            + (if needs.xfer { max_waves * 128 * 4 } else { 0 });
         let vgpr_array_len = u32::from(cfg.max_vgpr.max(opts.vgprs).clamp(1, 256));
         let shared_vgpr_bytes = if opts.wave64
             && opts.vgprs != 0
@@ -4715,6 +4781,27 @@ impl Wave64Vars {
         } else {
             0
         };
+        let stage_limit = opts.target.lds_limits.compute;
+        let guest_lds_bytes = opts
+            .lds_bytes
+            .div_ceil(4)
+            .saturating_mul(4)
+            .saturating_add(if cfg.uses_lds { 4 } else { 0 });
+        let headroom = stage_limit
+            .saturating_sub(guest_lds_bytes)
+            .saturating_sub(shared_vgpr_bytes);
+        let independent_pairs = active
+            && opts.nvk_waves()
+            && !rq_plan.is_active()
+            && (exchanges || is_paired_nonuniform_compute_bar)
+            && tail == 0
+            && (2..=16).contains(&max_waves)
+            && (max_waves < 16 || !exchanges || exchange_bytes + max_waves * 4 <= headroom);
+        let sync_in_lds = if independent_pairs { max_waves == 16 } else { !coop_barrier };
+        let needs_sync = exchanges && max_waves > 1 && sync_in_lds;
+        let base_lds_bytes = exchange_bytes
+            + (if needs_sync { max_waves * 4 } else { 0 })
+            + (if coop_barrier && !independent_pairs { 6 * 4 } else { 0 });
         let scalar_stride = if active
             && !coop_barrier
             && !needs_sync
@@ -4726,16 +4813,7 @@ impl Wave64Vars {
         {
             let max_run = compute_max_rfl_batch(cfg, &self.uniform_readfirstlanes);
             if max_run >= 2 {
-                let stage_limit = opts.target.lds_limits.compute;
-                let guest_lds_bytes = opts
-                    .lds_bytes
-                    .div_ceil(4)
-                    .saturating_mul(4)
-                    .saturating_add(if cfg.uses_lds { 4 } else { 0 });
-                let headroom = stage_limit
-                    .saturating_sub(guest_lds_bytes)
-                    .saturating_sub(shared_vgpr_bytes)
-                    .saturating_sub(base_lds_bytes);
+                let headroom = headroom.saturating_sub(base_lds_bytes);
                 let per_slot_bytes = max_waves * 2 * 4;
                 let max_slots = (1 + (headroom.min(4096) / per_slot_bytes.max(1))).min(8);
                 let cap_pow2 = 1u32 << (31 - max_slots.leading_zeros());
@@ -4756,6 +4834,7 @@ impl Wave64Vars {
         self.plan = Wave64Plan {
             active,
             coop_barrier,
+            independent_pairs,
             total_threads,
             num_warps,
             max_waves,
@@ -4780,9 +4859,14 @@ impl<'a> LoweringCtx<'a> {
         }
         let u32_ty = self.b.ty_u32();
         let zero = self.b.const_u32(0);
+        if self.w64.plan.independent_pairs {
+            self.b.paired_waves = true;
+        }
         if self.w64.plan.exchanges {
             self.w64.ping_var = Some(self.b.local_var_init(u32_ty, zero));
-            self.w64.epoch_var = Some(self.b.local_var_init(u32_ty, zero));
+            if !self.w64.plan.named_pairs() {
+                self.w64.epoch_var = Some(self.b.local_var_init(u32_ty, zero));
+            }
         }
         if self.w64.plan.needs_sync {
             self.w64_init_pair_sync(u32_ty);
@@ -4872,11 +4956,28 @@ impl<'a> LoweringCtx<'a> {
         (lo, hi)
     }
 
-    pub(crate) fn w64_wave_id(&mut self) -> u32 {
+    pub(super) fn warp_index(&mut self) -> u32 {
+        if self.opts.nvk_ir() && self.opts.stage == ShaderStage::Compute {
+            return self.physical_subgroup();
+        }
         let lid = self.load_local_invocation_index();
-        let u32_ty = self.b.ty_u32();
-        let c6 = self.b.const_u32(6);
-        self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[lid, c6])
+        let word = self.b.ty_u32();
+        let five = self.b.const_u32(5);
+        self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, word, &[lid, five])
+    }
+
+    pub(super) fn w64_half_index(&mut self) -> u32 {
+        let warp = self.warp_index();
+        let word = self.b.ty_u32();
+        let one = self.b.const_u32(1);
+        self.b.emit_res(OP_BITWISE_AND, word, &[warp, one])
+    }
+
+    pub(crate) fn w64_wave_id(&mut self) -> u32 {
+        let warp = self.warp_index();
+        let word = self.b.ty_u32();
+        let one = self.b.const_u32(1);
+        self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, word, &[warp, one])
     }
 
     pub(crate) fn w64_lane_id(&mut self) -> u32 {
@@ -4965,6 +5066,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn w64_next_epoch(&mut self) -> u32 {
+        if self.w64.plan.named_pairs() {
+            return self.b.const_u32(0);
+        }
         self.w64_bump(|w| &mut w.epoch_var, OP_I_ADD, 2).1
     }
 
@@ -4987,7 +5091,16 @@ impl<'a> LoweringCtx<'a> {
         self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[partner, total])
     }
 
+    pub(super) fn nvk_pair_fence(&mut self) {
+        let ty = self.b.ty_void();
+        self.b.emit_res(OP_NVK_PAIR_FENCE, ty, &[]);
+    }
+
     fn w64_pair_sync(&mut self, v_wave: u32, target_epoch: u32) {
+        if self.w64.plan.named_pairs() {
+            self.nvk_pair_fence();
+            return;
+        }
         // Single-wave workgroups and uniform prologue calls under `coop_barrier` (e.g.
         // `init_exec` before `lower_coop_state_machine` when `needs_sync == false`) synchronize
         // directly via a workgroup-uniform barrier without allocating `sync_var`.
@@ -5124,20 +5237,21 @@ impl<'a> LoweringCtx<'a> {
             .emit_res(OP_GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[sub, eff_bool]);
         let hw_lo = self.b.composite_extract(u32_ty, hw_ballot, 0);
         let c0 = self.b.const_u32(0);
-        self.w64_exchange_halves(hw_lo, c0)
+        self.exchange_words(hw_lo, c0, self.b.project_masks && !self.w64_yield_splits_blocks())
     }
 
     pub(crate) fn w64_exchange_halves(&mut self, word: u32, absent: u32) -> (u32, u32) {
+        self.exchange_words(word, absent, false)
+    }
+
+    fn exchange_words(&mut self, word: u32, absent: u32, local_ballot: bool) -> (u32, u32) {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let sub = self.b.const_u32(SCOPE_SUBGROUP);
         let v_wave = self.w64_wave_id();
-        let lid = self.load_local_invocation_index();
-        let c5 = self.b.const_u32(5);
         let c1 = self.b.const_u32(1);
         let c2 = self.b.const_u32(2);
-        let shifted = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[lid, c5]);
-        let is_hi = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[shifted, c1]);
+        let is_hi = self.w64_half_index();
 
         let (ping, target_epoch) = self.w64_advance_ping();
         // base = v_wave * 4 + ping * 2
@@ -5161,6 +5275,13 @@ impl<'a> LoweringCtx<'a> {
         });
 
         let base = self.w64_sync_keep(v_wave, target_epoch, &[base])[0];
+        if local_ballot {
+            let other = self.b.emit_res(OP_BITWISE_XOR, u32_ty, &[my_slot, c1]);
+            let ptr = self.b.access_chain(ptr_ty, ballot_var, &[other]);
+            let peer = self.b.load_workgroup(u32_ty, ptr);
+            let upper = self.w64_upper_half(absent);
+            return (self.b.select(u32_ty, upper, peer, word), self.b.select(u32_ty, upper, word, peer));
+        }
 
         let p0 = self.b.access_chain(ptr_ty, ballot_var, &[base]);
         let hi_idx = self.b.emit_res(OP_I_ADD, u32_ty, &[base, c1]);
@@ -5192,10 +5313,7 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let c0 = self.b.const_u32(0);
-        let c32 = self.b.const_u32(32);
-        let lid = self.load_local_invocation_index();
-        let hi_bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lid, c32]);
-        let is_hi = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[hi_bit, c0]);
+        let is_hi = self.w64_upper_half(c0);
         let exec_lo = self.read_sgpr(126);
         let exec_hi = self.read_sgpr(127);
         let my_exec = self.b.select(u32_ty, is_hi, exec_hi, exec_lo);
@@ -7219,7 +7337,7 @@ impl<'a> LoweringCtx<'a> {
             return None;
         }
         let w64 = &self.w64.plan;
-        let sync_bytes = if w64.active && w64.max_waves > 1 && w64.exchanges {
+        let sync_bytes = if w64.active && w64.max_waves > 1 && !w64.independent_pairs && w64.exchanges {
             w64.max_waves * 4
         } else {
             0
@@ -7492,7 +7610,7 @@ impl<'a> LoweringCtx<'a> {
             .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
 
         let w64 = &self.w64.plan;
-        if w64.active && w64.max_waves > 1 && !w64.needs_sync && w64.exchanges {
+        if w64.active && w64.max_waves > 1 && !w64.independent_pairs && !w64.needs_sync && w64.exchanges {
             self.w64.plan.needs_sync = true;
             self.w64_init_pair_sync(u32_ty);
         }
@@ -7607,6 +7725,28 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         region: &Region,
     ) -> Result<bool, SpirvError> {
+        if self.b.project_masks && self.opts.nvk_waves() && !self.cfg.uses_dynamic_vgprs
+            && !self.coherent && self.opts.variants.is_none()
+            && (self.opts.vgprs == 0 || self.cfg.max_vgpr <= self.opts.vgprs)
+        {
+            let mut candidates = self.warp_candidates(region);
+            loop {
+                let ballots = compute_local_ballots(self.cfg, &self.lane_regs, Some(&self.w64.guards));
+                let mut removed = false;
+                candidates.retain(|(header, votes)| {
+                    if votes.iter().all(|at| ballots.contains(at)) {
+                        true
+                    } else {
+                        removed |= self.w64.guards.remove(header);
+                        false
+                    }
+                });
+                if !removed {
+                    self.w64.local_ballots = ballots;
+                    break;
+                }
+            }
+        }
         let block_yields = self.w64_block_yields();
         if !region_has_yield(region, &block_yields) {
             return self.lower_region(region);
@@ -7781,6 +7921,11 @@ impl<'a> LoweringCtx<'a> {
                     .is_none_or(|er| self.region_is_empty(er));
                 if then_empty && else_empty {
                     return Ok(false);
+                }
+                if self.w64.guards.contains(header)
+                    && let Some((arm, active)) = self.lane_domain(*header, then_body, else_body.as_deref())
+                {
+                    return self.emit_lanes(arm, active);
                 }
                 let _tally = super::op_tally::branch(*cond_op);
                 let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));

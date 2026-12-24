@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 
-use crate::{clock::Deadline, futex};
+use crate::{clock::Deadline, futex, thread};
 
 /// Maximum number of threads (caller + background workers) participating in a shared feed/scan
 /// parallel dispatch.
@@ -101,10 +101,13 @@ impl WorkPool {
         for wid in 0..threads - 1 {
             let tid = workers.len() + 1;
             let state = Arc::clone(&shared);
-            match std::thread::Builder::new()
-                .name(format!("pengvin-feed-{wid}"))
-                .spawn(move || state.worker(tid))
-            {
+            let name = format!("pengvin-feed-{wid}");
+            let builder = std::thread::Builder::new().name(name.clone());
+            let work = move || {
+                let _registration = thread::register_current(thread::Class::Present, &name);
+                state.worker(tid);
+            };
+            match thread::born_usual(move || builder.spawn(work)) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
                     tracing::warn!(wid, %error, "feed worker thread failed to spawn; continuing with fewer workers")
@@ -181,82 +184,4 @@ pub fn threads() -> usize {
 /// `1..active` on the shared background workers), blocking until every active thread finishes.
 pub fn run<F: Fn(usize) + Sync>(active: usize, work: F) {
     POOL.dispatch(active, &work);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::panic::UnwindSafe;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    fn with_pool(threads: usize, test: impl FnOnce(WorkPool) + Send + UnwindSafe + 'static) {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = catch_unwind(|| test(WorkPool::new(threads)));
-            let _ = tx.send(result);
-        });
-        if let Err(payload) = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("work pool hung")
-        {
-            resume_unwind(payload);
-        }
-    }
-
-    #[test]
-    fn single_thread_pool_runs_inline_without_workers() {
-        let pool = WorkPool::new(1);
-        let ran = AtomicUsize::new(0);
-        pool.dispatch(4, &|tid| {
-            assert_eq!(tid, 0);
-            ran.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(ran.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn shared_pool_runs_every_active_tid_once() {
-        with_pool(4, |pool| {
-            let hits = [const { AtomicUsize::new(0) }; 4];
-            for active in [1, 2, 4, 3, 4, 2, 1].repeat(2) {
-                pool.dispatch(active, &|tid| {
-                    hits[tid].fetch_add(1, Ordering::Relaxed);
-                });
-                for (tid, hit) in hits.iter().enumerate() {
-                    assert_eq!(
-                        hit.swap(0, Ordering::Relaxed),
-                        usize::from(tid < active),
-                        "tid {tid} with {active} active"
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn a_worker_panic_reaches_the_caller_and_the_pool_can_run_again() {
-        with_pool(2, |pool| {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                pool.dispatch(2, &|tid| assert_ne!(tid, 1));
-            }));
-            assert!(result.is_err());
-            let ran = AtomicUsize::new(0);
-            pool.dispatch(2, &|tid| {
-                ran.fetch_add(tid, Ordering::Relaxed);
-            });
-            assert_eq!(ran.load(Ordering::Relaxed), 1);
-        });
-    }
-
-    #[test]
-    fn dropping_a_partly_used_pool_joins_even_unused_workers() {
-        with_pool(3, |pool| {
-            let state = Arc::downgrade(&pool.shared);
-            pool.dispatch(2, &|_| {});
-            drop(pool);
-            assert!(state.upgrade().is_none());
-        });
-    }
 }

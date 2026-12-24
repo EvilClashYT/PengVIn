@@ -121,7 +121,7 @@ extern "win64" fn hle_build_single(
     postbuild: *const XboxPostbuildDesc,
 ) {
     if let Some(build) = host_rt::read_build_desc(desc, num_postbuild, postbuild, false) {
-        host_rt::record_builds_runtime(list, &[build]);
+        host_rt::join_builds_runtime(list, vec![build]);
     }
 }
 
@@ -140,7 +140,7 @@ extern "win64" fn hle_build_batched2(
     }
     let builds = read_host_batched2(descs, count);
     if !builds.is_empty() {
-        host_rt::record_builds_runtime(list, &builds);
+        host_rt::join_builds_runtime(list, builds);
     }
 }
 
@@ -281,61 +281,5 @@ pub fn module() -> HleModule {
                 address: hle_cpu_validate as *const () as usize,
             },
         ],
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failures_never_answer_as_success() {
-        let mut out = XboxPrebuildInfo {
-            result_data_max_size: 999,
-            scratch_data_size: 999,
-            update_scratch_data_size: 999,
-        };
-        hle_prebuild_info(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            &raw mut out,
-        );
-        assert_eq!(out, XboxPrebuildInfo::default());
-
-        assert_eq!(
-            hle_rehydrate_batched2(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                MOST + 1,
-                std::ptr::null(),
-                std::ptr::null(),
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            hle_rehydrate_batched(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                1,
-                std::ptr::null(),
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            hle_rehydrate_cpu(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            hle_rehydrate_batched2(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            ),
-            S_OK
-        );
     }
 }

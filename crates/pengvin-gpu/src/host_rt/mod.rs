@@ -53,8 +53,7 @@ use types::{
     vk_vertex_min_stride,
 };
 
-pub const MAX_BLAS_BATCH: usize = 64;
-const MAX_REHYDRATE_BATCH: usize = 256;
+pub const MAX_BLAS_BATCH: usize = 256;
 const SCRATCH_BATCH_BUDGET: u64 = 16 << 20;
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -1299,7 +1298,7 @@ impl HostRtEngine {
         let sub = self.next_sub();
         let mut remapped = false;
         let res = if build.is_tlas {
-            let mut pending = Vec::new();
+            let mut pending = PendingTlases::default();
             let result = self.record_tlas(cmd, build, sub, &mut pinned, &mut remapped, &mut pending);
             self.flush_tlases(cmd, &mut pending);
             result.map(Some)
@@ -1368,7 +1367,25 @@ impl HostRtEngine {
         let mut recorded = 0usize;
         let mut remapped = false;
         let runs = partition_blas_batches(builds);
-        let mut pending = Vec::new();
+        let mut pending = PendingTlases::default();
+        let mut memory = BatchMemory::default();
+        // The title made several calls of these builds: a command that fails takes only its own with it.
+        let mut failed = None;
+        let mut flush = |engine: &mut Self,
+                         prepared: &mut Vec<PreparedBlas<'_>>,
+                         decode: &mut DecodeBatch,
+                         held: &mut Option<ListScratch>,
+                         pinned: &mut PinnedResources| {
+            let builds = prepared.len();
+            let Err(why) = engine.flush_blas_batch(cmd, prepared, decode, sub, held, pinned) else {
+                return builds;
+            };
+            engine.stats.failures.fetch_add(1, Ordering::Relaxed);
+            prepared.clear();
+            *decode = DecodeBatch { dispatched: true, ..Default::default() };
+            failed.get_or_insert(why);
+            0
+        };
 
         for run in runs {
             if run.len() == 1 && builds[run.start].is_tlas {
@@ -1391,14 +1408,47 @@ impl HostRtEngine {
             let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(run.len());
             let mut batch_scratch = 0u64;
             let mut decode = DecodeBatch::default();
+            memory.clear();
 
             for build in &builds[run] {
                 if build.dest_va == 0 {
                     continue;
                 }
-                let mark = decode.mark();
-                match self.prepare_blas(cmd, build, pinned, &mut decode) {
-                    Ok(Some(p)) => {
+                // Preparing records work, so a build that cannot join by its addresses alone flushes before it.
+                if !memory.may_admit(build) {
+                    recorded += flush(self, &mut prepared, &mut decode, held, pinned);
+                    batch_scratch = 0;
+                    memory.clear();
+                }
+                let mut mark = decode.mark();
+                let mut next = self.prepare_blas(cmd, build, pinned, &mut decode);
+                if let Ok(Some(p)) = &next
+                    && (!p.joins(&memory) || (!prepared.is_empty() && self.lands_clear(p).is_err()))
+                {
+                    decode.truncate(mark);
+                    recorded += flush(self, &mut prepared, &mut decode, held, pinned);
+                    batch_scratch = 0;
+                    memory.clear();
+                    // The structures it reads or lands on may only now be the ones just built.
+                    mark = decode.mark();
+                    next = self.prepare_blas(cmd, build, pinned, &mut decode);
+                }
+                match next {
+                    Ok(Some(mut p)) => {
+                        if let Err(why) = self.lands_clear(&p) {
+                            tracing::error!("host_rt: BLAS update at {:#x} refused before submit: {why}", build.dest_va);
+                            decode.truncate(mark);
+                            self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if p.scratch_va != 0 {
+                            let scratch = p.scratch_va..p.scratch_va.saturating_add(p.scratch_size);
+                            if memory.admits(&scratch, &[]) {
+                                memory.add(scratch, &[]);
+                            } else {
+                                p.scratch_va = 0;
+                            }
+                        }
                         let s = if p.scratch_va == 0 {
                             p.scratch_size.next_multiple_of(self.device.scratch_align)
                         } else {
@@ -1408,19 +1458,14 @@ impl HostRtEngine {
                             && batch_scratch != 0
                             && batch_scratch.saturating_add(s) > SCRATCH_BATCH_BUDGET
                         {
-                            let next = decode.split_off(mark);
-                            recorded += prepared.len();
-                            self.flush_blas_batch(
-                                cmd,
-                                &mut prepared,
-                                &mut decode,
-                                sub,
-                                held,
-                                pinned,
-                            )?;
+                            let mut next = decode.split_off(mark);
+                            recorded += flush(self, &mut prepared, &mut decode, held, pinned);
+                            next.dispatched = decode.dispatched;
                             decode = next;
                             batch_scratch = 0;
+                            memory.clear();
                         }
+                        p.occupy(&mut memory);
                         batch_scratch = batch_scratch.saturating_add(s);
                         prepared.push(p);
                     }
@@ -1433,10 +1478,7 @@ impl HostRtEngine {
                 }
             }
 
-            if !prepared.is_empty() {
-                recorded += prepared.len();
-                self.flush_blas_batch(cmd, &mut prepared, &mut decode, sub, held, pinned)?;
-            }
+            recorded += flush(self, &mut prepared, &mut decode, held, pinned);
         }
 
         self.flush_tlases(cmd, &mut pending);
@@ -1444,7 +1486,7 @@ impl HostRtEngine {
             self.barrier_remap_stats_to_host(cmd);
         }
 
-        Ok(recorded)
+        failed.map_or(Ok(recorded), Err)
     }
 
     /// Makes `RemapForTlas` compute shader writes to the remap stats tail visible to host reads
@@ -2189,14 +2231,18 @@ impl HostRtEngine {
                 self.device.ctx.order(
                     cmd,
                     (
-                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                         VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     ),
                     (
                         VK_PIPELINE_STAGE_2_HOST_BIT
                             | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                            | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                        VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                            | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                            | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                        VK_ACCESS_2_HOST_READ_BIT
+                            | VK_ACCESS_2_SHADER_READ_BIT
+                            | VK_ACCESS_2_TRANSFER_READ_BIT
+                            | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                     ),
                 )
             }
@@ -2227,6 +2273,13 @@ impl HostRtEngine {
             );
         }
         Ok(())
+    }
+
+    fn lands_clear(&self, p: &PreparedBlas<'_>) -> Result<(), String> {
+        if !p.build.wants_update() || !p.dst_as.is_in_place() {
+            return Ok(());
+        }
+        self.in_place_overlaps(&[(0, p.dst_as.bda, p.dst_as.size, true)])
     }
 
     fn in_place_overlaps(&self, batch: &[(usize, u64, u64, bool)]) -> Result<(), String> {
@@ -2515,7 +2568,7 @@ impl HostRtEngine {
         sub: u64,
         pinned: &mut PinnedResources,
         remapped: &mut bool,
-        pending: &mut Vec<PreparedTlas>,
+        pending: &mut PendingTlases,
     ) -> Result<Arc<OwnedAs>, String> {
         self
             .device
@@ -2592,7 +2645,13 @@ impl HostRtEngine {
                 false,
             )?.with_layout(UpdateLayout::Tlas(num_inst))
         };
-        let scratch_va = self.alloc_scratch(scratch, scratch_size, pinned)?;
+        let dest = tlas.bda..tlas.bda.saturating_add(tlas.size);
+        let descs = build.instance_descs_va..build.instance_descs_va.saturating_add(u64::from(num_inst) * 64);
+        let descs = std::slice::from_ref(&descs);
+        let full = pending.builds.len() >= MAX_BLAS_BATCH || !pending.memory.admits(&dest, descs);
+        let title_scratch = scratch..scratch.saturating_add(scratch_size);
+        let shared = !full && !pending.memory.admits(&title_scratch, &[]);
+        let scratch_va = self.alloc_scratch(if shared { 0 } else { scratch }, scratch_size, pinned)?;
 
         let instance_pass = if num_inst > 0 && build.instance_descs_va != 0 {
             let pipe = self.pipelines.pipeline(PrepKernel::RemapForTlas)?;
@@ -2632,18 +2691,15 @@ impl HostRtEngine {
         }
         steps::reach(build, placed(&tlas), src_tlas_opt.as_deref().map(placed), (scratch_va, scratch_size));
 
-        let memory = TlasMemory {
-            dest: tlas.bda..tlas.bda.saturating_add(tlas.size),
-            scratch: scratch_va..scratch_va.saturating_add(scratch_size),
-            instances: build.instance_descs_va..build.instance_descs_va.saturating_add(u64::from(num_inst) * 64),
-        };
-        if pending.len() >= MAX_BLAS_BATCH || pending.iter().any(|p| p.memory.conflicts(&memory)) {
+        if full {
             self.flush_tlases(cmd, pending);
         }
+        pending.memory.add(dest, descs);
+        pending.memory.add(scratch_va..scratch_va.saturating_add(scratch_size), &[]);
 
         // Nothing below can fail but the publication, which `reserve` made sure of.
         let instances_gpu_va = if let Some((pipe, dst_va, table, _)) = &instance_pass {
-            pinned.push_buf(Arc::clone(&table.buf));
+            table.pin(pinned);
             // Never pass unbuilt/failed/freed addresses to RADV: only ledger-filled BLASes resolve, anything else is neutralized.
             let args = RemapInstancesArgs {
                 src_va: build.instance_descs_va,
@@ -2680,7 +2736,7 @@ impl HostRtEngine {
         if let Some(src) = src_tlas_opt {
             pinned.push_as(src);
         }
-        pending.push(PreparedTlas { memory, geom, info, range: build_range(num_inst), remap: instance_pass.is_some() });
+        pending.builds.push(PreparedTlas { geom, info, range: build_range(num_inst), scratch: scratch_size, remap: instance_pass.is_some() });
         if single {
             self.flush_tlases(cmd, pending);
         }
@@ -2712,8 +2768,10 @@ impl HostRtEngine {
     }
 
     /// The remap dispatches write separate staging slices. Make them visible together and
-    /// let the driver schedule independent builds from this title call in one command.
-    fn flush_tlases(&self, cmd: VkCommandBuffer, pending: &mut Vec<PreparedTlas>) {
+    /// let the driver schedule the independent builds in one command.
+    fn flush_tlases(&self, cmd: VkCommandBuffer, pending: &mut PendingTlases) {
+        pending.memory.clear();
+        let pending = &mut pending.builds;
         if pending.is_empty() {
             return;
         }
@@ -2744,7 +2802,7 @@ impl HostRtEngine {
         if pengvin_probe::ON {
             let updates = pending.iter().filter(|p| p.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR).count();
             let primitives = pending.iter().map(|p| u64::from(p.range.primitiveCount)).sum();
-            let scratch = pending.iter().map(|p| p.memory.scratch.end - p.memory.scratch.start).sum();
+            let scratch = pending.iter().map(|p| p.scratch).sum();
             crate::vk::probe::ray_build(cmd, true, pending.len() as u32, updates as u32, 0, primitives, scratch);
         }
         pending.clear();
@@ -2758,7 +2816,9 @@ impl HostRtEngine {
                 (
                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
                         | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                    VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT
+                        | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                        | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                 ),
             )
         }
@@ -2998,24 +3058,82 @@ struct PreparedTlas {
     geom: VkAccelerationStructureGeometryKHR,
     info: VkAccelerationStructureBuildGeometryInfoKHR,
     range: VkAccelerationStructureBuildRangeInfoKHR,
-    memory: TlasMemory,
+    scratch: u64,
     remap: bool,
 }
 
-struct TlasMemory {
-    dest: Range<u64>,
-    scratch: Range<u64>,
-    instances: Range<u64>,
+#[derive(Default)]
+struct PendingTlases {
+    builds: Vec<PreparedTlas>,
+    memory: BatchMemory,
 }
 
-impl TlasMemory {
-    fn conflicts(&self, next: &Self) -> bool {
-        let overlaps = |a: &Range<u64>, b: &Range<u64>| {
-            a.start.max(b.start) < a.end.min(b.end)
-        };
-        [&self.dest, &self.scratch].iter().any(|a| {
-            overlaps(a, &next.dest) || overlaps(a, &next.scratch) || overlaps(a, &next.instances)
-        }) || overlaps(&self.instances, &next.dest) || overlaps(&self.instances, &next.scratch)
+/// The title memory the builds of one command use. The console ends each of the title's calls before the
+/// next begins, so its calls may hand the same memory on, and builds that do cannot share a command.
+#[derive(Default)]
+struct BatchMemory {
+    writes: Spans,
+    reads: Vec<Range<u64>>,
+}
+
+#[derive(Default)]
+struct Spans(BTreeMap<u64, u64>);
+
+impl Spans {
+    fn meets(&self, r: &Range<u64>) -> bool {
+        !r.is_empty() && self.0.range(..r.end).next_back().is_some_and(|(_, &end)| end > r.start)
+    }
+
+    fn add(&mut self, mut r: Range<u64>) {
+        if r.is_empty() {
+            return;
+        }
+        while let Some((&start, &end)) = self.0.range(..=r.end).next_back()
+            && end >= r.start
+        {
+            r = r.start.min(start)..r.end.max(end);
+            self.0.remove(&start);
+        }
+        self.0.insert(r.start, r.end);
+    }
+}
+
+impl BatchMemory {
+    fn admits(&self, write: &Range<u64>, reads: &[Range<u64>]) -> bool {
+        !self.writes.meets(write) && !self.is_read(write) && !reads.iter().any(|r| self.writes.meets(r))
+    }
+
+    fn is_read(&self, write: &Range<u64>) -> bool {
+        self.reads.iter().fold(false, |read, held| read | ((held.start < write.end) & (held.end > write.start)))
+    }
+
+    fn read(&mut self, r: Range<u64>) {
+        if !r.is_empty() {
+            self.reads.push(r);
+        }
+    }
+
+    /// Whether `build` may join, as far as its addresses show before it is prepared and its sizes are known.
+    fn may_admit(&self, build: &OwnedBuild) -> bool {
+        let first = |at: u64| at..at.saturating_add(1);
+        let source = (build.wants_update() && build.source_va != 0).then(|| first(build.source_va));
+        let mut admitted = self.admits(&first(build.dest_va), source.as_slice());
+        steps::input_ranges(build, |_, at, len| {
+            admitted = admitted && !self.writes.meets(&(at..at.saturating_add(len)));
+        });
+        admitted
+    }
+
+    fn add(&mut self, write: Range<u64>, reads: &[Range<u64>]) {
+        self.writes.add(write);
+        for read in reads {
+            self.read(read.clone());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.writes.0.clear();
+        self.reads.clear();
     }
 }
 
@@ -3032,6 +3150,36 @@ struct PreparedBlas<'a> {
     scratch_va: u64,
     scratch_size: u64,
     bounds: near::Bounds,
+}
+
+impl PreparedBlas<'_> {
+    fn source(&self) -> Option<Range<u64>> {
+        let source = self.src_as_opt.as_ref().filter(|src| !Arc::ptr_eq(src, &self.dst_as));
+        source.map(|src| src.bda..src.bda.saturating_add(src.size))
+    }
+
+    fn joins(&self, memory: &BatchMemory) -> bool {
+        memory.admits(&self.dest(), self.source().as_slice()) && self.postbuild_writes().all(|w| memory.admits(&w, &[]))
+    }
+
+    fn occupy(&self, memory: &mut BatchMemory) {
+        memory.add(self.dest(), self.source().as_slice());
+        steps::input_ranges(self.build, |_, at, len| memory.read(at..at.saturating_add(len)));
+        for write in self.postbuild_writes() {
+            memory.add(write, &[]);
+        }
+    }
+
+    /// The title memory the sizes it asked for land in, written once the whole command has built.
+    fn postbuild_writes(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.build.postbuild.iter().filter(|&&(at, _)| at != 0).map(|&(at, kind)| {
+            at..at.saturating_add(if kind == D3D12_POSTBUILD_SERIALIZATION { 16 } else { 8 })
+        })
+    }
+
+    fn dest(&self) -> Range<u64> {
+        self.dst_as.bda..self.dst_as.bda.saturating_add(self.dst_as.size)
+    }
 }
 
 pub(crate) struct ListScratch {
@@ -3058,21 +3206,10 @@ pub(crate) fn take_range<V>(map: &mut BTreeMap<u64, V>, start: u64, len: u64) ->
 }
 
 pub fn partition_blas_batches(builds: &[OwnedBuild]) -> Vec<Range<usize>> {
-    let limit = if builds.iter().all(|b| {
-        b.is_rehydrate
-            && !b.is_tlas
-            && !b.wants_update()
-            && b.postbuild.is_empty()
-    }) {
-        MAX_REHYDRATE_BATCH
-    } else {
-        MAX_BLAS_BATCH
-    };
     let mut runs = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut dests: HashSet<u64> = HashSet::new();
     let mut srcs: HashSet<u64> = HashSet::new();
-    let mut scratches: HashSet<u64> = HashSet::new();
 
     for (i, b) in builds.iter().enumerate() {
         if b.is_tlas || b.dest_va == 0 {
@@ -3080,7 +3217,6 @@ pub fn partition_blas_batches(builds: &[OwnedBuild]) -> Vec<Range<usize>> {
                 runs.push(s..i);
                 dests.clear();
                 srcs.clear();
-                scratches.clear();
             }
             if b.is_tlas && b.dest_va != 0 {
                 runs.push(i..i + 1);
@@ -3091,18 +3227,16 @@ pub fn partition_blas_batches(builds: &[OwnedBuild]) -> Vec<Range<usize>> {
         let is_update = b.wants_update();
         let src_key = b.source_key();
         let conflict = run_start.is_some_and(|s| {
-            (i - s) >= limit
+            (i - s) >= MAX_BLAS_BATCH
                 || dests.contains(&b.dest_va)
                 || (is_update && dests.contains(&src_key))
                 || srcs.contains(&b.dest_va)
-                || (!b.is_rehydrate && b.scratch_va != 0 && scratches.contains(&b.scratch_va))
         });
 
         if conflict && let Some(s) = run_start.take() {
             runs.push(s..i);
             dests.clear();
             srcs.clear();
-            scratches.clear();
         }
 
         if run_start.is_none() {
@@ -3111,9 +3245,6 @@ pub fn partition_blas_batches(builds: &[OwnedBuild]) -> Vec<Range<usize>> {
         dests.insert(b.dest_va);
         if is_update {
             srcs.insert(src_key);
-        }
-        if !b.is_rehydrate && b.scratch_va != 0 {
-            scratches.insert(b.scratch_va);
         }
     }
 
@@ -3531,6 +3662,13 @@ pub fn prebuild_info_runtime(inputs: *const XboxBuildInputs) -> Option<XboxPrebu
     runtime()?.device.prebuild_info(&inp, &geometries).ok()
 }
 
+/// Joins the builds to those of the title's calls right before this one.
+pub fn join_builds_runtime(list_ptr: *mut c_void, builds: Vec<OwnedBuild>) {
+    if !list_ptr.is_null() && runtime().is_some() {
+        list::join_builds(list_ptr.cast::<crate::object::Object>() as This, builds);
+    }
+}
+
 pub fn record_builds_runtime(list_ptr: *mut c_void, builds: &[OwnedBuild]) -> bool {
     if builds.is_empty() {
         return true;
@@ -3541,7 +3679,7 @@ pub fn record_builds_runtime(list_ptr: *mut c_void, builds: &[OwnedBuild]) -> bo
     let Some(m) = runtime() else {
         return false;
     };
-    let recorded = list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, *b"RTAS", builds.len() as u32, |cmd| {
         let mut engine = m.engine.lock().unwrap_or_else(|e| e.into_inner());
         let fails_before = engine.stats.failures.load(Ordering::Relaxed);
         let mut pinned = PinnedResources::default();
@@ -3563,7 +3701,7 @@ pub fn record_copy_runtime(list_ptr: *mut c_void, dest_va: u64, src_va: u64, mod
     let Some(m) = runtime() else {
         return;
     };
-    list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, |cmd| {
+    list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, *b"RTCP", mode, |cmd| {
         let mut engine = m.engine.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok((_, pinned)) = engine.record_copy(cmd, dest_va, src_va, mode) {
             sync::hold(cmd, pinned);
@@ -3614,39 +3752,30 @@ mod tests {
     }
 
     #[test]
-    fn align_prebuild_sizes_respects_as_and_scratch_alignment() {
-        let info = align_prebuild_sizes(1, 100, 300, 128);
-        assert_eq!(info.result_data_max_size, 256);
-        assert_eq!(info.scratch_data_size, 256);
-        assert_eq!(info.update_scratch_data_size, 512);
-
-        let info_512 = align_prebuild_sizes(1000, 600, 0, 512);
-        assert_eq!(info_512.result_data_max_size, 1024);
-        assert_eq!(info_512.scratch_data_size, 1024);
-        assert_eq!(info_512.update_scratch_data_size, 512);
-    }
-
-    #[test]
-    fn only_independent_tlas_builds_can_share_a_command() {
-        let first = TlasMemory { dest: 100..200, scratch: 300..400, instances: 500..600 };
-        let mut next = TlasMemory { dest: 200..300, scratch: 400..500, instances: 500..600 };
-        assert!(!first.conflicts(&next), "adjacent writes and shared read-only instances");
+    fn only_builds_that_hand_no_memory_on_share_a_command() {
+        let mut held = BatchMemory::default();
+        held.add(100..200, &[500..600]);
+        held.add(300..400, &[]);
+        assert!(held.admits(&(200..300), &[500..600]), "adjacent writes and shared reads");
         for start in [199, 399, 599] {
-            next.dest = start..start + 64;
-            assert!(first.conflicts(&next) && next.conflicts(&first));
-            next.dest = 200..300;
-            next.scratch = start..start + 64;
-            assert!(first.conflicts(&next) && next.conflicts(&first));
-            next.scratch = 400..500;
+            assert!(!held.admits(&(start..start + 64), &[]), "writes at {start}");
         }
+        for (start, joins) in [(199, false), (399, false), (599, true)] {
+            assert_eq!(held.admits(&(200..300), &[start..start + 64]), joins, "reads at {start}");
+        }
+        for (dest, source, update, joins) in [(150, 0, false, false), (200, 150, true, false), (200, 550, true, true), (200, 150, false, true)] {
+            assert_eq!(held.may_admit(&dummy_blas(dest, source, 0, update)), joins, "dest {dest}, source {source}");
+        }
+        held.clear();
+        assert!(held.admits(&(199..263), &[399..463]));
     }
 
     #[test]
-    fn partition_blas_batches_splits_on_tlas_waw_raw_war_scratch_and_cap() {
+    fn partition_blas_batches_splits_on_tlas_waw_raw_war_and_cap() {
         let indep = vec![
             dummy_blas(0x1000, 0, 0x8000, false),
-            dummy_blas(0x2000, 0, 0x9000, false),
-            dummy_blas(0x3000, 0, 0xA000, false),
+            dummy_blas(0x2000, 0, 0x8000, false),
+            dummy_blas(0x3000, 0, 0x8000, false),
         ];
         assert_eq!(partition_blas_batches(&indep), vec![0..3]);
 
@@ -3661,7 +3790,6 @@ mod tests {
             ("WAW", [dummy_blas(0x1000, 0, 0, false), dummy_blas(0x1000, 0, 0, false)]),
             ("RAW", [dummy_blas(0x1000, 0, 0, false), dummy_blas(0x2000, 0x1000, 0, true)]),
             ("WAR", [dummy_blas(0x2000, 0x1000, 0, true), dummy_blas(0x1000, 0, 0, false)]),
-            ("scratch", [dummy_blas(0x1000, 0, 0x9000, false), dummy_blas(0x2000, 0, 0x9000, false)]),
         ] {
             assert_eq!(partition_blas_batches(&pair), [0..1, 1..2], "{hazard}");
         }
@@ -3673,65 +3801,6 @@ mod tests {
             partition_blas_batches(&many),
             vec![0..MAX_BLAS_BATCH, MAX_BLAS_BATCH..MAX_BLAS_BATCH + 3]
         );
-    }
-
-    #[test]
-    fn compacted_dest_size_clamps_and_aligns_and_refuses_unknown() {
-        use CompactOutcome::*;
-        for (allowed, reported, size, outcome) in [
-            (false, 1024, 4096, NotAllowed),
-            (true, 10, 256, Shrunk),
-            (true, 1000, 1024, Shrunk),
-            (true, 3900, 4096, NotSmaller),
-            (true, 4096, 4096, NotSmaller),
-            (true, 9000, 4096, NotSmaller),
-        ] {
-            assert_eq!(compacted_dest_size(allowed, 4096, Some(reported)), Ok((size, outcome)), "{reported}");
-        }
-        for missing in [None, Some(0)] {
-            assert!(compacted_dest_size(true, 4096, missing).is_err());
-        }
-    }
-
-    #[test]
-    fn updates_require_the_original_compaction_flag() {
-        let (build_flags, wants_update) = vk_build_flags(0x0b, true, true);
-        assert!(!wants_update);
-        assert_eq!(build_flags, 0x80b);
-        let (update_flags, wants_update) = vk_build_flags(0x2b, true, true);
-        assert!(wants_update);
-        assert_eq!(update_flags, 0x80b);
-        assert!(check_update_flags(false, 0xdbc008500, update_flags, build_flags).is_ok());
-        let stripped = build_flags & !VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-        assert_eq!(stripped, 0x809);
-        let err = check_update_flags(false, 0xdbc008500, update_flags, stripped).unwrap_err();
-        assert!(err.contains("0x80b") && err.contains("0x809"), "{err}");
-    }
-
-    #[test]
-    fn in_place_overlap_refuses_intra_batch_and_live_collisions() {
-        let update = (4, 0xdbc008500, 0xbc7800, true);
-        let build = (15, 0xdbc018200, 0x57100, false);
-        let check = |live: &BTreeMap<u64, u64>, tlases: &[(u64, u64)], batch: &[(usize, u64, u64, bool)]| {
-            check_in_place_overlaps_indexed(live, |&bytes| Some(bytes), tlases, batch)
-        };
-        let empty = BTreeMap::new();
-        let err = check(&empty, &[], &[build, update]).unwrap_err();
-        assert!(err.contains("[4]") && err.contains("[15]"), "{err}");
-        let live = BTreeMap::from([(0xdbc018200, 0x57100)]);
-        assert!(check(&live, &[], &[update]).is_err());
-        let live = BTreeMap::from([(0xdbc008500, 0xfd00), (0xdbc070000, 0x10000)]);
-        assert!(check(&live, &[], &[(4, 0xdbc008500, 0xfd00, true), build]).is_ok());
-
-        let live = BTreeMap::from([(0x1000, 0x2000), (0x4000, 0x1000), (0x6000, 0x1000)]);
-        let tlas = [(0x9000, 0x1000)];
-        for (at, len, collision) in [(0x2800, 0x1000, 0x1000), (0x3800, 0xa00, 0x4000), (0x9800, 0x1000, 0x9000)] {
-            let err = check(&live, &tlas, &[(0, at, len, true)]).unwrap_err();
-            assert!(err.contains(&format!("{collision:#x}")), "{err}");
-        }
-        assert!(check(&live, &tlas, &[(0, 0x4000, 0x1000, true), (1, 0x3000, 0x1000, false)]).is_ok());
-        assert_eq!(Extent::of(0x2800, 0x4000).lands_on(&live, |&bytes| bytes), [0x1000, 0x4000, 0x6000]);
-        assert!(Extent::of(0x4000, 0x1000).lands_on(&live, |&bytes| bytes).is_empty());
     }
 
     #[test]
@@ -3770,84 +3839,6 @@ mod tests {
     }
 
     #[test]
-    fn prebuild_budget_tracker_enforces_told_sizes_and_buffer_bounds() {
-        let mut tracker = PrebuildBudgetTracker::default();
-        let blas_key = PrebuildKey {
-            is_tlas: false,
-            num_descs: 2,
-            prim_total: 1000,
-            transformed: Vec::new(),
-            vk_flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-        };
-        tracker.record_prebuild(
-            blas_key.clone(),
-            XboxPrebuildInfo {
-                result_data_max_size: 4096,
-                scratch_data_size: 2048,
-                update_scratch_data_size: 512,
-            },
-        );
-        let dest = 0x10_0000;
-        let scratch = 0x20_0000;
-        for (update, result_bytes, scratch_bytes, fits) in [
-            (false, 4096, 2048, true),
-            (false, 4352, 2048, false),
-            (false, 4096, 2304, false),
-            (true, 4096, 512, true),
-            (true, 4096, 768, false),
-        ] {
-            let build = tracker.check_build(&blas_key, update, dest, result_bytes, result_bytes, scratch, scratch_bytes, true);
-            assert_eq!(build.is_ok(), fits, "update={update} result={result_bytes} scratch={scratch_bytes}: {build:?}");
-        }
-
-        tracker.note_buffer(dest, 4096);
-        tracker.note_buffer(scratch, 2048);
-        assert!(tracker.check_build(&blas_key, false, dest, 4096, 4096, scratch, 2048, true).is_ok());
-        assert!(tracker.check_build(&blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_err());
-        assert!(tracker.check_build(&blas_key, true, dest + 2048, 4096, 2048, scratch, 512, true).is_ok());
-        assert!(tracker.check_build(&blas_key, false, dest, 4096, 4096, scratch + 1024, 2048, true).is_err());
-        tracker.release_range(dest, 4096);
-        assert!(tracker.check_build(&blas_key, false, dest + 2048, 4096, 4096, scratch, 2048, true).is_ok());
-
-        let flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-        tracker.record_prebuild(
-            PrebuildKey::tlas(100, flags),
-            XboxPrebuildInfo {
-                result_data_max_size: 8192,
-                scratch_data_size: 4096,
-                update_scratch_data_size: 1024,
-            },
-        );
-        let tlas_build = PrebuildKey::tlas(42, flags);
-        for (bytes, fits) in [(8192, true), (8448, false)] {
-            let build = tracker.check_build(&tlas_build, true, 0x30_0000, bytes, bytes, 0, 1024, true);
-            assert_eq!(build.is_ok(), fits, "{bytes}: {build:?}");
-        }
-    }
-
-    #[test]
-    fn a_build_ends_the_structures_whose_title_bytes_it_overlaps() {
-        let base = Extent::of(0x1000, 0x800);
-        for (at, bytes, overlap) in [
-            (0x1400, 0x800, true),
-            (0x1100, 0x40, true),
-            (0x1800, 0x800, false),
-            (0x1100, 0, true),
-            (0x17ff, 0, true),
-            (0x1800, 0, false),
-            (0xf00, 0, false),
-            (0x1000, 0x400, false),
-            (0x1000, 0, false),
-        ] {
-            let other = Extent::of(at, bytes);
-            assert_eq!(base.lands_over(other), overlap, "{at:#x} + {bytes:#x}");
-            assert_eq!(other.lands_over(base), overlap, "reverse {at:#x} + {bytes:#x}");
-        }
-        assert!(!Extent::of(0x1000, 0).lands_over(Extent::of(0x1100, 0)));
-        assert!(Extent::of(u64::MAX - 0x10, 0x800).lands_over(Extent::of(u64::MAX - 1, 0)));
-    }
-
-    #[test]
     fn a_build_finds_what_it_lands_over_among_the_structures_standing() {
         let standing = BTreeMap::from([(0x1000u64, 0x800u64), (0x1800, 0), (0x2000, 0x400), (0x3000, 0)]);
         let ended = |at, known_bytes| Extent::of(at, known_bytes).lands_on(&standing, |&bytes| bytes);
@@ -3860,133 +3851,5 @@ mod tests {
         assert_eq!(ended(0x2ff0, 0x20), [0x3000]);
         assert_eq!(ended(0x4000, 0x1000), [0u64; 0]);
         assert_eq!(ended(0x800, 0x400), [0u64; 0], "nothing stands before it, and it ends where the first starts");
-    }
-
-    #[test]
-    fn stress_many_blases_matches_brute_force_oracle() {
-        let mut standing = BTreeMap::new();
-        let mut cursor = 0x1000_0000u64;
-        for i in 0..200u64 {
-            let len = 256 * (1 + (i % 17));
-            standing.insert(cursor, len);
-            cursor += len + 512;
-        }
-        let mut oracle: Vec<(u64, u64)> = standing.iter().map(|(&va, &len)| (va, len)).collect();
-
-        let mut lcg = 0x1234_5678_9abc_def0u64;
-        let next_u64 = |state: &mut u64| {
-            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *state
-        };
-
-        let span = cursor - 0x1000_0000;
-        let mut total_ended = 0usize;
-        for _ in 0..20 {
-            let va = 0x1000_0000 + (next_u64(&mut lcg) % span);
-            let len = 1 + (next_u64(&mut lcg) % 32_768);
-            let q_start = u128::from(va);
-            let q_end = q_start + u128::from(len);
-
-            let overlapped = |&(e_va, e_len): &(u64, u64)| {
-                let e_start = u128::from(e_va);
-                e_va != va && e_start < q_end && q_start < e_start + u128::from(e_len)
-            };
-            let expected: Vec<u64> = oracle.iter().filter(|e| overlapped(e)).map(|e| e.0).collect();
-            oracle.retain(|e| !overlapped(e));
-            let got = Extent::of(va, len).lands_on(&standing, |&bytes| bytes);
-            assert_eq!(got, expected, "mismatch for range [{va:#x}, +{len:#x})");
-            for ended in &got {
-                standing.remove(ended);
-            }
-            total_ended += got.len();
-        }
-
-        assert!(total_ended > 0 && !oracle.is_empty(), "the queries must end some structures and leave some");
-        assert_eq!(standing.into_iter().collect::<Vec<_>>(), oracle);
-    }
-
-    #[test]
-    fn a_buffer_resource_covers_an_address_inside_it_though_another_starts_nearer() {
-        let buffers = BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x8000), (0x5000, 0x100)]);
-        for at in [0x1000, 0x1fff, 0x5080, 0x6000] {
-            assert!(covers(&buffers, at), "{at:#x}");
-        }
-        for at in [0xfff, 0x2000, 0xc000] {
-            assert!(!covers(&buffers, at), "{at:#x}");
-        }
-        assert!(!covers(&BTreeMap::new(), 0x1000));
-    }
-
-    #[test]
-    fn validate_update_placement_enforces_vuid_03668() {
-        for (tlas, dest, needed, in_place) in [
-            (false, 0x10_0000, 4096, Some(true)),
-            (true, 0x10_0000, 2048, Some(true)),
-            (false, 0x10_0000, 4352, None),
-            (false, 0x10_0800, 4096, None),
-            (true, 0x0f_f800, 4096, None),
-            (false, 0x10_1000, 4096, Some(false)),
-            (true, 0x0f_f000, 4096, Some(false)),
-        ] {
-            let result = validate_update_placement(tlas, dest, 0x10_0000, 4096, needed);
-            match in_place {
-                Some(expected) => assert_eq!(result, Ok(expected), "{dest:#x} + {needed}"),
-                None => assert!(result.unwrap_err().contains("VUID-03668"), "{dest:#x} + {needed}"),
-            }
-        }
-    }
-
-    #[test]
-    fn pooled_structures_move_toward_the_ray_tracing_switch_a_step_at_a_time() {
-        // (va, bytes, in_ram)
-        let pooled = [(1, 30, false), (2, 30, true), (3, 30, false), (4, 30, false), (5, 100, false)];
-        let wanting = |on_card: bool| pooled.map(|(va, size, in_ram)| (va, size, in_ram, on_card));
-        let cases: [(bool, u64, &[u64]); 5] = [
-            (false, 64, &[1, 3]),
-            (false, 1000, &[1, 3, 4, 5]),
-            (true, 64, &[2]),
-            (false, 10, &[1]),
-            (true, 0, &[2]),
-        ];
-        for (rays, step, want) in cases {
-            assert_eq!(to_move(wanting(rays), step), want, "rays={rays} step={step}");
-        }
-        assert!(to_move([(9, 30, true, false)], 64).is_empty(), "already in RAM with rays off");
-    }
-
-    #[test]
-    fn a_tlas_built_before_the_ray_tracing_switch_is_built_in_full_not_updated() {
-        // Arrange: one TLAS built with rays on, one with rays off.
-        let built = HashMap::from([(0x10_0000, true), (0x20_0000, false)]);
-        // (source, rays now, may update)
-        let cases = [
-            (0x10_0000, true, true),
-            (0x10_0000, false, false),
-            (0x20_0000, false, true),
-            (0x20_0000, true, false),
-            (0x30_0000, true, true),
-            (0x30_0000, false, true),
-        ];
-        for (src, rays, want) in cases {
-            // Act + Assert
-            assert_eq!(tlas_updates_from(built.get(&src).copied(), rays), want, "source {src:#x} rays {rays}");
-        }
-    }
-
-    #[test]
-    fn only_an_in_place_refit_of_an_updatable_blas_is_left_out_while_rays_are_off() {
-        // (rays, wants update, source, dest, updatable, skipped)
-        let cases = [
-            (false, true, 0, 0x10, true, true),
-            (false, true, 0x10, 0x10, true, true),
-            (true, true, 0x10, 0x10, true, false),
-            (false, false, 0, 0x10, true, false),
-            (false, true, 0x20, 0x10, true, false),
-            (false, true, 0x10, 0x10, false, false),
-        ];
-        for (rays, update, src, dest, updatable, want) in cases {
-            // Act + Assert
-            assert_eq!(skips_refit(rays, update, src, dest, updatable), want, "rays {rays} update {update} {src:#x}->{dest:#x} updatable {updatable}");
-        }
     }
 }

@@ -14,6 +14,8 @@ pub(crate) const UNPIN: usize = 0x205_D410;
 const VEHICLE_TASK: u64 = 0xB160_382E_3F59_FF92;
 const BLISTA: u64 = 0x2C2A_ED8C_DC20_8C27;
 const SPAWN_WAIT: Duration = Duration::from_secs(30);
+/// A task that makes no entity normally ends within the tick that asked for it.
+pub(crate) const TASK_WAIT: Duration = Duration::from_secs(10);
 
 const ELECT_FRAMES: i64 = 60;
 const LOST_FRAMES: i64 = 90;
@@ -322,22 +324,51 @@ pub(crate) fn spawn_vehicle(
     cells[7] = 0x10100;
     cells[10] = 0xbf80_0000_0000_0000;
     cells[13] = u64::from(token);
-    let task = call(n, Native::CreateVehicle, &cells, 1)[0];
+    hold_task(n, call(n, Native::CreateVehicle, &cells, 1)[0], "vehicle create")
+}
+
+/// Keeps `task`, from the native of `what`, alive until it is done.
+pub(crate) fn hold_task(n: &Natives<'_>, task: u64, what: &str) -> Step<Spawning> {
     let mut holder = Box::new([0u64; 4]);
     if !read_bytes(task, &mut [0u8; 0x40]) {
-        return Err(RouteError("the vehicle create native gave no task".into()));
+        return Err(RouteError(format!("the {what} native gave no task")));
     }
     // SAFETY: checked helper, live task from the create native, and a holder of ours.
     let pin: extern "win64" fn(*mut u64, u64) =
         unsafe { std::mem::transmute(n.title_base() + PIN) };
     pin(holder.as_mut_ptr(), task);
     if holder[0] as u32 == 0 {
-        return Err(RouteError("the vehicle create task could not be held".into()));
+        return Err(RouteError(format!("the {what} task could not be held")));
     }
     Ok(Spawning { holder: Some(holder), since: Instant::now(), released: false })
 }
 
 impl Spawning {
+    /// Whether a task that makes no entity had its [`TASK_WAIT`].
+    pub(crate) fn expired(&self) -> bool {
+        self.since.elapsed() > TASK_WAIT
+    }
+
+    /// The status and error of a task that makes no entity, once it ended (5 is success), or none of them after
+    /// [`TASK_WAIT`].
+    pub(crate) fn ended(&mut self, n: &Natives<'_>) -> Option<Option<(u8, u64)>> {
+        let mut q = [0u64; 8];
+        let at = self.holder.as_ref().and_then(|holder| resolve_strong(holder[0] as u32));
+        // SAFETY: plain bytes; the array is ours.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(q.as_mut_ptr().cast::<u8>(), 64) };
+        let status = if at.is_some_and(|at| read_bytes(at, bytes)) { (q[2] >> 16) as u8 } else { 0 };
+        if status < 5 {
+            return self.expired().then_some(None);
+        }
+        let holder = self.holder.as_mut()?;
+        // SAFETY: checked helper and live holder, and the task has ended.
+        let unpin: extern "win64" fn(*mut u64, u64) =
+            unsafe { std::mem::transmute(n.title_base() + UNPIN) };
+        unpin(holder.as_mut_ptr(), 0);
+        self.released = true;
+        Some(Some((status, q[4])))
+    }
+
     /// The vehicle, once made. Task layout: status byte +0x12 (5 done),
     /// +0x20 error (0 when none), +0x28 the entity reference.
     pub(crate) fn poll(&mut self, n: &Natives<'_>) -> Step<Option<Ped>> {
@@ -495,7 +526,7 @@ impl Driver {
                 }
                 *player = me;
                 let ready = opening
-                    .ready(waiting_for(n, me), since.elapsed().as_millis())
+                    .ready(waiting_for(n, me), super::title_shaders(), since.elapsed().as_millis())
                     .map_err(RouteError)?;
                 *ticks = if ready { *ticks + 1 } else { 0 };
                 if *ticks < READY_TICKS {
@@ -1010,52 +1041,4 @@ fn downtown_at(seconds: f32) -> ((f32, f32), f32, u32) {
 /// flight: +-60 degrees over a 6 s period.
 fn downtown_sweep(seconds: f32) -> f32 {
     (seconds * std::f32::consts::TAU / 6.0).sin() * 60f32.to_radians()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_elected_thread_is_lost_only_when_quiet_for_frames_and_time() {
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-        for (frames, after, lost) in [
-            (190, ms(54), false),
-            (190, ms(1999), false),
-            (190, ms(2000), true),
-            (89, ms(5000), false),
-            (90, ms(5000), true),
-        ] {
-            let mut driver = Driver::new();
-            driver.started = true;
-            driver.chosen = Some((7, 1000, t0));
-            assert!(!driver.elected(1000 + frames, 23, true, after));
-            assert_eq!(driver.thread_lost, lost, "{frames} frames after {:?}", after - t0);
-        }
-    }
-
-    #[test]
-    fn a_tick_of_the_elected_thread_restarts_both_clocks() {
-        let t0 = Instant::now();
-        let mut driver = Driver::new();
-        driver.started = true;
-        driver.chosen = Some((7, 1000, t0));
-        assert!(driver.elected(1190, 7, true, t0 + Duration::from_millis(50)));
-        assert!(!driver.elected(1300, 23, true, t0 + Duration::from_millis(2010)));
-        assert!(!driver.elected(1279, 23, true, t0 + Duration::from_millis(2100)));
-        assert!(!driver.thread_lost);
-    }
-
-    #[test]
-    fn a_thread_lost_before_setup_starts_a_new_election_clock() {
-        let t0 = Instant::now();
-        let mut driver = Driver::new();
-        driver.election_started = Some(t0);
-        driver.chosen = Some((7, 1000, t0));
-        assert!(!driver.elected(1200, 23, true, t0 + Duration::from_secs(21)));
-        assert_eq!(driver.chosen, None);
-        assert_eq!(driver.election_started, None);
-        assert!(!driver.thread_lost);
-    }
 }

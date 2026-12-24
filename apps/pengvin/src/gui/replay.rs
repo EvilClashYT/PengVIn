@@ -1,11 +1,12 @@
-use super::{App, Page, post, s, view};
+use super::{App, Page, post, s, said, view, worded};
 use crate::frame_work;
 use anyhow::{Context, Result, ensure};
 use pengvin_core::measurement::rush_hour::SCENES;
 use pengvin_gpu::d3d12x::work::{Frame, replay};
 use pengvin_gpu::settings::Card;
-use pengvin_gui::slint::ComponentHandle;
-use pengvin_gui::{Replay, ReplayFigure, ReplayMetric, ReplayScene};
+use pengvin_gui::locale::en;
+use pengvin_gui::slint::{ComponentHandle, ModelRc};
+use pengvin_gui::{Replay, ReplayArg, ReplayFigure, ReplayMetric, ReplayScene};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -64,12 +65,12 @@ impl Sample {
         let instructions = report
             .replayed
             .remove("cpu_instructions")
-            .context("Missing instruction count")?;
+            .context(en("Missing instruction count"))?;
         ensure!(
             report.recording == self.recording
                 && report.replayed == self.replayed
                 && report.first_mismatch == self.difference,
-            "The profiled replay differs from the selected frame."
+            en("The profiled replay differs from the selected frame.")
         );
         self.replayed
             .insert("cpu_instructions".into(), instructions);
@@ -102,11 +103,11 @@ impl Sample {
             {
                 anyhow::bail!("{error}");
             }
-            anyhow::bail!("Composition check failed: {}", output.status);
+            return Err(anyhow::anyhow!("{}", output.status).context(en("Composition check failed")));
         }
         ensure!(
             Frame::read(&self.path)?.1 == self.recording,
-            "The recording changed during verification."
+            en("The recording changed during verification.")
         );
         self.verified = true;
         Ok(())
@@ -129,13 +130,15 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn choose(&mut self, rush_hour: bool) {
+    /// `translate` puts English text in the window's language, as the picker shows its choices as they are.
+    fn choose(&mut self, rush_hour: bool, translate: impl Fn(&str, &str, &str) -> String) {
         let total = self.frames.len();
+        let named = |frame: &Sample| translate(en("Frame {frame}"), "frame", &frame.frame.to_string());
         if let [only] = &self.frames[..] {
-            self.choices = vec![(format!("Frame {}", only.frame), 0..1)];
+            self.choices = vec![(named(only), 0..1)];
             return;
         }
-        self.choices = vec![(format!("All {total} frames"), 0..total)];
+        self.choices = vec![(translate(en("All {count} frames"), "count", &total.to_string()), 0..total)];
         if rush_hour {
             for (index, &(name, _)) in SCENES.iter().enumerate() {
                 let start = self.frames.partition_point(|f| f.scene() < index);
@@ -147,11 +150,12 @@ impl Session {
         }
         for (i, frame) in self.frames.iter().enumerate() {
             let label = if rush_hour {
-                format!("{}   Frame {}", SCENES[frame.scene()].0, frame.frame)
+                format!("{}   {}", SCENES[frame.scene()].0, named(frame))
             } else {
-                format!("Frame {}", frame.frame)
+                named(frame)
             };
             self.choices.push((label, i..i + 1));
+
         }
     }
 
@@ -169,12 +173,12 @@ impl Session {
                 .collect(),
         };
         let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().context("Invalid destination")?)?;
+            tempfile::NamedTempFile::new_in(path.parent().context(en("Invalid destination"))?)?;
         serde_json::to_writer(&mut file, &current)?;
         file.persist_noclobber(path)
             .map_err(|e| match e.error.kind() {
                 std::io::ErrorKind::AlreadyExists => {
-                    anyhow::anyhow!("A file with this name already exists.")
+                    anyhow::anyhow!(en("A file with this name already exists."))
                 }
                 _ => e.error.into(),
             })?;
@@ -184,17 +188,17 @@ impl Session {
     fn compare(&mut self, path: &Path) -> Result<()> {
         use std::io::Read;
         let file = std::fs::File::open(path)?;
-        ensure!(file.metadata()?.is_file(), "Choose a saved replay.");
+        ensure!(file.metadata()?.is_file(), en("Choose a saved replay."));
         let mut bytes = Vec::new();
         file.take(2_000_001).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 2_000_000, "Choose a saved replay.");
+        ensure!(bytes.len() <= 2_000_000, en("Choose a saved replay."));
         let saved: Reference =
-            serde_json::from_slice(&bytes).context("Choose a .pvreplay results file.")?;
+            serde_json::from_slice(&bytes).context(en("Choose a .pvreplay results file."))?;
         ensure!(
             !saved.build.trim().is_empty()
                 && saved.build.len() <= 100
                 && !saved.build.chars().any(char::is_control),
-            "The saved build name is invalid."
+            en("The saved build name is invalid.")
         );
         ensure!(
             saved.frames.len() == self.frames.len()
@@ -202,7 +206,7 @@ impl Session {
                     .frames
                     .iter()
                     .all(|frame| saved.frames.contains_key(&frame.recording)),
-            "These results are from a different recording."
+            en("These results are from a different recording.")
         );
         self.reference = Some(saved);
         Ok(())
@@ -218,12 +222,29 @@ enum Job {
     },
 }
 
+/// The frame a job stopped at.
+#[derive(Debug)]
+struct AtFrame(u64);
+
+impl std::fmt::Display for AtFrame {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "Frame {}", self.0)
+    }
+}
+
+/// Why a job failed, from the outermost cause in, in the language the windows speak.
+fn why(error: &anyhow::Error) -> String {
+    let at = error.downcast_ref::<AtFrame>().map(|at| said(en("Frame {frame}"), &[("frame", &at.0.to_string())]));
+    let causes = error.chain().skip(usize::from(at.is_some())).map(|cause| said(&cause.to_string(), &[]));
+    at.iter().cloned().chain(causes).collect::<Vec<_>>().join(": ")
+}
+
 impl Job {
     fn label(&self) -> &'static str {
         match self {
-            Self::Replay => "Replaying frames",
-            Self::Instructions => "Counting CPU instructions",
-            Self::Images { .. } => "Checking composition",
+            Self::Replay => en("Replaying frames"),
+            Self::Instructions => en("Counting CPU instructions"),
+            Self::Images { .. } => en("Checking composition"),
         }
     }
 
@@ -237,13 +258,13 @@ impl Job {
         if matches!(self, Self::Replay) {
             let files = frame_work::files(folder, "pvwork").map_err(|e| {
                 match e.downcast_ref::<std::io::Error>() {
-                    Some(error) => anyhow::anyhow!("Couldn’t open the recording: {error}"),
-                    None => anyhow::anyhow!("No .pvwork frames in this folder."),
+                    Some(error) => anyhow::anyhow!("{error}").context(en("Couldn’t open the recording")),
+                    None => anyhow::anyhow!(en("No .pvwork frames in this folder.")),
                 }
             })?;
             ensure!(
                 files.len() <= 256,
-                "Recordings can contain up to 256 frames."
+                en("Recordings can contain up to 256 frames.")
             );
             for (i, name) in files.iter().enumerate() {
                 progress(i, files.len())?;
@@ -256,7 +277,7 @@ impl Job {
                 frames
                     .windows(2)
                     .all(|w| w[0].frame != w[1].frame && w[0].elapsed_ns <= w[1].elapsed_ns),
-                "Choose frames from a single run."
+                en("Choose frames from a single run.")
             );
         } else {
             let total = range.len();
@@ -267,7 +288,7 @@ impl Job {
                     Self::Instructions => frame.profile(),
                     Self::Replay => unreachable!(),
                 };
-                result.with_context(|| format!("Frame {}", frame.frame))?;
+                result.context(AtFrame(frame.frame))?;
             }
         }
         Ok(frames)
@@ -322,7 +343,9 @@ impl App {
         ui.set_error(s(""));
         ui.set_busy(true);
         let label = job.label();
-        ui.set_progress(s(format!("{label}…")));
+        ui.set_progress(s(label));
+        ui.set_progress_done(0);
+        ui.set_progress_total(0);
         if offscreen {
             self.replay_finished(job.run(&folder, frames, range, |_, _| Ok(())));
             return;
@@ -334,19 +357,20 @@ impl App {
                     let token = cancel.clone();
                     post(move |app| {
                         if Arc::ptr_eq(&app.replay.borrow().cancel, &token) {
-                            app.replay_ui()
-                                .set_progress(s(format!("{label}…   {} of {n}", i + 1)));
+                            app.replay_ui().set_progress_done(i as i32 + 1);
+                            app.replay_ui().set_progress_total(n as i32);
                         }
                     });
                     Ok(())
                 })
             })
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn’t replay this recording.")));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(en("Couldn’t replay this recording."))));
             post(move |app| {
                 if Arc::ptr_eq(&app.replay.borrow().cancel, &cancel) {
                     if cancel.load(Ordering::Relaxed) {
                         app.replay_ui().set_busy(false);
-                        app.replay_ui().set_error(s(format!("{label} cancelled.")));
+                        let job = worded(&app.ui, label, &[]);
+                        app.replay_ui().set_error(s(worded(&app.ui, en("{job} cancelled."), &[("job", &job)])));
                     } else {
                         app.replay_finished(result);
                     }
@@ -359,12 +383,12 @@ impl App {
         let ui = self.replay_ui();
         ui.set_busy(false);
         match result {
-            Err(error) => ui.set_error(s(format!("{error:#}"))),
+            Err(error) => ui.set_error(s(why(&error))),
             Ok(frames) => {
                 let mut session = self.replay.borrow_mut();
                 session.frames = frames;
                 if session.choices.is_empty() {
-                    session.choose(!self.app().get_benchmark_detail_id().is_empty());
+                    session.choose(!self.app().get_benchmark_detail_id().is_empty(), |text, name, value| worded(&self.ui, text, &[(name, value)]));
                     ui.set_choices(view::strings(
                         session.choices.iter().map(|(label, _)| label),
                     ));
@@ -379,7 +403,7 @@ impl App {
         let ui = self.replay_ui();
         let me = self.clone();
         ui.on_open(move || {
-            if let Some(folder) = pengvin_gui::pick_folder("Open a folder of .pvwork frames") {
+            if let Some(folder) = pengvin_gui::pick_folder(&worded(&me.ui, en("Open a folder of .pvwork frames"), &[])) {
                 me.reset_replay();
                 me.app().set_benchmark_detail_id(s(""));
                 me.app().set_page(Page::Details);
@@ -397,7 +421,7 @@ impl App {
             let state = me.state.borrow();
             let Some(loaded) = state.snapshot.as_ref().and_then(|s| s.loaded.as_ref().ok()) else {
                 me.replay_ui()
-                    .set_error(s("Couldn’t read the Vulkan settings."));
+                    .set_error(s(en("Couldn’t read the Vulkan settings.")));
                 return;
             };
             let settings = &loaded.resolved.settings;
@@ -417,21 +441,21 @@ impl App {
         let me = self.clone();
         ui.on_save(move || {
             let name = format!("replay-{}.pvreplay", crate::revision::SHORT);
-            if let Some(path) = pengvin_gui::pick_save_file("Save replay results", &name) {
+            if let Some(path) = pengvin_gui::pick_save_file(&worded(&me.ui, en("Save replay results"), &[]), &name) {
                 match me.replay.borrow().save(&path) {
                     Ok(()) => {
                         me.replay_ui().set_error(s(""));
-                        me.success("Replay results saved.".into());
+                        me.success(en("Replay results saved.").into());
                     }
                     Err(error) => me
                         .replay_ui()
-                        .set_error(s(format!("Couldn’t save results: {error}"))),
+                        .set_error(s(worded(&me.ui, en("Couldn’t save results: {error}"), &[("error", &error.to_string())]))),
                 }
             }
         });
         let me = self.clone();
         ui.on_compare(move || {
-            if let Some(path) = pengvin_gui::pick_file("Compare with saved replay results") {
+            if let Some(path) = pengvin_gui::pick_file(&worded(&me.ui, en("Compare with saved replay results"), &[])) {
                 let result = me.replay.borrow_mut().compare(&path);
                 match result {
                     Ok(()) => me.select_replay(me.replay_ui().get_selection()),
@@ -473,16 +497,25 @@ fn observed(frames: &[Sample], key: &str) -> u64 {
     total(frames.iter().filter_map(|f| f.captured.get(key).copied()))
 }
 
-fn coverage(frames: &[Sample]) -> (String, String, f32) {
+/// The values of a text, each with the placeholder it goes in place of.
+type Args = Vec<(&'static str, String)>;
+
+fn args(values: Args) -> ModelRc<ReplayArg> {
+    view::model(values.into_iter().map(|(name, value)| ReplayArg { name: s(name), value: s(value) }).collect())
+}
+
+/// The share of calls replayed, and its detail: English, with the counts in place of its placeholders.
+fn coverage(frames: &[Sample]) -> (String, &'static str, Args, f32) {
     let calls = observed(frames, "vulkan_calls");
     let covered = observed(frames, "replayable_vulkan_calls");
     if calls == 0 {
-        return ("—".into(), "No Vulkan calls".into(), -1.0);
+        return ("—".into(), en("No Vulkan calls"), Vec::new(), -1.0);
     }
     let part = covered as f64 / calls as f64;
     (
         format!("{:.2}%", part * 100.0),
-        format!("{} of {} calls", number(covered), number(calls)),
+        en("{covered} of {count} calls"),
+        vec![("covered", number(covered)), ("count", number(calls))],
         part as f32,
     )
 }
@@ -491,9 +524,9 @@ fn packets(frames: &[Sample]) -> String {
     if frames.iter().all(|f| f.complete) {
         number(observed(frames, "pm4_packets"))
     } else if observed(frames, "pm4_packets") > 0 {
-        "Partial".into()
+        en("Partial").into()
     } else {
-        "Not recorded".into()
+        en("Not recorded").into()
     }
 }
 
@@ -502,10 +535,12 @@ fn matched(frames: &[Sample]) -> usize {
 }
 
 fn figures(frames: &[Sample]) -> Vec<ReplayFigure> {
-    let figure = |label: &str, value: String, detail: String, warning, fraction| ReplayFigure {
+    let figure = |label: &str, (value, value_args): (String, Args), (detail, detail_args): (&str, Args), warning, fraction| ReplayFigure {
         label: s(label),
         value: s(value),
+        value_args: args(value_args),
         detail: s(detail),
+        detail_args: args(detail_args),
         warning,
         fraction,
     };
@@ -513,47 +548,41 @@ fn figures(frames: &[Sample]) -> Vec<ReplayFigure> {
     let n = frames.len();
     let matches = matched(frames);
     let draws = observed(frames, "draws");
-    let (share, calls, fraction) = coverage(frames);
+    let (share, calls, calls_args, fraction) = coverage(frames);
     let buffers =
         observed(frames, "executed_buffers").saturating_sub(observed(frames, "unmeasured_buffers"));
     let submitted = observed(frames, "submitted_buffers");
     let partial = frames.iter().any(|f| !f.complete);
     let detail = if !partial {
-        format!("{} buffers read", number(buffers))
+        (en("{count} buffers read"), vec![("count", number(buffers))])
     } else if observed(frames, "unparsed_bytes") > 0 {
-        format!(
-            "{} unread bytes",
-            number(observed(frames, "unparsed_bytes"))
-        )
+        (en("{count} unread bytes"), vec![("count", number(observed(frames, "unparsed_bytes")))])
     } else {
-        format!("{} of {} buffers read", number(buffers), number(submitted))
+        (en("{read} of {count} buffers read"), vec![("read", number(buffers)), ("count", number(submitted))])
     };
     vec![
         figure(
-            "Frames matched",
-            format!("{matches} of {n}"),
-            format!("{checks} checks"),
+            en("Frames matched"),
+            (en("{matched} of {count}").into(), vec![("matched", matches.to_string()), ("count", n.to_string())]),
+            (en("{count} checks"), vec![("count", checks)]),
             matches != n,
             matches as f32 / n as f32,
         ),
         figure(
-            "Draw calls",
-            number(draws),
+            en("Draw calls"),
+            (number(draws), Vec::new()),
             if n > 1 {
-                format!(
-                    "{} per frame",
-                    number(draws.saturating_add(n as u64 / 2) / n as u64)
-                )
+                (en("{count} per frame"), vec![("count", number(draws.saturating_add(n as u64 / 2) / n as u64))])
             } else {
-                format!("{:.2} s into the run", frames[0].elapsed_ns as f64 * 1e-9)
+                (en("{seconds} s into the run"), vec![("seconds", format!("{:.2}", frames[0].elapsed_ns as f64 * 1e-9))])
             },
             false,
             -1.,
         ),
-        figure("Vulkan coverage", share, calls, false, fraction),
+        figure(en("Vulkan coverage"), (share, Vec::new()), (calls, calls_args), false, fraction),
         figure(
-            "RADV packets",
-            packets(frames),
+            en("RADV packets"),
+            (packets(frames), Vec::new()),
             detail,
             partial && buffers > 0,
             -1.,
@@ -564,14 +593,14 @@ fn figures(frames: &[Sample]) -> Vec<ReplayFigure> {
 fn recorded(frames: &[Sample]) -> Vec<ReplayMetric> {
     let complete = frames.iter().all(|f| f.complete);
     [
-        ("vulkan_calls", "Vulkan calls"),
-        ("vulkan_barriers", "Pipeline barriers"),
-        ("title_submits", "Queue submissions"),
-        ("semaphore_waits", "Semaphore waits"),
-        ("cross_lane_waits", "Cross-queue waits"),
-        ("buffer_copy_bytes", "Buffer copies"),
-        ("retile_source_bytes", "Retile input"),
-        ("radv_bytes", "RADV commands"),
+        ("vulkan_calls", en("Vulkan calls")),
+        ("vulkan_barriers", en("Pipeline barriers")),
+        ("title_submits", en("Queue submissions")),
+        ("semaphore_waits", en("Semaphore waits")),
+        ("cross_lane_waits", en("Cross-queue waits")),
+        ("buffer_copy_bytes", en("Buffer copies")),
+        ("retile_source_bytes", en("Retile input")),
+        ("radv_bytes", en("RADV commands")),
     ]
     .into_iter()
     .map(|(key, label)| {
@@ -595,14 +624,14 @@ fn recorded(frames: &[Sample]) -> Vec<ReplayMetric> {
 
 fn translated(frames: &[Sample], reference: Option<&Reference>) -> Vec<ReplayMetric> {
     [
-        ("cpu_instructions", "CPU instructions"),
-        ("vulkan_calls", "Vulkan calls emitted"),
-        ("shader_stages_bound", "Shader stages bound"),
-        ("push_updates", "Push updates"),
-        ("push_bytes", "Push data"),
-        ("mesh_workgroups", "Mesh workgroups"),
-        ("record_workgroups", "Mesh prep groups"),
-        ("translated_barrier_scopes", "Barrier scopes"),
+        ("cpu_instructions", en("CPU instructions")),
+        ("vulkan_calls", en("Vulkan calls emitted")),
+        ("shader_stages_bound", en("Shader stages bound")),
+        ("push_updates", en("Push updates")),
+        ("push_bytes", en("Push data")),
+        ("mesh_workgroups", en("Mesh workgroups")),
+        ("record_workgroups", en("Mesh prep groups")),
+        ("translated_barrier_scopes", en("Barrier scopes")),
     ]
     .into_iter()
     .map(|(key, label)| {
@@ -621,7 +650,7 @@ fn translated(frames: &[Sample], reference: Option<&Reference>) -> Vec<ReplayMet
         let before = reference.and_then(|r| sum(Some(r)));
         let change = match (before, now) {
             (Some(a), Some(b)) if a == b => "0%".to_string(),
-            (Some(0), Some(_)) => "New".to_string(),
+            (Some(0), Some(_)) => en("New").to_string(),
             (Some(a), Some(b)) => {
                 let pct = (i128::from(b) - i128::from(a)) as f64 * 100. / a as f64;
                 if pct.abs() < 0.005 {
@@ -641,7 +670,7 @@ fn translated(frames: &[Sample], reference: Option<&Reference>) -> Vec<ReplayMet
         };
         ReplayMetric {
             label: s(label),
-            value: s(now.map_or_else(|| "Not counted".into(), format)),
+            value: s(now.map_or_else(|| en("Not counted").into(), format)),
             reference: s(before.map_or_else(|| "—".into(), format)),
             change: s(change),
             warning: false,
@@ -662,7 +691,7 @@ impl App {
         ui.set_error(s(""));
         ui.set_images(frames.iter().all(|f| f.layers));
         ui.set_checked_images(s(if frames.iter().all(|f| f.verified) {
-            "Composition matched"
+            en("Composition matched")
         } else {
             ""
         }));
@@ -671,19 +700,11 @@ impl App {
                 .iter()
                 .all(|f| f.replayed.contains_key("cpu_instructions")),
         );
-        ui.set_difference(s(frames
-            .iter()
-            .find_map(|f| {
-                f.difference
-                    .as_ref()
-                    .map(|d| format!("Frame {} differs at {d}", f.frame))
-            })
-            .unwrap_or_default()));
-        ui.set_comparison(s(data
-            .reference
-            .as_ref()
-            .map(|r| format!("Compared with {}", r.build))
-            .unwrap_or_default()));
+        let differs = frames.iter().find_map(|f| f.difference.as_ref().map(|d| vec![("frame", f.frame.to_string()), ("place", d.to_string())]));
+        ui.set_difference(s(if differs.is_some() { en("Frame {frame} differs at {place}") } else { "" }));
+        ui.set_difference_args(args(differs.unwrap_or_default()));
+        ui.set_comparison(s(if data.reference.is_some() { en("Compared with {build}") } else { "" }));
+        ui.set_comparison_args(args(data.reference.iter().map(|r| ("build", r.build.clone())).collect()));
         ui.set_figures(view::model(figures(frames)));
         ui.set_observed(view::model(recorded(frames)));
         ui.set_translated(view::model(translated(frames, data.reference.as_ref())));
@@ -698,7 +719,9 @@ impl App {
                     let matches = matched(frames);
                     ReplayScene {
                         name: s(name),
-                        frames: s(format!("{matches} of {}", frames.len())),
+                        frames: s(en("{matched} of {count}")),
+                        frames_args: args(vec![("matched", matches.to_string()), ("count", frames.len().to_string())]),
+
                         draws: s(number(observed(frames, "draws"))),
                         calls: s(number(observed(frames, "vulkan_calls"))),
                         coverage: s(coverage(frames).0),

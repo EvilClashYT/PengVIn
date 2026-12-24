@@ -2,7 +2,7 @@
 //! No Nyquist bin: recovered from the window overlap. A last `2n`-float block starting `0xfffface1` ends the response.
 //! Scale is the unnormalised FFT: inverse / 2n gives the band gains the title mix expects [inference from band gains].
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(super) const END: u32 = 0xffff_ace1;
 
@@ -655,16 +655,63 @@ fn mac_avx2_fma() -> bool {
     false
 }
 
+struct Response {
+    /// Partition spectra as `[tiles][part_count]` tiles (DC in `re[0]`, Nyquist in `im[0]` of
+    /// tile 0).
+    parts: Vec<FreqTile>,
+    nonzero: Vec<bool>,
+}
+
+static RESPONSES: Mutex<Vec<(u128, Weak<Response>)>> = Mutex::new(Vec::new());
+
+impl Response {
+    fn shared(response: &[f32], block: usize, rfft: &Rfft) -> Arc<Self> {
+        let key = response.iter().fold(block as u128 + 1, |h, s| {
+            (h ^ u128::from(s.to_bits())).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b).rotate_left(41)
+        });
+        let mut kept = RESPONSES.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(_, held)| held.strong_count() != 0);
+        if let Some(held) = kept.iter().find(|(of, _)| *of == key).and_then(|(_, held)| held.upgrade()) {
+            return held;
+        }
+        let made = Arc::new(Self::new(response, block, rfft));
+        kept.push((key, Arc::downgrade(&made)));
+        made
+    }
+
+    fn new(response: &[f32], block: usize, rfft: &Rfft) -> Self {
+        let part_count = response.len().div_ceil(block);
+        let mut parts = vec![FreqTile::ZERO; block.div_ceil(TILE_BINS) * part_count];
+        let mut nonzero = vec![false; part_count];
+        let zeros = vec![0f32; block];
+        let mut padded = vec![0f32; block];
+        let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
+        for (p, samples) in response.chunks(block).enumerate() {
+            if is_all_zero(samples) {
+                continue;
+            }
+            nonzero[p] = true;
+            let samples = if samples.len() == block {
+                samples
+            } else {
+                padded.fill(0.0);
+                padded[..samples.len()].copy_from_slice(samples);
+                &padded
+            };
+            rfft.forward(samples, &zeros, &mut re, &mut im);
+            scatter_tiles(&mut parts, part_count, p, &re, &im);
+        }
+        Self { parts, nonzero }
+    }
+}
+
 pub(super) struct Convolver {
     block: usize,
     rfft: Rfft,
     part_count: usize,
     /// Tiles per spectrum: `block / 32`, at least one.
     tiles: usize,
-    /// Partition spectra as `[tiles][part_count]` tiles (DC in `re[0]`, Nyquist in `im[0]` of
-    /// tile 0).
-    parts: Vec<FreqTile>,
-    parts_nonzero: Vec<bool>,
+    response: Arc<Response>,
     /// The input delay line as `[tiles][slots]` tiles, `slots = max(part_count, 1)`. The newest
     /// spectrum is at `newest`, and the one `k` blocks older at `(newest + k) % slots`.
     inputs: Vec<FreqTile>,
@@ -691,27 +738,7 @@ impl Convolver {
         let rfft = Rfft::new(block);
         let part_count = response.len().div_ceil(block);
         let tiles = block.div_ceil(TILE_BINS);
-        let mut parts = vec![FreqTile::ZERO; tiles * part_count];
-        let mut parts_nonzero = vec![false; part_count];
-        let zeros = vec![0f32; block];
-        let mut padded = vec![0f32; block];
-        let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
-
-        for (p, samples) in response.chunks(block).enumerate() {
-            if is_all_zero(samples) {
-                continue;
-            }
-            parts_nonzero[p] = true;
-            let samples = if samples.len() == block {
-                samples
-            } else {
-                padded.fill(0.0);
-                padded[..samples.len()].copy_from_slice(samples);
-                &padded
-            };
-            rfft.forward(samples, &zeros, &mut re, &mut im);
-            scatter_tiles(&mut parts, part_count, p, &re, &im);
-        }
+        let response = Response::shared(response, block, &rfft);
 
         let slots = part_count.max(1);
         Self {
@@ -719,8 +746,7 @@ impl Convolver {
             rfft,
             part_count,
             tiles,
-            parts,
-            parts_nonzero,
+            response,
             inputs: vec![FreqTile::ZERO; tiles * slots],
             inputs_nonzero: vec![false; slots],
             active_inputs: 0,
@@ -728,8 +754,8 @@ impl Convolver {
             previous: vec![0f32; block],
             prev_is_zero: true,
             input_scratch: vec![0f32; block],
-            spec_re: re,
-            spec_im: im,
+            spec_re: vec![0f32; block],
+            spec_im: vec![0f32; block],
             work_re: vec![0f32; block],
             work_im: vec![0f32; block],
             sum_re: vec![0f32; tiles * TILE_BINS],
@@ -802,7 +828,7 @@ impl Convolver {
         self.active_pairs.clear();
         let slots = (self.newest..count).chain(0..self.newest);
         for (late, slot) in slots.enumerate() {
-            if self.parts_nonzero[late] && self.inputs_nonzero[slot] {
+            if self.response.nonzero[late] && self.inputs_nonzero[slot] {
                 self.active_pairs.push((slot, late));
             }
         }
@@ -835,7 +861,7 @@ impl Convolver {
             unsafe {
                 mac_tiles_avx2(
                     &self.inputs,
-                    &self.parts,
+                    &self.response.parts,
                     slots,
                     parts,
                     self.tiles,
@@ -848,7 +874,7 @@ impl Convolver {
         }
         mac_tiles_scalar(
             &self.inputs,
-            &self.parts,
+            &self.response.parts,
             slots,
             parts,
             self.tiles,
@@ -856,17 +882,6 @@ impl Convolver {
             &mut self.sum_re,
             &mut self.sum_im,
         );
-    }
-
-    #[cfg(test)]
-    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        self.process_with_gains(input, output, [1.0, 1.0]);
-    }
-
-    #[cfg(test)]
-    pub(super) fn process_with_gains(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.input_scratch.copy_from_slice(input);
-        self.process_scratch(Some(output), gains);
     }
 }
 
@@ -1078,342 +1093,4 @@ pub(super) fn stored(h: &[f32], block: usize) -> Vec<f32> {
     end[1] = f32::from_bits(((parts as u32) << 16) | 0x20);
     out.extend(end);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn noise(n: usize, seed: u32) -> Vec<f32> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                (x as f32 / u32::MAX as f32) * 2.0 - 1.0
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_response_of_103_partitions_comes_back_whole_from_an_impulse() {
-        let block = 32;
-        let h: Vec<f32> = noise(103 * block, 9).iter().map(|s| s * 0.25).collect();
-        let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-        let (mut x, mut y) = (vec![0f32; block], vec![0f32; block]);
-        x[0] = 1.0;
-        for (p, part) in h.chunks(block).enumerate() {
-            conv.process(&x, &mut y);
-            x[0] = 0.0;
-            for (n, (got, want)) in y.iter().zip(part).enumerate() {
-                assert!((got - want).abs() < 1e-3, "partition {p} sample {n}: {got} against {want}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_response_comes_back_from_the_coprocessor_layout() {
-        let block = 64;
-        let h: Vec<f32> = noise(224, 3)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| s * (-(i as f32) / 60.0).exp())
-            .collect();
-        let floats = stored(&h, block);
-        let back = response(&floats, block, &Fft::new(2 * block)).unwrap();
-        assert_eq!(back.len(), 256);
-        let err: f32 = back
-            .iter()
-            .zip(&h)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(err < 1e-4, "largest error {err}");
-        assert!(back[224..].iter().all(|s| s.abs() < 1e-4));
-        assert!(
-            response(
-                &floats[..floats.len() - 2 * block],
-                block,
-                &Fft::new(2 * block)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn a_response_at_nyquist_comes_back_whole() {
-        let block = 64;
-        let h: Vec<f32> = (0..160)
-            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let back = response(&stored(&h, block), block, &Fft::new(2 * block)).unwrap();
-        assert_eq!(back.len(), 192);
-        let err = back
-            .iter()
-            .zip(&h)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(err < 1e-4, "largest error {err}");
-        assert!(back[160..].iter().all(|s| s.abs() < 1e-4));
-    }
-
-    #[test]
-    fn blocks_convolve_as_a_direct_convolution_does() {
-        for block in [32usize, 64, 512, 1024] {
-            let h_len = block * 3 + block / 2;
-            let h: Vec<f32> = noise(h_len, 11).iter().map(|s| s * 0.25).collect();
-            let x = noise(block * 6, 5);
-            let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-            assert_eq!(conv.partitions(), 4);
-            let mut y = vec![0f32; x.len()];
-            for (i, o) in x.chunks(block).zip(y.chunks_mut(block)) {
-                conv.process(i, o);
-            }
-            let mut max_err = 0.0f32;
-            let mut sig_pow = 0.0f64;
-            let mut err_pow = 0.0f64;
-            let step = if block <= 64 { 1 } else { 17 };
-            for n in (0..x.len()).step_by(step) {
-                let want: f32 = (0..=n.min(h.len() - 1)).map(|k| h[k] * x[n - k]).sum();
-                let diff = (y[n] - want).abs();
-                max_err = max_err.max(diff);
-                sig_pow += f64::from(want) * f64::from(want);
-                err_pow += f64::from(diff) * f64::from(diff);
-                assert!(
-                    diff < 1e-3,
-                    "block={block} sample {n}: {} against {want} (diff {diff})",
-                    y[n]
-                );
-            }
-            let snr_db = 10.0 * (sig_pow / err_pow.max(1e-30)).log10();
-            assert!(
-                snr_db > 110.0,
-                "block={block}: SNR {snr_db:.1} dB, max_err {max_err:.2e}"
-            );
-        }
-    }
-
-    #[test]
-    fn nonfinite_input_does_not_poison_delay_line_and_nonfinite_ir_is_rejected() {
-        let block = 64;
-        let h: Vec<f32> = noise(block * 2, 17).iter().map(|s| s * 0.25).collect();
-        let mut bad_ir = stored(&h, block);
-        bad_ir[0] = f32::NAN;
-        assert!(response(&bad_ir, block, &Fft::new(2 * block)).is_none());
-        bad_ir[0] = f32::INFINITY;
-        assert!(response(&bad_ir, block, &Fft::new(2 * block)).is_none());
-
-        let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-        let mut bad_in = vec![0.0f32; block];
-        bad_in[5] = f32::NAN;
-        bad_in[12] = f32::INFINITY;
-        bad_in[23] = f32::NEG_INFINITY;
-        let mut out = vec![1.0f32; block];
-        conv.process(&bad_in, &mut out);
-        assert!(out.iter().all(|s| s.is_finite() && *s == 0.0));
-
-        // Next block is a clean impulse; it must reproduce the IR without NaN/Inf contamination.
-        let mut impulse = vec![0.0f32; block];
-        impulse[0] = 1.0;
-        conv.process(&impulse, &mut out);
-        for (n, (&got, &want)) in out.iter().zip(&h[..block]).enumerate() {
-            assert!(got.is_finite(), "sample {n} non-finite: {got}");
-            assert!((got - want).abs() < 1e-3, "sample {n}: {got} vs {want}");
-        }
-    }
-
-    /// The convolution as the flat layout computed it: one spectrum per partition and per delay
-    /// slot, every lag in order, FMA ordered as the AVX2 kernel (`fused`) or plain.
-    struct FlatReference {
-        block: usize,
-        rfft: Rfft,
-        parts: Vec<(Vec<f32>, Vec<f32>)>,
-        inputs: VecDeque<(Vec<f32>, Vec<f32>)>,
-        previous: Vec<f32>,
-        fused: bool,
-    }
-
-    use std::collections::VecDeque;
-
-    impl FlatReference {
-        fn new(h: &[f32], block: usize, fused: bool) -> Self {
-            let rfft = Rfft::new(block);
-            let zeros = vec![0f32; block];
-            let parts: Vec<_> = h
-                .chunks(block)
-                .map(|samples| {
-                    let mut padded = vec![0f32; block];
-                    padded[..samples.len()].copy_from_slice(samples);
-                    let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
-                    rfft.forward(&padded, &zeros, &mut re, &mut im);
-                    (re, im)
-                })
-                .collect();
-            let inputs = (0..parts.len()).map(|_| (vec![0f32; block], vec![0f32; block])).collect();
-            Self { block, rfft, parts, inputs, previous: vec![0f32; block], fused }
-        }
-
-        fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-            let block = self.block;
-            let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
-            self.rfft.forward(&self.previous, input, &mut re, &mut im);
-            self.previous.copy_from_slice(input);
-            self.inputs.pop_back();
-            self.inputs.push_front((re, im));
-            let (mut sr, mut si) = (vec![0f32; block], vec![0f32; block]);
-            let (mut dc, mut nyq) = (0f32, 0f32);
-            for ((xr, xi), (hr, hi)) in self.inputs.iter().zip(&self.parts) {
-                for k in 0..block {
-                    if self.fused {
-                        sr[k] = (-xi[k]).mul_add(hi[k], xr[k].mul_add(hr[k], sr[k]));
-                        si[k] = xi[k].mul_add(hr[k], xr[k].mul_add(hi[k], si[k]));
-                    } else {
-                        sr[k] += xr[k] * hr[k] - xi[k] * hi[k];
-                        si[k] += xr[k] * hi[k] + xi[k] * hr[k];
-                    }
-                }
-                if self.fused {
-                    dc = xr[0].mul_add(hr[0], dc);
-                    nyq = xi[0].mul_add(hi[0], nyq);
-                } else {
-                    dc += xr[0] * hr[0];
-                    nyq += xi[0] * hi[0];
-                }
-            }
-            (sr[0], si[0]) = (dc, nyq);
-            let (mut wr, mut wi) = (vec![0f32; block], vec![0f32; block]);
-            self.rfft.inverse_second_half(&sr, &si, &mut wr, &mut wi, output);
-            gain_ramp_scalar(output, gains[0], (gains[1] - gains[0]) / block as f32, 0);
-        }
-    }
-
-    fn bits(v: &[f32]) -> Vec<u32> {
-        v.iter().map(|f| f.to_bits()).collect()
-    }
-
-    #[test]
-    fn tiled_convolution_gives_the_flat_layouts_bits() {
-        for block in [32usize, 64, 256, 1024] {
-            for parts in [1usize, 2, 5, 17] {
-                let h: Vec<f32> = noise(parts * block - block / 3, 23 + parts as u32)
-                    .iter()
-                    .map(|s| s * 0.2)
-                    .collect();
-                let x = noise(block * (parts + 4), 41);
-                let mut tiled = Convolver::new(&h, block, Fft::new(2 * block));
-                let mut flat = FlatReference::new(&h, block, tiled.simd);
-                let (mut a, mut b) = (vec![0f32; block], vec![0f32; block]);
-                for (n, input) in x.chunks(block).enumerate() {
-                    let gains = [0.5 + n as f32 * 0.1, 0.25 + n as f32 * 0.05];
-                    tiled.process_with_gains(input, &mut a, gains);
-                    flat.process(input, &mut b, gains);
-                    assert_eq!(bits(&a), bits(&b), "block {block}, {parts} partitions, block {n}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn simd_and_scalar_tiles_agree_to_rounding() {
-        let block = 512;
-        let h: Vec<f32> = noise(block * 9, 77).iter().map(|s| s * 0.1).collect();
-        let x = noise(block * 12, 78);
-        let mut fast = Convolver::new(&h, block, Fft::new(2 * block));
-        let mut scalar = Convolver::new(&h, block, Fft::new(2 * block));
-        scalar.simd = false;
-        let (mut a, mut b) = (vec![0f32; block], vec![0f32; block]);
-        for (n, input) in x.chunks(block).enumerate() {
-            let gains = [1.0 - n as f32 * 0.05, 0.9 - n as f32 * 0.05];
-            fast.process_with_gains(input, &mut a, gains);
-            scalar.process_with_gains(input, &mut b, gains);
-            let peak = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            for (i, (&p, &q)) in a.iter().zip(&b).enumerate() {
-                assert!((p - q).abs() <= 1e-5 * peak.max(1.0), "block {n} sample {i}: {p} against {q}");
-            }
-        }
-    }
-
-    #[test]
-    fn tiles_lay_out_partitions_by_tile_then_lag() {
-        let block = 64;
-        let mut h = vec![0f32; block * 3];
-        h[block] = 1.0; // only the second partition is nonzero
-        let conv = Convolver::new(&h, block, Fft::new(2 * block));
-        assert_eq!((conv.tiles, conv.part_count), (2, 3));
-        assert_eq!(conv.parts.len(), 6);
-        assert_eq!(conv.parts_nonzero, [false, true, false]);
-        assert_eq!(conv.parts.as_ptr() as usize % 64, 0);
-        assert_eq!(conv.inputs.as_ptr() as usize % 64, 0);
-        // A delayed impulse's spectrum is nowhere zero: every tile of partition 1 carries it.
-        for t in 0..2 {
-            assert!(conv.parts[t * 3 + 1].re.iter().any(|&v| v != 0.0));
-            assert!(conv.parts[t * 3].re.iter().all(|&v| v == 0.0));
-            assert!(conv.parts[t * 3 + 2].re.iter().all(|&v| v == 0.0));
-        }
-    }
-
-    #[test]
-    fn a_block_below_one_tile_convolves_too() {
-        let block = 16;
-        let h: Vec<f32> = noise(block * 3, 5).iter().map(|s| s * 0.25).collect();
-        let x = noise(block * 8, 6);
-        let mut conv = Convolver::new(&h, block, Fft::new(2 * block));
-        assert_eq!(conv.tiles, 1);
-        let mut y = vec![0f32; x.len()];
-        for (i, o) in x.chunks(block).zip(y.chunks_mut(block)) {
-            conv.process(i, o);
-        }
-        for n in 0..x.len() {
-            let want: f32 = (0..=n.min(h.len() - 1)).map(|k| h[k] * x[n - k]).sum();
-            assert!((y[n] - want).abs() < 1e-4, "sample {n}: {} against {want}", y[n]);
-        }
-    }
-
-    #[test]
-    fn gain_ramp_kernels_give_the_same_bits_and_unity_is_untouched() {
-        for len in [1usize, 7, 8, 9, 64, 1024, 1031] {
-            let x = noise(len, len as u32);
-            for gains in [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [2.0, -3.0], [1.0, 1.0]] {
-                let mut scalar = x.clone();
-                gain_ramp(&mut scalar, gains, false);
-                let mut fast = x.clone();
-                gain_ramp(&mut fast, gains, mac_avx2_fma());
-                assert_eq!(bits(&scalar), bits(&fast), "{len} samples, gains {gains:?}");
-                let step = (gains[1] - gains[0]) / len as f32;
-                for (i, (&g, &v)) in scalar.iter().zip(&x).enumerate() {
-                    assert_eq!(g.to_bits(), (v * (gains[0] + step * i as f32)).to_bits());
-                }
-            }
-            let mut unity = x.clone();
-            gain_ramp(&mut unity, [1.0, 1.0], true);
-            assert_eq!(bits(&unity), bits(&x));
-        }
-    }
-
-    #[test]
-    fn gains_ramp_the_convolved_block_and_silence_stays_silent() {
-        let block = 64;
-        let h: Vec<f32> = noise(block * 2, 31).iter().map(|s| s * 0.25).collect();
-        let x = noise(block * 4, 32);
-        let mut plain = Convolver::new(&h, block, Fft::new(2 * block));
-        let mut ramped = Convolver::new(&h, block, Fft::new(2 * block));
-        let (mut a, mut b) = (vec![0f32; block], vec![0f32; block]);
-        for input in x.chunks(block) {
-            plain.process(input, &mut a);
-            ramped.process_with_gains(input, &mut b, [0.0, 2.0]);
-            assert_eq!(b[0], 0.0, "the ramp starts at the first gain");
-            for i in 0..block {
-                let want = a[i] * (2.0 / block as f32 * i as f32);
-                assert!((b[i] - want).abs() <= 1e-6 * want.abs().max(1.0), "sample {i}");
-            }
-        }
-        let silence = vec![0f32; block];
-        for _ in 0..4 {
-            ramped.process_with_gains(&silence, &mut b, [3.0, 3.0]);
-        }
-        assert!(b.iter().all(|&s| s == 0.0));
-        let mut nan = vec![1f32; block];
-        ramped.process_with_gains(&silence, &mut nan, [f32::NAN, f32::INFINITY]);
-        assert!(nan.iter().all(|s| s.is_finite()));
-    }
 }

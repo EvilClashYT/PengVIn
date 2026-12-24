@@ -1,4 +1,4 @@
-mod dlssnr;
+pub mod dlssnr;
 pub mod mesa;
 mod mfg;
 mod nvidia;
@@ -6,6 +6,7 @@ mod rr;
 mod sdk;
 pub mod tool;
 
+use pengvin_core::config::en;
 use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::external::dlss;
@@ -27,6 +28,7 @@ pub enum Step {
     Fsr4,
     FsrMfg,
     RayRegeneration,
+    Dlssnr,
     Dlss,
     Dlssg,
     Xess,
@@ -35,7 +37,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 9] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::RayRegeneration, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
+    pub const ALL: [Self; 10] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::RayRegeneration, Self::Dlssnr, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -43,6 +45,7 @@ impl Step {
             Self::Fsr4 => "fsr4",
             Self::FsrMfg => "fsr-mfg",
             Self::RayRegeneration => "ray-regeneration",
+            Self::Dlssnr => "dlssnr",
             Self::Dlss => "dlss",
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
@@ -53,10 +56,11 @@ impl Step {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Mesa => "Patched RADV",
+            Self::Mesa => pengvin_core::mesa::Driver::Radv.title(),
             Self::Fsr4 => "AMD FSR",
             Self::FsrMfg => "FSR Multi-Frame Generation",
             Self::RayRegeneration => "AMD Ray Regeneration",
+            Self::Dlssnr => en("Neural rendering (DLSSNR-AMD)"),
             Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
@@ -69,7 +73,7 @@ impl Step {
         let display = &settings.display;
         let upscaler = display.upscaler;
         match self {
-            Self::Mesa => false,
+            Self::Mesa | Self::Dlssnr => false,
             Self::Fsr4 => {
                 display.frame_generation == FrameGeneration::Fsr
                     || (display.fidelityfx().preset().is_some()
@@ -99,6 +103,7 @@ impl Step {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
             Self::RayRegeneration => rr::installed(&settings.paths.ray_regeneration()),
+            Self::Dlssnr => neural(settings) == State::Current,
             Self::FsrMfg => mfg::installed(&settings.paths.fsr4()),
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
@@ -106,6 +111,69 @@ impl Step {
             Self::Dlss => nvidia::dlss_ready(&dlss_files(settings)),
             Self::Dlssg => nvidia::dlssg_ready(&settings.paths.dlssg()),
         }
+    }
+
+    pub fn removable(self, settings: &Settings) -> bool {
+        match self {
+            Self::Mesa => mesa::Mesa::of(settings).removable(settings),
+            _ => !self.remove_paths(settings).is_empty(),
+        }
+    }
+
+    fn remove_paths(self, settings: &Settings) -> Vec<PathBuf> {
+        let mut paths = match self {
+            Self::Mesa => mesa::Mesa::of(settings).removal_plan(settings).0,
+            Self::Fsr4 => vec![settings.paths.fsr4()],
+            Self::FsrMfg => mfg::files(&settings.paths.fsr4()).to_vec(),
+            Self::RayRegeneration => vec![settings.paths.ray_regeneration()],
+            Self::Dlssnr => vec![settings.paths.dlssnr()],
+            Self::Dlss => vec![settings.paths.dlss()],
+            Self::Dlssg => vec![settings.paths.dlssg()],
+            Self::Xess => vec![settings.paths.xess()],
+            Self::Xefg => vec![settings.paths.xefg()],
+            Self::ApexNr => vec![apex_root(settings)],
+        };
+        paths.retain(|path| path_present(path));
+        paths
+    }
+
+    pub fn remove_plan(self, settings: &Settings) -> String {
+        let (paths, kept) = match self {
+            Self::Mesa => mesa::Mesa::of(settings).removal_plan(settings),
+            _ => (self.remove_paths(settings), None),
+        };
+        if paths.is_empty() {
+            return match kept {
+                Some(source) => format!("not installed (keeping {}: not managed by PengVIn or has local changes)", source.display()),
+                None => "not installed".into(),
+            };
+        }
+        let list = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        match kept {
+            Some(source) => format!("would remove {list} (keeping {}: not managed by PengVIn or has local changes)", source.display()),
+            None => format!("would remove {list}"),
+        }
+    }
+}
+
+fn apex_root(settings: &Settings) -> PathBuf {
+    settings.paths.deps.join("apex-nr")
+}
+
+fn path_present(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+pub(super) fn remove_path(path: &Path) -> Result<(), Failure> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).at(path.display()),
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(path).at(path.display()),
+        Ok(_) => std::fs::remove_file(path).at(path.display()),
     }
 }
 
@@ -160,9 +228,12 @@ pub struct Args {
     /// internet.
     #[arg(long, value_name = "DIR")]
     save: Option<PathBuf>,
-    /// Install DLSSNR-AMD using a local nvngx_dlssnr.dll or its ZIP.
+    /// Install DLSSNR-AMD from this nvngx_dlssnr.dll, or its ZIP, instead of downloading it.
     #[arg(long, value_name = "FILE", conflicts_with = "save")]
     dlssnr_model: Option<PathBuf>,
+    /// Remove the named components instead of installing them.
+    #[arg(long, conflicts_with_all = ["save", "dlssnr_model"])]
+    remove: bool,
 }
 
 fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'static str> {
@@ -181,6 +252,7 @@ fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'st
         Step::Xess => Ok(Sdk::xess(settings).downloads()),
         Step::Xefg => Ok(Sdk::xefg(settings).downloads()),
         Step::RayRegeneration => Ok(rr::downloads()),
+        Step::Dlssnr => Ok(dlssnr::downloads().into()),
         Step::ApexNr => Ok(vec![sdk::apex_download()]),
         Step::Dlssg => Ok(nvidia::dlssg_downloads().into()),
     }
@@ -208,7 +280,7 @@ fn save(settings: &Settings, steps: &[Step], dir: &Path, dry_run: bool, reporter
                 continue;
             }
             std::fs::create_dir_all(&folder).at(folder.display())?;
-            reporter.installing(&format!("Saving {}…", file.name));
+            reporter.installing_named(en("Saving {name}…"), &file.name);
             sdk::fetch(&file.url, file.sha256, &to, reporter)?;
         }
     }
@@ -223,7 +295,7 @@ fn save(settings: &Settings, steps: &[Step], dir: &Path, dry_run: bool, reporter
 }
 
 fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
-    let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
+    let ours = driver.mesa(settings).is_some();
     Step::ALL
         .into_iter()
         .filter(|s| {
@@ -243,14 +315,33 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
     if let Some(dir) = &args.save {
         return save(settings, &args.steps, dir, args.dry_run, reporter);
     }
+    if args.remove {
+        if args.steps.is_empty() {
+            return Err(Failure::Config("name at least one component to remove".into()));
+        }
+        if args.dry_run {
+            println!("deps     {}", settings.paths.deps);
+            for &step in &args.steps {
+                println!("{:<8} {}", step.name(), step.remove_plan(settings));
+            }
+            return Ok(());
+        }
+        return remove(&resolved, &args.steps, "pengvin setup --remove", reporter);
+    }
     let driver = Driver::preferred(settings, &driver::gpus());
-    let steps = if args.steps.is_empty() && args.dlssnr_model.is_none() {
-        used(settings, &driver)
-    } else {
-        args.steps.clone()
-    };
+    let model = args.dlssnr_model.as_deref();
+    let mut steps = args.steps.clone();
+    if model.is_some() {
+        steps.push(Step::Dlssnr);
+    } else if steps.is_empty() {
+        steps = used(settings, &driver);
+    }
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
-    if steps.is_empty() && args.dlssnr_model.is_none() {
+    let gpus = driver::gpus();
+    if driver.family == Family::Nvidia && let Some(gpu) = driver.selected_gpu(settings, &gpus) {
+        println!("NVK      {}", crate::run::nouveau::of(gpu).advice());
+    }
+    if steps.is_empty() {
         println!("nothing to set up for the driver chosen ({chosen})");
         return Ok(());
     }
@@ -258,9 +349,6 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         let mesa = mesa::Mesa::of(settings);
         println!("deps     {}", settings.paths.deps);
         println!("driver   {chosen}");
-        if let Some(model) = &args.dlssnr_model {
-            println!("dlssnr   would build the Vulkan adapter in {} using {}", settings.paths.dlssnr().display(), model.display());
-        }
         for step in expanded(settings, &steps) {
             let plan = match step {
                 Step::Mesa => mesa.plan()?,
@@ -277,6 +365,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                         format!("would {action} {models} in {}", files.folder().display())
                     }
                 }
+                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), model)?,
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
@@ -293,15 +382,64 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    install_with_model(&resolved, &steps, "pengvin setup", reporter, &mut StartupStep::Setup, args.dlssnr_model.as_deref())
+    install(&resolved, &steps, model, "pengvin setup", reporter)
 }
 
-pub fn install_model(resolved: &Resolved, model: &Path, reporter: &Reporter) -> Result<(), Failure> {
-    install_with_model(resolved, &[], "pengvin gui", reporter, &mut StartupStep::Setup, Some(model))
+pub fn install(resolved: &Resolved, steps: &[Step], model: Option<&Path>, command: &str, reporter: &Reporter) -> Result<(), Failure> {
+    install_with_model(resolved, steps, command, reporter, &mut StartupStep::Setup, model)
 }
 
-pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {
-    installing(resolved, steps, command, reporter, &mut StartupStep::Setup)
+pub fn remove(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {
+    remove_in_state(resolved, steps, &pengvin_core::paths::state_home(), command, reporter)
+}
+
+pub(crate) fn remove_in_state(
+    resolved: &Resolved,
+    steps: &[Step],
+    state: &Path,
+    command: &str,
+    reporter: &Reporter,
+) -> Result<(), Failure> {
+    let settings = &resolved.settings;
+    let deps = &settings.paths.deps;
+    if unsafe { libc::geteuid() } == 0 && std::env::var_os("SUDO_UID").is_some() {
+        return Err(Failure::Config(format!(
+            "setup under sudo would leave {deps} owned by root: run it as yourself"
+        )));
+    }
+    if !deps.is_dir() {
+        return Ok(());
+    }
+    // Hold run.lock before setup.lock (same order as a title launch) so components cannot be removed while the title runs.
+    let _run_lock = crate::run::session::take_run_lock(state, command, resolved.profile.as_deref())?;
+    let holder = Holder {
+        pid: std::process::id(),
+        command: command.to_owned(),
+        profile: resolved.profile.clone(),
+        started: clock::iso(clock::now()),
+    };
+    let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
+    for &step in steps {
+        reporter.installing_named(en("Removing {name}…"), step.title());
+        match step {
+            Step::Mesa => mesa::Mesa::of(settings).remove(settings, reporter)?,
+            Step::Fsr4 => remove_path(&settings.paths.fsr4())?,
+            Step::FsrMfg => {
+                for path in mfg::files(&settings.paths.fsr4()) {
+                    remove_path(&path)?;
+                }
+            }
+            Step::RayRegeneration => remove_path(&settings.paths.ray_regeneration())?,
+            Step::Dlssnr => remove_path(&settings.paths.dlssnr())?,
+            Step::Dlss => remove_path(&settings.paths.dlss())?,
+            Step::Dlssg => remove_path(&settings.paths.dlssg())?,
+            Step::Xess => remove_path(&settings.paths.xess())?,
+            Step::Xefg => remove_path(&settings.paths.xefg())?,
+            Step::ApexNr => remove_path(&apex_root(settings))?,
+        }
+        reporter.note(&format!("{}: removed", step.title()));
+    }
+    Ok(())
 }
 
 pub(crate) fn installing(
@@ -339,14 +477,12 @@ fn install_with_model(
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
     sdk::look_in(settings);
-    if let Some(model) = model {
-        dlssnr::install(&settings.paths.dlssnr(), model, reporter)?;
-    }
     for step in expanded(settings, steps) {
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
         *current = match step {
+            Step::Dlssnr => StartupStep::Setup,
             Step::Mesa => StartupStep::Mesa,
             Step::Fsr4 => StartupStep::Fsr4,
             Step::FsrMfg => StartupStep::FsrMfg,
@@ -361,6 +497,7 @@ fn install_with_model(
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::RayRegeneration => rr::build(&settings.paths.ray_regeneration(), reporter)?,
+            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), model, reporter)?,
             Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
@@ -385,18 +522,28 @@ pub enum State {
 
 #[derive(Debug, Clone)]
 pub struct Status {
+    pub title: &'static str,
     pub step: Step,
     pub state: State,
     pub place: PathBuf,
+    pub removable: bool,
+}
+
+fn neural(settings: &Settings) -> State {
+    match pengvin_gpu::vk::dlssnr::inspect(&settings.paths.dlssnr()) {
+        None => State::Unused,
+        Some(install) if !install.adjustable => State::Stale,
+        Some(_) => State::Current,
+    }
 }
 
 pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()] {
     let mesa = mesa::Mesa::of(settings);
-    let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
-    let radv = match mesa.installed() {
+    let kind = driver.mesa(settings);
+    let state = match mesa.installed() {
         mesa::Installed::Current => State::Current,
         mesa::Installed::Stale | mesa::Installed::Broken { .. } => State::Stale,
-        mesa::Installed::Missing if ours => State::Missing,
+        mesa::Installed::Missing if kind.is_some() => State::Missing,
         mesa::Installed::Missing => State::Unused,
     };
     let graphics = |step: Step, place| {
@@ -407,17 +554,26 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()]
         } else {
             State::Unused
         };
-        Status { step, state, place }
+        Status { title: step.title(), step, state, place, removable: step.removable(settings) }
     };
     [
         Status {
+            title: kind.unwrap_or(pengvin_core::mesa::Driver::Radv).title(),
             step: Step::Mesa,
-            state: radv,
+            state,
             place: mesa.place().to_path_buf(),
+            removable: mesa.removable(settings),
         },
         graphics(Step::Fsr4, settings.paths.fsr4()),
         graphics(Step::FsrMfg, settings.paths.fsr4()),
         graphics(Step::RayRegeneration, settings.paths.ray_regeneration()),
+        Status {
+            title: Step::Dlssnr.title(),
+            step: Step::Dlssnr,
+            state: neural(settings),
+            place: settings.paths.dlssnr(),
+            removable: Step::Dlssnr.removable(settings),
+        },
         graphics(Step::Dlss, settings.paths.dlss()),
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),

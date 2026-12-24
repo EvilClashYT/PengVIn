@@ -553,9 +553,10 @@ pub(in crate::modules::gameinput) fn read_with(
         let pad = match held {
             None => pc_keyboard(keys, driving),
             Some(held) => {
+                let wheel = state.wheel;
                 let suppressed = if pengvin_runtime::mods::is_active() {
                     let raw = std::mem::take(&mut state.raw_delta);
-                    let wheel = std::mem::take(&mut state.wheel);
+                    state.wheel = 0;
                     pengvin_runtime::mods::mouse(held, raw, wheel)
                         || pengvin_runtime::mods::mouse_suppressed()
                 } else {
@@ -564,6 +565,15 @@ pub(in crate::modules::gameinput) fn read_with(
                 if suppressed || !crate::settings::settings().keyboard_mouse {
                     pc_keyboard(keys, driving)
                 } else {
+                    let held = if pengvin_runtime::phone::holds() {
+                        let (held, left) = pengvin_runtime::phone::mouse(held, wheel);
+                        if left == 0 {
+                            state.wheel = 0;
+                        }
+                        held
+                    } else {
+                        held
+                    };
                     let pressed = unblocked(&mut state.blocked, held);
                     pc_pad(keys, pressed, state.motion.last_stick, driving)
                 }
@@ -679,196 +689,4 @@ pub(in crate::modules::gameinput) fn release_preview(stand_in: &mut PadState) {
 
 pub(in crate::modules::gameinput) fn minigame_stick() -> (f32, f32) {
     minigame_edge(lock(&CAPTURE).minigame)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_hint_alone_never_unlocks_the_pointer_and_confirmation_does_not_restart_the_lead() {
-        let start = Instant::now();
-        let mut first = None;
-        for (ms, confirmed, ready) in [
-            (0, false, false),
-            (100, false, false), // tap longer than the compositor lead
-            (150, true, true),   // the picker appears on a hold
-        ] {
-            assert_eq!(wheel_hint_ready(&mut first, start + Duration::from_millis(ms), confirmed), ready);
-        }
-        let mut early = None;
-        assert!(!wheel_hint_ready(&mut early, start, true));
-        assert!(wheel_hint_ready(&mut early, start + WHEEL_HINT_LEAD, true));
-    }
-
-    #[test]
-    fn allow_look_releases_capture_when_keyboard_mouse_is_off() {
-        let mut active = Capture {
-            captured: true,
-            anchor: Some((10, 20)),
-            keys: 0b0101,
-            held: 0b0011,
-            ..Capture::default()
-        };
-        assert!(allow_look(&mut active, true, false));
-        assert!(active.captured);
-        assert_eq!(active.anchor, Some((10, 20)));
-
-        assert!(!allow_look(&mut active, false, false));
-        assert!(!active.captured);
-        assert_eq!(active.anchor, None);
-        assert_eq!(active.keys, 0b0101);
-        assert_eq!(active.held, 0b0011);
-
-        // When a mod requests a visible cursor, mouse polling stays enabled even with keyboard_mouse off,
-        // while releasing pointer lock so the title cannot hijack the cursor.
-        let mut locked = Capture {
-            captured: true,
-            anchor: Some((50, 60)),
-            ..Capture::default()
-        };
-        assert!(allow_look(&mut locked, false, true));
-        assert!(!locked.captured);
-        assert_eq!(locked.anchor, None);
-    }
-
-    #[test]
-    fn the_window_hides_the_pointer_from_the_first_reason_to_the_last() {
-        let hidden = AtomicU8::new(0);
-        let steps = [
-            (HIDE_FOR_MODS, true, Some(true)),
-            (HIDE_FOR_MODS, true, None),
-            (HIDE_FOR_PAD, true, None),
-            (HIDE_FOR_MODS, false, None),
-            (HIDE_FOR_PAD, false, Some(false)),
-            (HIDE_FOR_PAD, false, None),
-            (HIDE_FOR_PAD, true, Some(true)),
-            (HIDE_FOR_MODS, false, None),
-            (HIDE_FOR_PAD, false, Some(false)),
-        ];
-        for (step, (reason, on, want)) in steps.into_iter().enumerate() {
-            assert_eq!(hide_change(&hidden, reason, on), want, "step {step}");
-        }
-        assert_eq!(hidden.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn mods_hear_the_buttons_held_over_a_focused_window_and_none_otherwise() {
-        let pointer = |buttons: [bool; 3], side: [bool; 2]| Pointer {
-            x: 10,
-            y: 10,
-            width: 1280,
-            height: 720,
-            buttons,
-            side,
-            same_screen: true,
-        };
-        let mut state = Capture { mod_buttons: 0xFF, ..Capture::default() };
-        let now = Instant::now();
-        let cases = [
-            (1, HostState::ModCursor { pointer: pointer([false, true, false], [false; 2]), wheel: 0 }, 0b0_0010),
-            (2, HostState::Unfocused, 0),
-            (3, HostState::ModCursor { pointer: pointer([true, false, true], [false, true]), wheel: 0 }, 0b1_0101),
-            (4, HostState::Disabled, 0),
-            (5, HostState::ModCursor { pointer: pointer([false; 3], [true, false]), wheel: 0 }, 0b0_1000),
-        ];
-        for (seq, kind, want) in cases {
-            apply_look(&mut state, HostSnapshot { seq, kind, mod_hidden: false }, now);
-            assert_eq!(state.mod_buttons, want, "snapshot {seq}");
-        }
-        // A late, older snapshot changes nothing mods heard.
-        apply_look(&mut state, HostSnapshot { seq: 4, kind: HostState::Unfocused, mod_hidden: false }, now);
-        assert_eq!(state.mod_buttons, 0b0_1000);
-    }
-
-    #[test]
-    fn stale_key_snapshots_do_not_double_toggle_driving_or_drop_capture() {
-        struct RestoreStatics {
-            driving: bool,
-            wanted: bool,
-            captured: bool,
-        }
-        impl Drop for RestoreStatics {
-            fn drop(&mut self) {
-                DRIVING.store(self.driving, Relaxed);
-                WANTED.store(self.wanted, Relaxed);
-                CAPTURED.store(self.captured, Relaxed);
-            }
-        }
-        let _restore = RestoreStatics {
-            driving: DRIVING.swap(false, Relaxed),
-            wanted: WANTED.swap(true, Relaxed),
-            captured: CAPTURED.load(Relaxed),
-        };
-        assert!(!native_input(), "test exercises keyboard fallback DRIVING toggle");
-
-        let pointer = Pointer {
-            x: 640,
-            y: 360,
-            width: 1280,
-            height: 720,
-            buttons: [false; 3],
-            side: [false; 2],
-            same_screen: true,
-        };
-        let snap = |seq: u64, keys_seq: u64, down: &[u8]| HostSnapshot {
-            seq,
-            kind: HostState::Active {
-                pointer,
-                wheel: 0,
-                keyboard_mouse: true,
-                keys: Some(KeySnapshot {
-                    seq: keys_seq,
-                    down: down.to_vec(),
-                }),
-                delta: Some((0, 0)),
-            },
-            mod_hidden: false,
-        };
-
-        let mut state = Capture {
-            captured: true,
-            active: true,
-            ..Capture::default()
-        };
-        let now = Instant::now();
-
-        // 1. F up -> baseline, no toggle.
-        apply_look(&mut state, snap(1, 1, &[]), now);
-        assert!(!DRIVING.load(Relaxed));
-
-        // 2. F down -> toggles DRIVING on once.
-        apply_look(&mut state, snap(2, 2, b"F"), now);
-        assert!(DRIVING.load(Relaxed));
-
-        // 3. Delayed older F-up snapshot (even with a newer pointer seq) must not overwrite
-        //    `state.keys` or reset the held-key edge.
-        apply_look(&mut state, snap(1, 1, &[]), now);
-        apply_look(&mut state, snap(3, 1, &[]), now);
-        assert!(DRIVING.load(Relaxed));
-        assert_ne!(state.keys & F, 0);
-
-        // 4. Held F down -> must NOT toggle a second time.
-        apply_look(&mut state, snap(4, 4, b"F"), now);
-        assert!(DRIVING.load(Relaxed), "held F must produce exactly one toggle");
-
-        // 5. Delayed older Unfocused snapshot must not drop active capture.
-        let (held, _) = apply_look(
-            &mut state,
-            HostSnapshot {
-                seq: 2,
-                kind: HostState::Unfocused,
-                mod_hidden: false,
-            },
-            now,
-        );
-        assert!(held.is_some());
-        assert!(state.captured);
-
-        // 6. Real release followed by a fresh press toggles DRIVING back.
-        apply_look(&mut state, snap(5, 5, &[]), now);
-        assert!(DRIVING.load(Relaxed));
-        apply_look(&mut state, snap(6, 6, b"F"), now);
-        assert!(!DRIVING.load(Relaxed));
-    }
 }

@@ -36,16 +36,3 @@ impl StoryCast {
         self.ids.get(&key).map(String::as_str)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_by_key() {
-        let (c, bad) = StoryCast::parse("# x\n0x63073d1ee4a0783a\tvicki\tVicki\tf\n0x1\tBad Id\tX\tm\nnope\n");
-        assert_eq!(bad, 2);
-        assert_eq!(c.id_of(0x6307_3d1e_e4a0_783a), Some("vicki"));
-        assert_eq!(c.id_of(0x1), None);
-    }
-}

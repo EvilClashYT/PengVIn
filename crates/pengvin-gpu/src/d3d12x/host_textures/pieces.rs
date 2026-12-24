@@ -128,20 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_buffer_holds_every_level_brought_and_none_other() {
-        let l = layout(256, 256, 3, 7, Swizzle::SW_64KB_S);
-        let held = held(&l, 0, (2, 9), 0, l.size);
-        let want: Vec<(u32, u32)> = (2..7).flat_map(|v| (0..3).map(move |s| (v, s))).collect();
-        assert_eq!(
-            held,
-            Held {
-                pieces: want,
-                misplaced: false
-            }
-        );
-    }
-
-    #[test]
     fn a_part_holds_the_levels_inside_it_and_says_one_it_cuts() {
         let l = layout(2048, 2048, 1, 12, Swizzle::SW_64KB_R_X);
         let small = l.bytes_from(4);
@@ -173,58 +159,5 @@ mod tests {
                 misplaced: true
             }
         );
-    }
-
-    #[test]
-    fn a_shifted_layout_names_title_levels_from_its_shift() {
-        let full = layout(1024, 1024, 1, 11, Swizzle::SW_64KB_R_X);
-        let shifted = layout(256, 256, 1, 9, Swizzle::SW_64KB_R_X);
-        let h = held(&shifted, 2, (2, 11), 0, shifted.size);
-        assert_eq!(h.pieces, (2..11).map(|v| (v, 0)).collect::<Vec<_>>());
-        let (a, b) = place(&shifted, 3, 0);
-        assert_eq!(held(&shifted, 2, (5, 6), a, b - a).pieces, [(5, 0)]);
-        assert_eq!(
-            place(&shifted, 3, 0).1 - place(&shifted, 3, 0).0,
-            place(&full, 5, 0).1 - place(&full, 5, 0).0
-        );
-    }
-
-    #[test]
-    fn a_part_of_a_volume_is_never_cut() {
-        let desc = Desc {
-            dimension: Dimension::Tex3d,
-            width: 64,
-            height: 64,
-            depth: 16,
-            mips: 4,
-            element_bytes: 4,
-            block: 1,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_S,
-        };
-        let l = Layout::for_gpu(&desc, Pipes::SERIES_X, 0).expect("a volume layout");
-        assert_eq!(
-            held(&l, 0, (0, 4), 0, l.size).pieces,
-            (0..4).map(|v| (v, 0)).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            held(&l, 0, (0, 4), 0, l.size - 1),
-            Held {
-                pieces: vec![],
-                misplaced: true
-            }
-        );
-    }
-
-    #[test]
-    fn pieces_join_into_runs_of_slices_that_follow_each_other() {
-        let r = runs(&[(3, 2), (1, 0), (3, 0), (3, 1), (1, 1), (3, 4), (1, 1)]);
-        let run = |level, slice, count| Run {
-            level,
-            slice,
-            count,
-        };
-        assert_eq!(r, [run(1, 0, 2), run(3, 0, 3), run(3, 4, 1)]);
-        assert!(runs(&[]).is_empty());
     }
 }

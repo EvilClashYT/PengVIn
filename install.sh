@@ -3,8 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
-unstable_base=23f454b718b3e9f0790fcb9f9f5c67c0ee3b780e
+stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
+unstable_base=dbb65089d9eccf11025f0f22d9843e700a5d9b15
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -446,7 +446,9 @@ build_release() {
     if ((count > 8)); then count=8; fi
     if ((count < $(nproc))); then jobs=(--jobs "$count"); fi
   fi
-  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin "${jobs[@]}") || stop "Build failed." 40
+  local features=()
+  if grep -q '^interpreted = ' "$build/apps/pengvin/Cargo.toml"; then features=(--no-default-features --features launcher); fi
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin "${features[@]}" "${jobs[@]}") || stop "Build failed." 40
   "$target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
   # Cheat Menu and Villain Wear build here only when switched on; the launcher builds the others
@@ -604,10 +606,8 @@ main() {
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
-      git -C "$store" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
+      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%b' "$release" -- ||
         stop "Cannot read the $branch history." 30
-      git -C "$store" show --no-patch --no-show-signature --format='%x00%B' "$release" -- ||
-        stop "Cannot read the $branch release notes." 30
     fi
     return
   fi

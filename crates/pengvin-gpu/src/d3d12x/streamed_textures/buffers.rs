@@ -402,11 +402,6 @@ impl Shelf {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn shard(&self, start: usize) -> &Mutex<Buffers> {
-        &self.shards[buffer_shard_of(start)].buffers
-    }
-
     pub(super) fn past(&self, at: usize, end: usize) -> Past {
         if self.graves_len.load(Relaxed) == 0 && !self.gone.load(Relaxed) {
             return Past::No;

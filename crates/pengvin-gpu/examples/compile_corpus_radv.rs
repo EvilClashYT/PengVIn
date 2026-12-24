@@ -82,7 +82,7 @@ fn write_rows<'a>(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut dump_dir = PathBuf::from("/mnt/Games/pengvin-data/pso-dump");
+    let mut dump_dir = PathBuf::from("pso-dump");
     let mut limit: Option<usize> = None;
     let mut only: Option<String> = None;
     let mut tsv: Option<PathBuf> = None;

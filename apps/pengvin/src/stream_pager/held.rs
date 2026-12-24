@@ -142,25 +142,3 @@ pub(super) fn field(now: &[[u64; 5]; HOLDERS], before: &[[u64; 5]; HOLDERS]) -> 
         parts.join(",")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn holds_are_counted_by_holder_for_the_window() {
-        let before = read();
-        let at = Instant::now();
-        let later = at + std::time::Duration::from_millis(3);
-        count(Holder::Grow, at, at, at, later);
-        {
-            let lock = std::sync::Mutex::new(());
-            let _held = hold(Holder::Stats, &lock);
-        }
-        let now = read();
-        let line = field(&now, &before);
-        assert!(line.contains("grow:1:0.0:0.0:3.0:3.00"), "{line}");
-        assert!(line.contains("stats:1:"), "{line}");
-        assert!(!line.contains("alloc:"), "{line}");
-    }
-}

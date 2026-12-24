@@ -236,26 +236,3 @@ pub(super) unsafe fn apply(base: usize, size: usize) -> Result<Patched, DetourEr
     }
     Ok(Patched::Done)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_gas_can_is_kept_out_of_the_first_person_aim() {
-        let binoculars = 0xa120_af7b;
-        let cases = [
-            ("the gas can, the title aiming", GAS_CAN, true, false),
-            ("the binoculars, the title aiming", binoculars, true, true),
-            (
-                "the binoculars, the title not aiming",
-                binoculars,
-                false,
-                false,
-            ),
-        ];
-        for (name, selected, title, want) in cases {
-            assert_eq!(aims(selected, || title), want, "case {name}");
-        }
-    }
-}

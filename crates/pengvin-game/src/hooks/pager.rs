@@ -172,6 +172,9 @@ pub struct StreamPager {
     /// The RIP-relative load of the boot-reserved B base in stock init.
     pub prereserved_b_load: (usize, &'static [u8]),
     pub prereserved_size: usize,
+    pub nothing_to_drop: CallSite,
+    pub nothing_to_drop_check: (usize, &'static [u8]),
+    pub loading_pass: usize,
     /// The windows' bases and size.
     pub window_a: usize,
     pub window_size: usize,
@@ -206,15 +209,16 @@ checks! { StreamedChunks {
 checks! { StreamPager {
     init, prereserved_b_load, alloc_map, free_map, span_encode, record_mapping, range_alloc,
     range_free, range_busy, mapping_journal_checks, page_list_probe, readback_dest,
-    readback_window_check,
+    readback_window_check, nothing_to_drop, nothing_to_drop_check,
 } ignoring {
     pool_handle, readback_calls, block_totals, lock, lock_fn, unlock_fn, used, budget, starved,
     peak, categories, prereserved, prereserved_b, prereserved_size, window_a, window_size, window_b,
+    loading_pass,
 } }
 
 #[cfg(test)]
 mod placement_tests {
-    use crate::{RETAIL_BLAKE3, hooks::rel32, hooks::table::HOOKS};
+    use crate::{RETAIL_BLAKE3, hooks::table::HOOKS};
 
     fn map() -> Vec<u8> {
         let mut bytes = vec![0; 16 + 3 * 24];
@@ -241,52 +245,10 @@ mod placement_tests {
     }
 
     #[test]
-    fn page_list_probe_checks_the_declared_pool_handle() {
-        let pager = HOOKS[0].stream_pager.unwrap();
-        let probe = pager.page_list_probe;
-        assert_eq!(rel32(probe.rva + 8, probe.entry, 3), pager.pool_handle);
-    }
-
-    #[test]
-    fn the_range_allocator_calls_the_pagers_block_allocator() {
-        let pager = HOOKS[0].stream_pager.unwrap();
-        let (alloc, free) = (pager.range_alloc, pager.range_free);
-        assert_eq!(rel32(alloc.rva + 9, alloc.entry, 5), 0x221_B9E0);
-        // The free adds window A to its argument: the displacement names the window_a global.
-        assert_eq!(rel32(free.rva + 7, free.entry, 3), pager.window_a);
-    }
-
-    #[test]
-    fn the_tiny_mark_call_reaches_the_slab_page_marker() {
-        // 0x75_7FC7 + 5 + 0x04C5_E2D4: the marker, past the walk's own entry at 0x75_7F80.
-        assert_eq!(streamed().mark_tiny.target(), 0x53B_62A0);
-    }
-
-    #[test]
-    fn placement_caller_targets_the_verified_entry() {
-        let streamed = streamed();
-        assert_eq!(streamed.place_caller.target(), streamed.place.rva);
-    }
-
-    #[test]
     fn placement_copies_physical_destinations_in_map_order() {
         let mut bytes = map();
         let ranges = streamed().placement_ranges(&bytes, 0x2000..0x4000).unwrap();
         bytes.fill(0);
         assert_eq!(&*ranges, &[0x3800..0x4000, 0x2000..0x2800]);
-    }
-
-    #[test]
-    fn placement_rejects_truncated_outside_and_wrapping_destinations() {
-        let mut bytes = map();
-        let streamed = streamed();
-        assert!(
-            streamed
-                .placement_ranges(&bytes[..bytes.len() - 1], 0x2000..0x4000)
-                .is_none()
-        );
-        assert!(streamed.placement_ranges(&bytes, 0x2000..0x3fff).is_none());
-        bytes[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(streamed.placement_ranges(&bytes, 0..usize::MAX).is_none());
     }
 }

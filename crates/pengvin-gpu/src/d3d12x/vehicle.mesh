@@ -6,12 +6,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 #ifdef REBASED
-#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
+#endif
+#include "buffer_format.glsl"
+#ifdef REBASED
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 spirv_execution_mode(capabilities = [4466], 4461, 16);
 #include "turns.glsl"
@@ -65,27 +68,32 @@ perprimitiveEXT out gl_MeshPerPrimitiveEXT {
     bool gl_CullPrimitiveEXT;
 } gl_MeshPrimitivesEXT[];
 
+#ifdef REBASED
+#define HALVES vec4
+#else
+#define HALVES f16vec4
+#endif
 layout(location = 0) out vec4 maps01[];
 layout(location = 1) out vec4 maps23[];
 layout(location = 2) out vec4 localMotion[];
 layout(location = 3) out vec4 previousYW[];
 layout(location = 4) out vec4 paint[];
 #ifdef PENGVIN_NO_DEFORM
-layout(location = 9) out f16vec4 colorLow[];
-layout(location = 10) out f16vec4 colorHigh[];
-layout(location = 11) out f16vec4 basisLow[];
-layout(location = 12) out f16vec4 basisHigh[];
-layout(location = 13) out f16vec4 frameLow[];
-layout(location = 14) out f16vec4 frameHigh[];
-layout(location = 15) out f16vec4 frame2Low[];
-layout(location = 16) out f16vec4 frame2High[];
+layout(location = 9) out HALVES colorLow[];
+layout(location = 10) out HALVES colorHigh[];
+layout(location = 11) out HALVES basisLow[];
+layout(location = 12) out HALVES basisHigh[];
+layout(location = 13) out HALVES frameLow[];
+layout(location = 14) out HALVES frameHigh[];
+layout(location = 15) out HALVES frame2Low[];
+layout(location = 16) out HALVES frame2High[];
 #else
-layout(location = 8) out f16vec4 colorLow[];
-layout(location = 9) out f16vec4 colorHigh[];
-layout(location = 10) out f16vec4 basisLow[];
-layout(location = 11) out f16vec4 basisHigh[];
-layout(location = 12) out f16vec4 frameLow[];
-layout(location = 13) out f16vec4 frameHigh[];
+layout(location = 8) out HALVES colorLow[];
+layout(location = 9) out HALVES colorHigh[];
+layout(location = 10) out HALVES basisLow[];
+layout(location = 11) out HALVES basisHigh[];
+layout(location = 12) out HALVES frameLow[];
+layout(location = 13) out HALVES frameHigh[];
 #endif
 
 const uint sceneTable = 8, modelTable = 9, uniformTable = 10, streamsLow = 11, streamsHigh = 12, drawMode = 13,
@@ -624,7 +632,7 @@ uint meshletIndex(uint mode, uint group) {
     uvec4 d = descriptor(indexTable, (mode & 1023) * 32);
     uint index = ((mode >> 6) & 0x1ffff0u) + group;
     uint stride = bitfieldExtract(d.y, 16, 14);
-    uint format = bitfieldExtract(d.w, 12, 7);
+    uint format = bufferFormat(d.w);
     uint bytes = format <= 6 ? 1 : format <= 19 ? 2 : format <= 61 ? 4 : format <= 71 ? 8 : format <= 74 ? 12 : 16;
     uint bounds = bitfieldExtract(d.w, 28, 2);
     if (d.z == 0 || (bounds < 2 && index >= d.z) || (bounds == 0 && stride < bytes)) {

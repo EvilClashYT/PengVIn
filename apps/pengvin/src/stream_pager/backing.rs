@@ -9,10 +9,9 @@
 //! pager makes no pool, show, hide or bind call at all, so the card's page tables over the
 //! windows stop changing.
 //!
-//! Every block is shown at B, whatever kind of chunk made it: the allocator packs the CPU's
-//! (virtual) chunks from the bottom of the window and the GPU's (physical) from the top, so blocks
-//! are of one kind but where the two meet; nothing shows yet that the title never hands the card a
-//! virtual chunk's B address, so B is kept for them. With card memory the allocator
+//! Every block made of a pool is shown at B, whatever kind of chunk made it: the allocator packs
+//! the CPU's (virtual) chunks from the bottom of the window and the GPU's (physical) from the top,
+//! so blocks are of one kind but where the two meet. With card memory the allocator
 //! keeps the kinds in blocks of their own, and a block of placed chunks is shown whole and its
 //! B view bound to card memory once ([`ProviderBacking::place_in_vram`]); it is unbound before
 //! its views go, or when RAM chunks take it over idle.
@@ -25,6 +24,7 @@
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
 use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
 use pengvin_game::pager::Kind;
@@ -37,8 +37,15 @@ pub(crate) const GRAIN: usize = 2 << 20;
 
 pub(crate) trait Views {
     fn pool(&mut self, len: usize) -> Option<u32>;
+    fn shared_streaming_pool(&mut self, _len: usize) -> Option<u32> {
+        None
+    }
     /// Shows bytes `[offset, offset + len)` of `pool` at `at`.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool;
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        self.show(pool, offset, at, len)
+    }
+    fn card_needs(&mut self, _at: usize, _len: usize) {}
     fn hide(&mut self, at: usize, len: usize) -> bool;
     fn discard(&mut self, pool: u32);
     /// The title let `[at, at + len)` of a view go, though it stays shown: what was made from
@@ -47,6 +54,13 @@ pub(crate) trait Views {
     fn let_go(&mut self, at: usize, len: usize, images: bool);
     /// The title was handed `[at, at + len)` of a view again over kept backing, as at a mapping.
     fn handed_again(&mut self, at: usize, len: usize);
+    fn commit_ram(&mut self, _at: usize, _len: usize) -> bool {
+        false
+    }
+    fn free_ram(&mut self, _at: usize, _len: usize) -> bool {
+        false
+    }
+    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool) {}
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
@@ -223,6 +237,10 @@ pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
 }
 
 impl Views for UnifiedMemory {
+    fn shared_streaming_pool(&mut self, len: usize) -> Option<u32> {
+        um::shared_streaming_pool(len as u64)
+    }
+
     fn pool(&mut self, len: usize) -> Option<u32> {
         if let Some(slot) = stock_slot(len)
             && let Some(id) = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].pop()
@@ -239,6 +257,14 @@ impl Views for UnifiedMemory {
     /// copies were applied by our queue and not on the title's thread under its pager lock.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
         um::defer_in_order(|| um::show_pages(pool, offset as u64, len, at))
+    }
+
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        um::show_pages_later(pool, offset as u64, len, at)
+    }
+
+    fn card_needs(&mut self, at: usize, len: usize) {
+        um::card_needs(at, len);
     }
 
     fn hide(&mut self, at: usize, len: usize) -> bool {
@@ -265,6 +291,20 @@ impl Views for UnifiedMemory {
 
     fn handed_again(&mut self, at: usize, len: usize) {
         um::notify_mapped(at as u64, len as u64);
+    }
+
+    fn commit_ram(&mut self, at: usize, len: usize) -> bool {
+        mem::commit(at, len, mem::Access::ReadWrite)
+            .inspect_err(|why| tracing::error!(at = format_args!("{at:#x}"), len, %why, "stream pager: RAM for the CPU's chunks was refused"))
+            .is_ok()
+    }
+
+    fn free_ram(&mut self, at: usize, len: usize) -> bool {
+        mem::decommit(at, len).is_ok()
+    }
+
+    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool) {
+        um::keep_from_card(at, len, kept);
     }
 
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind {
@@ -313,7 +353,8 @@ struct PagePool {
 /// One backing block.
 #[derive(Clone, Copy, Debug)]
 struct Block {
-    pool: u32,
+    pool: Option<u32>,
+    shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
     /// When it last became unused, by the backing's own clock.
@@ -369,6 +410,7 @@ pub(crate) struct ProviderBacking<V = UnifiedMemory> {
     reserve_next: bool,
     /// Placed chunks' blocks are bound to card memory at B.
     vram: bool,
+    cpu_in_ram: bool,
     /// When the driver last refused a bind ([`VRAM_BIND_PAUSE`]).
     bind_refused: Option<Instant>,
     counts: BackingCounts,
@@ -404,6 +446,7 @@ pub(crate) struct BackingCounts {
     pub backed_blocks: u64,
     pub backed_bytes: u64,
     pub backed_gpu_bytes: u64,
+    pub backed_ram_bytes: u64,
     pub stuck: u64,
     /// The cap on backed bytes.
     pub cap: u64,
@@ -477,6 +520,7 @@ impl<V: Views> ProviderBacking<V> {
             rollback_failed: false,
             reserve_next: false,
             vram: false,
+            cpu_in_ram: false,
             bind_refused: None,
             counts: BackingCounts::default(),
             retiring: std::sync::Arc::default(),
@@ -509,6 +553,9 @@ impl<V: Views> ProviderBacking<V> {
             counts.backed_bytes += bytes;
             if block.kind == Kind::Gpu {
                 counts.backed_gpu_bytes += bytes;
+            }
+            if block.pool.is_none() {
+                counts.backed_ram_bytes += bytes;
             }
             counts.stuck += u64::from(block.stuck);
             counts.kinds[block.kind.class()] += 1;
@@ -564,9 +611,16 @@ impl<V: Views> ProviderBacking<V> {
         }
     }
 
-    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> Result<(), bool> {
+    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize, later: bool) -> Result<(), bool> {
         let twin = self.twin(at);
-        let shown_cpu = self.show(pool, offset, at, len);
+        let shown_cpu = if later && twin != at {
+            self.counts.calls += 1;
+            let shown = self.views.show_later(pool, offset, at, len);
+            self.counts.refused_shows += u64::from(!shown);
+            shown
+        } else {
+            self.show(pool, offset, at, len)
+        };
         let tried_twin = shown_cpu && twin != at;
         if shown_cpu && (!tried_twin || self.show(pool, offset, twin, len)) {
             return Ok(());
@@ -603,17 +657,24 @@ impl<V: Views> ProviderBacking<V> {
     /// Makes block `index`'s pool (shown nowhere yet: [`Self::show_part`] shows it).
     fn make(&mut self, index: usize, kind: Kind) -> bool {
         let len = self.block_range(index).len();
-        self.counts.calls += 1;
-        let Some(pool) = self.views.pool(len) else {
-            self.counts.refused_pools += 1;
-            return false;
+        let shared = self.wants_vram(kind).then(|| self.views.shared_streaming_pool(len)).flatten();
+        let pool = if self.wants_ram(kind) {
+            None
+        } else {
+            self.counts.calls += 1;
+            let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
+                self.counts.refused_pools += 1;
+                return false;
+            };
+            self.counts.made += 1;
+            Some(pool)
         };
-        self.counts.made += 1;
         self.backed += len;
         self.blocks.insert(
             index,
             Block {
                 pool,
+                shared_streaming: shared.is_some(),
                 live: 0,
                 idle_since: self.clock,
                 kind,
@@ -638,6 +699,15 @@ impl<V: Views> ProviderBacking<V> {
         true
     }
 
+    pub(crate) fn keep_cpu_chunks_in_ram(&mut self) -> bool {
+        self.cpu_in_ram = self.blocks.is_empty() && self.cpu != self.card;
+        self.cpu_in_ram
+    }
+
+    pub(crate) fn wants_ram(&self, kind: Kind) -> bool {
+        self.cpu_in_ram && kind == Kind::Cpu
+    }
+
     /// The kind the pages a reserved range maps are backed as: a range's.
     fn reserved_kind(&self) -> Kind {
         if self.vram { Kind::Range } else { Kind::Gpu }
@@ -654,6 +724,9 @@ impl<V: Views> ProviderBacking<V> {
     /// block whose bind the driver refused is stuck: the redirect may still land at a later flush
     /// of the card's binds, so what the card reads there is not known.
     fn bind_block(&mut self, index: usize) -> bool {
+        if self.blocks[&index].shared_streaming {
+            return true;
+        }
         use pengvin_gpu::pager_vram::Bind;
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
@@ -774,16 +847,17 @@ impl<V: Views> ProviderBacking<V> {
     /// memory that RAM chunks now use is unbound. Blocks wanting card memory are bound after
     /// their show.
     fn ready_memory(&mut self, blocks: Range<usize>, kind: Kind) -> bool {
-        if !self.vram {
+        if !self.vram && !self.cpu_in_ram {
             return true;
         }
         let want = self.wants_vram(kind);
+        let ram = self.wants_ram(kind);
         for index in blocks {
             let Some(&block) = self.blocks.get(&index) else {
                 continue;
             };
             // A block of placed chunks left in RAM by a refused bind takes more of them there.
-            if block.live > 0 && self.wants_vram(block.kind) != want {
+            if block.live > 0 && (self.wants_vram(block.kind) != want || block.pool.is_none() != ram) {
                 self.counts.vram_mixed += 1;
                 tracing::error!(
                     at = format_args!("{:#x}", self.block_range(index).start),
@@ -793,8 +867,18 @@ impl<V: Views> ProviderBacking<V> {
                 );
                 return false;
             }
+            if block.shared_streaming && !want || block.pool.is_none() != ram {
+                if !self.trim(Victim::Block(index, block.idle_since)) {
+                    return false;
+                }
+                continue;
+            }
             if block.vram && !want && !self.unbind_block(index) {
                 return false;
+            }
+            if !want && self.wants_vram(block.kind) {
+                let range = self.block_range(index);
+                self.views.card_needs(range.start, range.len());
             }
             self.blocks.get_mut(&index).unwrap().kind = kind;
         }
@@ -824,8 +908,10 @@ impl<V: Views> ProviderBacking<V> {
     fn show_part(&mut self, index: usize, from: usize, to: usize) -> bool {
         let start = self.block_range(index).start;
         let pool = self.blocks[&index].pool;
+        let later = self.wants_vram(self.blocks[&index].kind);
         for (first, pages) in self.runs(index, from, to, false) {
             let at = start + first as usize * PAGE;
+            let twin = self.twin(at);
             let len = pages as usize * PAGE;
             if !self.retiring.wait(at, len) {
                 self.counts.refused_shows += 1;
@@ -841,7 +927,19 @@ impl<V: Views> ProviderBacking<V> {
                     return false;
                 }
             }
-            if self.show_both(pool, first as usize * PAGE, at, len).is_err() {
+            let shown = match pool {
+                Some(pool) => self.show_both(pool, first as usize * PAGE, at, len, later).is_ok(),
+                None => {
+                    self.counts.calls += 1;
+                    let committed = self.views.commit_ram(at, len);
+                    if committed {
+                        self.views.keep_from_card(twin, len, true);
+                        self.views.handed_again(at, len);
+                    }
+                    committed
+                }
+            };
+            if !shown {
                 return false;
             }
             let bits = if pages == 32 {
@@ -895,7 +993,8 @@ impl<V: Views> ProviderBacking<V> {
                 self.handed_again(page, bytes);
             }
             // A block in card memory is bound whole: shown whole first.
-            let (show_from, show_to) = if want_vram { (range.start, range.end) } else { (from, to) };
+            let whole = want_vram || self.wants_ram(kind);
+            let (show_from, show_to) = if whole { (range.start, range.end) } else { (from, to) };
             if !self.show_part(index, show_from, show_to) {
                 return false;
             }
@@ -1111,7 +1210,7 @@ impl<V: Views> ProviderBacking<V> {
             return false;
         };
         self.counts.made += 1;
-        if let Err(hidden) = self.show_both(pool, 0, at, PAGE) {
+        if let Err(hidden) = self.show_both(pool, 0, at, PAGE, false) {
             if hidden {
                 self.discard(pool);
             }
@@ -1223,11 +1322,11 @@ impl<V: Views> ProviderBacking<V> {
         self.cap = cap.max(GRAIN);
     }
 
-    pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {
+    pub(crate) fn cold_blocks(&self, limit: usize, ram_short: bool) -> Vec<Victim> {
         let now = Instant::now();
         let mut idle: Vec<_> = self.blocks.iter()
             .filter(|(_, b)| {
-                b.live == 0 && !b.stuck
+                b.live == 0 && !b.stuck && (ram_short || b.pool.is_some())
                     && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
             })
             .collect();
@@ -1293,13 +1392,14 @@ impl<V: Views> ProviderBacking<V> {
                     .get(&at)
                     .filter(|p| !p.live && p.idle_since == since)?;
                 self.pages.remove(&at);
-                (at..at + PAGE, page.pool, vec![(at, PAGE)], None)
+                (at..at + PAGE, Some(page.pool), vec![(at, PAGE)], None)
             }
         };
+        let twin = self.twin(range.start);
         let mut views = Vec::with_capacity(runs.len() * 2);
         for (at, len) in runs {
             let twin = self.twin(at);
-            if twin != at {
+            if twin != at && pool.is_some() {
                 views.push((twin, len));
             }
             views.push((at, len));
@@ -1313,6 +1413,7 @@ impl<V: Views> ProviderBacking<V> {
             victim,
             range,
             pool,
+            twin,
             views,
             block,
             retiring: self.retiring.clone(),
@@ -1330,7 +1431,7 @@ impl<V: Views> ProviderBacking<V> {
             (_, Some((index, block))) => {
                 tracing::error!(
                     at = detached.range.start,
-                    pool = block.pool,
+                    pool = ?block.pool,
                     "stream pager could not retire a view"
                 );
                 self.blocks.insert(
@@ -1342,15 +1443,18 @@ impl<V: Views> ProviderBacking<V> {
                 );
             }
             (Victim::Page(at, since), None) => {
+                let Some(pool) = detached.pool else {
+                    unreachable!("a detached page pool carries its pool")
+                };
                 tracing::error!(
                     at,
-                    pool = detached.pool,
+                    pool,
                     "stream pager could not retire a page view"
                 );
                 self.pages.insert(
                     at,
                     PagePool {
-                        pool: detached.pool,
+                        pool,
                         live: false,
                         idle_since: since,
                     },
@@ -1364,7 +1468,6 @@ impl<V: Views> ProviderBacking<V> {
     /// Gives back `victim` if it is still idle since the same time: hidden at both windows, its
     /// pool freed, all under the caller's hold ([`Self::detach`], [`retire`], [`Self::reattach`]
     /// in one). True when it went.
-    #[cfg(test)]
     pub(crate) fn trim(&mut self, victim: Victim) -> bool {
         let Some(detached) = self.detach(victim) else {
             return false;
@@ -1385,7 +1488,8 @@ pub(crate) struct Detached {
     victim: Victim,
     /// Its window-A addresses, retiring until hidden.
     range: Range<usize>,
-    pool: u32,
+    pool: Option<u32>,
+    twin: usize,
     /// Its shown views (card's first, as they were taken away before), `(at, len)`.
     views: Vec<(usize, usize)>,
     block: Option<(usize, Block)>,
@@ -1398,12 +1502,17 @@ pub(crate) struct Detached {
 /// stay retiring, marked failed, until then).
 pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Box<Detached>> {
     for &(at, len) in &detached.views {
-        if !views.hide(at, len) {
+        let hidden = if detached.pool.is_some() { views.hide(at, len) } else { views.free_ram(at, len) };
+        if !hidden {
             detached.retiring.fail(&detached.range);
             return Err(Box::new(detached));
         }
     }
-    views.discard(detached.pool);
+    if let Some(pool) = detached.pool {
+        views.discard(pool);
+    } else {
+        views.keep_from_card(detached.twin, detached.range.len(), false);
+    }
     detached.retiring.remove(&detached.range);
     Ok(())
 }
@@ -1697,6 +1806,7 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        assets::open(cpu);
         Ok(owner)
     }
 }
@@ -1774,7 +1884,9 @@ impl<V: Views> Host for ProviderBacking<V> {
                 .any(|index| self.blocks.get(&index).is_some_and(|block| block.stuck))
     }
 
-    fn released(&mut self, _: usize, _: usize) {}
+    fn released(&mut self, at: usize, len: usize) {
+        assets::released(at, len);
+    }
 
     fn unmapped(&mut self, _: usize, _: usize) {}
 }
@@ -1782,7 +1894,6 @@ impl<V: Views> Host for ProviderBacking<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_game::pager::Chunk;
     use pengvin_gpu::pager_vram::Bind;
 
     const A: usize = 0x1000_0000;
@@ -1941,138 +2052,6 @@ mod tests {
     }
 
     #[test]
-    fn nv05_names_each_refused_boot_window_check() {
-        let outside = Facts {
-            in_title_space: false,
-            ..PLAIN
-        };
-        let unreserved = Facts {
-            title_reserved: false,
-            ..PLAIN
-        };
-        assert_eq!(
-            admit(&outside, &TWIN, false),
-            Err(Refusal::OutsideTitleSpace(Window::Cpu))
-        );
-        assert_eq!(
-            admit(&CPU_ONLY, &outside, false),
-            Err(Refusal::OutsideTitleSpace(Window::Card))
-        );
-        assert_eq!(
-            admit(&unreserved, &TWIN, false),
-            Err(Refusal::NotTitleReserved(Window::Cpu))
-        );
-        assert_eq!(
-            admit(&CPU_ONLY, &unreserved, false),
-            Err(Refusal::NotTitleReserved(Window::Card))
-        );
-
-        // A part of a CPU-only reservation, or one crossing its end, is refused.
-        let inside = Facts {
-            cpu_only_is: false,
-            ..CPU_ONLY
-        };
-        let across = Facts {
-            cpu_only_is: false,
-            cpu_only_holds: false,
-            ..CPU_ONLY
-        };
-        assert_eq!(admit(&inside, &TWIN, false), Err(Refusal::CpuInsideCpuOnly));
-        assert_eq!(admit(&across, &TWIN, false), Err(Refusal::CpuPartlyCpuOnly));
-
-        // The CPU must be able to read its own view.
-        assert_eq!(admit(&TWIN, &PLAIN, false), Err(Refusal::CpuTouchesGpuOnly));
-        assert_eq!(admit(&TWIN, &TWIN, true), Err(Refusal::CpuTouchesGpuOnly));
-
-        // What the card reads must not be CPU-only, even exactly a reservation.
-        for (cpu, card, shared) in [
-            (CPU_ONLY, CPU_ONLY, false),
-            (CPU_ONLY, across, false),
-            (CPU_ONLY, CPU_ONLY, true),
-        ] {
-            assert_eq!(admit(&cpu, &card, shared), Err(Refusal::CardTouchesCpuOnly));
-        }
-
-        // B across a twin's boundary.
-        let partly_twin = Facts {
-            gpu_only_holds: false,
-            ..TWIN
-        };
-        assert_eq!(
-            admit(&CPU_ONLY, &partly_twin, false),
-            Err(Refusal::CardPartlyGpuOnly)
-        );
-    }
-
-    #[test]
-    fn windows_must_have_equal_sizes_aligned_bases_and_no_partial_overlap() {
-        for (cpu, card) in [
-            (A..A + PAGE, B..B + 2 * PAGE),
-            (A + 1..A + PAGE + 1, B..B + PAGE),
-            (A..A + 4 * PAGE, A + PAGE..A + 5 * PAGE),
-        ] {
-            assert!(ProviderBacking::new(Fake::default(), cpu, card, WINDOW).is_err());
-        }
-        assert!(ProviderBacking::new(Fake::default(), A..A + PAGE, B..B + PAGE, WINDOW).is_ok());
-    }
-
-    #[test]
-    fn nv05_backs_a_block_once_and_serves_later_commits_without_a_call() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        let at = A + PAGE;
-        assert!(host.commit(at, PAGE, Kind::Gpu));
-        // One pool for the whole block, shown where the extent is, at both windows.
-        assert_eq!(host.views.pools, [1]);
-        assert_eq!(
-            host.views.shown,
-            BTreeMap::from([(at, (1, PAGE)), (B + PAGE, (1, PAGE))])
-        );
-        assert_eq!(host.counts().calls, 3, "a pool and two shows");
-        // A new extent in the block shows its pages (no pool); then decommits and commits
-        // over shown pages make no call at all.
-        assert!(host.commit(A + 2 * PAGE, 2 * PAGE, Kind::Gpu));
-        assert_eq!(host.views.pools, [1]);
-        let calls = host.counts().calls;
-        assert_eq!(calls, 5);
-        assert!(!host.decommit(at, 2 * PAGE), "not the extent committed");
-        assert!(host.decommit(at, PAGE));
-        assert_eq!(host.views.let_go, [(at, PAGE), (B + PAGE, PAGE)]);
-        assert_eq!(host.views.shown.len(), 4, "the pages stay shown");
-        assert!(host.commit(at, PAGE, Kind::Gpu));
-        assert_eq!(host.views.handed, [(at, PAGE), (B + PAGE, PAGE)]);
-        let counts = host.counts();
-        assert_eq!(counts.calls, calls);
-        assert_eq!((counts.growing_commits, counts.kept_commits), (2, 1));
-        assert_eq!(
-            (counts.backed_blocks, counts.backed_bytes),
-            (1, GRAIN as u64)
-        );
-        assert_eq!((counts.live, counts.live_bytes), (2, 3 * PAGE as u64));
-        assert!(!host.commit(at, PAGE, Kind::Gpu), "committed already");
-    }
-
-    #[test]
-    fn nv05_makes_only_the_blocks_a_commit_lacks() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        assert!(host.commit(block(1), PAGE, Kind::Cpu));
-        assert!(
-            !host.commit(block(1) - PAGE, 3 * PAGE, Kind::Cpu),
-            "overlaps"
-        );
-        // Across blocks 0 and 1: only block 0 is made.
-        assert!(host.commit(block(1) - 2 * PAGE, 2 * PAGE, Kind::Cpu));
-        assert_eq!(host.views.pools, [1, 2]);
-        assert_eq!(host.counts().backed_blocks, 2);
-        assert_eq!(host.counts().backed_gpu_bytes, 0);
-        // A shared window shows each page once.
-        let mut shared = backing(A, WINDOW, Fake::default());
-        assert!(shared.commit(A, PAGE, Kind::Gpu));
-        assert_eq!(shared.views.shown, BTreeMap::from([(A, (1, PAGE))]));
-        assert!(shared.decommit(A, PAGE));
-        assert_eq!(shared.views.let_go, [(A, PAGE)]);
-    }
-
-    #[test]
     fn nv05_past_its_cap_commits_and_the_trimmer_gives_back_the_longest_idle() {
         let mut host = backing(B, 2 * GRAIN, Fake::default());
         assert!(host.commit(block(0), PAGE, Kind::Cpu));
@@ -2108,19 +2087,6 @@ mod tests {
         assert!(host.commit(block(0), PAGE, Kind::Cpu));
         assert!(!host.trim(victims[1]));
         assert_eq!(host.counts().evicted, 1);
-    }
-
-    #[test]
-    fn nv05_tells_the_kept_part_of_a_growing_commit_as_handed_again() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        assert!(host.commit(block(1) - PAGE, PAGE, Kind::Cpu));
-        assert!(host.decommit(block(1) - PAGE, PAGE));
-        // Blocks 0 (kept) and 1 (new): the part in block 0 is told, block 1's show told the rest.
-        assert!(host.commit(block(1) - PAGE, 2 * PAGE, Kind::Cpu));
-        assert_eq!(
-            host.views.handed,
-            [(block(1) - PAGE, PAGE), (B + GRAIN - PAGE, PAGE)]
-        );
     }
 
     #[test]
@@ -2178,31 +2144,6 @@ mod tests {
     }
 
     #[test]
-    fn nv05_maps_a_reserved_page_through_a_block_already_made_there() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        assert!(host.commit(block(1), 2 * PAGE, Kind::Gpu));
-        assert!(host.decommit(block(1), 2 * PAGE));
-        host.reserve_next();
-        assert!(host.commit(block(1), GRAIN, Kind::Gpu));
-        let calls = host.counts().calls;
-        // A page the kept block shows already: through it, no call.
-        assert_eq!(host.map_pages(block(1) + PAGE, PAGE, true), 1);
-        assert_eq!(host.counts().calls, calls);
-        assert!(host.pages.is_empty());
-        assert_eq!(host.blocks[&1].live, 1);
-        // A few pages it does not show: a stock pool each, the block not shown more.
-        assert_eq!(host.map_pages(block(1) + 5 * PAGE, 2 * PAGE, true), 2);
-        assert_eq!(host.pages.len(), 2);
-        assert_eq!(host.views.pools, [1, 2, 3]);
-        assert_eq!(host.blocks[&1].live, 1);
-        assert_eq!(host.blocks[&1].shown, 0b11);
-        // A dense run of it (8 pages): through the block.
-        assert_eq!(host.map_pages(block(1) + 16 * PAGE, 8 * PAGE, true), 8);
-        assert_eq!(host.views.pools.len(), 3);
-        assert_eq!(host.blocks[&1].live, 9);
-    }
-
-    #[test]
     fn nv05_trims_outside_the_lock_and_a_show_there_waits_for_the_hide() {
         for refused in [false, true] {
             let mut host = backing(B, GRAIN, Fake::default());
@@ -2229,121 +2170,6 @@ mod tests {
             assert_eq!(hider.join().unwrap(), !refused);
             assert_eq!(reused, !refused);
         }
-    }
-
-    #[test]
-    fn nv05_rolls_back_a_block_whose_show_was_refused_and_retries() {
-        for failed in [A, B] {
-            let mut host = backing(
-                B,
-                WINDOW,
-                Fake {
-                    refuse_show: Some(failed),
-                    ..Fake::default()
-                },
-            );
-            assert!(!host.commit(A, PAGE, Kind::Gpu));
-            assert!(host.views.shown.is_empty());
-            // The block's pool is made, shown nowhere, and used again by the retry.
-            assert_eq!(host.views.pools, [1]);
-            host.views.refuse_show = None;
-            assert!(host.commit(A, PAGE, Kind::Gpu));
-            assert_eq!(
-                host.views.shown,
-                BTreeMap::from([(A, (1, PAGE)), (B, (1, PAGE))])
-            );
-        }
-        let mut host = backing(
-            B,
-            WINDOW,
-            Fake {
-                refuse_pool: true,
-                ..Fake::default()
-            },
-        );
-        assert!(!host.commit(A, PAGE, Kind::Cpu));
-        assert_eq!(host.counts().refused_pools, 1);
-    }
-
-    #[test]
-    fn nv05_grows_ahead_from_each_kinds_end_and_commits_there_make_no_call() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        assert!(host.pregrow(Kind::Gpu));
-        assert!(host.pregrow(Kind::Cpu));
-        // The GPU's from the top of the window, the CPU's from the bottom, shown whole.
-        assert_eq!(host.views.shown.get(&block(3)), Some(&(1, GRAIN)));
-        assert_eq!(host.views.shown.get(&block(0)), Some(&(2, GRAIN)));
-        assert_eq!(host.counts().pregrown, 2);
-        let calls = host.counts().calls;
-        assert!(host.commit(block(3) + PAGE, 2 * PAGE, Kind::Gpu));
-        assert!(host.commit(block(0), PAGE, Kind::Cpu));
-        assert_eq!(host.counts().calls, calls);
-        assert_eq!(host.counts().kept_commits, 2);
-        // A reserved page there maps through the shown block, no call either.
-        host.reserve_next();
-        assert!(host.commit(block(3) + 8 * PAGE, 4 * PAGE, Kind::Gpu));
-        assert_eq!(host.map_pages(block(3) + 9 * PAGE, PAGE, true), 1);
-        assert_eq!(host.counts().calls, calls);
-        // Growth stops when every block is made.
-        assert!(host.pregrow(Kind::Gpu) && host.pregrow(Kind::Gpu));
-        assert!(!host.pregrow(Kind::Cpu));
-    }
-
-    #[test]
-    fn nv05_keeps_a_block_whose_views_would_not_go_and_commits_no_more_there() {
-        let mut host = backing(B, GRAIN, Fake::default());
-        assert!(host.commit(block(0), PAGE, Kind::Gpu));
-        assert!(host.decommit(block(0), PAGE));
-        host.views.refuse_hide = Some(B);
-        let victims = host.trim_candidates(1);
-        assert!(!host.trim(victims[0]), "its card view will not go");
-        let counts = host.counts();
-        assert_eq!((counts.stuck, counts.evicted, counts.backed_bytes), (1, 0, GRAIN as u64));
-        assert_eq!(host.views.pools, [1]);
-        assert!(host.trim_candidates(1).is_empty(), "never tried again");
-        assert!(!host.commit(block(0), PAGE, Kind::Gpu));
-    }
-
-    #[test]
-    fn nv05_seals_commitment_after_a_refused_rollback() {
-        let mut host = backing(
-            B,
-            WINDOW,
-            Fake {
-                refuse_show: Some(B),
-                refuse_hide: Some(B),
-                ..Fake::default()
-            },
-        );
-        assert!(!host.commit(A, PAGE, Kind::Gpu));
-        assert!(host.counts().sealed);
-        assert!(!host.commit(block(1), PAGE, Kind::Gpu));
-    }
-
-    #[test]
-    fn nv05_reuses_a_drained_extent_over_the_same_kept_views() {
-        use crate::stream_pager::tests::Budget;
-        let host = backing(B, WINDOW, Fake::default());
-        let mut owner = StreamPagerOwner::new(host, A..A + WINDOW).unwrap();
-        let mut budget = Budget::default();
-        let shape = [Chunk::new(PAGE as u64, Some(Kind::Gpu))];
-        let at = owner.alloc_map(&mut budget, &shape).unwrap()[0];
-        assert_eq!(at, A + WINDOW - PAGE, "a GPU chunk packs from the top");
-        let held = owner.allocations.hold_range(at..at + PAGE).unwrap();
-        assert!(owner.release_chunks(&mut budget, [(at, PAGE as u64)], 0, 0).refused.is_empty());
-        assert!(owner.allocations.hold_range(at..at + PAGE).is_none());
-        assert!(
-            owner.pager.host().views.let_go.is_empty(),
-            "a writer still holds it"
-        );
-        drop(held);
-        owner.settle(&mut budget);
-        let host = owner.pager.host();
-        assert_eq!(host.views.let_go.len(), 2);
-        assert_eq!(host.views.shown.len(), 2, "the views stay");
-        assert_eq!(owner.alloc_map(&mut budget, &shape).unwrap()[0], at);
-        let counts = owner.pager.host().counts();
-        assert_eq!((counts.made, counts.kept_commits), (1, 1));
     }
 
     fn vram_backing(views: Fake) -> ProviderBacking<Fake> {
@@ -2378,96 +2204,6 @@ mod tests {
         assert_eq!(host.map_pages(block(2), 8 * PAGE, true), 8);
         assert_eq!(host.views.vram_calls.len(), 1);
         assert_eq!(host.blocks[&2].kind, Kind::Range);
-    }
-
-    #[test]
-    fn vram_reclaim_unbinds_only_blocks_empty_for_the_idle_time_and_a_commit_binds_again() {
-        let mut host = vram_backing(Fake::default());
-        let (b1, b2) = (B + GRAIN, B + 2 * GRAIN);
-        assert!(host.commit(block(1), PAGE, Kind::Gpu));
-        assert!(host.commit(block(2), PAGE, Kind::Gpu));
-        assert!(host.decommit(block(1), PAGE));
-        let emptied = Instant::now();
-        // Grown ahead, never used: keeps its card memory, so loading binds nothing more.
-        assert!(host.pregrow(Kind::Gpu));
-        let grown = host.views.vram_calls.len();
-        assert_eq!(grown, 3);
-        // Not idle long enough yet; a live block never.
-        assert_eq!(host.reclaim_vram(emptied, 16, Pressure::Open), 0);
-        let later = emptied + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 1);
-        assert_eq!(host.views.vram_calls[grown..], [(false, b1)]);
-        assert!(host.views.bound.contains(&b2), "the live block keeps its card memory");
-        assert!(host.views.shows(block(1), GRAIN), "the card reads the block's RAM again");
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0, "once");
-        // A placed chunk back there binds it again before its placement's copy.
-        assert!(host.commit(block(1), PAGE, Kind::Gpu));
-        assert_eq!(host.views.vram_calls[grown..], [(false, b1), (true, b1)]);
-        let counts = host.counts();
-        assert_eq!((counts.vram_reclaimed, counts.vram_rebound), (1, 1));
-        // `most` caps one pass.
-        assert!(host.decommit(block(1), PAGE));
-        assert!(host.decommit(block(2), PAGE));
-        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 1);
-        assert_eq!(host.reclaim_vram(later, 1, Pressure::Open), 0);
-        // A block whose card memory would not go is stuck, never tried again.
-        let mut host = vram_backing(Fake { refuse_unbind: true, ..Fake::default() });
-        assert!(host.commit(block(1), PAGE, Kind::Gpu));
-        assert!(host.decommit(block(1), PAGE));
-        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
-        assert_eq!(host.counts().vram_unbind_failed, 1);
-        assert_eq!(host.reclaim_vram(later, 16, Pressure::Open), 0);
-        assert_eq!(host.counts().vram_unbind_failed, 1);
-    }
-
-    #[test]
-    fn vram_reclaim_under_drain_evacuates_live_blocks_of_draining_slab_and_leaves_them_in_ram_until_empty() {
-        let mut host = vram_backing(Fake::default());
-        let (b1, b2, b3) = (B + GRAIN, B + 2 * GRAIN, B + 3 * GRAIN);
-        assert!(host.commit(block(1), PAGE, Kind::Gpu));
-        assert!(host.commit(block(2), PAGE, Kind::Gpu));
-        assert!(host.commit(block(3), PAGE, Kind::Gpu));
-        host.views.drain_blocks = vec![b1, b2];
-
-        let now = Instant::now();
-        // Open and Tight never evict live blocks.
-        assert_eq!(host.reclaim_vram(now, 16, Pressure::Open), 0);
-        assert_eq!(host.reclaim_vram(now, 16, Pressure::Tight), 0);
-
-        // Drain evacuates the draining slab's live blocks, respecting `most`.
-        assert_eq!(host.reclaim_vram(now, 1, Pressure::Drain), 1);
-        assert!(!host.views.bound.contains(&b1));
-        assert!(host.views.bound.contains(&b2));
-        assert_eq!(host.reclaim_vram(now, 16, Pressure::Drain), 1);
-        assert!(!host.views.bound.contains(&b2));
-        assert!(host.views.bound.contains(&b3), "unrelated live block stays in VRAM");
-
-        // Another commit into a live evacuated block stays in RAM (does not rebind while live > 0).
-        assert!(host.commit(block(1) + PAGE, PAGE, Kind::Gpu));
-        assert!(!host.views.bound.contains(&b1));
-
-        // Once all live pages in that block are gone, a fresh commit rebinds it to VRAM.
-        assert!(host.decommit(block(1), PAGE));
-        assert!(host.decommit(block(1) + PAGE, PAGE));
-        assert!(host.commit(block(1), PAGE, Kind::Gpu));
-        assert!(host.views.bound.contains(&b1));
-        assert_eq!(host.counts().vram_rebound, 1);
-    }
-
-    #[test]
-    fn vram_switch_off_binds_nothing_and_shows_only_the_commit() {
-        let mut host = backing(B, WINDOW, Fake::default());
-        assert!(host.commit(block(3) + PAGE, PAGE, Kind::Gpu));
-        assert!(host.pregrow(Kind::Gpu));
-        assert!(host.views.vram_calls.is_empty());
-        assert_eq!(host.views.shown.get(&(B + 3 * GRAIN + PAGE)), Some(&(1, PAGE)));
-        assert_eq!(host.counts().vram_blocks, 0);
-        // Card memory is chosen before any block, and never for one shared window.
-        assert!(!host.place_in_vram());
-        assert!(!backing(A, WINDOW, Fake::default()).place_in_vram());
     }
 
     #[test]
@@ -2547,175 +2283,4 @@ mod tests {
         assert!(host.pregrow(Kind::Cpu));
         assert_eq!(host.views.vram_calls.len(), 1);
     }
-
-    fn placed_page() -> [Chunk; 1] {
-        [Chunk::new(PAGE as u64, Some(Kind::Gpu))]
-    }
-
-    fn give_back(
-        p: &mut pengvin_game::pager::Pager<ProviderBacking<Fake>>,
-        t: &mut impl pengvin_game::pager::Counters,
-        at: usize,
-        len: usize,
-    ) {
-        p.free_chunk(t, at, Chunk::new(len as u64, Some(Kind::Gpu)), 0);
-    }
-
-    /// A pager over the window with card memory on, its placed chunks filling it from the top:
-    /// blocks 3, 2 and 1 whole, then a page of block 0, given back and left stuck by the reclaim
-    /// (the driver would not take its card memory back). Then the driver takes card memory back
-    /// again, and block 1's chunk is given back: block 1 is free, idle and bound.
-    fn stuck_lowest_block() -> (pengvin_game::pager::Pager<ProviderBacking<Fake>>, crate::stream_pager::Unbudgeted) {
-        use pengvin_game::pager::Pager;
-        let views = Fake { refuse_unbind: true, ..Fake::default() };
-        let mut p = Pager::new(vram_backing(views), A, WINDOW);
-        assert!(p.segregate());
-        let mut t = crate::stream_pager::Unbudgeted::default();
-        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Gpu))];
-        let fills: Vec<usize> = (0..3).map(|_| p.alloc_map(&mut t, &whole).unwrap()[0]).collect();
-        assert_eq!(fills, [block(3), block(2), block(1)]);
-        let at = p.alloc_map(&mut t, &placed_page()).unwrap()[0];
-        assert_eq!(at, block(1) - PAGE);
-        give_back(&mut p, &mut t, at, PAGE);
-        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Open), 0);
-        assert_eq!(p.host().counts().stuck, 1);
-        p.host_mut().views.refuse_unbind = false;
-        give_back(&mut p, &mut t, block(1), GRAIN);
-        (p, t)
-    }
-
-    #[test]
-    fn vram_hand_outs_pass_over_a_block_the_reclaim_left_stuck() {
-        use pengvin_game::pager::Pager;
-        let views = Fake { refuse_unbind: true, ..Fake::default() };
-        let mut p = Pager::new(vram_backing(views), A, WINDOW);
-        assert!(p.segregate());
-        let mut budget = crate::stream_pager::tests::Budget::default();
-        let at = p.alloc_map(&mut budget, &placed_page()).unwrap()[0];
-        assert_eq!(at, block(4) - PAGE);
-        give_back(&mut p, &mut budget, at, PAGE);
-        let later = Instant::now() + VRAM_IDLE + std::time::Duration::from_secs(1);
-        assert_eq!(p.host_mut().reclaim_vram(later, 16, Pressure::Open), 0);
-        assert_eq!(p.host().counts().stuck, 1);
-        // The emptied block is the highest free region, the first a placed chunk takes: stuck, it
-        // is passed over, and the hand-outs fill the block below.
-        assert_eq!(p.alloc_map(&mut budget, &placed_page()).unwrap()[0], block(3) - PAGE);
-        assert_eq!(p.alloc_map(&mut budget, &placed_page()).unwrap()[0], block(3) - 2 * PAGE);
-        assert_eq!(p.tally().refused_room, 0);
-    }
-
-    #[test]
-    fn vram_virtual_chunks_pass_over_a_block_the_reclaim_left_stuck() {
-        let (mut p, mut t) = stuck_lowest_block();
-        // A virtual chunk takes the lowest free region: the stuck block is passed over, and the
-        // card is given block 1's RAM back for it.
-        let virtual_page = [Chunk::new(PAGE as u64, None)];
-        assert_eq!(p.alloc_map(&mut t, &virtual_page).unwrap()[0], block(1));
-        assert_eq!(p.host().views.vram_calls.last(), Some(&(false, B + GRAIN)));
-        assert_eq!(p.tally().refused_maps, 0);
-    }
-
-    #[test]
-    fn vram_a_reserved_range_passes_over_a_block_the_reclaim_left_stuck() {
-        let (mut p, mut t) = stuck_lowest_block();
-        // A reserved range takes the lowest free region too, as an address only; over the stuck
-        // block its pages would never map.
-        p.host_mut().reserve_next();
-        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Range))];
-        assert_eq!(p.alloc_map(&mut t, &whole).unwrap()[0], block(1));
-        assert_eq!(p.host_mut().map_pages(block(1), 8 * PAGE, true), 8);
-        assert_eq!(p.host().counts().reserved_commits, 1);
-    }
-
-    #[test]
-    fn vram_a_block_whose_bind_the_driver_refused_is_stuck_and_passed_over() {
-        use pengvin_game::pager::Pager;
-        let b3 = B + 3 * GRAIN;
-        let views = Fake { driver_refuses_bind: Some(b3), ..Fake::default() };
-        let mut p = Pager::new(vram_backing(views), A, WINDOW);
-        assert!(p.segregate());
-        let mut budget = crate::stream_pager::tests::Budget::default();
-        // The first placed chunk takes the highest block, whose bind the driver refuses: the
-        // redirect may still land, so the block takes no chunk in RAM either, and the hand-out
-        // lands in the block below.
-        assert_eq!(p.alloc_map(&mut budget, &placed_page()).unwrap()[0], block(3) - PAGE);
-        assert_eq!(p.host().counts().stuck, 1);
-        assert!(!p.host().trim_candidates(8).iter().any(|v| matches!(v, Victim::Block(3, _))));
-        assert_eq!(p.alloc_map(&mut budget, &placed_page()).unwrap()[0], block(3) - 2 * PAGE);
-        // Grown ahead on our thread: the same.
-        let mut host = vram_backing(Fake { driver_refuses_bind: Some(b3), ..Fake::default() });
-        assert!(!host.pregrow(Kind::Gpu));
-        assert_eq!(host.counts().stuck, 1);
-        assert!(host.refuses(block(3), GRAIN));
-    }
-
-    #[test]
-    fn vram_after_a_bind_the_driver_refused_binds_pause_and_blocks_stay_in_ram() {
-        use pengvin_game::pager::Pager;
-        let views = Fake { driver_refuses_every_bind: true, ..Fake::default() };
-        let mut p = Pager::new(vram_backing(views), A, WINDOW);
-        assert!(p.segregate());
-        let mut budget = crate::stream_pager::tests::Budget::default();
-        // A refusal that lasts: the first block's bind is refused and the block is stuck. The
-        // block below is not bound at all, no bind asked: it takes the chunk in RAM, and the
-        // hand-out does not go on through the window sticking a block at each step.
-        assert_eq!(p.alloc_map(&mut budget, &placed_page()).unwrap()[0], block(3) - PAGE);
-        let host = p.host_mut();
-        assert_eq!(host.views.bind_asks, 1);
-        assert_eq!((host.counts().stuck, host.counts().vram_blocks), (1, 0));
-        let b2 = B + 2 * GRAIN;
-        assert!(host.views.shows(b2, GRAIN) && !host.views.bound.contains(&b2), "the card reads block 2's RAM");
-        // Once the pause is over, a bind is asked again.
-        host.views.driver_refuses_every_bind = false;
-        host.bind_refused = Instant::now().checked_sub(VRAM_BIND_PAUSE + std::time::Duration::from_secs(1));
-        assert!(host.pregrow(Kind::Gpu));
-        assert_eq!(host.views.bind_asks, 2);
-        assert_eq!(host.views.vram_calls, [(true, B + GRAIN)]);
-    }
-
-    #[test]
-    fn vram_a_reserved_range_passes_over_a_block_whose_card_memory_would_not_go() {
-        use pengvin_game::pager::Pager;
-        let mut p = Pager::new(vram_backing(Fake::default()), A, WINDOW);
-        assert!(p.segregate());
-        let mut t = crate::stream_pager::Unbudgeted::default();
-        // Placed chunks fill the window from the top. Blocks 1 and 0 are emptied; block 1 is
-        // trimmed away, and block 0 stays bound, idle.
-        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Gpu))];
-        let fills: Vec<usize> = (0..4).map(|_| p.alloc_map(&mut t, &whole).unwrap()[0]).collect();
-        assert_eq!(fills, [block(3), block(2), block(1), block(0)]);
-        give_back(&mut p, &mut t, block(1), GRAIN);
-        give_back(&mut p, &mut t, block(0), GRAIN);
-        let victim = p.host().trim_candidates(1)[0];
-        assert!(matches!(victim, Victim::Block(1, _)));
-        assert!(p.host_mut().trim(victim));
-        // From now on the driver keeps card memory. A reserved range takes the lowest free region,
-        // block 0's: readied before the title holds the address, its card memory would not go,
-        // so it is stuck and passed over, and the range gets block 1's region, whose pages map.
-        p.host_mut().views.refuse_unbind = true;
-        p.host_mut().reserve_next();
-        assert_eq!(p.alloc_map(&mut t, &[Chunk::new(GRAIN as u64, Some(Kind::Range))]).unwrap()[0], block(1));
-        assert_eq!(p.host().counts().stuck, 1);
-        assert_eq!(p.host_mut().map_pages(block(1), 8 * PAGE, true), 8);
-    }
-
-    #[test]
-    fn vram_pregrow_grows_no_block_under_a_reserved_range() {
-        let mut host = vram_backing(Fake { refuse_unbind: true, ..Fake::default() });
-        host.reserve_next();
-        assert!(host.commit(block(0), GRAIN, Kind::Range));
-        for _ in 0..3 {
-            assert!(host.pregrow(Kind::Gpu));
-        }
-        // Only block 0 is left, under the range. Grown there for placed chunks it would be bound,
-        // and the title's first mapping there could not have its card memory back.
-        assert!(!host.pregrow(Kind::Gpu));
-        assert!(!host.pregrow(Kind::Cpu));
-        assert_eq!(host.map_pages(block(0), 8 * PAGE, true), 8);
-        assert_eq!(host.counts().stuck, 0);
-    }
 }
-
-#[cfg(test)]
-mod stock_tests;

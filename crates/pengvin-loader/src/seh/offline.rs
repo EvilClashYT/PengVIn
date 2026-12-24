@@ -6,6 +6,7 @@ use super::{Context, M128, RSP, RuntimeFunction, UNW_FLAG_NHANDLER};
 pub struct Frames {
     base: u64,
     size: u64,
+    timestamp: u32,
     file: Vec<u8>,
     sections: Vec<(u32, u32, u32)>,
     functions: Vec<RuntimeFunction>,
@@ -41,7 +42,8 @@ impl Frames {
         let file = std::fs::read(path).ok()?;
         let info = pengvin_pe::ImageInfo::parse(&file).ok()?;
         let sections = info.sections.iter().map(|s| (s.rva, s.file_offset, s.file_size)).collect();
-        let mut frames = Self { base, size: u64::from(info.size_of_image), file, sections, functions: Vec::new() };
+        let size = u64::from(info.size_of_image);
+        let mut frames = Self { base, size, timestamp: info.timestamp, file, sections, functions: Vec::new() };
         let dir = pengvin_pe::layout::data_directory_offset(&frames.file, EXCEPTION_DIRECTORY)?;
         let rva = pengvin_pe::layout::read_u32(&frames.file, dir)?;
         let count = pengvin_pe::layout::read_u32(&frames.file, dir + 4)? as usize / size_of::<RuntimeFunction>();
@@ -74,6 +76,10 @@ impl Frames {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    pub fn timestamp(&self) -> u32 {
+        self.timestamp
     }
 
     pub fn holds(&self, pc: u64) -> bool {

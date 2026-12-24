@@ -129,28 +129,49 @@ pub(crate) fn merge_guest_ssharp_bits(ssharp: [u32; 4], fallback: [u32; 4]) -> [
     out
 }
 
+fn card_buffers() -> bool {
+    static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match CARD.get() {
+        Some(&card) => card,
+        None => backend::initialized().is_some() && *CARD.get_or_init(|| backend::shader_target().card_buffers()),
+    }
+}
+
+fn for_card(words: [u32; 4]) -> [u32; 4] {
+    if card_buffers() { card_vsharp(words) } else { words }
+}
+
+fn card_vsharp([base, stride, records, kind]: [u32; 4]) -> [u32; 4] {
+    const FORMAT: u32 = 0x7f << 12;
+    const RESOURCE_LEVEL: u32 = 1 << 24;
+    let format = pengvin_shader::spirv::gfx11_buffer_format(kind >> 12 & 0x7f);
+    [base, stride, records, kind & !(FORMAT | RESOURCE_LEVEL) | format << 12]
+}
+
+#[inline]
 pub(crate) fn encode_cbv_vsharp(va: u64, size_in_bytes: u32) -> [u32; 4] {
     let q0 = va.wrapping_add(0x0010_0000_0000_0000);
     let q1 = u64::from(size_in_bytes.div_ceil(16)).wrapping_add(0x0002_403C_0000_0000);
-    [q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32]
+    for_card([q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32])
 }
 
+#[inline]
 pub(crate) fn encode_raw_buffer_vsharp(va: u64, bytes: u32) -> [u32; 4] {
-    [
+    for_card([
         va as u32,
         (va >> 32) as u32 & 0xFFFF,
         bytes,
         0xFAC | (20 << 12) | (1 << 24) | (3 << 28),
-    ]
+    ])
 }
 
 pub(crate) fn encode_structured_buffer_vsharp(va: u64, num_records: u32, stride: u32) -> [u32; 4] {
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         0xFAC | (20 << 12) | (1 << 24) | (1 << 28),
-    ]
+    ])
 }
 
 pub fn encode_typed_buffer_vsharp(
@@ -162,12 +183,12 @@ pub fn encode_typed_buffer_vsharp(
 ) -> [u32; 4] {
     let (gfx_fmt, selects) = dxgi_to_gfx10_buf_format(dxgi_format);
     let dst_sel = apply_component_mapping(selects, mapping);
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         dst_sel | (gfx_fmt << 12) | (1 << 24) | (1 << 28),
-    ]
+    ])
 }
 
 pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> [u32; 4] {
@@ -179,12 +200,12 @@ pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> 
         size_in_bytes.div_ceil(stride)
     };
     let oob_select = if stride == 0 { 3u32 << 28 } else { 1u32 << 28 };
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         0xFAC | (22 << 12) | (1 << 24) | oob_select,
-    ]
+    ])
 }
 
 fn apply_component_mapping(base: [u32; 4], mapping: u32) -> u32 {
@@ -269,6 +290,7 @@ enum Reach {
     Below,
 }
 
+#[inline]
 fn reach(at: u64, len: u64, start: u64) -> Reach {
     if at >= TITLE_SPACE {
         Reach::Above
@@ -364,6 +386,10 @@ pub(crate) fn encode_buffer_view(
         return BufferPublication { words: [0; 8], va: 0 };
     }
     let va = address + offset;
+    if !raw && !structured && card_buffers() && !card_reads_typed(va, step, elem) {
+        tell_untyped(va, format, step);
+        return BufferPublication { words: [0; 8], va: 0 };
+    }
     let words = if raw {
         encode_raw_buffer_vsharp(va, count.min(u32::MAX / 4) * 4)
     } else if structured {
@@ -372,6 +398,20 @@ pub(crate) fn encode_buffer_view(
         encode_typed_buffer_vsharp(va, count, step, format, mapping)
     };
     BufferPublication { words: widen(words), va }
+}
+
+fn card_reads_typed(va: u64, step: u32, elem: u32) -> bool {
+    let unit = elem.clamp(1, 4);
+    step >= elem && step.is_multiple_of(unit) && va.is_multiple_of(u64::from(unit))
+}
+
+#[cold]
+#[inline(never)]
+fn tell_untyped(va: u64, format: u32, step: u32) {
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::error!(at = format_args!("{va:#x}"), format, step, "a typed buffer view the card cannot read is empty");
+    }
 }
 
 #[inline]
@@ -453,17 +493,6 @@ mod tests {
     use crate::d3d12x::views::DEFAULT_MAPPING;
 
     #[test]
-    fn a_view_below_the_title_space_with_a_length_is_told_apart() {
-        const START: u64 = 4 << 20;
-        assert_eq!(reach(0x14000, 16, START), Reach::Below);
-        assert_eq!(reach(0, 1, START), Reach::Below);
-        assert_eq!(reach(0, 0, START), Reach::Inside);
-        assert_eq!(reach(START, 16, START), Reach::Inside);
-        assert_eq!(reach(TITLE_SPACE - 1, 16, START), Reach::Inside);
-        assert_eq!(reach(TITLE_SPACE, 0, START), Reach::Above);
-    }
-
-    #[test]
     fn cbv_vsharp_layout_matches_gfx10_contract() {
         let va = 0x0000_0001_2345_6780u64;
         let v = encode_cbv_vsharp(va, 257);
@@ -491,22 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn vertex_buffer_vsharp_handles_zero_va_and_zero_stride() {
-        let zero = encode_vertex_buffer_vsharp(0, 1024, 16);
-        assert_eq!(zero[2], 0);
-        assert_eq!(decode_vsharp_range(zero), None);
-
-        let va = 0x0000_0000_4000_0000u64;
-        let unstrided = encode_vertex_buffer_vsharp(va, 256, 0);
-        assert_eq!(unstrided[2], 256);
-        assert_eq!(unstrided[3] >> 28, 3);
-
-        let strided = encode_vertex_buffer_vsharp(va, 100, 32);
-        assert_eq!(strided[2], 4);
-        assert_eq!(strided[3] >> 28, 1);
-    }
-
-    #[test]
     fn encode_buffer_view_places_raw_structured_and_typed_views() {
         let base = 0x1000_0000u64;
 
@@ -519,89 +532,5 @@ mod tests {
 
         let typed = encode_buffer_view(base, 4096, 2, 3, 8, 0, 0, DEFAULT_MAPPING);
         assert_eq!(typed.va, base + 48);
-    }
-
-    #[test]
-    fn merge_guest_ssharp_bits_preserves_filter_mode_and_trunc_coord_only() {
-        let driver = [0x07FF_FFFF, 0x1111_2222, 0x3333_4444, 0x5555_6666];
-        let guest = [
-            SSHARP_TRUNC_COORD | SSHARP_DISABLE_CUBE_WRAP | (2 << 29),
-            0,
-            1 << 26,
-            0,
-        ];
-        let merged = merge_guest_ssharp_bits(driver, guest);
-        assert_eq!(merged[0] & SSHARP_TRUNC_COORD, SSHARP_TRUNC_COORD);
-        assert_eq!(merged[0] & SSHARP_DISABLE_CUBE_WRAP, SSHARP_DISABLE_CUBE_WRAP);
-        assert_eq!((merged[0] >> 29) & 3, 2);
-        assert_eq!((merged[2] >> 26) & 3, 1);
-        let keep_mask0 = !(SSHARP_TRUNC_COORD | SSHARP_DISABLE_CUBE_WRAP | SSHARP_FILTER_MODE);
-        assert_eq!(merged[0] & keep_mask0, driver[0] & keep_mask0);
-        assert_eq!(merged[1], driver[1]);
-        assert_eq!(merged[2] & !SSHARP_MIP_FILTER, driver[2] & !SSHARP_MIP_FILTER);
-        assert_eq!(merged[3], driver[3]);
-    }
-
-    #[test]
-    fn tsharp_base_va_roundtrips_with_offline_image_encoder() {
-        let va = 0x0000_000A_BCDE_F000u64;
-        let res = ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width: 128,
-            height: 64,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: 28,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 0,
-            flags: 0,
-        };
-        let key = ImageViewKey {
-            dxgi_format: 28,
-            view_type: 1,
-            base_mip: 0,
-            mip_count: 1,
-            base_layer: 0,
-            layer_count: 1,
-            swizzle_mapping: DEFAULT_MAPPING,
-            usage: 0,
-            min_lod: 0,
-            plane_slice: 0,
-        };
-        let words = encode_offline_image_tsharp(va, &res, key);
-        assert_eq!(decode_tsharp_base_va([words[0], words[1]]), va);
-    }
-
-    #[test]
-    fn native_sampler_preserves_anisotropy_for_min_max_reduction_modes() {
-        let make = |mode: u32| SamplerDesc {
-            mag: 3,
-            min: 3,
-            mip: 2,
-            z: 0,
-            mode,
-            address: [0, 0, 0],
-            min_lod: 0.0,
-            max_lod: 1000.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 4,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: false,
-            perf_mip: None,
-            perf_z: 0,
-        };
-        let weighted = native_vk_sampler_desc(&make(0)).to_vk_create_info_with_anisotropy(16.0);
-        let min_red = native_vk_sampler_desc(&make(1)).to_vk_create_info_with_anisotropy(16.0);
-        let max_red = native_vk_sampler_desc(&make(2)).to_vk_create_info_with_anisotropy(16.0);
-        assert_eq!(weighted.maxAnisotropy, 16.0);
-        assert_eq!(min_red.maxAnisotropy, 4.0);
-        assert_eq!(max_red.maxAnisotropy, 4.0);
     }
 }

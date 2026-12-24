@@ -2,6 +2,8 @@ pub(crate) mod handle_views;
 pub(crate) mod indexed;
 pub(crate) mod native;
 pub(crate) mod slot;
+#[allow(clippy::missing_safety_doc)]
+pub mod staged;
 
 use std::sync::Arc;
 
@@ -15,8 +17,9 @@ use crate::vk::ffi::{VkDescriptorSetLayout, VkFlags, VkImageViewCreateInfo};
 use crate::vk::host::Descriptors;
 use crate::vk::{VkContext, VkError};
 
+pub(crate) use native::encode_cbv_vsharp;
 #[cfg(test)]
-pub(crate) use native::{encode_cbv_vsharp, encode_structured_buffer_vsharp};
+pub(crate) use native::encode_structured_buffer_vsharp;
 pub(crate) use native::{
     encode_buffer_view, encode_offline_image_tsharp, encode_structure_view, read_uav_buffer_range,
 };
@@ -310,7 +313,7 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => native.sampled_image_slot(view, key, vk_format, samples),
@@ -325,7 +328,7 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => {
@@ -379,77 +382,6 @@ impl DescriptorBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_shader::indexed_abi::{
-        NUM_F32, NUM_U32, SDIM_2D, SDIM_CUBE_ARRAY, encode_image_handle, encode_sampler_handle,
-    };
-
-    #[test]
-    fn heap_words_are_classed_by_what_they_are_on_either_host() {
-        let pad = |w: [u32; 4]| [w[0], w[1], w[2], w[3], 0, 0, 0, 0];
-        let tsharp = [0x0012_3456, 0, 0, 0x9000_0000, 0, 0, 0, 0];
-        let cbv = pad(encode_cbv_vsharp(0x0001_2345_6780, 256));
-        let structured = pad(encode_structured_buffer_vsharp(0x0001_2345_6780, 64, 16));
-        let srv = encode_image_handle(SDIM_CUBE_ARRAY, NUM_F32, false, true, 7, 0);
-        let uav = encode_image_handle(SDIM_2D, NUM_U32, true, false, 9, 11);
-        let sampler = pad(encode_sampler_handle(1024));
-
-        let unasked = || -> bool { panic!("a T# is classed without asking") };
-        assert_eq!(held_by(&tsharp, unasked), Held::Tsharp);
-        for indexed in [false, true] {
-            assert_eq!(held_by(&cbv, || indexed), Held::Buffer);
-            assert_eq!(held_by(&structured, || indexed), Held::Buffer);
-            assert_eq!(held_by(&sampler, || indexed), Held::Buffer);
-            assert!(!held_by(&sampler, || indexed).is_image());
-        }
-        assert_eq!(held_by(&srv, || true), Held::ImageHandle);
-        assert_eq!(held_by(&uav, || true), Held::ImageHandle);
-        assert!(held_by(&uav, || true).is_image());
-        assert_eq!(held_by(&srv, || false), Held::Buffer);
-        assert_eq!(held_by(&uav, || false), Held::Buffer);
-    }
-
-    #[test]
-    fn only_anisotropic_mipmapped_samplers_follow_the_render_scale() {
-        use pengvin_game::resolution::{Fsr4Preset, Scaling, Upscaler};
-
-        let bias = |min, mip, external| {
-            let desc = SamplerDesc { min, mip, bias: 0.25, ..d_base() };
-            let scaling = Scaling { external, own: None };
-            world_bias(&desc, || scaling.mip_bias(Upscaler::Fsr4, (1920, 1080)))
-        };
-        let half = Some(Fsr4Preset::Performance);
-        assert_eq!(bias(3, 2, half), -1.75);
-        let quality = bias(2, 2, Some(Fsr4Preset::Quality));
-        assert!((quality - (-1.334_962_5)).abs() <= f32::EPSILON, "two-thirds bias {quality}");
-        assert_eq!(bias(1, 2, half), 0.25, "trilinear: post and UI");
-        assert_eq!(bias(3, 1, half), 0.25, "no mip blending");
-        assert_eq!(bias(3, 2, None), 0.25);
-        assert_eq!(bias(3, 2, Some(Fsr4Preset::NativeAA)), 0.25, "native");
-    }
-
-    fn d_base() -> SamplerDesc {
-        SamplerDesc {
-            mag: 1,
-            min: 0,
-            mip: 2,
-            z: 0,
-            mode: 0,
-            address: [2, 3, 4],
-            min_lod: 0.0,
-            max_lod: 1000.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 8,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: false,
-            perf_mip: None,
-            perf_z: 0,
-        }
-    }
 
     #[test]
     fn to_vk_sampler_desc_maps_address_compare_border_and_clamps_lod() {

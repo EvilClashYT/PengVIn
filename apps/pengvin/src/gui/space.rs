@@ -3,8 +3,10 @@
 
 use std::path::PathBuf;
 
+use pengvin_gui::locale::en;
+
 use super::view::{bytes, s};
-use super::{App, post};
+use super::{App, post, worded};
 use crate::space::{self, Cleanup, Confirmed};
 
 #[derive(Default)]
@@ -22,14 +24,6 @@ fn size(count: u64) -> String {
         format!("{:.1} GB", count as f64 / (1u64 << 30) as f64)
     } else {
         bytes(count)
-    }
-}
-
-fn files(count: usize) -> String {
-    if count == 1 {
-        "1 file".to_owned()
-    } else {
-        format!("{count} files")
     }
 }
 
@@ -106,22 +100,33 @@ impl App {
 
     fn show_cleanup(&self, cleanup: Cleanup) {
         let ui = self.app();
-        let (title, what) = if cleanup.is_builds() {
-            (
-                "Remove earlier builds?",
-                "earlier builds of PengVIn and its mods; the next update builds them again",
-            )
-        } else {
-            ("Remove old run logs?", "logs of every run but the newest")
+        // Whole sentences for one file and for more, so each translates as it reads.
+        let (title, detail) = match (cleanup.is_builds(), cleanup.files == 1) {
+            (true, true) => (
+                en("Remove earlier builds?"),
+                en("Frees {size} in {folder}: 1 file, earlier builds of PengVIn and its mods; the next update builds them again. Nothing outside it is touched."),
+            ),
+            (true, false) => (
+                en("Remove earlier builds?"),
+                en("Frees {size} in {folder}: {count} files, earlier builds of PengVIn and its mods; the next update builds them again. Nothing outside it is touched."),
+            ),
+            (false, true) => (
+                en("Remove old run logs?"),
+                en("Frees {size} in {folder}: 1 file, logs of every run but the newest. Nothing outside it is touched."),
+            ),
+            (false, false) => (
+                en("Remove old run logs?"),
+                en("Frees {size} in {folder}: {count} files, logs of every run but the newest. Nothing outside it is touched."),
+            ),
         };
+        let values = [
+            ("size", size(cleanup.bytes)),
+            ("folder", cleanup.folder().display().to_string()),
+            ("count", cleanup.files.to_string()),
+        ];
+        let values: Vec<(&str, &str)> = values.iter().map(|(name, value)| (*name, value.as_str())).collect();
         ui.set_cleanup_title(s(title));
-        ui.set_cleanup_detail(s(format!(
-            "Frees {} in {}: {}, {}. Nothing outside it is touched.",
-            size(cleanup.bytes),
-            cleanup.folder().display(),
-            files(cleanup.files),
-            what,
-        )));
+        ui.set_cleanup_detail(s(worded(&self.ui, detail, &values)));
         ui.set_cleanup_commands(s(cleanup.shown()));
         ui.set_cleanup_error(s(""));
         ui.set_cleanup_open(true);
@@ -176,14 +181,15 @@ impl App {
                     }) => {
                         app.state.borrow_mut().space.shown = None;
                         ui.set_cleanup_open(false);
-                        app.success(format!("Removed {}, {} freed", files(count), size(bytes)));
+                        let said = if count == 1 { en("Removed 1 file, {size} freed") } else { en("Removed {count} files, {size} freed") };
+                        app.success(worded(&app.ui, said, &[("count", &count.to_string()), ("size", &size(bytes))]));
                         app.measure_space();
                     }
                     Ok(Confirmed::Changed(Some(now))) => {
                         app.show_cleanup(now);
-                        ui.set_cleanup_error(s(
+                        ui.set_cleanup_error(s(en(
                             "What Remove would remove changed. Check the commands again.",
-                        ));
+                        )));
                     }
                     Ok(Confirmed::Changed(None)) => {
                         app.state.borrow_mut().space.shown = None;

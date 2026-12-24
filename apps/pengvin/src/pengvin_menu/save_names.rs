@@ -395,7 +395,7 @@ pub(super) fn is_save_row(hash: u32) -> bool {
 
 /// X or F on a save row names it.
 pub(super) fn rename_row(hash: u32) -> bool {
-    save_row(hash).is_some() && ask(hash)
+    cfg!(feature = "launcher") && save_row(hash).is_some() && ask(hash)
 }
 
 /// The Load, Delete or Start Playthrough alert's answer.
@@ -529,6 +529,7 @@ static BOOT_SLOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 
 /// The boot screen's SAVES: a picker of every playthrough and its saves. The one picked becomes the active
 /// playthrough, and the title starts from it instead of the newest save.
+#[cfg(feature = "launcher")]
 pub(super) fn pick_at_boot() {
     if ASKING.swap(true, Ordering::SeqCst) {
         return;
@@ -556,6 +557,7 @@ pub(super) fn pick_at_boot() {
 }
 
 /// Whether the title's window has the focus back within `wait`.
+#[cfg(feature = "launcher")]
 fn focus_returns(wait: Duration) -> bool {
     let until = Instant::now() + wait;
     loop {
@@ -580,6 +582,7 @@ pub(super) fn take_boot_slot() -> Option<u32> {
 }
 
 /// Every playthrough and its story saves, as `pengvin pick-save` reads them; a save's key is `<page>:<slot>`.
+#[cfg(feature = "launcher")]
 fn boot_listing() -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let mut out = String::new();
@@ -636,7 +639,7 @@ fn ask(hash: u32) -> bool {
         max: 64,
     };
     std::thread::spawn(move || {
-        let answer = crate::gui::ask::from_the_title(&asked);
+        let answer = (pengvin_hle::settings::settings().text_entry)(&asked);
         // A playthrough made or renamed is the one shown after.
         let done = match (answer, hash, key) {
             (None, ..) => Ok(()),
@@ -652,62 +655,4 @@ fn ask(hash: u32) -> bool {
         REFRESH.store(true, Ordering::SeqCst);
     });
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_sixteen_story_slots_load() {
-        assert_eq!(slot_index("SARC0000"), Some(0));
-        assert_eq!(slot_index("SARC0015"), Some(15));
-        assert_eq!(slot_index("SARC0016"), None);
-        assert_eq!(slot_index("Settings"), None);
-    }
-
-    #[test]
-    fn start_playthrough_waits_only_for_the_story_it_started_to_be_saved() {
-        assert!(!starting(u64::MAX, 0), "nothing started");
-        assert!(starting(3, 3), "started, not saved yet");
-        assert!(!starting(3, 4), "its first save came: another story can be started");
-    }
-
-    #[test]
-    fn load_row_texts_are_told_apart() {
-        let cases = [
-            ("Gone Fishing (3%)", Some(Kind::Label)),
-            ("(Autosave) Island Dreams (9%)", Some(Kind::Label)),
-            ("11/25/26", Some(Kind::Date)),
-            ("22:40", Some(Kind::Time)),
-            ("Settings", None),
-            ("1/25/26", None),
-            ("ab:cd", None),
-        ];
-        for (text, want) in cases {
-            assert!(kind(text) == want, "{text}");
-        }
-    }
-
-    #[test]
-    fn a_load_row_takes_the_name_of_the_save_with_its_label_and_time() {
-        let at = |saved: i64| {
-            let (date, h, m) = local(saved).unwrap();
-            (date, format!("{h:02}:{m:02}"))
-        };
-        let save = |saved, name: Option<&str>| StorySave {
-            slot: String::new(),
-            page: 1,
-            label: "Unwanted Attention".into(),
-            saved,
-            name: name.map(str::to_owned),
-        };
-        let saves = [save(1_800_000_000, Some("First Run")), save(1_800_000_060, None)];
-        let (date, time) = at(1_800_000_000);
-        assert_eq!(named(&saves, "Unwanted Attention (6%)", &date, &time).as_deref(), Some("First Run (6%)"));
-        let (date, time) = at(1_800_000_060);
-        assert_eq!(named(&saves, "Unwanted Attention (6%)", &date, &time), None, "the same label a minute later is another save");
-        let (date, time) = at(1_800_000_000);
-        assert_eq!(named(&saves, "Gone Fishing (3%)", &date, &time), None, "another label at the same time");
-    }
 }

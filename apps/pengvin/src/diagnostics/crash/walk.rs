@@ -6,7 +6,7 @@ use super::modules::{Code, Modules};
 const DEEPEST: usize = 128;
 
 pub struct Walked {
-    pub pcs: Vec<u64>,
+    pub frames: Vec<unwind::Registers>,
     pub end: &'static str,
 }
 
@@ -33,17 +33,17 @@ pub fn walk(modules: &Modules, from: Registers, stack: &dyn Fn(u64) -> Option<u6
         gpr: from.gpr,
         rip: from.rip,
     };
-    let mut pcs = Vec::new();
+    let mut frames = Vec::new();
     let mut exact = true;
     loop {
-        pcs.push(registers.rip);
-        if pcs.len() == DEEPEST {
+        frames.push(registers);
+        if frames.len() == DEEPEST {
             return Walked {
-                pcs,
+                frames,
                 end: "too deep",
             };
         }
-        let first = pcs.len() == 1;
+        let first = frames.len() == 1;
         let lookup = if exact {
             registers.rip
         } else {
@@ -56,14 +56,14 @@ pub fn walk(modules: &Modules, from: Registers, stack: &dyn Fn(u64) -> Option<u6
                 .map(|cfi| cfi.step(*bias, &mut registers, exact, stack, &mut rules))
             {
                 Some(Ok(Some(signal))) => Ok(signal),
-                Some(Ok(None)) => return Walked { pcs, end: "" },
+                Some(Ok(None)) => return Walked { frames, end: "" },
                 Some(Err(Fail::Cut)) => Err("stack cut"),
                 Some(Err(Fail::NoCfi)) | None => {
                     registers = before;
                     guess(first, &mut registers, stack)
                 }
             },
-            Some(Code::Title(frames)) => frames
+            Some(Code::Title(title)) => title
                 .step(&mut registers.gpr, &mut registers.rip, stack)
                 .map(|()| false),
             Some(Code::Other) => guess(first, &mut registers, stack),
@@ -71,17 +71,17 @@ pub fn walk(modules: &Modules, from: Registers, stack: &dyn Fn(u64) -> Option<u6
             None => Err("left the mapped code"),
         };
         match stepped {
-            Err(end) => return Walked { pcs, end },
-            Ok(_) if registers.rip == 0 => return Walked { pcs, end: "" },
+            Err(end) => return Walked { frames, end },
+            Ok(_) if registers.rip == 0 => return Walked { frames, end: "" },
             Ok(_) if registers.gpr[RSP] <= before.gpr[RSP] => {
                 return Walked {
-                    pcs,
+                    frames,
                     end: "stack did not advance",
                 };
             }
             Ok(_) if modules.at(registers.rip.wrapping_sub(1)).is_none() => {
                 return Walked {
-                    pcs,
+                    frames,
                     end: "left the mapped code",
                 };
             }

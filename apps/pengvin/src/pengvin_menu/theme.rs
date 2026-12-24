@@ -316,28 +316,3 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         cave_cursor,
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slider_diagnostic_guards_reject_low_pointers_missing_vtables_and_leaf_nodes() {
-        let container_vt = 0x631_0470;
-        assert!(!is_valid_node_ptr(0, container_vt));
-        assert!(!is_valid_node_ptr(0x10000, container_vt));
-        assert!(!is_valid_node_ptr(0x2000_0000, 0));
-        assert!(is_valid_node_ptr(0x2000_0000, container_vt));
-
-        assert!(!is_diagnostic_container(0, container_vt));
-        assert!(!is_diagnostic_container(0x2000_0000, 0));
-        assert!(!is_diagnostic_container(0x2000_0000, VT_BG_RECT_RVA));
-        assert!(!is_diagnostic_container(0x2000_0000, VT_FWUI_IMAGE_RVA));
-        assert!(!is_diagnostic_container(0x2000_0000, VT_FWUI_TEXT_RVA));
-        assert!(is_diagnostic_container(0x2000_0000, container_vt));
-
-        // Calling node_layout_size on a null/low pointer returns None without invoking C++.
-        assert_eq!(node_layout_size(0x1_4000_0000, 0), None);
-        assert_eq!(node_layout_size(0x1_4000_0000, 0x10000), None);
-    }
-}

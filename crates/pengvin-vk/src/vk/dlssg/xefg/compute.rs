@@ -13,11 +13,13 @@ struct Pipeline {
     sampler: Option<Sampler<'static>>,
 }
 
-fn typed_outputs(words: &[u32], hdr: bool) -> Vec<u32> {
+/// `bgra`: the generated image is BGRA, which SPIR-V has no name for, so the four-channel images go untyped.
+fn typed_outputs(words: &[u32], hdr: bool, bgra: bool) -> Vec<u32> {
     let mut code = words.to_vec();
     let mut at = 5;
     let mut extended = false;
     let mut need_extended = false;
+    let mut untyped = false;
     while at < code.len() {
         let op = code[at] & 65535;
         if op == 17 && code[at + 1] == 49 {
@@ -30,6 +32,10 @@ fn typed_outputs(words: &[u32], hdr: bool) -> Vec<u32> {
                     code[at + 8] = 11;
                     need_extended = true;
                 }
+                1 if bgra => {
+                    code[at + 8] = 0;
+                    untyped = true;
+                }
                 1 => code[at + 8] = 4,
                 _ => (),
             }
@@ -39,11 +45,15 @@ fn typed_outputs(words: &[u32], hdr: bool) -> Vec<u32> {
     if need_extended && !extended {
         code.splice(5..5, [0x20011, 49]);
     }
+    if untyped {
+        // StorageImageReadWithoutFormat and StorageImageWriteWithoutFormat; naming one twice is allowed.
+        code.splice(5..5, [0x20011, 55, 0x20011, 56]);
+    }
     code
 }
 
 impl Pipeline {
-    fn new(ctx: &'static VkContext, kernel: &Kernel, hdr: bool) -> Result<Self, VkError> {
+    fn new(ctx: &'static VkContext, kernel: &Kernel, hdr: bool, bgra: bool) -> Result<Self, VkError> {
         let program = kernel.program;
         let push = VkPushConstantRange {
             stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -73,7 +83,7 @@ impl Pipeline {
         } else {
             None
         };
-        let pass = Pass::new(layout, &typed_outputs(&program.words, hdr))?;
+        let pass = Pass::new(layout, &typed_outputs(&program.words, hdr, bgra))?;
         Ok(Self { pass, sampler })
     }
 }
@@ -81,6 +91,7 @@ impl Pipeline {
 pub(super) struct Compute {
     ctx: &'static VkContext,
     hdr: bool,
+    bgra: bool,
     pipelines: BTreeMap<u32, Pipeline>,
     images: BTreeMap<usize, OwnImage>,
     arrays: BTreeMap<usize, VkImageView>,
@@ -97,10 +108,11 @@ impl Drop for Compute {
 }
 
 impl Compute {
-    pub fn new(ctx: &'static VkContext, hdr: bool) -> Self {
+    pub fn new(ctx: &'static VkContext, hdr: bool, bgra: bool) -> Self {
         Self {
             ctx,
             hdr,
+            bgra,
             pipelines: BTreeMap::new(),
             images: BTreeMap::new(),
             arrays: BTreeMap::new(),
@@ -247,7 +259,7 @@ impl Compute {
                         self.pipelines.entry(kernel.program.id)
                     {
                         e.insert(
-                            Pipeline::new(self.ctx, kernel, self.hdr).map_err(|e| e.to_string())?,
+                            Pipeline::new(self.ctx, kernel, self.hdr, self.bgra).map_err(|e| e.to_string())?,
                         );
                     }
                 }
@@ -298,6 +310,7 @@ impl Compute {
         );
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         cmd: VkCommandBuffer,
@@ -305,6 +318,7 @@ impl Compute {
         ops: &mut [Op],
         tensors: Vec<Tensor>,
         count: usize,
+        pen: &Pen,
         mut emit: impl FnMut(),
     ) -> Result<(), String> {
         if !tensors.is_empty() {
@@ -314,7 +328,7 @@ impl Compute {
             self.init(cmd, tensors, ops)?;
         }
         if count == 1 {
-            self.encode(cmd, external, ops)?;
+            self.encode(cmd, external, ops, pen)?;
             emit();
             return Ok(());
         }
@@ -335,7 +349,7 @@ impl Compute {
             let pass = motion.pass();
             let Op::Run(d) = &pass else { unreachable!() };
             let pipeline =
-                Pipeline::new(self.ctx, &d.kernel, self.hdr).map_err(|e| e.to_string())?;
+                Pipeline::new(self.ctx, &d.kernel, self.hdr, self.bgra).map_err(|e| e.to_string())?;
             let buffer = self
                 .buffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &[])
                 .map_err(|e| e.to_string())?;
@@ -343,18 +357,18 @@ impl Compute {
             self.buffers.insert(flow::OUTPUT, buffer);
             self.retime = Some(pass);
         }
-        self.encode(cmd, external, shared)?;
+        self.encode(cmd, external, shared, pen)?;
         for k in 1..=count {
             if k > 1 {
-                self.encode(cmd, external, &[Op::Clear(motion.depth)])?;
+                self.encode(cmd, external, &[Op::Clear(motion.depth)], pen)?;
             }
             let t = k as f32 / (count + 1) as f32;
             let pass = self.retime.as_mut().unwrap();
             motion.position(frames, pass, t);
             if t != 0.5 {
-                self.encode(cmd, external, self.retime.as_slice())?;
+                self.encode(cmd, external, self.retime.as_slice(), pen)?;
             }
-            self.encode(cmd, external, frames)?;
+            self.encode(cmd, external, frames, pen)?;
             emit();
         }
         Ok(())
@@ -364,9 +378,11 @@ impl Compute {
         cmd: VkCommandBuffer,
         external: [VkImageView; 8],
         ops: &[Op],
+        pen: &Pen,
     ) -> Result<(), String> {
         let vk = &self.ctx.dev;
         for op in ops {
+            pen.rest(cmd);
             barrier(self.ctx, cmd, &[]);
             let (kernel, groups, views, push) = match op {
                 Op::Clear(i) => {
@@ -428,6 +444,7 @@ impl Compute {
                     }
                 }
             }
+            pen.own(cmd, *b"XeFG", program.id);
             unsafe {
                 p.pass.dispatch(cmd, &writes[..views.len()], &push[..program.push as usize / 4], groups);
             }

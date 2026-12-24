@@ -1,4 +1,4 @@
-import { Ink, Motion, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, PageTitle, BodyText, Caption, Toggle, Select, Glyph } from "kit.slint";
+import { Ink, Locale, Motion, Pressable, Action, ActionKind, Card, MonoText, IconButton, Segmented, SectionTitle, PageTitle, BodyText, Caption, Toggle, Select, Glyph } from "kit.slint";
 import { ScrollView, ListView } from "kit.slint";
 import { RunDetails } from "study.slint";
 import { Lab, Dashboard, ExperimentNav, ExperimentDetail, ExperimentViews, RunOffer, RunResult, RunStatus, RunSteps } from "experiment-model.slint";
@@ -6,7 +6,7 @@ import { Back, CenterIcon, Empty, Facts, FrameLine, Panel, Phases, Readout, Rule
 import { Studio, StudioStatus } from "studio.slint";
 
 component ExperimentCache inherits Action {
-    label: "Clear cache";
+    label: Locale.t("Clear cache");
     activate => { menu.show(); Lab.command("cache-size", ""); }
     menu := PopupWindow {
         close-policy: PopupClosePolicy.close-on-click-outside;
@@ -15,12 +15,12 @@ component ExperimentCache inherits Action {
         Panel {
             VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
                 HorizontalLayout { spacing: Ink.space-2;
-                    SectionTitle { text: "Experiment cache"; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: "Close cache settings"; activate => { menu.close(); } }
+                    SectionTitle { text: Locale.t("Experiment cache"); vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: Locale.t("Close cache settings"); activate => { menu.close(); } }
                 }
-                BodyText { text: Lab.cache-status; }
-                if Lab.cache-present: Caption { text: "The next run will rebuild these files."; }
-                if Lab.cache-present: Action { label: "Clear cache"; enabled: root.enabled && !Lab.cache-busy;
+                BodyText { text: Locale.t(Lab.cache-status); }
+                if Lab.cache-present: Caption { text: Locale.t("The next run will rebuild these files."); }
+                if Lab.cache-present: Action { label: Locale.t("Clear cache"); enabled: root.enabled && !Lab.cache-busy;
                     activate => { Lab.command("clear-cache", ""); } }
             }
         }
@@ -30,7 +30,7 @@ component ExperimentCache inherits Action {
 component AutomaticRuns inherits Action {
     in property <length> panel-width;
     callback allow(string);
-    label: "Automatic runs";
+    label: Locale.t("Automatic runs");
     icon: "sliders";
     activate => { menu.show(); }
     menu := PopupWindow {
@@ -41,13 +41,13 @@ component AutomaticRuns inherits Action {
             property <int> duration;
             VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
                 HorizontalLayout { spacing: Ink.space-2;
-                    SectionTitle { text: "Time limit"; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: "Dismiss automatic run settings"; activate => { menu.close(); } }
+                    SectionTitle { text: Locale.t("Time limit"); vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: Locale.t("Dismiss automatic run settings"); activate => { menu.close(); } }
                 }
-                Segmented { label: "Time limit"; model: ["2 hours", "4 hours", "8 hours", "No limit"]; current: setup.duration; picked(i) => { setup.duration = i; } }
-                BodyText { text: "Experiments run one at a time and pause while you play."; }
-                Caption { text: "Some runs share scene screenshots or memory use by category."; }
-                Action { label: "Start automatic runs"; kind: ActionKind.primary; icon: "play"; enabled: root.enabled;
+                Segmented { label: Locale.t("Time limit"); model: [Locale.t("2 hours"), Locale.t("4 hours"), Locale.t("8 hours"), Locale.t("No limit")]; current: setup.duration; picked(i) => { setup.duration = i; } }
+                BodyText { text: Locale.t("Experiments run one at a time and pause while you play."); }
+                Caption { text: Locale.t("Some runs share scene screenshots or memory use by category."); }
+                Action { label: Locale.t("Start automatic runs"); kind: ActionKind.primary; icon: "play"; enabled: root.enabled;
                     activate => { menu.close(); root.allow(["7200", "14400", "28800", "unlimited"][setup.duration]); } }
             }
         }
@@ -64,8 +64,8 @@ component RunSetup inherits VerticalLayout {
     changed key => { details.content-y = 0px; }
     spacing: Ink.space-4;
     HorizontalLayout { spacing: Ink.space-2; height: Ink.control-height;
-        SectionTitle { text: "Run settings"; vertical-alignment: center; horizontal-stretch: 1; }
-        if !root.running && !root.automatic: Action { label: "View source"; icon: "file-code"; kind: ActionKind.quiet; horizontal-padding: Ink.space-2;
+        SectionTitle { text: Locale.t("Run settings"); vertical-alignment: center; horizontal-stretch: 1; }
+        if !root.running && !root.automatic: Action { label: Locale.t("View source"); icon: "file-code"; kind: ActionKind.quiet; horizontal-padding: Ink.space-2;
             enabled: root.enabled;
             activate => { root.preview(); } }
     }
@@ -90,20 +90,20 @@ component OfferRow inherits Rectangle {
     if !root.selected && pick.hovered: Rectangle { background: Ink.control; border-radius: Ink.control-radius; }
     HorizontalLayout { spacing: Ink.space-2; padding-right: Ink.space-3;
         pick := Pressable { horizontal-stretch: 1; min-width: 0px; enabled: !root.starting; feedback: false;
-            accessible-role: button; accessible-label: root.entry.title;
+            accessible-role: button; accessible-label: Locale.t(root.entry.title);
             activate => { root.select(); }
             HorizontalLayout { padding: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-4;
                 VerticalLayout { alignment: center; spacing: 6px; horizontal-stretch: 1; min-width: 0px;
-                    BodyText { text: root.entry.title; font-size: 16px; font-weight: Ink.semibold; }
-                    Caption { text: root.entry.blocked != "" ? root.entry.blocked : root.show-card && root.entry.gpu != "" ? root.entry.purpose + " · " + root.entry.gpu : root.entry.purpose; }
+                    BodyText { text: Locale.t(root.entry.title); font-size: 16px; font-weight: Ink.semibold; }
+                    Caption { text: root.entry.blocked != "" ? Locale.t(root.entry.blocked) : root.show-card && root.entry.gpu != "" ? Locale.t(root.entry.purpose) + " · " + root.entry.gpu : Locale.t(root.entry.purpose); }
                 }
                 if root.entry.blocked == "": BodyText { text: root.entry.estimate; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
             }
         }
         if !root.automatic: VerticalLayout { alignment: center;
-            if root.starting && root.selected: Caption { text: "Checking setup…"; }
+            if root.starting && root.selected: Caption { text: Locale.t("Checking setup…"); }
             if !(root.starting && root.selected): IconButton { icon: "play";
-                accessible-label: "Run " + root.entry.title; enabled: root.enabled && root.entry.blocked == "";
+                accessible-label: Locale.fill(Locale.t("Run {experiment}"), "experiment", Locale.t(root.entry.title)); enabled: root.enabled && root.entry.blocked == "";
                 activate => { root.select(); root.run(); } }
         }
     }
@@ -135,13 +135,15 @@ component Catalog inherits VerticalLayout {
     property <RunOffer> current: ExperimentViews.offer-pick(root.offers, root.selected);
     property <bool> browse: root.ready && root.entries.length > 0;
     spacing: Ink.space-4;
-    if root.browse && root.error != "": BodyText { text: root.error; color: Ink.warn-text; }
+    if root.browse && root.error != "": BodyText { text: Locale.t(root.error); color: Ink.warn-text; }
     if root.browse: HorizontalLayout { spacing: Ink.space-5; vertical-stretch: 1;
         Card { horizontal-stretch: 1; min-width: 0px;
           VerticalLayout { padding: Ink.space-2; padding-top: Ink.space-4; spacing: Ink.space-3;
             HorizontalLayout { spacing: Ink.space-3; min-height: Ink.control-height; padding-left: Ink.space-3; padding-right: Ink.space-2;
-                SectionTitle { text: (root.entries.length == 1 ? "1 experiment" : root.entries.length + " experiments") + (root.picker ? "" : " for " + root.gpu); horizontal-stretch: 1; vertical-alignment: center; overflow: elide; min-width: 0px; }
-                if root.entries.length > 5 || root.query != "": Search { width: min(268px, root.width * 0.22); hint: "Search experiments"; query <=> root.query; }
+                SectionTitle {
+                    text: root.picker ? (root.entries.length == 1 ? Locale.t("1 experiment") : Locale.fill(Locale.t("{count} experiments"), "count", root.entries.length))
+                        : Locale.fill(root.entries.length == 1 ? Locale.t("1 experiment for {gpu}") : Locale.fill(Locale.t("{count} experiments for {gpu}"), "count", root.entries.length), "gpu", root.gpu); horizontal-stretch: 1; vertical-alignment: center; overflow: elide; min-width: 0px; }
+                if root.entries.length > 5 || root.query != "": Search { width: min(268px, root.width * 0.22); hint: Locale.t("Search experiments"); query <=> root.query; }
             }
             if root.offers.length > 0: ScrollView { vertical-stretch: 1; content-width: self.visible-width;
                 property <string> query: root.query;
@@ -153,7 +155,7 @@ component Catalog inherits VerticalLayout {
                         run => { root.run(item); } }
                 }
             }
-            if root.offers.length == 0: Empty { vertical-stretch: 1; title: "No matching experiments"; }
+            if root.offers.length == 0: Empty { vertical-stretch: 1; title: Locale.t("No matching experiments"); }
           }
         }
         if root.offers.length > 0: Card { width: root.settings-width;
@@ -163,18 +165,18 @@ component Catalog inherits VerticalLayout {
         }
     }
     if !root.browse: Empty { vertical-stretch: 1;
-        title: root.checking ? "Checking for experiments…" : root.error != "" ? root.error
-            : root.automatic ? (root.status != "" ? root.status : root.unavailable-reason != "" ? root.unavailable-reason : "Waiting for a compatible experiment")
-            : !root.free ? "This PC is busy" : root.unavailable-reason != "" ? root.unavailable-reason : "No compatible experiments";
+        title: root.checking ? Locale.t("Checking for experiments…") : root.error != "" ? Locale.t(root.error)
+            : root.automatic ? (root.status != "" ? Locale.t(root.status) : root.unavailable-reason != "" ? Locale.t(root.unavailable-reason) : Locale.t("Waiting for a compatible experiment"))
+            : !root.free ? Locale.t("This PC is busy") : root.unavailable-reason != "" ? Locale.t(root.unavailable-reason) : Locale.t("No compatible experiments");
         note: root.checking || root.error != "" || !root.free || root.automatic ? "" : root.gpu;
-        action: root.checking || !root.free || root.automatic ? "" : "Check again";
+        action: root.checking || !root.free || root.automatic ? "" : Locale.t("Check again");
         activate => { root.refresh(); }
     }
     if root.ready && !root.automatic && root.free: VerticalLayout { spacing: Ink.space-3; vertical-stretch: 0;
         HorizontalLayout { spacing: Ink.space-4;
-            Caption { text: "Each run shares your installation ID, hardware, driver, settings, progress and results with PengVIn."; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
-            Text { text: "Review screenshots before sending"; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
-            VerticalLayout { alignment: center; Toggle { checked: Lab.review-screenshots; label: "Review screenshots before sending"; toggled(on) => { Lab.set-review-screenshots(on); } } }
+            Caption { text: Locale.t("Each run shares your installation ID, hardware, driver, settings, progress and results with PengVIn."); horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+            Text { text: Locale.t("Review screenshots before sending"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Toggle { checked: Lab.review-screenshots; label: Locale.t("Review screenshots before sending"); toggled(on) => { Lab.set-review-screenshots(on); } } }
         }
     }
 }
@@ -186,15 +188,15 @@ component History inherits VerticalLayout {
     in property <string> query;
     property <[RunResult]> rows: root.query == "" ? root.entries : ExperimentViews.filter-results(root.entries, root.query);
     spacing: Ink.space-4;
-    if root.rows.length == 0: Empty { vertical-stretch: 1; title: root.query != "" ? "No matching runs" : "No runs on this PC yet";
-        action: root.query == "" ? "Browse experiments" : "";
+    if root.rows.length == 0: Empty { vertical-stretch: 1; title: root.query != "" ? Locale.t("No matching runs") : Locale.t("No runs on this PC yet");
+        action: root.query == "" ? Locale.t("Browse experiments") : "";
         activate => { root.browse(); } }
     if root.rows.length > 0: Card { vertical-stretch: 1; VerticalLayout { padding-top: Ink.space-4; padding-bottom: Ink.space-2; spacing: Ink.space-2;
         HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-5; padding-right: Ink.space-5;
-            Caption { text: "Experiment"; horizontal-stretch: 1; }
-            Caption { text: "Finished"; width: 156px; }
-            Caption { text: "Measured"; width: 100px; horizontal-alignment: right; }
-            Caption { text: "Result"; width: 168px; horizontal-alignment: right; }
+            Caption { text: Locale.t("Experiment"); horizontal-stretch: 1; }
+            Caption { text: Locale.t("Finished"); width: 156px; }
+            Caption { text: Locale.t("Measured"); width: 100px; horizontal-alignment: right; }
+            Caption { text: Locale.t("Result"); width: 168px; horizontal-alignment: right; }
             Rectangle { width: Ink.icon-size; }
         }
         ListView { vertical-stretch: 1;
@@ -202,23 +204,23 @@ component History inherits VerticalLayout {
             changed query => { self.content-y = 0px; }
             for row in root.rows: Pressable {
                 height: 66px;
-                accessible-role: button; accessible-label: row.title + " " + row.state + " " + row.mismatch;
+                accessible-role: button; accessible-label: Locale.t(row.title) + " " + Locale.t(row.state) + " " + Locale.t(row.mismatch);
                 activate => { root.open(row); }
                 Rule { x: Ink.space-5; width: parent.width - Ink.space-5 * 2; y: 0px; }
                 HorizontalLayout { spacing: Ink.space-4; padding-left: Ink.space-5; padding-right: Ink.space-5;
                     VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: 6px;
-                        BodyText { text: row.title; font-weight: Ink.medium; wrap: no-wrap; overflow: elide; }
+                        BodyText { text: Locale.t(row.title); font-weight: Ink.medium; wrap: no-wrap; overflow: elide; }
                         HorizontalLayout { spacing: Ink.space-2;
                             if row.mismatch != "": CenterIcon { icon: "alert"; tone: Ink.warn-text; }
-                            Caption { text: row.note != "" && row.state != "Failed" ? row.note : row.mismatch != "" && row.state != "Failed" ? row.mismatch : row.gpu;
+                            Caption { text: row.note != "" && row.state != "Failed" ? Locale.t(row.note) : row.mismatch != "" && row.state != "Failed" ? Locale.t(row.mismatch) : row.gpu;
                                 wrap: no-wrap; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                         }
                     }
-                    Caption { text: row.finished; width: 156px; vertical-alignment: center; }
+                    Caption { text: Locale.t(row.finished); width: 156px; vertical-alignment: center; }
                     MonoText { text: row.duration; width: 100px; horizontal-alignment: right; vertical-alignment: center; }
                     VerticalLayout { alignment: center; width: 168px; spacing: Ink.space-1;
                         if row.reading != "": MonoText { text: row.reading; horizontal-alignment: right; font-weight: Ink.medium; }
-                        if row.reading == "" || row.state != "Completed": BodyText { text: row.state == "Failed" && row.note != "" ? row.note : row.state; wrap: no-wrap; overflow: elide; font-weight: Ink.medium; color: row.state == "Failed" ? Ink.warn-text : Ink.muted; font-size: Ink.label-size; horizontal-alignment: right; }
+                        if row.reading == "" || row.state != "Completed": BodyText { text: Locale.t(row.state == "Failed" && row.note != "" ? row.note : row.state); wrap: no-wrap; overflow: elide; font-weight: Ink.medium; color: row.state == "Failed" ? Ink.warn-text : Ink.muted; font-size: Ink.label-size; horizontal-alignment: right; }
                     }
                     CenterIcon {}
                 }
@@ -235,11 +237,11 @@ component SourceView inherits VerticalLayout {
     spacing: Ink.space-4;
     HorizontalLayout { spacing: Ink.space-3;
         Back { label: root.title; horizontal-stretch: 1; activate => { root.back(); } }
-        if root.loading: Caption { text: "Fetching changes…"; vertical-alignment: center; }
+        if root.loading: Caption { text: Locale.t("Fetching changes…"); vertical-alignment: center; }
     }
     if !root.loading: ScrollView { vertical-stretch: 1;
         VerticalLayout { alignment: start;
-            MonoText { text: root.source; wrap: no-wrap; }
+            MonoText { text: Locale.t(root.source); wrap: no-wrap; }
         }
     }
 }
@@ -247,13 +249,13 @@ component SourceView inherits VerticalLayout {
 component Receipt inherits Pressable {
     in property <RunResult> entry;
     callback open();
-    accessible-role: button; accessible-label: "View result for " + root.entry.title;
+    accessible-role: button; accessible-label: Locale.fill(Locale.t("View result for {experiment}"), "experiment", Locale.t(root.entry.title));
     activate => { root.open(); }
     Card {}
     HorizontalLayout { padding: Ink.space-4; spacing: Ink.space-4;
         CenterIcon { icon: root.entry.state == "Completed" ? "check" : "activity"; tone: root.entry.state == "Completed" ? Ink.ok : Ink.muted; }
-        BodyText { text: root.entry.title; horizontal-stretch: 1; font-weight: Ink.medium; }
-        if root.entry.note != "" || root.entry.reading == "" || root.entry.state != "Completed": Caption { text: root.entry.note != "" ? root.entry.note : root.entry.state; color: root.entry.state == "Failed" ? Ink.warn-text : Ink.muted; vertical-alignment: center; max-width: parent.width * 0.5; wrap: no-wrap; overflow: elide; }
+        BodyText { text: Locale.t(root.entry.title); horizontal-stretch: 1; font-weight: Ink.medium; }
+        if root.entry.note != "" || root.entry.reading == "" || root.entry.state != "Completed": Caption { text: Locale.t(root.entry.note != "" ? root.entry.note : root.entry.state); color: root.entry.state == "Failed" ? Ink.warn-text : Ink.muted; vertical-alignment: center; max-width: parent.width * 0.5; wrap: no-wrap; overflow: elide; }
         if root.entry.reading != "": MonoText { text: root.entry.reading; vertical-alignment: center; }
         CenterIcon {}
     }
@@ -263,10 +265,10 @@ component RunActions inherits HorizontalLayout {
     in property <RunStatus> session;
     callback command(string);
     alignment: end; horizontal-stretch: 0; spacing: Ink.space-3;
-    if root.session.automatic: Caption { text: root.session.until == "" ? "No limit" : "Ends at " + root.session.until; vertical-alignment: center; }
-    if root.session.can-pause: Action { label: root.session.held ? "Resume" : "Pause"; enabled: !root.session.stopping;
+    if root.session.automatic: Caption { text: root.session.until == "" ? Locale.t("No limit") : Locale.fill(Locale.t("Ends at {time}"), "time", root.session.until); vertical-alignment: center; }
+    if root.session.can-pause: Action { label: root.session.held ? Locale.t("Resume") : Locale.t("Pause"); enabled: !root.session.stopping;
         activate => { root.command(root.session.held ? "continue" : "hold"); } }
-    Action { label: root.session.stopping ? "Stopping…" : root.session.automatic ? "Stop automatic runs" : "Stop"; icon: "stop"; enabled: !root.session.stopping;
+    Action { label: root.session.stopping ? Locale.t("Stopping…") : root.session.automatic ? Locale.t("Stop automatic runs") : Locale.t("Stop"); icon: "stop"; enabled: !root.session.stopping;
         activate => { root.command("stop"); } }
 }
 
@@ -276,8 +278,8 @@ component RunSummary inherits Card {
     vertical-stretch: 0;
     HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-4;
         VerticalLayout { alignment: center; spacing: Ink.space-1; horizontal-stretch: 1; min-width: 0px;
-            if root.session.title != "": BodyText { text: root.session.title; font-weight: Ink.semibold; wrap: no-wrap; overflow: elide; }
-            Caption { text: root.session.status != "" ? root.session.status : "Waiting for a compatible experiment"; }
+            if root.session.title != "": BodyText { text: Locale.t(root.session.title); font-weight: Ink.semibold; wrap: no-wrap; overflow: elide; }
+            Caption { text: root.session.status != "" ? Locale.t(root.session.status) : Locale.t("Waiting for a compatible experiment"); }
         }
         if root.session.running: MonoText { text: ExperimentViews.clock(root.session.seconds); font-size: 17px; vertical-alignment: center; }
         RunActions { session: root.session; command(kind) => { root.command(kind); } }
@@ -296,7 +298,7 @@ component RunPanel inherits HorizontalLayout {
       VerticalLayout { padding: Ink.space-6; spacing: Ink.space-5;
         HorizontalLayout { spacing: Ink.space-4;
             VerticalLayout { spacing: Ink.space-2; horizontal-stretch: 1; min-width: 0px;
-                SectionTitle { text: root.session.title; wrap: word-wrap; font-size: 22px; }
+                SectionTitle { text: Locale.t(root.session.title); wrap: word-wrap; font-size: 22px; }
                 if root.gpu != "": Caption { text: root.gpu; }
             }
             MonoText { text: ExperimentViews.clock(root.session.seconds); font-size: 24px; font-weight: Ink.medium; }
@@ -305,14 +307,15 @@ component RunPanel inherits HorizontalLayout {
         VerticalLayout { spacing: Ink.space-3;
             if root.steps.frames.active: FrameLine { frames: root.steps.frames; elapsed: root.session.seconds; since: root.steps.stage-start; }
             if root.steps.count != "" || root.steps.eta != "": HorizontalLayout { spacing: Ink.space-3;
-                MonoText { text: root.steps.count; font-size: 19px; font-weight: Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
-                if root.steps.eta != "": BodyText { text: root.steps.eta; font-weight: Ink.medium; vertical-alignment: center; }
+                MonoText { text: Locale.fill(Locale.fill(Locale.t(root.steps.count), "done", root.steps.count-done), "total", root.steps.count-total); font-size: 19px; font-weight: Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
+                if root.steps.eta != "": BodyText { text: Locale.fill(Locale.t(root.steps.eta), "", root.steps.eta-time); font-weight: Ink.medium; vertical-alignment: center; }
             }
             HorizontalLayout { spacing: Ink.space-4;
-                if root.steps.pass != "": Caption { text: root.steps.pass; }
-                if root.steps.last-advance >= 0 && root.session.seconds - root.steps.last-advance >= 10 && !root.session.held: Caption { text: "Last progress " + ExperimentViews.age(root.session.seconds - root.steps.last-advance); }
+                if root.steps.pass != "": Caption { text: Locale.fill(Locale.fill(Locale.t(root.steps.pass), "pass", root.steps.pass-number), "total", root.steps.pass-total); }
+
+                if root.steps.last-advance >= 0 && root.session.seconds - root.steps.last-advance >= 10 && !root.session.held: Caption { text: Locale.fill(Locale.t("Last progress {time}"), "time", ExperimentViews.age(root.session.seconds - root.steps.last-advance)); }
                 Rectangle { horizontal-stretch: 1; }
-                if root.steps.stage-start > 0: Caption { text: "Stage time " + ExperimentViews.clock(root.session.seconds - root.steps.stage-start); }
+                if root.steps.stage-start > 0: Caption { text: Locale.fill(Locale.t("Stage time {time}"), "time", ExperimentViews.clock(root.session.seconds - root.steps.stage-start)); }
             }
         }
         if root.steps.shader-stats.length > 0: VerticalLayout { spacing: Ink.space-4;
@@ -365,11 +368,11 @@ export component ExperimentsPage inherits Rectangle {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         Panel {
             VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
-                SectionTitle { text: "Before your first run"; }
-                BodyText { text: "Have you read the title’s privacy policy and accepted its terms of service?"; }
+                SectionTitle { text: Locale.t("Before your first run"); }
+                BodyText { text: Locale.t("Have you read the title’s privacy policy and accepted its terms of service?"); }
                 HorizontalLayout { alignment: end; spacing: Ink.space-3;
-                    Action { label: "Cancel"; activate => { confirmation.close(); } }
-                    Action { label: "Yes, start"; kind: ActionKind.primary; enabled: root.can-run && root.active;
+                    Action { label: Locale.t("Cancel"); activate => { confirmation.close(); } }
+                    Action { label: Locale.t("Yes, start"); kind: ActionKind.primary; enabled: root.can-run && root.active;
                         activate => {
                             confirmation.close();
                             if Lab.confirm-profile() { Lab.command(root.pending-kind, root.pending-value); }
@@ -384,9 +387,9 @@ export component ExperimentsPage inherits Rectangle {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-5; padding-bottom: Ink.space-5;
         spacing: Ink.space-5;
         HorizontalLayout { spacing: Ink.space-4; height: Ink.control-height;
-            PageTitle { text: "Experiments"; vertical-alignment: center; }
-            Segmented { enabled: !Lab.starting; width: Dashboard.available ? 324px : 224px; label: "Experiments";
-                model: Dashboard.available ? ["Available", "My runs", "Admin"] : ["Available", "My runs"];
+            PageTitle { text: Locale.t("Experiments"); vertical-alignment: center; }
+            Segmented { enabled: !Lab.starting; width: Dashboard.available ? 324px : 224px; label: Locale.t("Experiments");
+                model: Dashboard.available ? [Locale.t("Available"), Locale.t("My runs"), Locale.t("Admin")] : [Locale.t("Available"), Locale.t("My runs")];
                 current: ExperimentNav.tab; picked(i) => { ExperimentNav.switch-tab(i); }
             }
             Rectangle { horizontal-stretch: 1; }
@@ -394,24 +397,24 @@ export component ExperimentsPage inherits Rectangle {
                 if root.gpus.length > 1: HorizontalLayout { spacing: Ink.space-2;
                     VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
                     Select { width: 300px; model: root.gpus; current-index: root.gpu-index; enabled: root.free && !Lab.starting && !Lab.session.automatic;
-                        accessible-label: "Graphics card"; picked(i) => { root.pick-gpu(i); } }
+                        accessible-label: Locale.t("Graphics card"); picked(i) => { root.pick-gpu(i); } }
                 }
-                if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: "Checking availability…"; vertical-alignment: center; }
-                if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: "Check availability"; enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }
+                if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: Locale.t("Checking availability…"); vertical-alignment: center; }
+                if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: Locale.t("Check availability"); enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }
                 if Lab.ready: AutomaticRuns { panel-width: root.settings-width + Ink.space-3; enabled: root.can-run; allow(seconds) => { root.start("automatic", seconds, true); } }
             }
             if root.available && root.show-index && Lab.ready && Lab.experiments.length > 0 && !Lab.session.running && Lab.error == "" && (Lab.working || !root.free): Caption {
-                text: Lab.session.status != "" ? Lab.session.status : !root.free ? "This PC is busy" : "Waiting for the next run";
+                text: Lab.session.status != "" ? Locale.t(Lab.session.status) : !root.free ? Locale.t("This PC is busy") : Locale.t("Waiting for the next run");
                 vertical-alignment: center;
             }
             if root.available && root.show-index && Lab.working: RunActions { session: Lab.session; command(kind) => { Lab.command(kind, ""); } }
-            if root.history && root.show-index && (Lab.history.length > 0 || root.history-query != ""): Search { width: 312px; hint: "Search runs"; query <=> root.history-query; }
+            if root.history && root.show-index && (Lab.history.length > 0 || root.history-query != ""): Search { width: 312px; hint: Locale.t("Search runs"); query <=> root.history-query; }
             if root.history && root.show-index: ExperimentCache { enabled: root.free && !Lab.working && !Lab.starting && !Lab.cache-busy; }
             if root.admin: StudioStatus {}
-            if root.available && root.show-index: Action { label: "Privacy"; icon: "shield"; activate => { root.privacy(); } }
+            if root.available && root.show-index: Action { label: Locale.t("Privacy"); icon: "shield"; activate => { root.privacy(); } }
         }
-        if root.live && Lab.error != "": BodyText { text: Lab.error; color: Ink.warn-text; }
-        if root.admin && Dashboard.error != "": BodyText { text: Dashboard.error; color: Ink.warn-text; }
+        if root.live && Lab.error != "": BodyText { text: Locale.t(Lab.error); color: Ink.warn-text; }
+        if root.admin && Dashboard.error != "": BodyText { text: Locale.t(Dashboard.error); color: Ink.warn-text; }
         if Lab.working && !(root.available && root.show-index): RunSummary { session: Lab.session; command(kind) => { Lab.command(kind, ""); } }
         if root.show-receipt: Receipt {
             entry: Lab.history[0]; open => { ExperimentNav.open-result(self.entry); } }
@@ -429,6 +432,7 @@ export component ExperimentsPage inherits Rectangle {
                 title: ExperimentNav.source-title; source: ExperimentNav.source; loading: ExperimentNav.pending != ""; back => { ExperimentNav.back(); } }
             if ExperimentNav.detail == ExperimentDetail.result && !root.admin: RunDetails { width: parent.width; height: parent.height;
                 entry: ExperimentNav.result; origin: {title: root.history ? "My runs" : "Available", machine: false, key: ""};
+
                 error: ExperimentNav.detail-error; loading: ExperimentNav.pending != ""; back => { ExperimentNav.back(); } }
         }
     }

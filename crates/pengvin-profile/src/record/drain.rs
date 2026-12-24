@@ -18,6 +18,7 @@ use crate::schema;
 const FLUSH_ROWS: usize = 16384;
 const FLUSH_AFTER: Duration = Duration::from_millis(500);
 const NAP: u64 = 250_000;
+const QUIET_NAP: u64 = 4_000_000;
 pub const NAME_WAIT_PLACE: u64 = 1;
 pub const NAME_PROGRAM: u64 = 2;
 pub const NAME_SITE: u64 = 5;
@@ -448,7 +449,8 @@ impl Drain {
     pub fn run(mut self) -> Drained {
         let mut seen = 0;
         while !self.shared.stop.load(Acquire) {
-            seen = self.shared.region.wait_frame(seen, NAP);
+            let quiet = self.shared.region.control().quiet.load(Relaxed) != 0;
+            seen = self.shared.region.wait_frame(seen, if quiet { QUIET_NAP } else { NAP });
             if self.synced.elapsed() >= Duration::from_millis(100) {
                 self.clock.refresh();
                 self.synced = Instant::now();

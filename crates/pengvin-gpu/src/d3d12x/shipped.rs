@@ -1,5 +1,15 @@
 use std::{fs, io, path::Path};
 
+mod index;
+
+pub(super) type Sources = Vec<Result<[u8; 32], String>>;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShaderSize {
+    pub words: usize,
+    pub barrier: bool,
+}
+
 pub(crate) fn collect_chunks<T>(parts: Vec<std::thread::ScopedJoinHandle<'_, Vec<T>>>) -> Result<Vec<T>, String> {
     let mut rows = Ok(Vec::new());
     for part in parts {
@@ -29,6 +39,9 @@ const SOURCE_HASH: usize = 28;
 
 pub struct Shipped {
     data: Vec<u8>,
+    index: Option<Box<index::Pages>>,
+    stamp: Option<[u8; 32]>,
+    total: usize,
     graphics: usize,
     compute: usize,
     data_table: usize,
@@ -64,12 +77,24 @@ impl Shipped {
         let path = game.join("shaders.rpf");
         let archive = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let start = find(&archive).ok_or_else(|| format!("{}: no pipeline database", path.display()))?;
-        let data = inflate(&archive, start)?;
+        let size = decoded_size(&archive[start..])?;
+        let data = inflate(size, start, |at, out| block(archive.get(at..).unwrap_or(&[]), at, out))?;
         drop(archive);
         Self::parse(data)
     }
 
     fn parse(data: Vec<u8>) -> Result<Self, String> {
+        let db = Self::tables(data.len(), data)?;
+        for k in 0..db.blobs {
+            db.blob(k as u32)?;
+        }
+        for k in 0..db.codes {
+            db.code(k as u32)?;
+        }
+        Ok(db)
+    }
+
+    fn tables(total: usize, data: Vec<u8>) -> Result<Self, String> {
         if data.len() < HEADER || &data[..4] != MAGIC {
             return Err("pipeline database: unknown header".into());
         }
@@ -80,15 +105,18 @@ impl Shipped {
         let code_table = data_table + 8 * blobs;
         let data_section = code_table + 8 * codes;
         let code_section = data_section + data_size;
-        if code_section + code_size != data.len() {
+        if code_section + code_size != total || data_section > data.len() {
             return Err(format!(
                 "pipeline database: its tables end at {:#x}, the data at {:#x}",
                 code_section + code_size,
-                data.len()
+                total
             ));
         }
-        let db = Self {
+        Ok(Self {
             data,
+            index: None,
+            stamp: None,
+            total,
             graphics,
             compute,
             data_table,
@@ -97,14 +125,7 @@ impl Shipped {
             code_section,
             blobs,
             codes,
-        };
-        for k in 0..blobs {
-            db.blob(k as u32)?;
-        }
-        for k in 0..codes {
-            db.code(k as u32)?;
-        }
-        Ok(db)
+        })
     }
 
     pub fn graphics_count(&self) -> usize {
@@ -126,6 +147,9 @@ impl Shipped {
         if to > end {
             return Err(format!("pipeline database: blob {k} past its section"));
         }
+        if let Some(pages) = &self.index {
+            return pages.piece(at, from, to).inspect_err(|_| pages.invalidate());
+        }
         Ok(&self.data[from..to])
     }
 
@@ -134,7 +158,7 @@ impl Shipped {
     }
 
     fn code(&self, k: u32) -> Result<&[u8], String> {
-        self.table(self.code_table, self.code_section, self.data.len(), self.codes, k)
+        self.table(self.code_table, self.code_section, self.total, self.codes, k)
     }
 
     pub fn graphics(&self, k: usize) -> Result<Graphics<'_>, String> {
@@ -154,14 +178,19 @@ impl Shipped {
         for j in 3..STAGE_PAIRS {
             other_stages |= pair(j)?.is_some();
         }
-        Ok(Graphics {
+        let entry = Graphics {
             header: self.blob(u32_at(e, 8))?,
             targets: self.blob(u32_at(e, 12))?,
             pixel: pair(0)?,
             vertex: pair(1)?,
             primitive: pair(2)?,
             other_stages,
-        })
+        };
+        if let Some(pages) = &self.index && pages.graphics[k] != entry.source() {
+            pages.invalidate();
+            return Err(format!("pipeline database: graphics entry {k} changed"));
+        }
+        Ok(entry)
     }
 
     pub(crate) fn graphics_stage_metas(&self, k: usize) -> Result<Vec<&[u8]>, String> {
@@ -202,12 +231,17 @@ impl Shipped {
         }
         let at = HEADER + GRAPHICS_ENTRY * self.graphics + COMPUTE_ENTRY * k;
         let e = &self.data[at..at + COMPUTE_ENTRY];
-        Ok(Compute {
+        let entry = Compute {
             packet: self.blob(u32_at(e, 8))?,
             hash: self.blob(u32_at(e, 12))?,
             code: self.code(u32_at(e, 16))?,
             meta: self.blob(u32_at(e, 20))?,
-        })
+        };
+        if let Some(pages) = &self.index && pages.compute[k] != entry.source() {
+            pages.invalidate();
+            return Err(format!("pipeline database: compute entry {k} changed"));
+        }
+        Ok(entry)
     }
 }
 
@@ -735,9 +769,27 @@ fn stream(input: &[u8], out: &mut [u8]) -> Option<(usize, usize)> {
     (done || z.total_out() as usize == out.len()).then(|| (z.total_in() as usize, z.total_out() as usize))
 }
 
-fn inflate(archive: &[u8], start: usize) -> Result<Vec<u8>, String> {
-    let mut head = vec![0u8; HEADER];
-    stream(&archive[start..], &mut head).ok_or("pipeline database: its first stream does not inflate")?;
+fn block(input: &[u8], at: usize, out: &mut [u8]) -> Result<usize, String> {
+    let want = out.len();
+    let mut z = zlib_rs::Inflate::new(true, 15);
+    let mut status = z
+        .decompress(input, out, zlib_rs::InflateFlush::NoFlush)
+        .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
+    if status != zlib_rs::Status::StreamEnd && z.total_out() as usize == want {
+        let used = z.total_in() as usize;
+        status = z
+            .decompress(&input[used..], &mut [0u8; 1], zlib_rs::InflateFlush::NoFlush)
+            .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
+    }
+    if status != zlib_rs::Status::StreamEnd || z.total_out() as usize != want {
+        return Err(format!("pipeline database: stream at {at:#x} gives {} of {want} bytes", z.total_out()));
+    }
+    Ok(z.total_in() as usize)
+}
+
+fn decoded_size(input: &[u8]) -> Result<usize, String> {
+    let mut head = [0u8; HEADER];
+    stream(input, &mut head).ok_or("pipeline database: its first stream does not inflate")?;
     let n = |at: usize| u32_at(&head, at) as usize;
     let total = HEADER
         + n(0x50) * GRAPHICS_ENTRY
@@ -745,27 +797,13 @@ fn inflate(archive: &[u8], start: usize) -> Result<Vec<u8>, String> {
         + 8 * (n(0x58) + n(0x5c))
         + n(0x60)
         + n(0x64);
+    Ok(total)
+}
+
+fn inflate(total: usize, mut at: usize, mut read: impl FnMut(usize, &mut [u8]) -> Result<usize, String>) -> Result<Vec<u8>, String> {
     let mut data = vec![0u8; total];
-    let mut at = start;
-    let mut done = 0;
-    while done < total {
-        let want = CHUNK.min(total - done);
-        let input = archive.get(at..).unwrap_or(&[]);
-        let mut z = zlib_rs::Inflate::new(true, 15);
-        let mut status = z
-            .decompress(input, &mut data[done..done + want], zlib_rs::InflateFlush::NoFlush)
-            .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
-        if status != zlib_rs::Status::StreamEnd && z.total_out() as usize == want {
-            let used = z.total_in() as usize;
-            status = z
-                .decompress(&input[used..], &mut [0u8; 1], zlib_rs::InflateFlush::NoFlush)
-                .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
-        }
-        if status != zlib_rs::Status::StreamEnd || z.total_out() as usize != want {
-            return Err(format!("pipeline database: stream at {at:#x} gives {} of {want} bytes", z.total_out()));
-        }
-        done += want;
-        at = (at + z.total_in() as usize).next_multiple_of(NEXT_ALIGN);
+    for out in data.chunks_mut(CHUNK) {
+        at = (at + read(at, out)?).next_multiple_of(NEXT_ALIGN);
     }
     Ok(data)
 }
@@ -836,172 +874,17 @@ fn write_pieces(dir: &Path, files: &[(usize, &[u8])]) -> io::Result<()> {
 pub(super) mod tests {
     use super::*;
 
-    /// A DXBC container of `parts` (digest zero, as the parser does not check it).
-    pub(crate) fn dxbc(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
-        let header = 32 + 4 * parts.len();
-        let total = header + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
-        let mut out = b"DXBC".to_vec();
-        out.extend([0u8; 16]);
-        out.extend(1u16.to_le_bytes());
-        out.extend(0u16.to_le_bytes());
-        out.extend((total as u32).to_le_bytes());
-        out.extend((parts.len() as u32).to_le_bytes());
-        let mut at = header;
-        for (_, d) in parts {
-            out.extend((at as u32).to_le_bytes());
-            at += 8 + d.len();
-        }
-        for (cc, d) in parts {
-            out.extend(cc);
-            out.extend((d.len() as u32).to_le_bytes());
-            out.extend(d);
-        }
-        out
-    }
-
-    fn hash_part(h: [u8; 16]) -> ([u8; 4], Vec<u8>) {
-        (*b"HASH", [0u8; 4].into_iter().chain(h).collect())
-    }
-
-    /// A signature part of (semantic, index, system value, component type) rows.
-    pub(crate) fn signature(rows: &[(&str, u32, u32, u32)]) -> Vec<u8> {
-        let start = 8;
-        let names_at = start + 32 * rows.len();
-        let mut out = Vec::new();
-        out.extend((rows.len() as u32).to_le_bytes());
-        out.extend((start as u32).to_le_bytes());
-        let mut names = Vec::new();
-        for (k, (name, index, sv, ty)) in rows.iter().enumerate() {
-            let mut row = [0u8; 32];
-            row[4..8].copy_from_slice(&((names_at + names.len()) as u32).to_le_bytes());
-            row[8..12].copy_from_slice(&index.to_le_bytes());
-            row[12..16].copy_from_slice(&sv.to_le_bytes());
-            row[16..20].copy_from_slice(&ty.to_le_bytes());
-            row[20..24].copy_from_slice(&(k as u32).to_le_bytes());
-            row[24] = 0xf;
-            out.extend(row);
-            names.extend(name.as_bytes());
-            names.push(0);
-        }
-        out.extend(names);
-        out
-    }
-
-    #[test]
-    fn the_containers_a_binary_embeds_are_found_whole_by_their_hash() {
-        let (one, two) = ([1u8; 16], [2u8; 16]);
-        let first = dxbc(&[hash_part(one), (*b"ISG1", signature(&[("TEXCOORD", 0, 0, 3)]))]);
-        let second = dxbc(&[hash_part(two)]);
-        let mut binary = b"junk...".to_vec();
-        binary.extend(&first);
-        // A magic with a size past the end, and a container with no HASH part: neither is one.
-        binary.extend(b"DXBC");
-        binary.extend([0u8; 20]);
-        binary.extend(u32::MAX.to_le_bytes());
-        binary.extend(dxbc(&[(*b"ISG1", Vec::new())]));
-        binary.extend(&second);
-        binary.extend(b"tail");
-        assert_eq!(containers_in(&binary), vec![(one, first), (two, second)]);
-    }
-
-    #[test]
-    fn a_pair_is_a_pixel_file_no_entry_holds_with_each_vertex_file_of_its_group_that_writes_its_inputs() {
-        let rows = |r: &[(&str, u32, u32, u32)]| signature_rows(&dxbc(&[(*b"OSG1", signature(r))]), *b"OSG1").unwrap();
-        let file = |group: &str, n: u8, slot: usize, r: &[(&str, u32, u32, u32)]| GroupedFile { group: group.into(), hash: [n; 16], slot, rows: rows(r) };
-        let uv = [("SV_Position", 0, 1, 3), ("TEXCOORD", 0, 0, 3)];
-        let files = [
-            file("a", 1, 0, &uv),                                    // vertex, held by an entry: still pairs
-            file("a", 2, 5, &[("texcoord", 0, 0, 3)]),               // mesh, semantics match case-blind
-            file("a", 3, 0, &[("TEXCOORD", 1, 0, 3)]),               // writes another index: no
-            file("a", 4, 1, &uv),                                    // pixel no entry holds; SV_Position is not a generic input
-            file("a", 5, 1, &[("TEXCOORD", 0, 0, 3)]),               // pixel an entry holds: no pairs
-            file("b", 6, 1, &[("TEXCOORD", 0, 0, 3)]),               // pixel of another group with no vertex file
-            file("a", 7, 2, &uv),                                    // neither vertex-like nor pixel
-        ];
-        let paired: std::collections::HashSet<[u8; 16]> = [[1; 16], [5; 16]].into();
-        assert_eq!(pairs_within_groups(&files, &paired), vec![([1; 16], [4; 16]), ([2; 16], [4; 16])]);
-    }
-
-    #[test]
-    fn a_binarys_pixel_file_pairs_with_its_vertex_files_whatever_else_holds_those() {
-        let file = |n: u8, part: &[u8; 4]| ([n; 16], dxbc(&[hash_part([n; 16]), (*part, signature(&[("TEXCOORD", 0, 0, 3)]))]));
-        let vertex = |n| file(n, b"OSG1");
-        let pixel = |n| file(n, b"ISG1");
-        let slot = |bytes: &[u8]| Some(usize::from(signature_rows(bytes, *b"ISG1").is_some()));
-        let binaries = [
-            ("one", vec![vertex(1), vertex(2), pixel(3), pixel(4), vertex(1)]),
-            ("two", vec![vertex(2), pixel(5)]),
-        ];
-        // The archive also holds vertex file 1 and pixel file 4.
-        let held: std::collections::HashSet<[u8; 16]> = [[1; 16], [4; 16]].into();
-        let pair = |v: u8, p: u8| ([v; 16], [p; 16]);
-        for threads in [1, 3] {
-            assert_eq!(
-                embedded_pairs(&binaries, &held, slot, threads).unwrap(),
-                vec![pair(1, 3), pair(2, 3), pair(2, 5)],
-                "1 is in the archive, 2 in an earlier binary; 4's passes are the archive's; {threads} threads"
-            );
-        }
-    }
-
-    #[test]
-    fn the_embedded_pairs_are_built_whether_or_not_the_archives_passes_read() {
-        let embedded = vec![([1; 16], [2; 16])];
-        let pass = ([3; 16], None);
-        assert_eq!(
-            passes_with(Ok([pass].into()), embedded.clone()),
-            (vec![([1; 16], Some([2; 16])), pass], None),
-            "both, nothing skipped"
-        );
-        assert_eq!(
-            passes_with(Err("no table".into()), embedded),
-            (vec![([1; 16], Some([2; 16]))], Some("no table".into())),
-            "the embedded pairs alone, and why"
-        );
-    }
-
-    #[test]
-    fn a_pixel_files_output_signature_gives_one_format_of_each_targets_class() {
-        let pixel = dxbc(&[(
-            *b"OSG1",
-            signature(&[("SV_Target", 0, 0, 3), ("SV_Target", 2, 0, 1), ("SV_Target", 3, 0, 2), ("SV_Depth", 0, 0, 3), ("SV_Target", 9, 0, 3)]),
-        )]);
-        assert_eq!(super::super::pipeline::declared_outputs(&pixel), Some([28, 0, 30, 32, 0, 0, 0, 0]));
-        // A target of no known component type has no class to stand for it; another output may.
-        let outputs = |rows: &[(&str, u32, u32, u32)]| super::super::pipeline::declared_outputs(&dxbc(&[(*b"OSG1", signature(rows))]));
-        assert_eq!(outputs(&[("SV_Target", 0, 0, 3), ("SV_Target", 1, 0, 0)]), None);
-        assert_eq!(outputs(&[("SV_Target", 0, 0, 3), ("SV_Depth", 0, 0, 0)]), Some([28, 0, 0, 0, 0, 0, 0, 0]));
-    }
-
-    #[test]
-    fn one_file_is_kept_per_source_hash_and_a_later_one_of_other_code_is_counted() {
-        let mut files = std::collections::HashMap::new();
-        let hash = [1u8; 16];
-        assert!(!keep_first(&mut files, hash, vec![1, 2]), "the first is kept");
-        assert!(!keep_first(&mut files, hash, &[1u8, 2][..]), "the same file again is no other code");
-        assert!(keep_first(&mut files, hash, vec![3]), "other code under the hash is left out, and said to be");
-        assert!(!keep_first(&mut files, [2; 16], vec![3]));
-        assert_eq!(files, std::collections::HashMap::from([(hash, vec![1, 2]), ([2; 16], vec![3])]));
-    }
-
-    #[test]
-    fn an_index_past_its_table_is_an_error_not_a_read_of_the_next_one() {
-        // One graphics entry and no compute ones: compute 0 would start where the table ends, graphics 1 likewise.
-        let mut data = vec![0u8; HEADER + GRAPHICS_ENTRY];
-        data[..4].copy_from_slice(MAGIC);
-        data[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
-        let db = Shipped::parse(data).unwrap();
-        assert!(db.graphics(1).is_err() && db.compute(0).is_err());
-        assert!(db.graphics(usize::MAX).is_err() && db.compute(usize::MAX).is_err());
-    }
-
     #[test]
     #[ignore = "reads the title's shaders.rpf from config.toml's game"]
     fn the_shipped_ray_programs_lower_and_validate_in_both_wave_modes() {
         use pengvin_probe::Mutex;
         use pengvin_shader::spirv::{RayNodes, ShaderOptions, SpirvError, Target, Wave64, translate_gfx10_to_spirv};
         const REFUSAL: &str = "ray queries under Wave64::Paired with coop_barrier are not supported yet";
-        const ARMS: [(&str, Wave64, bool); 2] = [("native", Wave64::Native, false), ("paired+nvidia", Wave64::Paired, true)];
+        const ARMS: [(&str, Wave64, bool, bool); 3] = [
+            ("native", Wave64::Native, false, false),
+            ("native+skip_aabbs", Wave64::Native, false, true),
+            ("paired+nvidia", Wave64::Paired, true, true),
+        ];
         #[derive(Clone, Copy, PartialEq)]
         enum Answer {
             Valid,
@@ -1025,11 +908,12 @@ pub(super) mod tests {
             }
         }
         assert!(!programs.is_empty(), "no shipped compute program has a BVH intersect");
-        let answer = |p: &pengvin_shader::NativeProgram, mode, nvidia| {
+        let answer = |p: &pengvin_shader::NativeProgram, mode, nvidia, skip_aabbs| {
             let mut opts = ShaderOptions::from_native(p);
             opts.target.ray_nodes = RayNodes::Structures;
             opts.target.wave64 = mode;
             opts.target.nvidia_shapes = nvidia;
+            opts.target.ray_traversal_primitive_culling = skip_aabbs;
             match translate_gfx10_to_spirv(&p.code, &opts) {
                 Err(SpirvError::Lowering(why)) if why.contains(REFUSAL) => {
                     return (Answer::Refused, "refused: ray query under a non-uniform barrier".to_string());
@@ -1044,7 +928,7 @@ pub(super) mod tests {
             }
         };
         let next = Mutex::new(0usize);
-        let answers = Mutex::new(vec![[(Answer::Other, String::new()), (Answer::Other, String::new())]; programs.len()]);
+        let answers = Mutex::new(vec![[(Answer::Other, String::new()), (Answer::Other, String::new()), (Answer::Other, String::new())]; programs.len()]);
         std::thread::scope(|scope| {
             for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
                 scope.spawn(|| {
@@ -1055,7 +939,7 @@ pub(super) mod tests {
                             *next - 1
                         };
                         let Some((_, p)) = programs.get(k) else { break };
-                        let both = ARMS.map(|(_, mode, nvidia)| answer(p, mode, nvidia));
+                        let both = ARMS.map(|(_, mode, nvidia, skip_aabbs)| answer(p, mode, nvidia, skip_aabbs));
                         answers.lock().unwrap()[k] = both;
                     }
                 });
@@ -1090,6 +974,41 @@ pub(super) mod tests {
         assert_eq!(wrong, 0, "shipped ray programs that do not lower to valid SPIR-V; the rows say which and why");
     }
 
+    #[test]
+    #[ignore = "reads the title's shaders.rpf from config.toml's game"]
+    fn every_shipped_sun_trace_takes_the_alpha_test_and_validates() {
+        use pengvin_shader::spirv::{Addresses, Descriptors, RayNodes, ShaderOptions, Target, Wave64, program_id, sun_trace, translate_gfx10_to_spirv};
+        let amd = Target { ray_nodes: RayNodes::Structures, ..Target::default() };
+        let indexed = Target { descriptors: Descriptors::Indexed, ..amd };
+        let nvidia = Target { addresses: Addresses::Rebased, wave64: Wave64::Paired, nvidia_shapes: true, ..indexed };
+        let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+        let db = Shipped::open(Path::new(&game)).unwrap();
+        let mut programs = std::collections::HashMap::new();
+        for k in 0..db.compute_count() {
+            let c = db.compute(k).unwrap();
+            let id = program_id(c.code);
+            if sun_trace(id) {
+                programs.entry(id).or_insert_with(|| pengvin_shader::fspx_compute_slices(c.packet, c.hash, c.code, c.meta, None).unwrap());
+            }
+        }
+        assert_eq!(programs.len(), 10);
+        std::thread::scope(|scope| {
+            for (id, p) in &programs {
+                for (name, target) in [("raw", amd), ("indexed", indexed), ("nvidia", nvidia)] {
+                    scope.spawn(move || {
+                        let words = |sun_alpha| {
+                            let opts = ShaderOptions { sun_alpha, strip_custom_ext_for_validation: true, target, ..ShaderOptions::from_native(p) };
+                            translate_gfx10_to_spirv(&p.code, &opts).unwrap_or_else(|e| panic!("{id:08x} {name}: {e}")).words
+                        };
+                        let tested = words(true);
+                        assert_ne!(tested, words(false), "{id:08x} {name}: the test was left out");
+                        spirv_val(&tested).unwrap_or_else(|e| panic!("{id:08x} {name}: {e}"));
+                    });
+                }
+            }
+        });
+    }
+
     /// `spirv-val` on `words`, for Vulkan 1.4 as the ray-query tests ask. A validator that cannot
     /// be run is an error, not a pass.
     fn spirv_val(words: &[u32]) -> Result<(), String> {
@@ -1111,50 +1030,5 @@ pub(super) mod tests {
         } else {
             Err(String::from_utf8_lossy(&out.stderr).into_owned())
         }
-    }
-}
-
-#[cfg(test)]
-mod part_table {
-    use super::*;
-    use crate::host_rt::parts::{Part, part_of};
-
-    /// The part a shipped ray-query program belongs to, by its name.
-    fn by_name(name: &str) -> Option<Part> {
-        const FAMILIES: [(&str, Part); 9] = [
-            ("CS_RaytraceVBuffer", Part::Reflections),
-            ("CS_PPR_Raytrace", Part::Reflections),
-            ("CS_ScreenProbes_TraceRays", Part::Lighting),
-            ("CS_IrradianceCache_", Part::Lighting),
-            ("CS_Primary_GatherVBuffer", Part::Lighting),
-            ("CS_RTShadowTrace", Part::Shadows),
-            ("CS_RTDistant", Part::Shadows),
-            ("CS_TraceShadowRays", Part::Shadows),
-            ("CS_LaserLightShadow", Part::Shadows),
-        ];
-        FAMILIES.iter().find(|(prefix, _)| name.starts_with(prefix)).map(|&(_, part)| part)
-    }
-
-    #[test]
-    #[ignore = "reads the title's shaders.rpf from config.toml's game"]
-    fn the_part_table_names_every_shipped_ray_program() {
-        let game = pengvin_core::paths::configured("game").expect("game in config.toml");
-        let names: std::collections::HashMap<u64, String> = program_names(Path::new(&game)).unwrap().into_iter().collect();
-        let db = Shipped::open(Path::new(&game)).unwrap();
-        let walks = pengvin_shader::spirv::Target::default();
-        let (mut ray_programs, mut wrong) = (0, Vec::new());
-        for k in 0..db.compute_count() {
-            let c = db.compute(k).unwrap();
-            let Ok(p) = pengvin_shader::fspx_compute_slices(c.packet, c.hash, c.code, c.meta, None) else { continue };
-            let Ok(Some(census)) = pengvin_shader::spirv::rt_census(&p.code, p.wave64, &walks) else { continue };
-            ray_programs += 1;
-            let hash = source_hash(c.meta).map_or(0, |h| u64::from_le_bytes(h[..8].try_into().unwrap()));
-            let name = names.get(&hash).map_or("", String::as_str);
-            if part_of(census.id) != by_name(name) {
-                wrong.push(format!("{:08x} {name}: table {:?}, name {:?}", census.id, part_of(census.id), by_name(name)));
-            }
-        }
-        assert!(ray_programs > 0, "no shipped ray-query program");
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

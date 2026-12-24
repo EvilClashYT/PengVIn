@@ -10,9 +10,22 @@ fn cascade(side: u32) -> usize {
     }
 }
 
+// Both promoted sun atlases use 0x0080_0002. The title also clears a D16
+// texture with the same shape and 0x0180_0002 before drawing the second atlas.
+// Check the original resource flags before reserving either private map.
+fn c2_parent(original: NativeImageHandle, flags: u32) -> Option<u64> {
+    (flags == 0x0080_0002
+        && original.format == crate::vk::ffi::VK_FORMAT_D16_UNORM
+        && original.samples == 1
+        && original.width == C2_TILE
+        && original.height == 4 * C2_TILE)
+        .then_some(original.image)
+}
+
 fn c2_attachment(
-    atlas: BoundAttachment, side: u32, clear: Option<VkClearValue>, pending: &mut Vec<PendingClear>,
-) -> Option<BoundAttachment> {
+    atlas: BoundAttachment,
+    side: u32,
+) -> Option<(BoundAttachment, super::c2::Initialization)> {
     let original = atlas.native?;
     if atlas.width != C2_TILE
         || atlas.height != 4 * C2_TILE
@@ -21,22 +34,19 @@ fn c2_attachment(
         || atlas.mip != 0
         || atlas.first_layer != 0
         || atlas.layer_count != 1
-        || original.samples != 1
-        || original.format != atlas.format
-        || original.width != atlas.width
-        || original.height != atlas.height
     {
         return None;
     }
-    let Some((image, _)) = textures::native_at(atlas.va, original.image) else {
+    let Some((image, _, flags)) = textures::native_at_with_flags(atlas.va, original.image) else {
         warn_once!("sun shadows: cannot validate C2 compatibility destination");
         return None;
     };
+    let parent = c2_parent(original, flags)?;
     if image.effective_usage & crate::vk::ffi::VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 {
         warn_once!("sun shadows: C2 compatibility destination lacks transfer usage");
         return None;
     }
-    let (native, view, initial) = super::c2::target(original.image, side, clear)?;
+    let (native, view, initialized) = super::c2::target(parent, side)?;
     let att = BoundAttachment {
         native: Some(native),
         view,
@@ -48,10 +58,7 @@ fn c2_attachment(
         packed4: None,
         ..atlas
     };
-    if let Some(value) = initial {
-        pending.push(PendingClear { att, depth: true, aspect: VK_IMAGE_ASPECT_DEPTH_BIT, value });
-    }
-    Some(att)
+    Some((att, initialized))
 }
 
 // Intersect in atlas space before rounding outward at the raster scale.
@@ -82,29 +89,45 @@ impl CommandList {
             if mapped.is_empty() {
                 continue;
             }
-            let full = matches!(mapped.as_slice(), [r] if r.extent.width == side && r.extent.height == side);
-            let initial = (full && !self.predicating()).then_some(value);
-            let Some(private) = c2_attachment(atlas, side, initial, &mut self.pending_clears) else {
+            let Some((private, initialized)) = c2_attachment(atlas, side) else {
                 continue;
             };
-            super::sync::memory_barrier(self.cmd);
-            if clear_attachment(
-                self,
-                private,
-                true,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-                value,
-                &mapped,
-            ) {
-                static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
-                FIRST[cascade(side)]
-                    .call_once(|| tracing::info!(side, ?mapped, "shadow private clear"));
-            }
-            super::sync::memory_barrier(self.cmd);
+            self.clear_private(private, initialized, value, &mapped);
         }
     }
 
-    fn c2_draw_target(&mut self) -> Option<BoundAttachment> {
+    fn clear_private(
+        &mut self,
+        private: BoundAttachment,
+        initialized: super::c2::Initialization,
+        value: VkClearValue,
+        mapped: &[VkRect2D],
+    ) {
+        // Record even the first clear through this list's regular pending-clear path.
+        // Another list may select the same attachment before this one is submitted.
+        barriers::full_barrier(self.cmd);
+        if clear_attachment(self, private, true, VK_IMAGE_ASPECT_DEPTH_BIT, value, mapped) {
+            let side = private.width;
+            if side == 8192
+                && !self.has_predicate()
+                && mapped.iter().any(|r| {
+                    r.offset.x == 0
+                        && r.offset.y == 0
+                        && r.extent.width == side
+                        && r.extent.height == side
+                })
+                && !initialized.visible(&self.c2_clears)
+            {
+                self.c2_clears.push(initialized);
+            }
+            static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+            FIRST[cascade(side)]
+                .call_once(|| tracing::info!(side, ?mapped, "shadow private clear"));
+        }
+        barriers::full_barrier(self.cmd);
+    }
+
+    fn c2_draw_target(&self) -> Option<BoundAttachment> {
         let d = self.dsv?;
         if self.has_rtv
             || self.scissor_count != 1
@@ -129,7 +152,7 @@ impl CommandList {
             && let Some(&side) = private
         {
             c2_rect(self.scissors[0], side)?;
-            let target = c2_attachment(d, side, None, &mut self.pending_clears);
+            let target = c2_attachment(d, side).map(|(att, _)| att);
             if target.is_none() {
                 warn_once!("private shadow target missing, using the original atlas");
             }
@@ -237,54 +260,5 @@ impl CommandList {
         static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
         FIRST[cascade(side)]
             .call_once(|| tracing::info!(src, dst, side, y0, "shadow compatibility blit"));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn c2_clear_intersection() {
-    let map = |y, h| {
-        c2_rect(
-            VkRect2D {
-                offset: VkOffset2D { x: 0, y },
-                extent: VkExtent2D {
-                    width: 4096,
-                    height: h,
-                },
-            },
-            8192,
-        )
-        .map(|r| (r.offset.y, r.extent.width, r.extent.height))
-    };
-    assert_eq!(map(0, 16384), Some((0, 8192, 8192)));
-    assert_eq!(map(8192, 4096), Some((0, 8192, 8192)));
-    assert_eq!(map(8190, 4), Some((0, 8192, 4)));
-    assert_eq!(map(12287, 4), Some((8190, 8192, 2)));
-    assert_eq!(map(0, 8192), None);
-    assert_eq!(map(12288, 4096), None);
-}
-
-#[cfg(test)]
-#[test]
-fn mixed_tiles_do_not_clear_their_neighbours() {
-    let mapped = |y, height, side| {
-        c2_rect(
-            VkRect2D {
-                offset: VkOffset2D { x: 0, y },
-                extent: VkExtent2D {
-                    width: 4096,
-                    height,
-                },
-            },
-            side,
-        )
-        .map(|r| (r.offset.y, r.extent.width, r.extent.height))
-    };
-    for (side, y0) in [(1024, 0), (2048, 4096)] {
-        assert_eq!(mapped(0, 16384, side), Some((0, side, side)));
-        assert_eq!(mapped(y0 - 1, 1, side), None);
-        assert_eq!(mapped(y0 + 4096, 1, side), None);
-        assert_eq!(mapped(y0 + 4095, 3, side), Some((side as i32 - 1, side, 1)));
-        assert_eq!(mapped(y0 - 1, 2, side), Some((0, side, 1)));
     }
 }

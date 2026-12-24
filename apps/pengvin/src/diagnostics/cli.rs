@@ -38,6 +38,8 @@ enum Action {
         performance: bool,
         #[arg(long)]
         stability: bool,
+        #[arg(long, help = "Name the enabled mods in stability reports.")]
+        mods: bool,
         #[arg(
             long,
             help = "Save detailed crash dumps locally. They can contain personal data."
@@ -113,11 +115,13 @@ impl Cli {
             Some(Action::Consent {
                 performance,
                 stability,
+                mods,
                 dumps,
             }) => super::save(
                 Consent {
                     performance,
                     stability,
+                    mods,
                     dumps,
                 },
                 super::storage::preferences()?.epoch,

@@ -52,6 +52,15 @@ uint groups(u64vec2 pair, uint i, Record draw) {
     return work(pair.x, draw.stats, draw.most).x;
 }
 
+void indexedStream(uint64_t address, uint n, uint vertices, uint first, uint base, uint vertexWords) {
+    Result dst = Result(address);
+    dst.word[0] = vertices * n;
+    dst.word[1] = 1u;
+    dst.word[2] = base + n * vertexWords;
+    dst.word[3] = 0u;
+    dst.word[4] = first;
+}
+
 void stream(uint64_t address, uint n, uint vertices, uint first) {
     Result dst = Result(address);
     dst.word[0] = n;

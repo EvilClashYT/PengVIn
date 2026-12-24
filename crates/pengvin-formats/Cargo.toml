@@ -11,4 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bcdec_rs.workspace = true
 fast-bcpack.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+image.workspace = true

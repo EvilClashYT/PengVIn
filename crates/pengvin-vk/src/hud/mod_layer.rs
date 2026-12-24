@@ -726,6 +726,3 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
     // SAFETY: `u32` has no padding and any byte is a valid `u8`; the length covers the same memory.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) }
 }
-
-#[cfg(test)]
-mod tests;

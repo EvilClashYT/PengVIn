@@ -210,7 +210,7 @@ pub(crate) unsafe fn submit1(
     fence: VkFence,
     raw_submit: unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult,
 ) -> VkResult {
-    if !is_active() || count == 0 || submits.is_null() {
+    if count == 0 || submits.is_null() {
         return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     }
     let slice = unsafe { std::slice::from_raw_parts(submits, count as usize) };
@@ -218,7 +218,7 @@ pub(crate) unsafe fn submit1(
         return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     };
     let batches: SmallVec<[_; 4]> = translated.iter().map(SubmitBatch::view).collect();
-    submit_marked(ctx, queue, &batches, fence, false)
+    ctx.graphics_queue().deliver(ctx, queue, &batches, fence, Some(false))
 }
 
 /// Calibrated GPU-to-host clock mapping (identical EMA drift model to Mesa `vk_frame_pacer_calibrate`).
@@ -258,8 +258,9 @@ impl Calibration {
     fn update(&mut self, device_ts: u64, host_ts: u64) {
         let predicted = self.predicted_ticks(host_ts);
         let error = device_ts.wrapping_sub(predicted) as i64;
+        let stopped = error.unsigned_abs() as f64 * self.timestamp_period_ns > MAX_FRAME_TIME_NS as f64;
         self.base_host_ts = host_ts;
-        self.base_device_ts = predicted.wrapping_add_signed(error / 4);
+        self.base_device_ts = if stopped { device_ts } else { predicted.wrapping_add_signed(error / 4) };
     }
 
     /// Convert a GPU device timestamp tick into calibrated host monotonic nanoseconds.

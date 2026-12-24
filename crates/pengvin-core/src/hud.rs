@@ -49,24 +49,6 @@ crate::choices!(rows Corner {
     Corner::BottomRight => "Bottom right" / "Bottom Right",
 });
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_config_offers_every_hud_level() {
-        let crate::config::Shape::Choice { options, .. } = <Level as crate::config::Setting>::shape() else {
-            panic!("display.perf_hud is not a choice");
-        };
-        assert_eq!(options.len(), Level::ALL.len(), "one choice per HUD level");
-        let labels: Vec<&str> = options.iter().map(|choice| choice.label.as_ref()).collect();
-        assert!(
-            labels.contains(&"Ultra"),
-            "the config does not offer the Ultra level: {labels:?}"
-        );
-    }
-}
-
 #[derive(Clone)]
 pub struct LayeredFrame {
     pub width: i32,

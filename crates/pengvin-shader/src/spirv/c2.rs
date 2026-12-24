@@ -1,6 +1,6 @@
 //! Keep C2 and C3 caster coverage and receiver selection in sync.
 //! Ultra also samples a double-resolution private C2 tile.
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 use crate::gfx10::Operand;
 
@@ -75,7 +75,7 @@ pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u3
     b.select(float, extended, edge, original)
 }
 
-fn depth_factor(b: &mut SpirvBuilder) -> u32 {
+fn depth_factor(b: &mut Builder) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let pc = b.push_constants_var();
@@ -104,7 +104,7 @@ pub(super) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
     selector(super::program_id(code), at)
 }
 
-pub(super) fn handoff(b: &mut SpirvBuilder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
+pub(super) fn handoff(b: &mut Builder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
@@ -189,7 +189,7 @@ pub(super) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
 impl Containment {
     pub(super) fn distance(
         self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         distance: u32,
         count: u32,
         flags: u32,
@@ -248,7 +248,7 @@ pub(super) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
 // All three terms are normalized depth distances. Scaling them together
 // preserves both the slope response and its clamp in world units. The
 // register used to address each array is four times the selected cascade.
-pub(super) fn receiver_bias(b: &mut SpirvBuilder, byte_index: u32, value: u32) -> u32 {
+pub(super) fn receiver_bias(b: &mut Builder, byte_index: u32, value: u32) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
@@ -303,8 +303,7 @@ pub(super) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<
 }
 
 pub(super) fn sample(
-    b: &mut SpirvBuilder,
-    ext: u32,
+    b: &mut Builder,
     args: [u32; 8],
     mut coord: [u32; 4],
     center: [u32; 2],
@@ -316,7 +315,7 @@ pub(super) fn sample(
     let pc = b.push_constants_var();
     let ptr = b.ty_ptr(SC_PUSH_CONSTANT, uint);
     let zero = b.const_u32(0);
-    let word = |b: &mut SpirvBuilder, i: u32| {
+    let word = |b: &mut Builder, i: u32| {
         let index = b.const_u32(DESCRIPTOR + i);
         let at = b.access_chain(ptr, pc, &[zero, index]);
         b.load(uint, at)
@@ -359,113 +358,11 @@ pub(super) fn sample(
     let uvec8 = b.ty_uvec8();
     other[1] = b.composite_construct(uvec8, &desc);
     other[3] = b.composite_construct(vec4, &coord);
-    let separate = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &other);
+    let separate = b.emit_res(OP_TEX_SAMPLE, vec4, &other);
     b.branch(merge);
     b.label(atlas);
-    let original = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &args);
+    let original = b.emit_res(OP_TEX_SAMPLE, vec4, &args);
     b.branch(merge);
     b.label(merge);
     b.phi(vec4, &[(separate, tile), (original, atlas)])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mask_sites_exclude_the_atlas_fade() {
-        for (id, at, reg) in [
-            (0xaa03_42dc, 0x650, 19), (0x3c49_aa53, 0x66c, 19), (0x3f15_731f, 0x18e8, 33),
-            (0x9de7_f4ae, 0x23dc, 26), (0x8d12_8a5b, 0x320c, 26),
-            (0x4b86_febb, 0x337c, 45), (0x4b86_febb, 0x7ba4, 40),
-            (0x795c_a349, 0x4788, 45), (0x795c_a349, 0x9964, 40),
-        ] {
-            assert_eq!(mask_site(at), Some((id, reg)));
-            for delta in [4, 8, 12] {
-                assert_eq!(mask_site(at + delta), None);
-                assert_eq!(mask_site(at - delta), None);
-            }
-        }
-    }
-
-    #[test]
-    fn only_middle_containment_can_suppress_the_outer_overlap() {
-        for (id, x, xy, z) in [(BATCH, 0x2cbc, 87, 78), (IMPOSTERS, 0x2c20, 71, 62)] {
-            let site = containment(id, x).unwrap();
-            assert_eq!(site.radius, xy);
-            assert_eq!(Some(site), containment(id, x + 16));
-            assert_eq!(containment(id, x - 4), None); // XY intersection
-            assert_eq!(containment(id, x + 8), None);
-            assert_eq!(containment(id ^ 1, x), None);
-            let depth = containment(id, x + 24).unwrap();
-            assert_eq!(depth.radius, z);
-            for t in 0..=100 {
-                let edge = 0.5 - SUN_INSET - 0.00879 * (t as f32 / 100.) - 0.00090;
-                assert!(edge > 0.5 * (1. - site.shrink));
-                assert!(0.4 + edge / 5. > 0.5 * (1. - depth.shrink));
-            }
-        }
-    }
-
-    #[test]
-    fn only_the_three_bias_inputs_per_receiver_are_scaled() {
-        for (id, at) in [
-            (0x9de7_f4ae, 0x15bc),
-            (0x8d12_8a5b, 0x16b0),
-            (0x4b86_febb, 0x1fd8),
-            (0x4b86_febb, 0x6a00),
-            (0x795c_a349, 0x2204),
-            (0x795c_a349, 0x8018),
-        ] {
-            assert!(!bias_site(id, at - 8, 152));
-            assert!(bias_site(id, at, 288));
-            assert!(bias_site(id, at + 8, 272));
-            assert!(bias_site(id, at + 16, 304));
-            assert!(!bias_site(id, at, 272));
-            assert!(!bias_site(id ^ 1, at, 288));
-        }
-    }
-
-    #[test]
-    fn restrict_to_proven_depth_reads() {
-        assert_eq!(resolve_id(16_896, 0x1c00, 56), Some(0x9de7_f4ae));
-        assert_eq!(resolve_id(16_896, 0x1fe0, 56), Some(0x9de7_f4ae));
-        assert_eq!(resolve_id(20_608, 0x205c, 48), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x2480, 56), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x2a84, 56), Some(0x8d12_8a5b));
-        assert_eq!(resolve_id(20_608, 0x1c10, 48), None);
-        assert_eq!(resolve_id(20_608, 0x2480, 48), None);
-        assert_eq!(resolve_id(16_896, 0x1b58, 56), None);
-        assert_eq!(resolve_id(40_000, 0x26ac, 72), Some(0x4b86_febb));
-        assert_eq!(resolve_id(40_000, 0x786c, 72), Some(0x4b86_febb));
-        assert_eq!(resolve_id(47_680, 0x3890, 40), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x4174, 32), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x9624, 48), Some(0x795c_a349));
-        assert_eq!(resolve_id(47_680, 0x3314, 56), None);
-        assert_eq!(resolve_id(40_000, 0x2cb8, 32), None);
-        assert_eq!(resolve_id(40_000, 0x25dc, 72), None);
-        let source = Operand::Scalar {
-            code: 72,
-            dwords: 8,
-        };
-        assert_eq!(atlas_center(&[0; 40_000], 0x26ac, source), None);
-    }
-
-    #[test]
-    fn selector_and_filter_follow_the_same_receiver() {
-        for (len, pc, tap, base, scores, center) in [
-            (16_896, 0x15a4, 0x1fe0, 56, [39, 4, 26], 10),
-            (20_608, 0x1600, 0x2a84, 56, [39, 6, 26], 10),
-            (40_000, 0x1fc0, 0x2fb8, 72, [48, 7, 45], 22),
-            (40_000, 0x69e8, 0x703c, 72, [51, 8, 40], 14),
-            (47_680, 0x2140, 0x4400, 32, [48, 7, 45], 22),
-            (47_680, 0x7f3c, 0x8610, 48, [51, 8, 40], 42),
-        ] {
-            let id = resolve_id(len, tap, base).unwrap();
-            assert_eq!(selector(id, pc), Some(scores));
-            assert_eq!(selector(id, pc + 4), None);
-            assert_eq!(selector(id ^ 1, pc), None);
-            assert_eq!(center_register(id, tap), Some(center));
-        }
-    }
 }

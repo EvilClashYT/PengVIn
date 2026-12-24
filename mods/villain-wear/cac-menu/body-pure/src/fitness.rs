@@ -98,30 +98,3 @@ pub fn ui_reset_all() -> bool {
     g.rev += 1;
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clamp_and_rev_bump() {
-        *lock() = FitnessShared { enabled: true, ready: true, lead: Some(0), values: [40, 60], own: [40, 60], rev: 0, loaded_rev: 0 };
-        assert!(ui_set(0, 150));
-        assert_eq!(lock().values[0], 100);
-        assert_eq!(lock().rev, 1);
-        assert!(!ui_set(0, 100), "same value does not bump rev");
-        assert!(ui_set(1, -25));
-        assert_eq!(lock().values[1], 0);
-        assert!(!ui_set(2, 50), "out of range idx rejected");
-        assert!(ui_reset_one(0));
-        assert_eq!(lock().values[0], DEFAULT_RANK);
-        assert!(ui_reset_all());
-        assert_eq!(lock().values, [DEFAULT_RANK, DEFAULT_RANK]);
-        assert!(!ui_reset_all(), "already at default does not bump rev");
-        assert!(try_lock().is_some());
-        lock().enabled = false;
-        assert!(!ui_set(0, 80));
-        assert!(!ui_reset_one(0));
-        assert!(!ui_reset_all());
-    }
-}

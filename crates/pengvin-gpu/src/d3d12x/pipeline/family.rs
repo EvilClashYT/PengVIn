@@ -279,12 +279,15 @@ pub(crate) fn build_family(members: &[&NativeProgram]) -> (Built, Option<Refusal
 impl Binding {
     #[inline]
     pub(crate) fn may_specialize(&self) -> bool {
-        !self.draw_variant.is_empty()
+        self.promotion.pending()
+            || !self.draw_variant.is_empty()
+            || self.bound.pending_batch
             || self.bound.variant().is_some_and(objects::ComputeVariant::has_table)
     }
 
     pub(super) fn new_compute(bound: Bound) -> Arc<Self> {
         Arc::new(Self {
+            promotion: Default::default(),
             specialized: Default::default(),
             draw_variant: GraphicsVariant::default(),
             draw_state_id: 0,
@@ -295,6 +298,7 @@ impl Binding {
 
     pub(super) fn new_graphics(bound: Bound, state: DrawState, draw_state_id: u32, draw_variant: GraphicsVariant) -> Arc<Self> {
         Arc::new(Self {
+            promotion: Default::default(),
             specialized: Default::default(),
             draw_variant,
             draw_state_id,
@@ -305,13 +309,19 @@ impl Binding {
 
     fn specialize(
         self: &Arc<Self>,
-        build: impl FnOnce(&backend::VkBackend, &Self) -> Option<(Bound, Vec<MadeStage>)>
+        build: impl FnOnce(&backend::VkBackend, &Self) -> Option<(Bound, Vec<MadeStage>, [u8; 32])>
         + Send
         + 'static,
     ) {
         if !objects::warm::listing() {
             return;
         }
+        let ticket = if self.promotion.pending() {
+            let Some(ticket) = self.promotion.claim() else { return };
+            Some(ticket)
+        } else {
+            None
+        };
         let shared = Arc::downgrade(self);
         crate::d3d12x::compiler::specialize(move || {
             let Some(shared) = shared.upgrade() else {
@@ -320,7 +330,7 @@ impl Binding {
             let Some(vk) = backend::initialized() else {
                 return;
             };
-            let Some((bound, stages)) = build(vk, &shared) else {
+            let Some((bound, stages, key)) = build(vk, &shared) else {
                 return;
             };
             let next = match shared.draw.as_deref() {
@@ -332,20 +342,26 @@ impl Binding {
                     crate::d3d12x::compiler::built(true, stage.made != Made::Compiled);
                 }
             }
-            let _ = shared.specialized.set(next);
+            if shared.specialized.set(next).is_ok() && let Some(ticket) = &ticket {
+                ticket.completed();
+            }
             if let Err(why) = store_objects(vk, &stages) {
                 tracing::warn!(%why, "a specialized shader could not be saved");
+            } else if ticket.is_some() && let Some(catalog) = &vk.object_store.catalog {
+                let objects: Vec<_> = stages.iter().map(|stage| *stage.object.key()).collect();
+                if objects.iter().all(|object| vk.object_is_stored(object)) {
+                    catalog.job(&key, &objects, 0, crate::d3d12x::object_store::catalog::Outcome::Ready);
+                }
             }
         });
     }
 
-    pub(super) fn specialize_compute(self: &Arc<Self>, program: Arc<CompactCompute>) {
+    pub(super) fn specialize_compute(self: &Arc<Self>, program: Arc<CompactCompute>, counted: bool) {
         self.specialize(move |vk, shared| {
-            let stage = super::Recipe::compute(&program, false).make(vk, &mut |_| {}).ok()?;
-            let bound = Bound::compute(Arc::clone(&stage.object))
-                .ok()?
-                .of_programs(shared.bound.programs());
-            Some((bound, vec![stage]))
+            let mut recipe = Recipe::compute(&program, counted);
+            let stage = recipe.make(vk, &mut |_| {}).ok()?;
+            let bound = recipe.bind(Arc::clone(&stage.object), shared.bound.programs())?;
+            Some((bound, vec![stage], recipe.key()))
         });
     }
 
@@ -353,26 +369,31 @@ impl Binding {
         self: &Arc<Self>,
         template: &GraphicsTemplate,
         targets: Targets,
-        key: [u8; 32],
     ) {
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         self.specialize(move |vk, shared| {
-            let stages = super::Staging::new(&programs, &state, &targets)
+            let staging = super::Staging::new(&programs, &state, &targets);
+            let key = staging.key();
+            let stages = staging
                 .stages(vk, || key, |plan, make| {
                     plan.iter().map(make).collect::<Result<Vec<_>, _>>()
                 })
                 .ok()?
                 .ok()?;
-            let objects = stages
-                .iter()
-                .map(|stage| Arc::clone(&stage.object))
-                .collect();
+            let mut objects: Vec<_> = stages.iter().map(|stage| Arc::clone(&stage.object)).collect();
+            let stream = if let Some((layout, _)) = shared.bound.mesh_stream() {
+                let at = objects.iter().position(|stage| stage.stage() == VK_SHADER_STAGE_COMPUTE_BIT)?;
+                Some((layout, objects.remove(at)))
+            } else {
+                None
+            };
             let mut bound = Bound::graphics(vk.stage_set(), objects)
                 .ok()?
+                .with_stream(stream)
                 .of_programs(shared.bound.programs());
             bound.timed_pixel = shared.bound.timed_pixel;
-            Some((bound, stages))
+            Some((bound, stages, key))
         });
     }
 }

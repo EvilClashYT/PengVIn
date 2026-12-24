@@ -291,11 +291,6 @@ impl<T, D> Handles<T, D> {
     fn shard(&self, handle: u64) -> &Mutex<ShardSlots<T, D>> {
         &self.shards[handle_shard_of(handle)].lock
     }
-
-    #[cfg(test)]
-    fn any_locked(&self) -> bool {
-        self.shards.iter().any(|s| s.lock.try_lock().is_err())
-    }
 }
 
 struct Premises {
@@ -671,9 +666,13 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         let _ = self.kept.set(Mutex::new(store));
     }
 
-    pub fn kept_look(&self, room: Option<Room>) {
+    pub fn kept_look(&self, room: Option<Room>) -> (u64, u64) {
         let mut gone = Vec::new();
-        self.with_kept(|store| store.look(room, &mut gone));
+        self.with_kept(|store| {
+            store.look(room, &mut gone);
+            (store.card_bytes(), store.short())
+        })
+        .unwrap_or_default()
     }
 
     pub fn kept_stats(&self) -> Option<kept::Stats> {
@@ -853,6 +852,14 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             c.phase = Phase::Issued;
             c.lost |= !ok;
         });
+    }
+
+    pub fn making(&self, handle: u64) -> Option<(u64, Arc<T>)> {
+        self.with_shard(handle, |h| {
+            let r = h.slots.get(handle).ok()?;
+            let c = r.changes.iter().find(|c| c.phase == Phase::Making)?;
+            Some((c.id, c.texture.clone()?))
+        })
     }
 
     pub fn reads_pending(&self, handle: u64) -> bool {

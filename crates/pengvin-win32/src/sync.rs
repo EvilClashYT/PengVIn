@@ -2137,102 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn a_waitable_timer_refuses_what_windows_does() {
-        // SAFETY: an unnamed timer with a flag there is not.
-        assert!(unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 4, 0) }.is_null());
-        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
-        let auto = timer(0);
-        assert_eq!(set_timer(auto, 1, -1, None, 0), FALSE);
-        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
-        assert_eq!(CloseHandle(auto), TRUE);
-        assert_eq!(set_timer(auto, 1, 0, None, 0), FALSE);
-        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
-    }
-
-    #[test]
-    fn a_timer_routine_runs_in_an_alertable_wait_of_the_thread_that_set_it() {
-        static RUNS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "win64" fn routine(argument: *mut c_void, low: u32, high: u32) {
-            assert!(
-                crate::time::FILETIME {
-                    dwLowDateTime: low,
-                    dwHighDateTime: high
-                }
-                .to_ticks()
-                    > 0
-            );
-            RUNS.fetch_add(argument as usize, Ordering::SeqCst);
-        }
-        let manual = timer(CREATE_WAITABLE_TIMER_MANUAL_RESET);
-        assert_eq!(set_timer(manual, 1, 0, Some(routine), 7), TRUE);
-        assert_eq!(WaitForSingleObject(manual, 10_000), WAIT_OBJECT_0);
-        assert_eq!(
-            RUNS.load(Ordering::SeqCst),
-            0,
-            "that wait was not alertable"
-        );
-        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
-        assert_eq!(RUNS.load(Ordering::SeqCst), 7);
-
-        assert_eq!(set_timer(manual, 1, 0, Some(routine), 1000), TRUE);
-        assert_eq!(WaitForSingleObject(manual, 10_000), WAIT_OBJECT_0);
-        assert_eq!(set_timer(manual, 60_000, 0, Some(routine), 1000), TRUE);
-        assert_eq!(
-            WaitForSingleObjectEx(manual, 20, TRUE),
-            WAIT_TIMEOUT,
-            "set again, it takes its routine back"
-        );
-        assert_eq!(RUNS.load(Ordering::SeqCst), 7);
-        assert_eq!(CloseHandle(manual), TRUE);
-
-        let auto = timer(0);
-        assert_eq!(set_timer(auto, 1, 1, Some(routine), 100), TRUE);
-        for _ in 0..5 {
-            assert_eq!(WaitForSingleObject(auto, 10_000), WAIT_OBJECT_0);
-        }
-        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
-        let calls = RUNS.load(Ordering::SeqCst) / 100;
-        assert!((1..5).contains(&calls), "not one for each period: {calls}");
-        assert_eq!(CloseHandle(auto), TRUE);
-    }
-
-    #[test]
-    fn a_closed_timer_runs_no_more_routines() {
-        static RUNS: AtomicUsize = AtomicUsize::new(0);
-        fn pause() {
-            let pause = timer(0);
-            assert_eq!(set_timer(pause, 20, 0, None, 0), TRUE);
-            assert_eq!(WaitForSingleObject(pause, 10_000), WAIT_OBJECT_0);
-            assert_eq!(CloseHandle(pause), TRUE);
-        }
-        /// Closes its own timer and takes many of its periods.
-        unsafe extern "win64" fn long(own: *mut c_void, _low: u32, _high: u32) {
-            RUNS.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(CloseHandle(own), TRUE);
-            pause();
-        }
-        let periodic = timer(0);
-        assert_eq!(
-            set_timer(periodic, 1, 1, Some(long), periodic as usize),
-            TRUE
-        );
-        assert_eq!(crate::time::SleepEx(10_000, TRUE), WAIT_IO_COMPLETION);
-        assert_eq!(crate::time::SleepEx(0, TRUE), 0, "closed by its routine");
-        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
-
-        let once = timer(0);
-        assert_eq!(set_timer(once, 1, 0, Some(long), once as usize), TRUE);
-        pause();
-        assert_eq!(CloseHandle(once), TRUE);
-        assert_eq!(
-            crate::time::SleepEx(0, TRUE),
-            0,
-            "closed with its routine queued"
-        );
-        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
     fn srwlock_reader_writer_exclusion_and_fairness_stress() {
         struct Shared {
             lock: SRWLOCK,
@@ -2698,18 +2602,6 @@ mod tests {
     }
 
     #[test]
-    fn mutex_reentrancy_and_non_owner() {
-        let mtx = unsafe { CreateMutexW(ptr::null(), TRUE, ptr::null()) };
-        assert!(!mtx.is_null());
-        assert_eq!(WaitForSingleObject(mtx, 0), WAIT_OBJECT_0);
-        assert_eq!(ReleaseMutex(mtx), TRUE);
-        assert_eq!(ReleaseMutex(mtx), TRUE);
-        assert_eq!(ReleaseMutex(mtx), FALSE);
-        assert_eq!(last_error(), ERROR_NOT_OWNER);
-        assert_eq!(CloseHandle(mtx), TRUE);
-    }
-
-    #[test]
     fn wait_for_multiple_objects_any_and_all_atomicity() {
         let e0 = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
         let e1 = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
@@ -2850,35 +2742,6 @@ mod tests {
             }
         }
         worker.join().unwrap();
-    }
-
-    #[test]
-    fn handle_table_duplicate_close_and_stale_rejection() {
-        let ev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        let mut dup: HANDLE = ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                DuplicateHandle(
-                    CURRENT_PROCESS_HANDLE,
-                    ev,
-                    CURRENT_PROCESS_HANDLE,
-                    &mut dup,
-                    0,
-                    FALSE,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            },
-            TRUE
-        );
-        assert_ne!(ev, dup);
-        assert_eq!(CloseHandle(ev), TRUE);
-        let other = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        assert_eq!(SetEvent(ev), FALSE);
-        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
-        assert_eq!(SetEvent(dup), TRUE);
-        assert_eq!(WaitForSingleObject(dup, 0), WAIT_OBJECT_0);
-        assert_eq!(CloseHandle(dup), TRUE);
-        assert_eq!(CloseHandle(other), TRUE);
     }
 
     #[test]

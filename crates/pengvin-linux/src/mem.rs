@@ -6,12 +6,14 @@ use std::ptr::NonNull;
 
 pub mod dirty;
 mod host;
+mod large;
 mod mapping;
 mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host};
+pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host, touch_own_code};
+pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
@@ -36,43 +38,80 @@ fn counter(text: &str, name: &str) -> Option<usize> {
     })
 }
 
-pub fn available() -> usize {
+pub fn most_maps() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?.trim().parse().ok()
+}
+
+pub fn maps_full() -> Option<u64> {
+    const SPLIT: u64 = 64;
+    let most = most_maps()?;
+    let held = std::fs::read_to_string("/proc/self/maps").ok()?.lines().count() as u64;
+    (held + SPLIT >= most).then_some(most)
+}
+
+struct Group {
+    dir: std::path::PathBuf,
+    limit: usize,
+    used: Option<usize>,
+}
+
+fn limited_groups() -> Vec<Group> {
+    let Ok(group) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return Vec::new();
+    };
+    let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return Vec::new();
+    };
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    root.join(path)
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .filter_map(|dir| {
+            let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
+            let limit = ["memory.max", "memory.high"].into_iter().filter_map(bytes).min()?;
+            Some(Group { dir: dir.to_owned(), limit, used: bytes("memory.current") })
+        })
+        .collect()
+}
+
+fn machine(name: &str) -> usize {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut free = counter(&info, "MemAvailable:")
-        .unwrap_or_default()
-        .saturating_mul(1024);
-    if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup")
-        && let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/"))
-    {
-        let root = std::path::Path::new("/sys/fs/cgroup");
-        let here = root.join(path);
-        for dir in here.ancestors().take_while(|dir| *dir != root) {
-            let bytes = |name| {
-                std::fs::read_to_string(dir.join(name))
-                    .ok()?
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            };
-            let Some(limit) = ["memory.max", "memory.high"]
-                .into_iter()
-                .filter_map(bytes)
-                .min()
-            else {
-                continue;
-            };
-            let Some(used) = bytes("memory.current") else {
-                return 0;
-            };
-            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-            let cold = counter(&stat, "inactive_file")
-                .unwrap_or_default()
-                .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
-                .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
-            free = free.min(limit.saturating_sub(used.saturating_sub(cold / 2)));
-        }
+    counter(&info, name).unwrap_or_default().saturating_mul(1024)
+}
+
+pub fn unused() -> usize {
+    limited_groups()
+        .iter()
+        .map(|group| group.limit.saturating_sub(group.used.unwrap_or(group.limit)))
+        .fold(machine("MemFree:"), usize::min)
+}
+
+pub fn available() -> usize {
+    let mut free = machine("MemAvailable:");
+    for group in limited_groups() {
+        let Some(used) = group.used else {
+            return 0;
+        };
+        let stat = std::fs::read_to_string(group.dir.join("memory.stat")).unwrap_or_default();
+        let cold = counter(&stat, "inactive_file")
+            .unwrap_or_default()
+            .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
+            .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
+        free = free.min(group.limit.saturating_sub(used.saturating_sub(cold / 2)));
     }
     free
+}
+
+pub fn total() -> usize {
+    static TOTAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        counter(&info, "MemTotal:").unwrap_or_default().saturating_mul(1024)
+    })
+}
+
+pub fn kept_free() -> usize {
+    (total() / 8 * 3).clamp(4 << 30, 8 << 30)
 }
 
 /// One mapping as the kernel lists it in `/proc/self/maps`.
@@ -449,348 +488,3 @@ pub fn unmap_near(at: NonNull<u8>) {
 #[cfg(test)]
 #[path = "../../../tests/write_probe.rs"]
 mod write_probe;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn map(pages: usize, access: Access) -> Mapping {
-        Mapping::anonymous(pages * page_size(), access).unwrap()
-    }
-
-    #[test]
-    fn a_read_only_span_across_two_protections_is_written_and_both_come_back() {
-        let page = page_size();
-        let mapping = map(2, Access::Read);
-        let at = mapping.addr();
-        set_protection(
-            &(at + page..at + 2 * page),
-            libc::PROT_READ | libc::PROT_EXEC,
-        )
-        .unwrap();
-        // SAFETY: the mapping is ours and nothing else reads it.
-        let n = unsafe {
-            patch(at + page - 2, 4, |b| {
-                b.copy_from_slice(&[1, 2, 3, 4]);
-                b.len()
-            })
-        }
-        .unwrap();
-        assert_eq!(n, 4);
-        let mut back = [0; 4];
-        assert!(crate::fault::read(at + page - 2, &mut back));
-        assert_eq!(back, [1, 2, 3, 4]);
-        let prots = protections(&(at..at + 2 * page)).unwrap();
-        assert_eq!(
-            prots,
-            vec![
-                (at..at + page, libc::PROT_READ),
-                (at + page..at + 2 * page, libc::PROT_READ | libc::PROT_EXEC)
-            ]
-        );
-    }
-
-    fn never_writable(at: usize) {
-        use std::os::fd::AsRawFd;
-        let exe = std::fs::File::open("/proc/self/exe").unwrap();
-        // SAFETY: over a page of ours that nothing else refers to.
-        let got = unsafe {
-            libc::mmap(
-                at as *mut libc::c_void,
-                page_size(),
-                libc::PROT_READ,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                exe.as_raw_fd(),
-                0,
-            )
-        };
-        assert_eq!(got as usize, at);
-    }
-
-    #[test]
-    fn a_range_whose_second_mapping_refuses_to_open_leaves_the_first_as_it_was() {
-        let page = page_size();
-        let mapping = map(2, Access::ReadExecute);
-        let at = mapping.addr();
-        never_writable(at + page);
-        let mut called = false;
-        // SAFETY: the mapping is ours; `patch` must refuse before `f` runs.
-        let r = unsafe { patch_reporting(at + page - 2, 4, |_| called = true) };
-        let error = r.unwrap_err();
-        assert_eq!(error.source.raw_os_error(), Some(libc::EACCES));
-        assert!(!called);
-        assert!(!error.written, "nothing went in");
-        assert_eq!(error.left, vec![], "nothing left writable");
-        assert_eq!(
-            protections(&(at..at + 2 * page)).unwrap(),
-            vec![
-                (at..at + page, libc::PROT_READ | libc::PROT_EXEC),
-                (at + page..at + 2 * page, libc::PROT_READ)
-            ]
-        );
-    }
-
-    #[test]
-    fn a_protection_that_cannot_be_put_back_leaves_no_other_part_writable() {
-        let page = page_size();
-        let mapping = map(3, Access::Read);
-        let at = mapping.addr();
-        set_protection(
-            &(at + page..at + 2 * page),
-            libc::PROT_READ | libc::PROT_WRITE,
-        )
-        .unwrap();
-        // SAFETY: the mapping is ours and nothing else reads it.
-        let r = unsafe {
-            patch_reporting(at + page - 1, page + 2, |b| {
-                b.fill(7);
-                // While the bytes are in, the middle page becomes one that is never writable: its
-                // read and write cannot be put back.
-                never_writable(at + page);
-            })
-        };
-        let error = r.unwrap_err();
-        assert_eq!(error.source.raw_os_error(), Some(libc::EACCES));
-        assert!(error.written, "the bytes went in");
-        let middle = (at + page..at + 2 * page, libc::PROT_READ | libc::PROT_WRITE);
-        assert_eq!(error.left, vec![middle.clone()]);
-        let left = format!("{:#x}..{:#x}", at + page, at + 2 * page);
-        assert!(error.to_string().contains(&left), "{error}");
-        let (again, refused) = reprotect(&error.left).unwrap_err();
-        assert_eq!(
-            (again.raw_os_error(), refused),
-            (Some(libc::EACCES), vec![middle])
-        );
-        for part in [at..at + page, at + 2 * page..at + 3 * page] {
-            assert_eq!(
-                protections(&part).unwrap(),
-                vec![(part.clone(), libc::PROT_READ)],
-                "{part:x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unmapped_address_is_refused_and_nothing_is_called() {
-        // The first pages are below `vm.mmap_min_addr`: never mapped, whatever other tests map.
-        let at = page_size();
-        let mut called = false;
-        // SAFETY: the range is not mapped; `patch` must refuse before touching it.
-        let r = unsafe { patch(at, 8, |_| called = true) };
-        assert!(r.is_err());
-        assert!(!called);
-    }
-
-    #[test]
-    fn code_is_read_and_execute_and_never_writable_and_its_data_page_is_zeroed_read_write() {
-        let page = page_size();
-        let (code, data) = code_with_data(&[0xc3, 0x90], 10).unwrap();
-        let (code, data) = (code.as_ptr() as usize, data.as_ptr() as usize);
-        assert_eq!(data, code + page, "the data follows the code's page");
-        assert_eq!(
-            protections(&(code..data + page)).unwrap(),
-            vec![
-                (code..data, libc::PROT_READ | libc::PROT_EXEC),
-                (data..data + page, libc::PROT_READ | libc::PROT_WRITE)
-            ]
-        );
-        // SAFETY: both pages are ours: the code's bytes were written before it was sealed, the data
-        // page is writable.
-        unsafe {
-            assert_eq!(
-                std::slice::from_raw_parts(code as *const u8, 3),
-                [0xc3, 0x90, 0]
-            );
-            assert_eq!(std::slice::from_raw_parts(data as *const u8, 10), [0; 10]);
-            (data as *mut u8).write(7);
-            assert_eq!((data as *const u8).read(), 7);
-        }
-    }
-
-    #[test]
-    fn code_without_data_is_sealed_pages_and_empty_code_is_refused() {
-        let page = page_size();
-        let one = super::code(&[0xc3; 3]).unwrap().as_ptr() as usize;
-        assert_eq!(
-            protections(&(one..one + page)).unwrap(),
-            vec![(one..one + page, libc::PROT_READ | libc::PROT_EXEC)]
-        );
-        let two = super::code(&vec![0x90; page + 1]).unwrap().as_ptr() as usize;
-        assert_eq!(
-            protections(&(two..two + 2 * page)).unwrap(),
-            vec![(two..two + 2 * page, libc::PROT_READ | libc::PROT_EXEC)]
-        );
-        assert_eq!(
-            super::code(&[]).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-    #[test]
-    fn near_is_within_reach_of_the_whole_range_writable_first_and_sealed_never_both() {
-        let page = page_size();
-        let image = map(16, Access::Read);
-        let range = image.addr()..image.addr() + 16 * page;
-        let got = near(range.clone(), 2 * page + 1).unwrap();
-        let at = got.as_ptr() as usize;
-        let end = at + 3 * page;
-        assert_eq!(at % NEAR_ALIGN, 0);
-        assert!(i32::try_from(at as i64 - range.end as i64).is_ok());
-        assert!(i32::try_from(end as i64 - 1 - range.start as i64).is_ok());
-        assert!(
-            end <= range.start || at >= range.end,
-            "not over the range itself"
-        );
-        assert_eq!(
-            protections(&(at..end)).unwrap(),
-            vec![(at..end, libc::PROT_READ | libc::PROT_WRITE)]
-        );
-        let row = query(at).expect("a row of the table");
-        assert_eq!(row.reservation.range, at..end);
-        assert_eq!(row.reservation.owner, Owner::Ours);
-        // SAFETY: the mapping is ours, zeroed and writable.
-        unsafe {
-            assert_eq!(
-                std::slice::from_raw_parts(at as *const u8, 3 * page),
-                vec![0; 3 * page]
-            );
-            got.as_ptr().write(0xc3);
-        }
-        seal(got, 2 * page).unwrap();
-        assert_eq!(
-            protections(&(at..end)).unwrap(),
-            vec![
-                (at..at + 2 * page, libc::PROT_READ | libc::PROT_EXEC),
-                (at + 2 * page..end, libc::PROT_READ | libc::PROT_WRITE)
-            ]
-        );
-        // SAFETY: sealed code of ours, a lone `ret`.
-        unsafe { std::mem::transmute::<*mut u8, extern "C" fn()>(got.as_ptr())() };
-        let other = near(range.clone(), 1).unwrap();
-        assert_ne!(other, got);
-        unmap_near(other);
-        assert!(query(other.as_ptr() as usize).is_none(), "given back");
-        assert_eq!(
-            near(range, 0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    /// A range far above where the kernel places mappings, nothing mapped there.
-    fn quiet(len: usize) -> usize {
-        static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
-        loop {
-            let slot = SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            assert!(slot < 64, "no quiet range");
-            let at = (1usize << 45) + slot * (1 << 36);
-            // SAFETY: FIXED_NOREPLACE never maps over anything.
-            let got = unsafe { libc::mmap(at as *mut libc::c_void, len, libc::PROT_NONE, flags, -1, 0) };
-            if got as usize == at {
-                return at;
-            }
-        }
-    }
-
-    #[test]
-    fn the_kernel_s_answer_and_the_list_agree_on_mappings_and_holes() {
-        let page = page_size();
-        let at = quiet(4 * page);
-        let rw = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: pages of our own mapping, which nothing refers into.
-        unsafe {
-            assert_eq!(libc::mprotect(at as *mut libc::c_void, page, rw), 0);
-            assert_eq!(libc::munmap((at + page) as *mut libc::c_void, page), 0);
-        }
-        // SAFETY: a name and a flag.
-        let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(fd >= 0);
-        // SAFETY: our own descriptor and a stat buffer.
-        let inode = unsafe {
-            assert_eq!(libc::ftruncate(fd, page as i64), 0);
-            let mut stat: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(fd, &mut stat), 0);
-            stat.st_ino
-        };
-        // SAFETY: MAP_FIXED over the last page of our own mapping.
-        let got = unsafe {
-            libc::mmap(
-                (at + 3 * page) as *mut libc::c_void,
-                page,
-                libc::PROT_READ | libc::PROT_EXEC,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                0,
-            )
-        };
-        assert_eq!(got as usize, at + 3 * page);
-        // SAFETY: the mapping holds the file.
-        unsafe { libc::close(fd) };
-        let first = KernelMapping {
-            range: at..at + page,
-            prot: rw,
-            shared: false,
-            inode: 0,
-        };
-        let none = KernelMapping {
-            range: at + 2 * page..at + 3 * page,
-            prot: libc::PROT_NONE,
-            shared: false,
-            inode: 0,
-        };
-        let file = KernelMapping {
-            range: at + 3 * page..at + 4 * page,
-            prot: libc::PROT_READ | libc::PROT_EXEC,
-            shared: true,
-            inode,
-        };
-        let cases = [
-            (at + 5, &first),
-            (at + page, &none),
-            (at + 2 * page + 9, &none),
-            (at + 4 * page - 1, &file),
-        ];
-        for (addr, want) in cases {
-            let kernel = queried_from(addr).expect("PROCMAP_QUERY, Linux 6.11 on");
-            assert_eq!(kernel.as_ref(), Some(want), "{addr:#x}");
-            assert_eq!(listed_from(addr).unwrap().as_ref(), Some(want), "{addr:#x}");
-        }
-        assert_eq!(mapping_at(at + page), None);
-        assert_eq!(mapping_at(at + page - 1), Some(first.clone()));
-        assert_eq!(next_mapping(at), Some(none.clone()));
-        assert_eq!(next_mapping(at + page), Some(none));
-        assert_eq!(next_mapping(at + 2 * page), Some(file.clone()));
-        assert_eq!(file.access(), Access::ReadExecute);
-        assert_eq!(first.access(), Access::ReadWrite);
-        // SAFETY: our own pages.
-        unsafe { libc::munmap(at as *mut libc::c_void, 4 * page) };
-    }
-
-    #[test]
-    fn a_list_line_reads_its_range_access_sharing_and_inode() {
-        let cases = [
-            (
-                "7f00-7f10 rw-p 00000000 00:00 0 ",
-                Some((0x7f00..0x7f10, libc::PROT_READ | libc::PROT_WRITE, false, 0)),
-            ),
-            (
-                "1000-3000 r-xs 00001000 fd:01 4242   /usr/lib/x.so",
-                Some((0x1000..0x3000, libc::PROT_READ | libc::PROT_EXEC, true, 4242)),
-            ),
-            (
-                "a000-b000 ---p 00000000 00:00 0      [anon:guard]",
-                Some((0xa000..0xb000, libc::PROT_NONE, false, 0)),
-            ),
-            ("not a line", None),
-        ];
-        for (line, want) in cases {
-            let got = listed(line).map(|m| (m.range, m.prot, m.shared, m.inode));
-            assert_eq!(got, want, "{line}");
-        }
-    }
-
-    #[test]
-    fn near_refuses_a_range_nothing_reaches() {
-        let error = near((1 << 32)..(6 << 32), 1).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-    }
-}

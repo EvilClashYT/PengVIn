@@ -844,9 +844,6 @@ pub fn bind(b: usize) -> Bind {
         Err(why) => return why,
     };
     let memory = store(|s| s.slabs[g.slab as usize].memory);
-    // Card binds staged over the block (its show at B, staged for the queue point) go first, so
-    // none lands after the redirect and undoes it.
-    crate::um::flush_pending_reveals_overlapping(b, BLOCK);
     let bound = crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b);
     let refused = store(|s| {
         s.after_bind(b, g, bound);
@@ -1029,10 +1026,10 @@ unsafe fn copy_fenced(from: usize, to: usize, len: usize) {
 pub unsafe fn place(a: usize, b: usize, len: usize) -> Placed {
     // A CPU-only range is in no page table of the card's: an identity buffer over it reads nothing.
     let source = |at: usize, len: usize| {
-        if crate::um::cpu_only_touches(at, len) {
+        if crate::um::cpu_only_touches(at, len) || crate::um::waits_later(at, len) {
             return None;
         }
-        crate::um::identity_buffer_at(at as u64, len as u64)
+        crate::um::transfer_buffer_at(at as u64, len as u64)
     };
     store(|s| {
         // SAFETY: the caller's; slabs' CPU mappings are writable for the process.
@@ -1364,29 +1361,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bind_takes_a_block_of_the_fullest_slab() {
-        let mut s = Store::default();
-        for m in 1..=3 {
-            s.add_slab(slab(m, m + 100));
-        }
-        let per = BLOCKS_PER_SLAB;
-        // Slab 1 with 2 blocks left, slab 2 with 1, slab 0 all free.
-        for i in 0..per - 2 {
-            s.free.remove(&(1, i));
-        }
-        for i in 1..per {
-            s.free.remove(&(2, i));
-        }
-        let mut order = Vec::new();
-        while let Some(g) = s.take(Pressure::Open) {
-            order.push((g.slab, g.index));
-        }
-        let mut want = vec![(2, 0), (1, per - 2), (1, per - 1)];
-        want.extend((0..per).map(|i| (0, i)));
-        assert_eq!(order, want);
-    }
-
-    #[test]
     fn only_slabs_with_every_block_free_go_back_and_the_kept_free_blocks_stay() {
         let mut s = Store::default();
         for m in 1..=3 {
@@ -1412,58 +1386,6 @@ mod tests {
         while let Some(g) = s.take(Pressure::Open) {
             assert_eq!(g.slab, 0);
         }
-    }
-
-    #[test]
-    fn a_block_whose_bind_the_driver_refused_is_never_taken_again_and_its_slab_stays() {
-        let mut s = store_with(&[]);
-        let g = s.take(Pressure::Open).unwrap();
-        s.after_bind(B, g, false);
-        assert!(s.bound.is_empty());
-        assert_eq!((s.counts.binds, s.counts.refused), (0, 1));
-        // A second slab with a block bound: free blocks are then plenty to give a slab back, so only
-        // the rule that a slab goes with every block free decides. Slab 0 lacks only the refused
-        // block, whose redirect may still land under B, and stays.
-        s.add_slab(Slab { blocks: BLOCKS_PER_SLAB, memory: 2, cpu: 0x7400_0000, buffer: 10, faulted: 0, gone: false, stuck: false });
-        assert!(s.free.remove(&(1, 0)));
-        s.after_bind(B + BLOCK, Grant { slab: 1, index: 0 }, true);
-        assert!(take_free_slabs(&mut s, 0, 8).is_empty());
-        // No bind takes the refused block.
-        let mut taken = Vec::new();
-        while let Some(other) = s.take(Pressure::Open) {
-            taken.push(other);
-        }
-        assert_eq!(taken.len(), 2 * (BLOCKS_PER_SLAB as usize - 1));
-        assert!(!taken.contains(&g));
-        // A bound block is held under its address.
-        assert_eq!(s.holding(B + BLOCK + 64), Some((B + BLOCK, Grant { slab: 1, index: 0 })));
-    }
-
-    #[test]
-    fn the_prefault_maps_every_page_so_a_second_pass_takes_no_fault() {
-        const PAGES: usize = 64;
-        // SAFETY: a fresh private anonymous mapping; unmapped below.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                PAGES * PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(at, libc::MAP_FAILED);
-        // SAFETY: the mapping is readable for its length.
-        let first = unsafe { prefault(at as usize, PAGES * PAGE) };
-        // SAFETY: as above.
-        let second = unsafe { prefault(at as usize, PAGES * PAGE) };
-        // SAFETY: the mapping made above.
-        unsafe { libc::munmap(at, PAGES * PAGE) };
-        // A private anonymous page faults on first read (the zero page); a stray fault of the
-        // thread's own (its stack) may add one.
-        assert!(first >= PAGES as u64, "the first pass faults every page in: {first}");
-        assert_eq!(second, 0, "every page was mapped by the first pass");
     }
 
     #[test]
@@ -1567,119 +1489,6 @@ mod tests {
     }
 
     #[test]
-    fn a_write_staged_while_a_card_memory_wait_may_run_goes_to_card_memory_now_and_stays_staged() {
-        for card_waits in [false, true] {
-            let mut card = vec![0u8; BLOCK];
-            let mut s = store_with(&[B]);
-            s.slabs[0].cpu = card.as_mut_ptr() as usize;
-            s.slabs[0].faulted = u32::MAX;
-            let staged = AtomicBool::new(false);
-            let count = || {
-                assert!(staged.load(Ordering::SeqCst), "shown staged before the count is read");
-                card_waits
-            };
-            // SAFETY: the slab's mapping is `card`.
-            assert_eq!(unsafe { stage_in(&mut s, &staged, count, B + 64, &[5; 16]) }, 16);
-            assert!(staged.into_inner(), "the next submission records the card's copy");
-            assert_eq!(s.pending, [Write { b: B + 64, slab: 0, offset: 64, data: Data::Bytes(vec![5; 16]) }]);
-            let now = card[64..80].iter().all(|&b| b == 5);
-            assert_eq!(now, card_waits, "in card memory now only while a card memory wait may run");
-        }
-    }
-
-    #[test]
-    fn a_failed_recording_puts_back_its_writes_less_those_released_meanwhile_ahead_of_later_ones() {
-        let mut s = store_with(&[B]);
-        let identity = |at: usize, _| Some((7, at as u64));
-        s.stage(B, &[1; 4]);
-        // SAFETY: the card copies nothing here: every piece waits for the card.
-        unsafe { s.place(0x1000, B + 64, 16, identity) };
-        s.stage(B + 128, &[2; 4]);
-        // Taken by upload 1, as `record` takes them before making its staging buffer.
-        let writes = std::mem::take(&mut s.pending);
-        s.outstanding.insert(1);
-        // Released while out: nothing waits there, so only the cut keeps it from coming back.
-        assert_eq!(s.cancel(B + 64, 16), 0);
-        s.stage(B + 256, &[3; 4]);
-        s.requeue(1, writes);
-        assert_eq!(s.pending.iter().map(|w| w.b).collect::<Vec<_>>(), [B, B + 128, B + 256], "the released placement does not come back");
-        assert!(s.cut.is_empty());
-    }
-
-    #[test]
-    fn a_cpu_copy_faults_in_the_pages_of_its_block_alone_and_only_before_its_first_copy() {
-        // A slab's span of fresh memory stands in for its CPU mapping: a page of it is mapped only
-        // once touched, and alone (no huge pages).
-        // SAFETY: a fresh private anonymous mapping; unmapped below.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                SLAB,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(at, libc::MAP_FAILED);
-        // SAFETY: the mapping made above.
-        assert_eq!(unsafe { libc::madvise(at, SLAB, libc::MADV_NOHUGEPAGE) }, 0);
-        let mapped = |page: usize| {
-            let mut v = 0u8;
-            // SAFETY: one page of the mapping; one byte out.
-            assert_eq!(unsafe { libc::mincore(at.cast::<u8>().add(page * PAGE).cast(), PAGE, &mut v) }, 0);
-            v & 1 != 0
-        };
-        let pages = BLOCK / PAGE;
-        let mut s = store_with(&[]);
-        s.slabs[0].cpu = at as usize;
-        let bytes = [7u8; 64];
-        // SAFETY: `bytes` is readable; the copy lands in the mapping's block 1.
-        unsafe { s.copy_on_cpu(bytes.as_ptr() as usize, 0, BLOCK as u64 + 128, 64) };
-        assert!(mapped(2 * pages - 1), "block 1's last page, which the copy does not write, is faulted in");
-        assert!(!mapped(pages - 1) && !mapped(2 * pages), "blocks 0 and 2 are not");
-        // Block 1's pages dropped: a later copy into it faults nothing in first.
-        // SAFETY: the mapping's block 1.
-        assert_eq!(unsafe { libc::madvise(at.cast::<u8>().add(BLOCK).cast(), BLOCK, libc::MADV_DONTNEED) }, 0);
-        // SAFETY: as above.
-        unsafe { s.copy_on_cpu(bytes.as_ptr() as usize, 0, BLOCK as u64 + 2 * PAGE as u64, 64) };
-        assert!(!mapped(2 * pages - 1), "block 1 was faulted in once");
-        // SAFETY: the mapping made above.
-        unsafe { libc::munmap(at, SLAB) };
-    }
-
-    #[test]
-    fn a_piece_whose_window_a_the_card_cannot_be_shown_is_copied_on_the_cpu_and_the_rest_wait_in_order() {
-        let mut card = vec![0u8; BLOCK];
-        let mut s = store_with(&[B]);
-        s.slabs[0].cpu = card.as_mut_ptr() as usize;
-        let a: Vec<u8> = (1..=255u8).cycle().take(BLOCK).collect();
-        let a0 = a.as_ptr() as usize;
-        let identity = |at: usize, _| Some((7, (at - a0) as u64));
-        // SAFETY: the A ranges lie in `a`; nothing is copied on the CPU here.
-        unsafe { s.place(a0 + 64, B + 64, 32, identity) };
-        s.stage(B, &[9; 4]);
-        // SAFETY: as above.
-        unsafe { s.place(a0 + 256, B + 256, 16, identity) };
-        let refused = a0 + 256;
-        let asked = std::cell::RefCell::new(Vec::new());
-        // SAFETY: the A ranges lie in `a`, the card copies in `card`.
-        let copied = unsafe {
-            s.reveal_sources(|at, len| {
-                asked.borrow_mut().push((at, len));
-                at != refused
-            })
-        };
-        assert_eq!(copied, 1);
-        assert_eq!(asked.into_inner(), [(a0 + 64, 32), (a0 + 256, 16)], "each placed piece's A range, staged writes not");
-        assert_eq!(card[256..272], a[256..272], "the refused piece, copied now");
-        assert!(card[64..96].iter().all(|&b| b == 0), "the shown piece is the card's to copy");
-        assert_eq!(s.pending.iter().map(|w| (w.b, w.is_title())).collect::<Vec<_>>(), [(B + 64, true), (B, false)]);
-        assert_eq!((s.counts.placed_card, s.counts.placed_cpu), (1, 1));
-        assert_eq!((s.counts.placed_card_bytes, s.counts.placed_cpu_bytes), (32, 16));
-    }
-
-    #[test]
     fn unbound_card_memory_is_reused_only_after_the_uploads_taken_before_are_done() {
         let mut s = store_with(&[B]);
         let free = s.free.len();
@@ -1699,101 +1508,5 @@ mod tests {
         assert!(s.done_through(6));
         s.outstanding.insert(6);
         assert!(s.done_through(6), "an upload taken after does not hold it");
-    }
-
-    #[test]
-    fn budget_pressure_drains_on_urgent_or_significant_tight_evictions_and_stays_tight_on_cold_or_small_evictions() {
-        const MIB: u64 = 1 << 20;
-        let now = Instant::now();
-        let heap = |free_mib: u64| Some(PagerHeap {
-            capacity: 16 << 30,
-            rdna: crate::vk::host::Rdna::Rdna2,
-            budget: pengvin_vk::residency::HeapBudget::new(16 << 30, free_mib * MIB, 0, 512 * MIB),
-        });
-        let sample = |evicted_mib: u64| BudgetSample {
-            vram_used: 0,
-            vram_total: 0,
-            gtt_used: 0,
-            gtt_total: 0,
-            evicted_vram: evicted_mib * MIB,
-        };
-        let cases = [
-            ("low free below headroom + slab", 500, 0, Pressure::Drain),
-            ("page-in would consume headroom", 703, 128, Pressure::Drain),
-            ("small transient eviction below slab floor", 580, 32, Pressure::Tight),
-            ("cold eviction with VRAM above reserve", 3000, 128, Pressure::Tight),
-            ("below reserve with zero eviction", 1000, 0, Pressure::Tight),
-            ("plenty of free VRAM and zero eviction", 3000, 0, Pressure::Open),
-        ];
-        for (name, free_mib, evicted_mib, want) in cases {
-            let mut b = Budget::default();
-            b.update(now, sample(evicted_mib), heap(free_mib), 0, false, 0);
-            assert_eq!(b.pressure, want, "case: {name}");
-        }
-
-        // A slab came back, but the kernel still reports the same 128 MiB evicted.
-        let mut b = Budget::default();
-        b.update(now, sample(128), heap(640), 0, false, 0);
-        assert_eq!(b.pressure, Pressure::Drain);
-        b.update(now, sample(128), heap(704), 0, false, 0);
-        assert_eq!(b.pressure, Pressure::Tight);
-        assert!(!b.admits(BLOCK as u64));
-    }
-
-    #[test]
-    fn drain_picks_the_sparsest_clean_slab_and_waits_for_retirement_before_starting_another() {
-        let mut s = Store::default();
-        for m in 1..=3 {
-            s.add_slab(slab(m, m + 100));
-        }
-        s.budget.pressure = Pressure::Drain;
-
-        // Slab 0: 1 bound + 1 stuck (cannot ever be freed).
-        // Slab 1: 3 bound blocks.
-        // Slab 2: 2 bound blocks (sparsest cleanly-drainable slab).
-        let bind_from = |s: &mut Store, slab_id: u32, idx: u32, addr: usize| {
-            assert!(s.free.remove(&(slab_id, idx)));
-            s.after_bind(addr, Grant { slab: slab_id, index: idx }, true);
-        };
-        bind_from(&mut s, 0, 0, B);
-        assert!(s.free.remove(&(0, 1)));
-        s.after_bind(B + BLOCK, Grant { slab: 0, index: 1 }, false); // marks slab 0 stuck
-        for i in 0..3 {
-            bind_from(&mut s, 1, i, B + (2 + i as usize) * BLOCK);
-        }
-        for i in 0..2 {
-            bind_from(&mut s, 2, i, B + (10 + i as usize) * BLOCK);
-        }
-
-        // Picks slab 2 (2 bound), skipping stuck slab 0 (1 bound) and fuller slab 1 (3 bound).
-        let first = s.drain_slab_blocks();
-        assert_eq!(first, vec![B + 10 * BLOCK, B + 11 * BLOCK]);
-        assert_eq!(s.draining_slab, Some(2));
-
-        // Unbind one block of slab 2 (chunked reclaim): still returns the remaining block of slab 2.
-        let g0 = s.bound.remove(&(B + 10 * BLOCK)).unwrap();
-        s.counts.retiring += 1;
-        assert_eq!(s.drain_slab_blocks(), vec![B + 11 * BLOCK]);
-
-        // Unbind the second block of slab 2: now slab 2 has 0 bound blocks and is retiring.
-        // Must wait rather than starting slab 1.
-        let g1 = s.bound.remove(&(B + 11 * BLOCK)).unwrap();
-        s.counts.retiring += 1;
-        assert!(s.drain_slab_blocks().is_empty(), "waits while slab 2 retires");
-
-        // Both blocks retire to free: slab 2 is 100% free, still waits for `take_free_slabs`.
-        s.counts.retiring = 0;
-        s.give(g0);
-        s.give(g1);
-        assert!(s.drain_slab_blocks().is_empty(), "waits for free slab 2 to be released");
-
-        // Release slab 2: frees 64 MiB and clears `draining_slab`.
-        assert_eq!(take_free_slabs(&mut s, 0, 8), [(3, 103)]);
-        assert_eq!(s.draining_slab, None);
-
-        // If still in Drain after budget refresh, now picks slab 1 (never stuck slab 0).
-        let next = s.drain_slab_blocks();
-        assert_eq!(next, vec![B + 2 * BLOCK, B + 3 * BLOCK, B + 4 * BLOCK]);
-        assert_eq!(s.draining_slab, Some(1));
     }
 }

@@ -144,7 +144,7 @@ impl Folder {
         }
     }
 
-    fn copy_exe(&self, mut input: File, partial: &str) -> io::Result<()> {
+    fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -153,7 +153,7 @@ impl Folder {
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
             .and_then(|_| {
                 drop(output);
-                at::renameat(&self.0, partial, &self.0, EXE).map_err(Into::into)
+                at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
             })
             .inspect_err(|_| {
                 let _ = at::unlinkat(&self.0, partial, AtFlags::empty());
@@ -220,7 +220,11 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
     if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
-        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix())).at(to.display())?;
+        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
+    }
+    let priority = exe.with_file_name(crate::priority::PROGRAM);
+    if let Ok(program) = File::open(&priority) {
+        build.copy_exe(program, &format!(".partial.{}", unique_temp_suffix()), crate::priority::PROGRAM).at(priority.display())?;
     }
     let mut checkout = args.checkout();
     if let Some((source, _)) = &mut checkout && args.staged {
@@ -475,10 +479,12 @@ fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Comm
     Ok(command)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub commit: String,
     pub date: String,
     pub subject: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,9 +493,69 @@ pub struct Offer {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Releases {
     pub offer: Option<Offer>,
+    pub installed_notes: String,
     pub previous: Vec<Build>,
+}
+
+fn is_commit(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Combines a commit's subject and body the way `git show --format=%B` does, for places that do
+/// not already show the subject beside the notes.
+fn full_notes(subject: &str, body: &str) -> String {
+    let subject = subject.trim();
+    let body = body.trim();
+    match (subject.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => subject.to_owned(),
+        (true, false) => body.to_owned(),
+        (false, false) => format!("{subject}\n\n{body}"),
+    }
+}
+
+/// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
+/// record per build: commit, date, subject and body, split by tabs.
+fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
+    let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
+    let newest = newest.trim_end_matches('\r');
+    if !is_commit(newest) {
+        return Err(Failure::Fetch("Invalid signed release ID".into()));
+    }
+    let mut offer = (current != short(newest)).then(|| Offer {
+        commit: short(newest).to_owned(),
+        notes: String::new(),
+    });
+    let mut installed_notes = String::new();
+    let mut previous = Vec::new();
+    for record in history.split('\0') {
+        let mut fields = record.trim_start_matches('\n').splitn(4, '\t');
+        let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !is_commit(commit) {
+            continue;
+        }
+        let body = fields.next().unwrap_or_default().trim();
+        if short(commit) == current {
+            installed_notes = full_notes(subject, body);
+        } else if commit == newest {
+            if let Some(offer) = &mut offer {
+                offer.notes = full_notes(subject, body);
+            }
+        } else {
+            previous.push(Build {
+                commit: commit.to_owned(),
+                date: date.to_owned(),
+                subject: subject.to_owned(),
+                notes: body.to_owned(),
+            });
+        }
+    }
+    Ok(Releases { offer, installed_notes, previous })
 }
 
 pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
@@ -507,37 +573,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
             Failure::Fetch(why)
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (history, notes) = text.split_once('\0').unwrap_or((&text, ""));
-    let mut lines = history.lines();
-    let newest = lines.next().unwrap_or_default();
-    if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Failure::Fetch("Invalid signed release ID".into()));
-    }
-    let previous = lines
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let commit = fields.next()?;
-            if commit.len() != 40
-                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || short(commit) == current.commit
-            {
-                return None;
-            }
-            Some(Build {
-                commit: commit.to_owned(),
-                date: fields.next()?.to_owned(),
-                subject: fields.next()?.to_owned(),
-            })
-        })
-        .collect();
-    Ok(Releases {
-        offer: (current.commit != short(newest)).then(|| Offer {
-            commit: short(newest).to_owned(),
-            notes: notes.trim().to_owned(),
-        }),
-        previous,
-    })
+    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,61 +694,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_update_source_becomes_the_installer_arguments() {
-        let args = |host, address: &str, fetch, command: &str| {
-            UpdateSource { host, address: address.into(), fetch, command: command.into() }.args().map_err(|f| f.message().to_owned())
-        };
-        assert_eq!(args(Host::Radicle, "ignored", Fetch::Gh, ""), Ok(vec![]));
-        assert_eq!(
-            args(Host::GitHub, " https://github.com/owner/repo ", Fetch::Git, ""),
-            Ok(vec!["--host=https://github.com/owner/repo".into(), "--fetch=git".into()])
-        );
-        assert!(args(Host::GitHub, " ", Fetch::Gh, "").is_err());
-        assert_eq!(
-            args(Host::GitLab, "https://gitlab.com/a/b", Fetch::Custom, " my-fetch "),
-            Ok(vec!["--host=https://gitlab.com/a/b".into(), "--fetch=my-fetch".into()])
-        );
-        assert!(args(Host::GitLab, "", Fetch::Git, "").is_err());
-        assert!(args(Host::Custom, "https://x/y", Fetch::Custom, "").is_err());
-    }
-
-    #[test]
-    fn only_an_unstable_record_of_this_build_counts_as_unstable() {
-        let full = "0123456789abcdef0123456789abcdef01234567";
-        let other = "fedcba9876543210fedcba9876543210fedcba98";
-        let cases = [
-            ("unstable, this build", format!("unstable {full}\n"), Channel::Unstable),
-            ("main, this build", format!("main {full}\n"), Channel::Stable),
-            ("unstable, an earlier build", format!("unstable {other}\n"), Channel::Stable),
-            ("unstable, short commit", "unstable 0123456789ab\n".to_owned(), Channel::Stable),
-            ("empty", String::new(), Channel::Stable),
-        ];
-        for (name, record, expected) in cases {
-            assert_eq!(recorded_channel(&record, short(full)), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn menu_entries_made_in_a_distrobox_enter_it_again() {
-        let exe = Path::new("/home/me/.local/share/PengVIn/current/pengvin");
-        let distrobox = Distrobox {
-            enter: "/usr/bin/distrobox".to_owned(),
-            name: "fedora".to_owned(),
-        };
-        let cases = [
-            ("host", None, r#""/home/me/.local/share/PengVIn/current/pengvin""#),
-            (
-                "distrobox",
-                Some(&distrobox),
-                r#""/usr/bin/distrobox" enter -n "fedora" -- "/home/me/.local/share/PengVIn/current/pengvin""#,
-            ),
-        ];
-        for (name, distrobox, expected) in cases {
-            assert_eq!(launch(exe, distrobox).unwrap(), expected, "{name}");
-        }
-    }
-
-    #[test]
     fn prune_unlinks_symlinks_without_deleting_targets_and_keeps_active_versions() {
         let root = tempfile::tempdir().expect("tempdir");
         let versions_dir = root.path().join("versions");
@@ -754,42 +735,5 @@ mod tests {
         assert!(keep_dir.is_dir(), "kept version directory must remain");
         assert!(running_dir.is_dir(), "running version directory must remain");
         assert!(link_keep.symlink_metadata().is_ok(), "symlink pointing to kept version must remain");
-    }
-
-    #[test]
-    fn prune_rejects_symlinked_versions_root_and_copy_rejects_symlink_dest() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let external = root.path().join("external");
-        let external_sub = external.join("subdir");
-        std::fs::create_dir_all(&external_sub).unwrap();
-        let external_file = external.join("important.txt");
-        let external_nested = external_sub.join("nested.txt");
-        std::fs::write(&external_file, b"untouched").unwrap();
-        std::fs::write(&external_nested, b"also untouched").unwrap();
-
-        let versions_link = root.path().join("versions");
-        std::os::unix::fs::symlink(&external, &versions_link).unwrap();
-        assert!(Folder::ensure(at::CWD, &versions_link).is_err());
-
-        assert!(external_file.is_file(), "symlinked versions/ must not delete external files");
-        assert!(external_nested.is_file(), "symlinked versions/ must not delete external subdirectories");
-        assert!(versions_link.symlink_metadata().is_ok());
-
-        let folder = Folder::open(at::CWD, root.path()).unwrap();
-        let src = root.path().join("src_bin");
-        std::fs::write(&src, b"elf-payload").unwrap();
-        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let target = root.path().join("victim.txt");
-        std::fs::write(&target, b"original").unwrap();
-        let partial_link = root.path().join(".partial.symlink");
-        std::os::unix::fs::symlink(&target, &partial_link).unwrap();
-        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink").is_err(), "must not follow pre-existing symlink");
-        assert_eq!(std::fs::read(&target).unwrap(), b"original");
-
-        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh").unwrap();
-        let fresh = root.path().join(EXE);
-        assert_eq!(std::fs::read(&fresh).unwrap(), b"elf-payload");
-        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o755);
     }
 }

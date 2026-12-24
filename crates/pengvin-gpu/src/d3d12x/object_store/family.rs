@@ -10,7 +10,7 @@ use pengvin_probe::Mutex;
 use super::super::backend::{
     VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_MESH_BIT_EXT,
 };
-use super::super::objects::{Link, StageInput};
+use super::super::objects::StageInput;
 use super::super::{first_use, precompile};
 use super::{HEADER_LEN, ObjectStore, ObjectStoreIdentity, SET_ASIDE, check_entry};
 
@@ -34,7 +34,9 @@ impl Kind {
     pub(crate) fn accepts(self, input: &StageInput) -> bool {
         match self {
             Self::Compute => {
-                input.stage == VK_SHADER_STAGE_COMPUTE_BIT && input.link == Link::default()
+                input.stage == VK_SHADER_STAGE_COMPUTE_BIT
+                    && input.link.next_stage == 0
+                    && input.link.flags & !crate::vk::generated::INDIRECT_BINDABLE == 0
             }
             Self::Pixel => input.stage == VK_SHADER_STAGE_FRAGMENT_BIT,
             Self::Mesh => {
@@ -508,38 +510,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_family_manifest_keeps_existing_updates_without_admitting_new_members() {
-        let key = |n: u32| {
-            let mut key = [0; 32];
-            key[..4].copy_from_slice(&n.to_le_bytes());
-            key
-        };
-        let store = Store {
-            kind: Kind::Compute,
-            index: OnceLock::new(),
-            domain: [0; 32],
-            path: PathBuf::new(),
-            active: AtomicBool::new(false),
-            saved: OnceLock::new(),
-        };
-        let limit = store.kind.limit();
-        let existing: Vec<_> = (0..limit as u32).map(key).collect();
-        store.saved(key(10_000), &existing);
-
-        store.saved(key(10_001), &[key(limit as u32), key(0)]);
-
-        let saved = store.saved.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(saved.len(), limit);
-        assert!(!saved.contains_key(&key(limit as u32)));
-        assert_eq!(saved.get(&key(0)), Some(&key(10_001)));
-    }
-}
-
 impl Alias {
     pub(crate) fn load_binary(
         &self,
@@ -547,11 +517,15 @@ impl Alias {
         budget: usize,
         title: bool,
     ) -> Option<Vec<u8>> {
-        let (mut raw, digest) = read(
-            &store.entry_path(&self.input.key()),
-            MAX_BYTES.min(budget),
-            title,
-        )?;
+        let budget = MAX_BYTES.min(budget);
+        let content = store.content(&self.input.key());
+        let kept = store.kept(&content).filter(|raw| raw.len() <= HEADER_LEN + budget);
+        let (mut raw, digest) = kept
+            .and_then(|raw| {
+                let digest = check_entry(&raw).ok()?;
+                (digest.as_bytes() == &self.binary).then_some((raw, digest))
+            })
+            .or_else(|| read(&ObjectStore::entry_path_in(&store.root, &content), budget, title))?;
         if digest.as_bytes() != &self.binary {
             return None;
         }

@@ -10,6 +10,8 @@ publish.workspace = true
 pengvin-core.workspace = true
 pengvin-game.workspace = true
 pengvin-loader.workspace = true
+pengvin-canvas.workspace = true
+pengvin-formats.workspace = true
 pengvin-gpu.workspace = true
 pengvin-probe.workspace = true
 pengvin-pe.workspace = true
@@ -23,14 +25,13 @@ toml.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 memchr.workspace = true
+image.workspace = true
+resvg.workspace = true
 tracing.workspace = true
 blake3.workspace = true
 libc.workspace = true
 libloading = "0.8.9"
 tempfile.workspace = true
-
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

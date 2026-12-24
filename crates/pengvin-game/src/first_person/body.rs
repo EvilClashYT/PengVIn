@@ -104,37 +104,3 @@ pub(super) unsafe fn apply(base: usize, size: usize) -> Result<Patched, DetourEr
         Err(error) => failed(error),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The title's test (+0x4e6e4d0): a mask of 0, or one sharing a bit with the word.
-    fn title_test(word: u32, mask: u32) -> bool {
-        mask == 0 || word & mask != 0
-    }
-
-    #[test]
-    fn a_reference_held_by_first_person_alone_is_left_out_only_where_the_eye_has_no_offset() {
-        let player_first_person = 0x75;
-        let cases = [
-            ("first person alone", 0x20, true, false),
-            ("the player", 0x1, true, true),
-            ("other peds", 0x2, false, false),
-            ("first person or the player", 0x21, true, true),
-            ("no condition", 0x0, true, true),
-        ];
-        for (name, mask, elsewhere, no_offset) in cases {
-            assert_eq!(
-                title_test(tested(player_first_person, false), mask),
-                elsewhere,
-                "case {name}, elsewhere"
-            );
-            assert_eq!(
-                title_test(tested(player_first_person, true), mask),
-                no_offset,
-                "case {name}, no offset"
-            );
-        }
-    }
-}

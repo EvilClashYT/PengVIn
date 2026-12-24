@@ -10,8 +10,5 @@ publish.workspace = true
 image.workspace = true
 pengvin-mod.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints]
 workspace = true

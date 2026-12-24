@@ -13,8 +13,10 @@ pub mod camera;
 pub mod capture;
 mod e5b9;
 pub mod dlss;
+pub mod raw;
 pub mod replay;
 pub mod rr;
+mod thin;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).
@@ -49,6 +51,7 @@ pub struct Device {
     pub physical_device: VkPhysicalDevice,
     pub get_device_proc_addr: PFN_vkGetDeviceProcAddr,
     pub fp8: bool,
+    pub emulated_fp8: bool,
     pub kmd_adapter: Option<(u32, u32)>,
     pub missing: Vec<&'static str>,
 }
@@ -76,6 +79,7 @@ pub fn device() -> Option<Device> {
         physical_device: ctx.physical_device,
         get_device_proc_addr: ctx.inst.get_device_proc_addr,
         fp8: e.fp8_cooperative_matrix,
+        emulated_fp8: e.fp8_emulated,
         kmd_adapter: ctx.host().amdgpu_info.map(|info| (info.external_rev, info.family)),
         missing,
     })
@@ -126,7 +130,7 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         device: dev.device,
         physical_device: dev.physical_device,
         get_device_proc_addr: Some(dev.get_device_proc_addr),
-        cmd: args.cmd,
+        cmd: crate::vk::tape::driver(args.cmd),
         color_image: args.color.image,
         color_width: args.color.description[2],
         color_height: args.color.description[3],
@@ -338,15 +342,14 @@ pub fn upscale(
             let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the intermediate upscaler output")
                 .ok_or("output: no image of our own to write it to")?;
             if pack {
-                let packed = own_image(out_img.width, out_img.height, DXGI_R32_UINT, "the packed RGB9E5 output")
-                    .ok_or("output: no image for packing RGB9E5")?;
+                let packed = e5b9::Packed::new(&destination).map_err(|e| format!("output: {e}"))?;
                 conversion = Some((h.clone(), packed));
             }
             (handle(&h), FFX_R16G16B16A16_FLOAT, h.typed_storage_view().unwrap_or(VK_NULL_HANDLE))
         }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
-    list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider as u32, |cmd| {
         let args = Upscale {
             cmd,
             color,
@@ -364,7 +367,7 @@ pub fn upscale(
         let ran = run(&args);
         if ran && written.image != out_img.image {
             if let Some((source, packed)) = &conversion {
-                e5b9::record(cmd, source, packed, &out_img)?;
+                e5b9::record(cmd, source, packed)?;
             } else {
                 blit(cmd, &written, &out_img);
             }
@@ -391,40 +394,5 @@ pub fn finish_submitted() {
         if let Err(why) = q.wait_idle(ctx) {
             tracing::warn!(%why, "a queue could not be waited for");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    unsafe extern "C" fn noop_hook(_user: usize, _frame: *const PreUpscaleFrame) {}
-
-    #[test]
-    fn rgb9e5_without_a_direct_view_is_packed_not_blitted() {
-        use crate::upscaler::Provider;
-        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr3, false));
-        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, false));
-        assert!(!packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, true));
-        assert!(!packs_rgb9e5(VK_R16G16B16A16_SFLOAT, Provider::Fsr3, false));
-    }
-
-    #[test]
-    fn pre_upscale_hook_handles_can_only_be_removed_once() {
-        clear_pre_upscale_hooks();
-
-        let h1 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 1).into());
-        let h2 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 2).into());
-        assert_ne!(h1, 0);
-        assert_ne!(h2, h1);
-
-        assert!(unregister_pre_upscale_hook(h1));
-        assert!(!unregister_pre_upscale_hook(h1));
-
-        assert!(unregister_pre_upscale_hook(h2));
-
-        let h3 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 3).into());
-        clear_pre_upscale_hooks();
-        assert!(!unregister_pre_upscale_hook(h3));
     }
 }

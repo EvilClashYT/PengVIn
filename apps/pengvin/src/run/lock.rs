@@ -12,6 +12,14 @@ pub struct Lock {
     _file: File,
 }
 
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Release the open file description's flock immediately so a concurrent fork() in another
+        // thread cannot briefly keep the lock alive until execve() closes O_CLOEXEC descriptors.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Holder {
     pub pid: u32,

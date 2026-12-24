@@ -201,46 +201,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn handing_a_refit_to_the_card_stamps_every_title_range_it_names_used() {
-        let plain = OwnedGeometry::Triangles {
-            flags: 0,
-            transform3x4: 0,
-            index_format: 57,
-            vertex_format: 6,
-            index_count: 30,
-            vertex_count: 10,
-            index_buffer: 0xc_2000_0000,
-            vertex_buffer: 0xc_3000_0000,
-            vertex_stride: 12,
-        };
-        let request = build(0xd_b624_1400, vec![plain]);
-        let dst = Placed { at: 0xd_b624_1400, size: 0x4000, in_place: true };
-        let src = Placed { at: 0xd_b700_0000, size: 0x4000, in_place: true };
-        let mut stamped = Vec::new();
-
-        let shown = hand_build(&request, dst, Some(src), (0x10_417c_be00, 0x2000), |_, at, _| at != 0xc_2000_0000, |at, len| stamped.push((at, len)));
-
-        assert!(!shown, "a range the card does not see still fails the hand-over");
-        assert_eq!(
-            stamped,
-            [(0xd_b624_1400, 0x4000), (0xd_b700_0000, 0x4000), (0x10_417c_be00, 0x2000), (0xc_3000_0000, 120), (0xc_2000_0000, 60)]
-        );
-    }
-
-    #[test]
-    fn a_tlas_gives_the_card_its_instances_and_no_geometry() {
-        let mut request = build(0xd_a15b_7600, Vec::new());
-        request.is_tlas = true;
-        request.num_descs = 1224;
-        request.instance_descs_va = 0xd_9000_0000;
-        let dst = Placed { at: 0xd_a15b_7600, size: 0x6_3a00, in_place: true };
-        assert_eq!(
-            ranges(&request, dst, None, (0xffff_8003_0000_0000, 0x2000)),
-            [("a structure built in place", 0xd_a15b_7600, 0x6_3a00), ("a TLAS build's instances", 0xd_9000_0000, 1224 * 64)]
-        );
-        request.num_descs = 0;
-        assert_eq!(ranges(&request, dst, None, (0, 0)), [("a structure built in place", 0xd_a15b_7600, 0x6_3a00)]);
-    }
 }

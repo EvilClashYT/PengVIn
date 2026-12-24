@@ -13,6 +13,7 @@ pub fn set_main_image(base: usize) {
     pengvin_runtime::route::set_counters(|| {
         (pengvin_gpu::presents(), pengvin_gpu::um::unshown_reaches())
     });
+    pengvin_runtime::route::set_title_shaders(pengvin_gpu::d3d12x::title_shaders);
     pengvin_runtime::route::set_stretch_end(|| {
         pengvin_gpu::close_compile_window();
         crate::modules::audio::census::log();

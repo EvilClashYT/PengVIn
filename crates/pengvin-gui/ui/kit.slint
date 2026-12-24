@@ -32,7 +32,7 @@ export struct InkColours {
     hover-wash: color,
 }
 
-// The launcher's look, a launcher preference. Original is the default; Christmas also turns itself on once each
+// The launcher's look, a launcher preference. Christmas is the default, and also turns itself on once each
 // December 25.
 export enum Theme { original, light, dark, christmas }
 
@@ -373,6 +373,82 @@ export component IconButton inherits Pressable {
     }
 }
 
+export struct GraphicsImpact { visual: string, performance: string }
+
+// A single card outside the scroll views. An exit event from one button cannot hide the next.
+export global GraphicsHelp {
+    pure callback lookup(string) -> GraphicsImpact;
+    in-out property <int> active;
+    in-out property <string> title;
+    in-out property <GraphicsImpact> content;
+    in-out property <length> anchor-x;
+    in-out property <length> anchor-y;
+    in-out property <length> row-bottom;
+    public function dismiss() { root.active = 0; }
+}
+
+export component ImpactButton inherits IconButton {
+    in property <string> title;
+    in property <GraphicsImpact> impact;
+    in property <length> row-bottom;
+    icon: "info"; quiet: true; size: 24px;
+    colour: root.hovered || root.showing ? Ink.link : Ink.muted;
+    accessible-label: Locale.fill(Locale.t("About {setting}"), "setting", root.title);
+    accessible-description: Locale.t(root.impact.visual) + " " + Locale.t(root.impact.performance);
+    property <int> token: -1;
+    property <bool> showing: GraphicsHelp.active == root.token;
+    property <bool> moved: root.showing && root.absolute-position.y + root.height / 2 != GraphicsHelp.anchor-y;
+
+    function reveal() {
+        delay.running = false;
+        root.token = Ink.popup-seq;
+        Ink.popup-seq += 1;
+        GraphicsHelp.title = root.title;
+        GraphicsHelp.content = root.impact;
+        GraphicsHelp.anchor-x = root.absolute-position.x + root.width / 2;
+        GraphicsHelp.anchor-y = root.absolute-position.y + root.height / 2;
+        GraphicsHelp.row-bottom = max(root.row-bottom, GraphicsHelp.anchor-y + Ink.space-5);
+        GraphicsHelp.active = root.token;
+    }
+    function hide() {
+        delay.running = false;
+        if root.showing { GraphicsHelp.dismiss(); }
+    }
+    delay := Timer {
+        interval: 180ms; running: false;
+        triggered => { self.running = false; if root.hovered { root.reveal(); } }
+    }
+    changed hovered => { if self.hovered { delay.running = true; } else { root.hide(); } }
+    changed has-focus => {
+        if self.has-focus && Ink.focus-visible { root.reveal(); }
+        else if !self.has-focus { root.hide(); }
+    }
+    // A scroll can carry a row away without moving the pointer.
+    changed moved => { if self.moved { root.hide(); } }
+    activate => { root.reveal(); }
+    capture-key-pressed(event) => {
+        if event.text == Key.Escape && root.showing { root.hide(); return accept; }
+        reject
+    }
+}
+
+export component ImpactLabel inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> key;
+    in property <GraphicsImpact> impact: GraphicsHelp.lookup(root.key);
+    in property <color> colour: Ink.text;
+    in property <length> text-size: Ink.body-size;
+    in property <int> weight: 400;
+    in property <int> max-lines: 1;
+    alignment: start; cross-axis-alignment: center; spacing: Ink.space-1;
+    Text {
+        text: root.title; color: root.colour; font-size: root.text-size; font-weight: root.weight;
+        vertical-alignment: center; overflow: elide; max-lines: root.max-lines;
+        wrap: root.max-lines == 1 ? TextWrap.no-wrap : TextWrap.word-wrap;
+    }
+    if root.impact.visual != "": ImpactButton { title: root.title; impact: root.impact; }
+}
+
 // Page-level and section-level type.
 export component PageTitle inherits Text { color: Ink.text; font-size: Ink.page-title-size; font-weight: Ink.semibold; letter-spacing: -0.3px; overflow: elide; }
 export component SectionTitle inherits Text { color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; overflow: elide; }
@@ -488,6 +564,7 @@ export component Card inherits Rectangle {
 
 // One row of a card: title, an optional help line, and the control in the fixed right-hand column.
 export component Row inherits Rectangle {
+    in property <string> impact-key;
     in property <string> title;
     in property <string> help;
     in property <bool> divider: true;
@@ -499,7 +576,7 @@ export component Row inherits Rectangle {
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
             padding-top: Ink.space-2; padding-bottom: Ink.space-2;
-            Text { text: Locale.t(root.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
+            ImpactLabel { title: Locale.t(root.title); key: root.impact-key; weight: Ink.medium; }
             if root.help != "": Text { text: Locale.t(root.help); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
         }
         VerticalLayout { alignment: center; width: root.control-width; @children }
@@ -813,8 +890,9 @@ export component Select inherits Pressable {
     callback picked(int);
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
-    // At most eight rows show, fewer when the window has no room for them; longer lists scroll.
-    property <length> rows-height: min(root.model.length, 8) * 36px - 2px;
+    // At most `max-rows` rows show, fewer when the window has no room for them; longer lists scroll.
+    in property <int> max-rows: 8;
+    property <length> rows-height: min(root.model.length, root.max-rows) * 36px - 2px;
     // The room for the list below the field and above it, inside the window and under the header.
     property <length> room-below: Ink.window-height - Ink.space-4 - root.absolute-position.y - root.height - Ink.space-1 * 2;
     property <length> room-above: root.absolute-position.y - Ink.header-height - Ink.space-1 * 2;

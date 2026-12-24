@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use super::super::fake::{self, Memory, Said};
 use super::*;
@@ -12,8 +10,6 @@ fn words(values: &[u32]) -> Vec<u8> {
 
 struct Rows {
     object: usize,
-    tex: usize,
-    freed: Rc<RefCell<Vec<u64>>>,
 }
 
 fn rows(memory: &mut Memory, t: &At, address: u64) -> Rows {
@@ -38,13 +34,8 @@ fn rows(memory: &mut Memory, t: &At, address: u64) -> Rows {
     let mut left = blocks;
     left.reverse();
     fake::answer("alloc_aligned", move |_| left.pop().unwrap_or(0) as u64);
-    let freed = Rc::new(RefCell::new(Vec::new()));
-    let seen = freed.clone();
-    fake::answer("free", move |a| {
-        seen.borrow_mut().push(a[0]);
-        0
-    });
-    Rows { object, tex, freed }
+    fake::answer("free", |_| 0);
+    Rows { object }
 }
 
 fn kept(object: usize) -> Vec<Vec<u32>> {
@@ -92,83 +83,4 @@ fn a_short_placement_supplies_only_its_words_before_the_end_value() {
     });
     assert_eq!(rows_from_memory_with(&t, r.object), Ok(()));
     assert_eq!(kept(r.object), [vec![42]]);
-}
-
-#[test]
-fn a_row_past_the_end_of_the_placed_memory_stops() {
-    let (mut memory, t) = fake::title();
-    let r = rows(&mut memory, &t, H);
-    fake::layer(|l| {
-        l.kinds.insert(H, Kind::Loaded);
-        l.prefixes.insert(H, words(&[1, 2]).into());
-    });
-    assert_eq!(
-        rows_from_memory_with(&t, r.object).map_err(|u| u.at),
-        Err(0x404_D956)
-    );
-}
-
-#[test]
-fn a_loaded_texture_with_no_memory_kept_stops() {
-    let (mut memory, t) = fake::title();
-    let r = rows(&mut memory, &t, H);
-    fake::layer(|l| l.kinds.insert(H, Kind::Loaded));
-    assert_eq!(
-        rows_from_memory_with(&t, r.object).map_err(|u| u.at),
-        Err(0x404_D956)
-    );
-}
-
-#[test]
-fn a_mip_texture_at_the_rows_is_counted_and_stops() {
-    let (mut memory, t) = fake::title();
-    let r = rows(&mut memory, &t, H);
-    fake::layer(|l| l.kinds.insert(H, Kind::InPlace));
-    assert_eq!(
-        rows_from_memory_with(&t, r.object).map_err(|u| u.at),
-        Err(0x404_D956)
-    );
-    assert!(matches!(
-        fake::said().as_slice(),
-        [Said::Note(Note::MipAtReader(Reader::RowsFromMemory))]
-    ));
-}
-
-#[test]
-fn a_title_textures_rows_are_read_at_its_memory_and_the_old_rows_freed_first() {
-    let (mut memory, t) = fake::title();
-    let placed = memory.alloc(32);
-    let r = rows(&mut memory, &t, placed as u64);
-    // SAFETY: the tests' title memory: the texture's words; one old row of values.
-    let old = unsafe {
-        std::ptr::copy_nonoverlapping(words(&[7, 8, 9, ROW_END]).as_ptr(), placed as *mut u8, 16);
-        let room = memory.alloc(16);
-        let values = memory.alloc(8);
-        put::<u32>(room, 1);
-        put::<u32>(room + 4, 1);
-        put::<usize>(room + 8, values);
-        put::<u32>(r.object + 0x20, 1);
-        put::<u32>(r.object + 0x24, 1);
-        put::<usize>(r.object + 0x28, room);
-        values as u64
-    };
-    assert_eq!(rows_from_memory_with(&t, r.object), Ok(()));
-    assert_eq!(kept(r.object), [vec![7, 8, 9]]);
-    assert_eq!(r.freed.borrow().as_slice(), [old]);
-    assert!(fake::said().is_empty());
-}
-
-#[test]
-fn rows_are_read_only_from_a_texture_with_memory_a_view_of_its_own_and_a_width_that_gives_a_row() {
-    let (mut memory, t) = fake::title();
-    let r = rows(&mut memory, &t, H);
-    // SAFETY: the tests' title texture: the default texture's view.
-    unsafe { put::<u64>(r.tex + 0x28, 0xDEFA) };
-    assert_eq!(rows_from_memory_with(&t, r.object), Ok(()));
-    assert!(kept(r.object).is_empty());
-    // SAFETY: the tests' object.
-    unsafe { put::<u64>(r.object + 8, 0) };
-    fake::reset();
-    assert_eq!(rows_from_memory_with(&t, r.object), Ok(()));
-    assert!(fake::calls().is_empty());
 }

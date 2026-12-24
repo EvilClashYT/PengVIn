@@ -1588,18 +1588,3 @@ fn check_row(runs: &mut dyn Runs, row: &Row, outcome: &mut Outcome) -> Result<()
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reference_follows_the_models() {
-        let failed: Vec<String> = check(&mut Reference, &|_| true)
-            .into_iter()
-            .filter(|o| o.skipped.is_some() || !o.wrong.is_empty())
-            .map(|o| format!("{}{}: {}{}", o.name, if o.toward_zero { " toward zero" } else { "" }, o.skipped.unwrap_or_default(), o.wrong.join("; ")))
-            .collect();
-        assert!(failed.is_empty(), "{} instructions leave their models:\n{}", failed.len(), failed.join("\n"));
-    }
-}

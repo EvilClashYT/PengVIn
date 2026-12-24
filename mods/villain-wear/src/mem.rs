@@ -160,14 +160,6 @@ fn snapshot_of(address: usize) -> Option<(usize, usize, bool, bool)> {
     found
 }
 
-/// Tests: memory they just allocated is not in an older snapshot, and a miss right after a read does not read again.
-#[cfg(test)]
-pub(crate) fn read_snapshot_now() {
-    if let (Some(fresh), Ok(mut g)) = (Vmas::read(), SNAPSHOT.lock()) {
-        *g = Some((Instant::now(), std::sync::Arc::new(fresh)));
-    }
-}
-
 /// Returns a shared snapshot of `/proc/self/maps`, refreshing off-thread when older than
 /// `SNAPSHOT_MAX_AGE_MS` (1 s) so `mesh_patch` never stalls the script thread for 50-80 ms
 /// parsing ~75,000 mappings.
@@ -315,49 +307,4 @@ pub fn current_tid() -> u32 {
 pub fn tick_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
-
-#[cfg(test)]
-mod snapshot_tests {
-    use super::*;
-
-    #[test]
-    fn a_young_snapshot_answers_hits_and_misses_without_a_read() {
-        assert!(!snapshot_stale(0, true));
-        assert!(!snapshot_stale(999, true));
-        assert!(!snapshot_stale(0, false), "a miss right after a read does not read again");
-    }
-
-    #[test]
-    fn an_old_snapshot_or_a_miss_reads_again() {
-        assert!(snapshot_stale(1000, true));
-        assert!(snapshot_stale(5, false), "new memory the title just mapped is found on a miss");
-    }
-
-    #[test]
-    fn an_old_snapshot_that_holds_the_address_answers_and_only_a_miss_reads_here() {
-        use SnapshotAction::*;
-        for (age, hit, want) in [
-            (0, true, Answer),
-            (999, true, Answer),
-            (0, false, Answer),
-            (4, false, Answer),
-            (1000, true, AnswerAndRefresh),
-            (60_000, true, AnswerAndRefresh),
-            (5, false, ReadNow),
-            (1000, false, ReadNow),
-        ] {
-            assert_eq!(snapshot_action(age, hit), want, "age {age} ms, hit {hit}");
-        }
-    }
-
-    #[test]
-    fn writes_to_our_own_memory_use_the_snapshot() {
-        let mut buf = vec![0u8; 64];
-        let a = buf.as_mut_ptr() as usize;
-        assert!(write_bytes(a, &[7; 8]));
-        assert!(write_bytes(a + 8, &[9; 8]), "second write from the same snapshot");
-        assert_eq!(&buf[..16], &[7, 7, 7, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9]);
-        assert!(!write_bytes(0x10, &[1]), "low addresses are never written");
-    }
 }

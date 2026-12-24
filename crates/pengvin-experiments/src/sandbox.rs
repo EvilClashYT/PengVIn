@@ -1,6 +1,7 @@
 use crate::{model::Config, storage};
 use anyhow::{Context, Result, ensure};
 use pengvin_core::measurement::{self, Task};
+use pengvin_core::mesa::Driver;
 
 use crate::display::Display;
 use std::{
@@ -26,7 +27,7 @@ const ENVIRONMENT: [&str; 6] = [
 pub struct Profile {
     pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
-    pub nvidia: bool,
+    pub mesa: Option<Driver>,
     pub game: PathBuf,
     pub shader_cache: PathBuf,
     pub deps: PathBuf,
@@ -37,8 +38,6 @@ pub struct Profile {
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
-const RADV_ICD: &str = "mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json";
-
 impl Profile {
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
         let study = &experiment.settings;
@@ -46,12 +45,12 @@ impl Profile {
             ensure!(
                 crate::radv::available(self)
                     && plan.recipe == crate::radv::recipe()
-                    && plan.upstream == pengvin_core::radv::COMMIT,
+                    && plan.upstream == pengvin_core::mesa::COMMIT,
                 "This experiment needs the local Mesa checkout and build tools."
             );
         }
-        if !self.nvidia {
-            self.radv_manifest(study.radv.is_some())?;
+        if let Some(driver) = self.mesa {
+            self.mesa_manifest(driver, study.radv.is_some())?;
         }
         for settings in experiment.configs() {
             let config = self.benchmark_config(experiment, &settings)?;
@@ -59,26 +58,31 @@ impl Profile {
         }
         Ok(())
     }
-    fn radv_manifest(&self, custom: bool) -> Result<serde_json::Value> {
-        let path = self.deps.join(RADV_ICD);
-        let bytes = fs::read(&path).context("Patched RADV is not installed")?;
-        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).context("Patched RADV needs repair")?;
-        let name = manifest["ICD"]["library_path"]
-            .as_str()
-            .context("Patched RADV needs repair")?;
+    fn mesa_manifest(&self, driver: Driver, custom: bool) -> Result<serde_json::Value> {
+        let (label, library) = match driver {
+            Driver::Radv => ("RADV", "libvulkan_radeon.so"),
+            Driver::Nvk => ("NVK", "libvulkan_nouveau.so"),
+        };
+        let path = self.deps.join(driver.icd());
+        let repair = || format!("Patched {label} needs repair");
+        let bytes = fs::read(&path).with_context(|| format!("Patched {label} is not installed"))?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).with_context(repair)?;
+        let name = manifest["ICD"]["library_path"].as_str().with_context(repair)?;
         if custom {
+            ensure!(driver == Driver::Radv, "This experiment requires RADV.");
             manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
         } else {
             let root = self.deps.canonicalize()?;
+            let install = root.join(driver.install_dir());
             let library = [
                 path.parent().unwrap().join(name),
-                root.join("mesa-inst/lib/libvulkan_radeon.so"),
-                root.join("mesa-inst/lib64/libvulkan_radeon.so"),
+                install.join("lib").join(library),
+                install.join("lib64").join(library),
             ]
             .into_iter()
             .filter_map(|file| file.canonicalize().ok())
-            .find(|file| file.starts_with(root.join("mesa-inst")) && file.is_file())
-            .context("Patched RADV needs repair")?;
+            .find(|file| file.starts_with(&install) && file.is_file())
+            .with_context(repair)?;
             manifest["ICD"]["library_path"] = Path::new("/deps")
                 .join(library.strip_prefix(root)?)
                 .to_string_lossy()
@@ -94,11 +98,11 @@ impl Profile {
         radv: Option<&crate::radv::Artifact>,
     ) -> Result<()> {
         bind(cmd, "--ro-bind-try", &self.deps, "/deps");
-        if !self.nvidia {
-            let manifest = self.radv_manifest(radv.is_some())?;
-            let local = work.join("radeon.json");
+        if let Some(driver) = self.mesa {
+            let manifest = self.mesa_manifest(driver, radv.is_some())?;
+            let local = work.join("mesa.json");
             fs::write(&local, serde_json::to_vec(&manifest)?)?;
-            bind(cmd, "--ro-bind", local, Path::new("/deps").join(RADV_ICD));
+            bind(cmd, "--ro-bind", local, Path::new("/deps").join(driver.icd()));
             if let Some(artifact) = radv {
                 bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
             }
@@ -396,7 +400,7 @@ shift
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix=/deps/mesa-inst "$@"
 ninja -C /work/build -j "$jobs" src/amd/vulkan/libvulkan_radeon.so
 strip --strip-debug -o /work/libvulkan_radeon.so /work/build/src/amd/vulkan/libvulkan_radeon.so
-"#,"radv",&jobs]).args(pengvin_core::radv::meson(&key[..40])).stdout(Stdio::piped());
+"#,"radv",&jobs]).args(pengvin_core::mesa::Driver::Radv.meson(&key[..40])).stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -534,7 +538,7 @@ pub fn benchmark(
     );
     for item in fs::read_dir("/dev")?.flatten() {
         let name = item.file_name();
-        if name == "dri" || (profile.nvidia && name.to_string_lossy().starts_with("nvidia")) {
+        if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {
             bind(&mut cmd, "--dev-bind", item.path(), item.path());
         }
     }

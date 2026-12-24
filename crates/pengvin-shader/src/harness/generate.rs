@@ -272,6 +272,24 @@ impl Seed {
             1 => 6 | 5 << 3 | 4 << 6 | 7 << 9,
             _ => 4 | 5 << 3 | 6 << 6 | 7 << 9,
         };
+        const REAL: [(u32, u32); 13] = [(20, 4), (22, 4), (13, 2), (7, 2), (5, 1), (29, 4), (64, 8), (74, 12), (77, 16), (71, 8), (65, 8), (56, 4), (61, 4)];
+        let (stride, records, oob, format, select) = if scalar {
+            (stride, records, oob, format, select)
+        } else {
+            let full = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+            match pick % 4 {
+                0 => (0, OBJECT, 3, 20, full),
+                1 => {
+                    let stride = 4 << (pick >> 4 & 3);
+                    (stride, OBJECT / stride, 1, 20, full)
+                }
+                _ => {
+                    let (format, size) = REAL[(pick >> 8) as usize % REAL.len()];
+                    let select = match format { 74 => 4 | 5 << 3 | 6 << 6 | 1 << 9, 64 | 29 => 4 | 5 << 3 | 1 << 9, 77 | 71 | 65 | 56 | 61 => full, _ => 4 | 1 << 9 };
+                    (size, OBJECT / size, 1, format, select)
+                }
+            }
+        };
         self.fix(w0, |_| Value::Ptr(object));
         self.fix(w1, |_| Value::Raw(stride << 16));
         self.fix(w2, |_| Value::Raw(records));

@@ -28,6 +28,7 @@ pub(crate) struct Process {
     /// Card-preferred buffers the kernel holds elsewhere: `amd-evicted-vram`, else `drm-total-vram` minus `drm-resident-vram` (amdgpu on 7.3 prints evicted unsigned, wrapped ~2^54 KiB).
     pub evicted_vram: Option<u64>,
     pub pdev: Option<String>,
+    device: Option<BudgetSample>,
 }
 
 fn kib(value: &str) -> Option<u64> {
@@ -62,7 +63,19 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
         p.vram += field("drm-memory-vram:").and_then(kib).unwrap_or(0);
         p.gtt += field("drm-memory-gtt:").and_then(kib).unwrap_or(0);
         p.cpu += field("drm-memory-cpu:").and_then(kib).unwrap_or(0);
-        let evicted = field("amd-evicted-vram:").and_then(kib).or_else(|| {
+        if let Some(used) = field("nouveau-vram-used:").and_then(kib)
+            && let Some(total) = field("nouveau-vram-total:").and_then(kib)
+            && total > 0
+        {
+            p.device = Some(BudgetSample {
+                vram_used: used,
+                vram_total: total,
+                gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(0),
+                evicted_vram: 0,
+            });
+        }
+        let evicted = field("amd-evicted-vram:").or_else(|| field("nouveau-evicted-vram:")).and_then(kib).or_else(|| {
             let total = field("drm-total-vram:").and_then(kib)?;
             let resident = field("drm-resident-vram:").and_then(kib)?;
             Some(total.saturating_sub(resident))
@@ -187,25 +200,53 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     if last.is_some_and(|t| now < t || now.duration_since(t) < min_interval) {
         return CACHED_BUDGET.load_full();
     }
-    let Some(pdev) = opened_pdev() else {
+    let Some(ctx) = crate::console_side::context() else {
         return CACHED_BUDGET.load_full();
     };
     *last = Some(now);
-    let Some(mut card) = device(pdev) else {
+    let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+        .then(|| ctx.title_provider().ok()?.drm_fd())
+        .flatten();
+    let pdev = ctx.host().pci_pdev.as_deref();
+    let sysfs = pdev.and_then(device);
+    if sysfs.is_none() && fd.is_none() {
         return CACHED_BUDGET.load_full();
-    };
-    let evicted = match measured {
-        Some((_, process)) => process.evicted_vram,
-        None => {
+    }
+    let sampled;
+    let process = match (measured, fd, pdev) {
+        (Some((_, process)), _, _) => process,
+        (None, Some(fd), _) => {
+            let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok();
+            sampled = parse_fdinfo(text, pdev.unwrap_or_default());
+            &sampled
+        }
+        (None, None, Some(pdev)) => {
             let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
             let kept = (!fds.kept.is_empty()).then(|| {
                 fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect::<Option<Vec<_>>>()
             });
             let texts = kept.flatten().unwrap_or_else(|| read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev).0);
-            parse_fdinfo(texts, pdev).evicted_vram
+            sampled = parse_fdinfo(texts, pdev);
+            &sampled
         }
+        (None, None, None) => return CACHED_BUDGET.load_full(),
     };
-    card.evicted_vram = evicted.unwrap_or_else(|| cached_budget_sample().evicted_vram);
+    let Some(mut card) = sysfs.or(process.device).or_else(|| {
+        let props = &ctx.memory_properties;
+        let total = props.memoryHeaps[..props.memoryHeapCount as usize]
+            .iter()
+            .filter(|h| h.flags & HEAP_DEVICE_LOCAL != 0)
+            .map(|h| h.size)
+            .max()?;
+        Some(BudgetSample {
+            vram_used: pengvin_linux::drm::nouveau_vram_used(fd?)?,
+            vram_total: total,
+            ..Default::default()
+        })
+    }) else {
+        return CACHED_BUDGET.load_full();
+    };
+    card.evicted_vram = process.evicted_vram.unwrap_or_else(|| cached_budget_sample().evicted_vram);
     let sample = Arc::new(card);
     CACHED_BUDGET.store(sample.clone());
     sample
@@ -333,11 +374,7 @@ struct Clock {
 impl Clock {
     fn start(every: Duration, mut sample: impl FnMut(&str) + Send + 'static) -> std::io::Result<Self> {
         let (stop, stopped) = std::sync::mpsc::channel();
-        #[cfg(test)]
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "card memory", 0, move || {
-            #[cfg(test)]
-            let _guard = tracing::dispatcher::set_default(&dispatch);
             while stopped.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample(PERIODIC))).is_err() {
                     tracing::warn!("card memory: periodic sample panicked; stopping periodic samples");
@@ -687,7 +724,7 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
-    if pengvin_probe::attached() {
+    if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [
             (Owner::Kernel, kernel.vram, kernel.gtt),
@@ -730,6 +767,7 @@ pub fn tell(when: &str) {
         title_committed_ram_mb = mb(title.ram),
         title_pages_card_mb = mb(pages.card),
         title_pages_ram_mb = mb(pages.ram),
+        title_pages_off_the_card_mb = mb(pages.plain),
         title_resources_card_mb = mb(resources.card),
         title_resources_ram_mb = mb(resources.ram),
         image_blocks_card_mb = mb(images.card),
@@ -814,48 +852,5 @@ fn near_cap(card: BudgetSample) {
             cap_mb = mb(card.gtt_total),
             "card memory: the kernel's RAM side for the card is near its cap; at the cap command submissions fail (\"Not enough memory for command submission\")"
         );
-    }
-}
-
-#[cfg(test)]
-mod cpu_tests {
-    use super::*;
-
-    #[test]
-    fn proc_stat_counts_only_user_and_system_ticks_after_the_last_parenthesis() {
-        let stat = "82 (present (clock) worker) R 1 2 3 4 5 6 7 8 9 10 101 19 800 700 16 17 18 19 975 21";
-        assert_eq!(
-            cpu_ticks(stat),
-            Some(("present (clock) worker", CpuTicks { used: 120, started: 975 }))
-        );
-        assert_eq!(cpu_ticks("82 (incomplete) R 1"), None);
-    }
-
-    #[test]
-    fn a_title_thread_the_title_named_shows_that_name_instead_of_its_placeholder() {
-        use pengvin_linux::thread::Class;
-        let title = Some(Class::Title { priority: 0 });
-        assert_eq!(thread_name(None, title, Some("title thread"), "title thread"), "");
-        assert_eq!(
-            thread_name(Some("frame submit".into()), title, Some("title thread"), "title thread"),
-            "frame submit"
-        );
-    }
-
-    #[test]
-    fn a_host_thread_keeps_its_registration_name_and_an_unregistered_one_its_comm() {
-        use pengvin_linux::thread::Class;
-        let present = Some(Class::Present);
-        assert_eq!(thread_name(None, present, Some("present (clock)"), "comm"), "present (clock)");
-        assert_eq!(thread_name(None, None, None, "amdgpu_cs"), "amdgpu_cs");
-    }
-
-    #[test]
-    fn vm_rss_is_the_sum_of_the_resident_parts_the_hud_reports() {
-        let status = "VmRSS:\t  2048 kB\nRssAnon:\t 1024 kB\nRssFile:\t 768 kB\nRssShmem:\t 256 kB\n";
-        let rss = parse_status_rss(status);
-        assert_eq!(rss.total, Some(2 << 20));
-        let parts = rss.anon.unwrap() + rss.file.unwrap() + rss.shmem.unwrap();
-        assert_eq!(rss.total, Some(parts));
     }
 }

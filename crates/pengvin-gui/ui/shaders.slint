@@ -1,11 +1,16 @@
 // Shared shader compilation progress card (`App` and standalone `ShaderWindow`, #2460).
-import { Ink, Motion, Card, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Locale, Motion, Card, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 
 export struct ShaderTotals {
     reused: string,
     recovered: string,
     compiled: string,
     left: string,
+    // What the card's count and time put in place of their placeholders.
+    ready: string,
+    total: string,
+    failed: string,
+    clock: string,
 }
 
 component Amount inherits VerticalLayout {
@@ -29,13 +34,13 @@ export component ShaderCard inherits Card {
         padding: Ink.space-5; spacing: Ink.space-4;
         HorizontalLayout {
             spacing: Ink.space-3;
-            SectionTitle { text: root.stopping ? "Stopping…" : root.stage; vertical-alignment: center; horizontal-stretch: 1; }
+            SectionTitle { text: root.stopping ? Locale.t("Stopping…") : Locale.t(root.stage); vertical-alignment: center; horizontal-stretch: 1; }
             if root.percent != "": PageTitle { text: root.percent; horizontal-alignment: right; }
         }
         Rectangle {
             horizontal-stretch: 1; height: Ink.space-2; border-radius: self.height / 2; background: Ink.line; clip: true;
             accessible-role: progress-indicator;
-            accessible-label: root.stage;
+            accessible-label: Locale.t(root.stage);
             accessible-value: root.percent;
             if root.percent != "": Rectangle {
                 property <float> progress: root.fraction;
@@ -50,15 +55,18 @@ export component ShaderCard inherits Card {
         }
         if root.count != "": HorizontalLayout {
             spacing: Ink.space-2;
-            BodyText { text: root.count; horizontal-stretch: 1; }
-            Caption { text: root.time; vertical-alignment: center; horizontal-alignment: right; }
+            BodyText {
+                text: Locale.fill(Locale.fill(Locale.fill(Locale.t(root.count), "ready", root.totals.ready), "total", root.totals.total), "failed", root.totals.failed);
+                horizontal-stretch: 1;
+            }
+            Caption { text: Locale.fill(Locale.t(root.time), "", root.totals.clock); vertical-alignment: center; horizontal-alignment: right; }
         }
         if root.totals.reused != "": HorizontalLayout {
             spacing: Ink.space-3;
-            Amount { label: "Reused"; value: root.totals.reused; }
-            Amount { label: "Recovered"; value: root.totals.recovered; }
-            Amount { label: "Compiled"; value: root.totals.compiled; }
-            Amount { label: "Remaining"; value: root.totals.left; }
+            Amount { label: Locale.t("Reused"); value: root.totals.reused; }
+            Amount { label: Locale.t("Recovered"); value: root.totals.recovered; }
+            Amount { label: Locale.t("Compiled"); value: root.totals.compiled; }
+            Amount { label: Locale.t("Remaining"); value: root.totals.left; }
         }
         @children
     }
@@ -71,7 +79,8 @@ export component ShaderWindow inherits Window {
     in property <ShaderTotals> totals;
     in property <string> time;
     in property <float> fraction;
-    title: "PengVIn — Shaders";
+    title: Locale.t("PengVIn — Shaders");
+
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 480px;
     min-width: 360px;

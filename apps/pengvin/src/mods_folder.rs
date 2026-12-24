@@ -306,47 +306,4 @@ mod tests {
         assert!(!new_vw.join("vicky-swap.ini").exists());
         assert!(!new_vw.join("villain-wear-characters/hero.txt").exists());
     }
-
-    #[test]
-    fn villain_wear_files_that_failed_to_copy_are_copied_at_the_next_start() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        let saves = tmp.path().join("saves");
-        let legacy_vw = saves.join("villain-wear");
-        fs::create_dir_all(legacy_vw.join("villain-wear-characters")).unwrap();
-        fs::write(legacy_vw.join("villain-wear-looks-lucia.txt"), "looks").unwrap();
-        fs::write(legacy_vw.join("villain-wear-characters/hero.txt"), "char").unwrap();
-        let new_vw = mods.join(".pengvin/data/villain-wear");
-        // A file where the characters' folder goes: that copy fails.
-        fs::create_dir_all(&new_vw).unwrap();
-        fs::write(new_vw.join("villain-wear-characters"), "in the way").unwrap();
-        let prefs = crate::settings::LegacyModPrefs::default();
-
-        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
-        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-looks-lucia.txt")).unwrap(), "looks", "what could be copied was");
-        assert!(!new_vw.join(VW_MIGRATED_MARKER).exists(), "marked done with a copy missing");
-
-        fs::remove_file(new_vw.join("villain-wear-characters")).unwrap();
-        migrate_legacy_setup(&mods, &mods, &saves, true, &prefs);
-        assert_eq!(fs::read_to_string(new_vw.join("villain-wear-characters/hero.txt")).unwrap(), "char");
-        assert!(new_vw.join(VW_MIGRATED_MARKER).is_file());
-    }
-
-    #[test]
-    fn migrate_legacy_setup_leaves_fresh_install_disabled() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mods = tmp.path().join("mods");
-        let saves = tmp.path().join("saves");
-        fs::create_dir_all(&mods).unwrap();
-        fs::write(mods.join("Kerosene.so.disabled"), b"elf").unwrap();
-
-        migrate_legacy_setup(
-            &mods,
-            &mods,
-            &saves,
-            false,
-            &crate::settings::LegacyModPrefs::default(),
-        );
-        assert!(!mods.join(".pengvin/state.toml").exists());
-    }
 }

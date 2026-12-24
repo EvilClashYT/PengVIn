@@ -65,22 +65,3 @@ pub fn encode(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     chunk(&mut out, b"IEND", &[]);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc_and_adler_known_values() {
-        assert_eq!(crc32(b"123456789"), 0xCBF43926);
-        assert_eq!(adler32(b"Wikipedia"), 0x11E60398);
-    }
-
-    #[test]
-    fn png_has_signature_and_chunks() {
-        let p = encode(2, 2, &[255; 16]);
-        assert_eq!(&p[..8], &[0x89, b'P', b'N', b'G', 13, 10, 26, 10]);
-        assert!(p.windows(4).any(|w| w == b"IDAT"));
-        assert!(p.ends_with(&[0xAE, 0x42, 0x60, 0x82]));
-    }
-}

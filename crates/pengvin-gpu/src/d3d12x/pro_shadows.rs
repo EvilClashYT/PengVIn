@@ -14,6 +14,7 @@ pub enum Skip {
     Gi,
     Denoise,
     Hair,
+    Sun,
     All,
 }
 
@@ -24,6 +25,7 @@ pengvin_core::choices!(Skip {
     Skip::Gi => "Indirect lighting",
     Skip::Denoise => "Shadow filtering",
     Skip::Hair => "Hair shadows",
+    Skip::Sun => "Sun shadow alpha test",
     Skip::All => "All",
 });
 
@@ -58,14 +60,16 @@ impl Passes {
         let active = match pass {
             Skip::Lights | Skip::Denoise | Skip::Hair => self.local,
             Skip::Lod => self.distant,
+            Skip::Sun => self.sun,
             Skip::Gi => self.local || self.sun || self.distant,
             Skip::None | Skip::All => false,
         };
         active && self.skip.allows(pass)
     }
 
-    pub fn shader_key(self) -> [u8; 5] {
-        [self.local, self.enabled(Skip::Lights), self.enabled(Skip::Denoise), self.enabled(Skip::Lod), self.enabled(Skip::Gi)].map(u8::from)
+    pub fn shader_key(self) -> [u8; 6] {
+        let [lights, denoise, lod, gi, sun] = [Skip::Lights, Skip::Denoise, Skip::Lod, Skip::Gi, Skip::Sun].map(|pass| self.enabled(pass));
+        [self.local, lights, denoise, lod, gi, sun].map(u8::from)
     }
 }
 
@@ -110,6 +114,10 @@ impl Program {
     }
 }
 
+pub(super) fn sun_alpha(id: u32) -> bool {
+    PASSES.get().is_some_and(|passes| passes.enabled(Skip::Sun)) && pengvin_shader::spirv::sun_trace(shipped_id(id))
+}
+
 pub(super) fn shipped_id(id: u32) -> u32 {
     match id {
         0xf3b0_6f07 => 0x49fe_ac3c,
@@ -117,7 +125,7 @@ pub(super) fn shipped_id(id: u32) -> u32 {
         0x7cc0_61a5 => 0x07a7_2baf,
         0x5010_bca6 => 0x6214_2fc4,
         0x4dd5_612b => 0xc5b2_09ab,
-        _ => id,
+        _ => super::sun_rays::shipped_id(id),
     }
 }
 

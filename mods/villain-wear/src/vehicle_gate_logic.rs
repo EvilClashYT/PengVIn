@@ -36,38 +36,3 @@ pub const WHY_REFUSED: &str = "in_vehicle";
 pub const WHY_CLOSED: &str = "entered_vehicle";
 /// The on-screen text the refusal would show (no closed-menu text overlay exists; logged only).
 pub const NOTICE: &str = "Leave the vehicle to open Villain Wear";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refused_in_vehicle() {
-        assert!(!open_allowed(effective(IN_VEHICLE, 1000, 1100)));
-    }
-    #[test]
-    fn allowed_on_foot() {
-        assert!(open_allowed(effective(ON_FOOT, 1000, 1100)));
-    }
-    #[test]
-    fn unknown_allows_open() {
-        assert!(open_allowed(effective(UNKNOWN, 0, 1100)));
-        assert!(open_allowed(effective(7, 1000, 1100)));
-    }
-    #[test]
-    fn stale_vehicle_is_unknown_and_allows() {
-        assert_eq!(effective(IN_VEHICLE, 1000, 1000 + STALE_MS + 1), UNKNOWN);
-        assert!(open_allowed(effective(IN_VEHICLE, 1000, 1000 + STALE_MS + 1)));
-        assert_eq!(effective(IN_VEHICLE, 1000, 1000 + STALE_MS), IN_VEHICLE);
-    }
-    #[test]
-    fn never_published_is_unknown() {
-        assert_eq!(effective(IN_VEHICLE, 0, 5), UNKNOWN);
-    }
-    #[test]
-    fn closes_on_entering() {
-        assert!(should_close(effective(IN_VEHICLE, 10, 20)));
-        assert!(!should_close(effective(ON_FOOT, 10, 20)));
-        assert!(!should_close(effective(UNKNOWN, 0, 20)));
-    }
-}

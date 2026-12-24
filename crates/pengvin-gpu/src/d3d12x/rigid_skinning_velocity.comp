@@ -1,7 +1,5 @@
 #version 460
-#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
 #extension GL_GOOGLE_include_directive : require
-#endif
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #ifndef REBASED
@@ -10,6 +8,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
+#endif
+#include "buffer_format.glsl"
+#ifndef REBASED
 #define COMPACT [[dont_unroll]]
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
@@ -246,7 +247,7 @@ void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
 }
 #else
 void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
     uint elem_bytes = (fmt >= 1u && fmt <= 6u) ? 1u :
                       (fmt >= 7u && fmt <= 19u) ? 2u :
                       (fmt >= 20u && fmt <= 61u) ? 4u :
@@ -318,7 +319,7 @@ void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
 
 void store_uav_outputs(uvec4 d, uint out_stride, uint out_elem, uint packed_nt, bool write_vel, uint packed_vel) {
 #ifndef REBASED
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
     uint stride = bitfieldExtract(d.y, 16, 14);
     uint oob = bitfieldExtract(d.w, 28, 2);
     bool add_tid = (d.w & 0x00800000u) != 0u;

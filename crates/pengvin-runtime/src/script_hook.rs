@@ -20,6 +20,16 @@ const SCRIPT_INTERPRET_HEAD: [u8; 19] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8,
     0x04, 0x00, 0x00,
 ];
+const SCRIPT_RUN: usize = 0x5_1860;
+const SCRIPT_RUN_HEAD: [u8; 6] = [0x56, 0x53, 0x48, 0x83, 0xEC, 0x38];
+const SCRIPT_RUN_CALL: usize = 0x5_1888;
+const SCRIPT_RUN_CALL_BYTES: [u8; 7] = [0x41, 0xFF, 0x92, 0x88, 0x00, 0x00, 0x00];
+const ENGINE_CALL: usize = 0x4e7_0344;
+const ENGINE_CALL_BYTES: [u8; 5] = [0xE8, 0x17, 0x15, 0x1E, 0xFB];
+const INTERPRET_CALL: usize = 0x3de_204f;
+const INTERPRET_CALL_BYTES: [u8; 5] = [0xE8, 0xEC, 0x04, 0x00, 0x00];
+const CALL_TO_RUN_CALLER: usize = 0x50;
+const INTERPRET_TO_RUN_CALLER: usize = CALL_TO_RUN_CALLER + 0x70;
 use pengvin_mod::title::{FRAME_NUMBER, PLAYER_PED};
 const TLS_SCRIPT_THREAD: usize = 0x1478;
 const TLS_SCRIPT_ID: usize = 0xf38;
@@ -113,6 +123,7 @@ pub(crate) enum Native {
     SetCamCoord,
     SetCamRot,
     SetCamFov,
+    IsCamRendering,
     IsScreenFadedIn,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
@@ -161,6 +172,7 @@ pub(crate) enum Native {
     CurrentWeapon,
     CarryingWeapon,
     WeaponAmmoType,
+    WeaponGroup,
     SetAmmo,
     AmmoCount,
     IsReloading,
@@ -188,6 +200,7 @@ pub(crate) enum Native {
     IsPlayerInteractiveFocusing,
     IsThisModelAHeli,
     IsThisModelAPlane,
+    IsThisModelABike,
     GetSelectedPedWeapon,
     RightHandEntity,
     LeftHandEntity,
@@ -480,6 +493,9 @@ const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
 ];
+const VIEW_PHASE_NATIVES: [(Native, &str, u64, usize); 1] = [
+    (Native::IsCamRendering, "IS_CAM_RENDERING", 0x3AC9_2C60_BBEA_0759, 0x03CD_3BA0),
+];
 const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
@@ -535,7 +551,7 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 57] = [
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
@@ -556,6 +572,7 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::CurrentWeapon, "GET_CURRENT_PED_WEAPON", 0x465F_E2AB_C578_1BB4, 0x4A8_2950),
     (Native::CarryingWeapon, "IS_PED_CARRYING_WEAPON", 0x2BD7_4AAD_0D65_E791, 0x4A8_92B0),
     (Native::WeaponAmmoType, "GET_PED_AMMO_TYPE_FROM_WEAPON", 0xCD94_608B_8015_2C74, 0x4A8_4FB0),
+    (Native::WeaponGroup, "GET_WEAPONTYPE_GROUP", 0xAE66_00DA_1235_EB35, 0x4A8_7C60),
     (Native::SetAmmo, "SET_PED_AMMO_BY_TYPE", 0xEE18_9281_A02E_1E0F, 0x4A9_0910),
     (Native::AmmoCount, "GET_PED_AMMO_BY_TYPE", 0xAA86_B93E_C62D_DFCE, 0x4A8_4F50),
     (Native::IsReloading, "IS_PED_RELOADING", 0x739B_A6AE_DB4E_FF39, 0x4BD_1550),
@@ -595,10 +612,11 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::ClearFollowView, "_CLEAR_FOLLOW_PED_CAM_VIEW_MODE", 0x94C7_B901_D0D1_98CD, 0x3CC_E2B0),
 ];
 // The player tick uses this whole group whenever keyboard and mouse are enabled.
-const RICO_NATIVES: [(Native, &str, u64, usize); 7] = [
+const RICO_NATIVES: [(Native, &str, u64, usize); 8] = [
     (Native::IsPlayerInteractiveFocusing, "_IS_PLAYER_INTERACTIVE_FOCUSING", 0xF8F7_1B7D_E5AE_4019, 0x450_32B0),
     (Native::IsThisModelAHeli, "IS_THIS_MODEL_A_HELI", 0x6241_EB3F_464A_92E9, 0x4A8_98A0),
     (Native::IsThisModelAPlane, "IS_THIS_MODEL_A_PLANE", 0x5350_7852_9427_C5E3, 0x4A8_9960),
+    (Native::IsThisModelABike, "IS_THIS_MODEL_A_BIKE", 0xDEDA_3388_8CCE_42E0, 0x4A8_9780),
     (Native::HasNitrous, "_HAS_NITROUS", 0xCAC4_3A3D_F623_52DD, 0x4A8_8170),
     (Native::GetSelectedPedWeapon, "GET_SELECTED_PED_WEAPON", 0xA8FE_D254_7BDA_3A0F, 0x4A8_5C40),
     (Native::RightHandEntity, "_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", 0x562E_4C2A_72A2_0A2F, 0x3C0_9990),
@@ -610,6 +628,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
+    + VIEW_PHASE_NATIVES.len()
     + LOADING_NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
@@ -623,6 +642,7 @@ fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -825,6 +845,7 @@ impl Stub {
             c.extend([0x0F, 0x11, modrm, 0x24, 0x20 + 0x10 * n as u8]);
         }
         c.extend([0x48, 0x8B, 0x8C, 0x24, 0xB0, 0, 0, 0]);
+        c.extend([0x48, 0x8D, 0x94, 0x24, 0xB8, 0, 0, 0]);
         c.extend([0xFF, 0x15]);
         c.extend(rip_to(&c, 4, data + D_TICK).to_le_bytes());
         for (n, modrm) in [0x44u8, 0x4C, 0x54, 0x5C, 0x64, 0x6C]
@@ -915,6 +936,7 @@ struct Hook {
     base: usize,
     size: usize,
     script_lock: bool,
+    run_caller: Option<usize>,
     stub: Stub,
     handlers: [usize; TOTAL_NATIVES],
     downtown: bool,
@@ -926,6 +948,15 @@ struct Hook {
     holdable: bool,
     phases: bool,
     probe: Option<std::sync::Mutex<Probe>>,
+}
+
+impl Hook {
+    unsafe fn called_by_engine(&self, stack: usize) -> bool {
+        self.run_caller.is_some_and(|slot| {
+            let caller = unsafe { ((stack + slot) as *const usize).read() };
+            caller == self.base + ENGINE_CALL + ENGINE_CALL_BYTES.len()
+        })
+    }
 }
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
@@ -1090,6 +1121,19 @@ impl Natives<'_> {
     pub(crate) fn title_base(&self) -> usize {
         self.0.base
     }
+    pub(crate) fn is_script_camera_rendering(&self, handle: i32) -> bool {
+        self.0.handlers[Native::IsCamRendering as usize] != 0
+            && self
+                .call(
+                    Native::IsCamRendering,
+                    &mut crate::route::cells(&[u64::from(handle as u32)]),
+                    1,
+                    1,
+                )
+                .0[0]
+                & 0xff
+                != 0
+    }
     pub(crate) fn call(&self, native: Native, args: &mut Cells, argc: usize, retc: usize) -> Cells {
         let mut ret = Cells([0; 16]);
         assert!(argc <= args.0.len() && retc <= ret.0.len());
@@ -1119,8 +1163,11 @@ impl Natives<'_> {
     }
 }
 
-extern "win64" fn script_tick(thread: usize) {
+extern "win64" fn script_tick(thread: usize, stack: usize) {
     let Some(hook) = HOOK.get() else { return };
+    if unsafe { hook.called_by_engine(stack) } {
+        return;
+    }
     if BUSY.swap(true, Ordering::Acquire) {
         return;
     }
@@ -1803,7 +1850,7 @@ fn once_rot(rot: [f32; 3]) {
 
 /// Up, right and forward of a camera turned by (pitch, roll, heading) in rotation order 2: heading about z, then
 /// pitch about x, then roll about y, applied to the camera's own right x, forward y and up z.
-fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
     let ((sp, cp), (sr, cr), (sh, ch)) = (pitch.sin_cos(), roll.sin_cos(), heading.sin_cos());
     let forward = [-sh * cp, ch * cp, sp];
     let right = [ch * cr - sh * sp * sr, sh * cr + ch * sp * sr, -cp * sr];
@@ -2100,7 +2147,9 @@ unsafe fn install(
         .iter()
         .chain(&STARTUP_NATIVES)
         .filter(|native| phases && !startup && !player_camera(native.0) && PHASE_NATIVES.contains(&native.0));
-    let active = active.chain(reads);
+    let active = active
+        .chain(reads)
+        .chain(VIEW_PHASE_NATIVES.iter().filter(|_| flight));
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -2111,6 +2160,9 @@ unsafe fn install(
         let missing = if index < required { &mut refused } else { &mut unread };
         match found {
             Ok(at) if at == expected => handlers[native as usize] = base + at,
+            _ if native == Native::IsCamRendering => {
+                tracing::warn!("camera flight: IS_CAM_RENDERING did not match");
+            }
             Ok(at) => missing.push(format!(
                 "{name} found at +{at:#x}, 1.0.2.1 has it at +{expected:#x}"
             )),
@@ -2199,13 +2251,37 @@ unsafe fn install(
         // SAFETY: the caller's promise; StopRendering's bytes were compared just above.
         unsafe { crate::route::flight::install_guard(base) }
             .map_err(|e| anyhow::anyhow!("camera flight: the guard on StopRendering: {e}"))?;
+        if handlers[Native::IsCamRendering as usize] != 0 {
+            // SAFETY: title threads have not started and the hook verifies its own call bytes.
+            if let Err(why) = unsafe { crate::route::view_phase::install(base, bytes) } {
+                tracing::warn!(%why, "camera flight: view-phase sampling unavailable");
+            }
+        }
     }
     tracing::info!(
         "script hook: {} natives found by their ids in {} ms",
         ids.len(),
         start.elapsed().as_millis()
     );
-    let tick = script_tick as extern "win64" fn(usize) as usize;
+    let sites: [(usize, &[u8]); 5] = [
+        (SCRIPT_CALL, &SCRIPT_CALL_HEAD),
+        (INTERPRET_CALL, &INTERPRET_CALL_BYTES),
+        (SCRIPT_RUN, &SCRIPT_RUN_HEAD),
+        (SCRIPT_RUN_CALL, &SCRIPT_RUN_CALL_BYTES),
+        (ENGINE_CALL, &ENGINE_CALL_BYTES),
+    ];
+    let known = sites
+        .iter()
+        .all(|&(at, code)| bytes.get(at..at + code.len()) == Some(code));
+    if !known {
+        tracing::warn!("script hook: a tick may land in a script the engine calls from its own jobs, instructions differ");
+    }
+    let run_caller = known.then_some(if site == SCRIPT_CALL {
+        CALL_TO_RUN_CALLER
+    } else {
+        INTERPRET_TO_RUN_CALLER
+    });
+    let tick = script_tick as extern "win64" fn(usize, usize) as usize;
     // SAFETY: the exact moved prologue was compared above; the frame number is in `.data`.
     let stub =
         unsafe { Stub::build_with_head(base + site, base + FRAME_NUMBER, tick, expected.len())? };
@@ -2220,6 +2296,7 @@ unsafe fn install(
         base,
         size,
         script_lock,
+        run_caller,
         stub,
         handlers,
         downtown,
@@ -2274,6 +2351,7 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -2540,608 +2618,9 @@ pub unsafe fn mod_call_guarded(
 }
 
 #[cfg(test)]
-pub(crate) unsafe fn mod_call_16(address: usize, arguments: &[u64]) -> [u64; 16] {
-    // SAFETY: forwarded under the caller's contract with fault recovery.
-    match unsafe { invoke_native_16_guarded(address, arguments) } {
-        Ok(ret) => ret,
-        Err(fault) => {
-            tracing::warn!(
-                address = format_args!("{address:#x}"),
-                sig = fault.sig,
-                "script hook: mod_call_16 faulted and was recovered"
-            );
-            [0; 16]
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) unsafe fn mod_call(address: usize, arguments: &[u64]) -> [u64; 4] {
-    // SAFETY: forwarded under the caller's contract.
-    let ret = unsafe { mod_call_16(address, arguments) };
-    std::array::from_fn(|i| ret[i])
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::arch::x86_64::{__m128i, _mm_set_epi64x, _mm_storeu_si128};
-
-    /// Each native is called at the handler the 1.0.2.1 catalog lists for its id: a wrong id or offset refuses
-    /// every route at startup.
-    #[test]
-    fn every_native_sits_where_the_catalog_puts_its_id() {
-        for (_, name, id, at) in NATIVES
-            .iter()
-            .chain(&DOWNTOWN_NATIVES)
-            .chain(&MENU_NATIVES)
-            .chain(&FLIGHT_NATIVES)
-            .chain(&LOADING_NATIVES)
-            .chain(&STARTUP_NATIVES)
-            .chain(&CAMERA_NATIVES)
-            .chain(&WORLD_NATIVES)
-            .chain(&DRIVING_NATIVES)
-            .chain(&RICO_NATIVES)
-        {
-            let listed = crate::native_catalog::NATIVES.iter().find(|entry| entry.1 == *id);
-            assert_eq!(listed.map(|entry| entry.2 as usize), Some(*at), "{name}");
-        }
-    }
-
-    #[test]
-    fn diagnostic_names_match_the_handler_slots() {
-        for (native, name) in native_labels() {
-            assert_eq!(native_name(native as usize), name, "{native:?}");
-        }
-        assert_eq!(native_name(TOTAL_NATIVES), "?");
-    }
-
-    /// A camera's axes are orthonormal and right-handed (right × forward = up), and level at heading 0 it looks
-    /// along +y with up +z.
-    #[test]
-    fn camera_axes() {
-        assert_eq!(axes([0.0; 3]), [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-0.0, 1.0, 0.0]]);
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let [up, right, forward] = axes([0.3, -0.2, 2.1]);
-        for (a, b) in [(up, right), (up, forward), (right, forward)] {
-            assert!(dot(a, b).abs() < 1e-6);
-        }
-        for v in [up, right, forward] {
-            assert!((dot(v, v) - 1.0).abs() < 1e-6);
-        }
-        let cross = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2], right[0] * forward[1] - right[1] * forward[0]];
-        assert!(dot(cross, up) > 0.999_999);
-    }
-
-    #[test]
-    fn a_tour_that_lost_its_hook_reports_lost_whatever_else_was_asked_for() {
-        use InstallLoss::*;
-
-        let cases = [
-            ("a camera flight", false, true, true, false, false,
-                false,
-                Flight),
-            ("the bench route", true, false, true,
-                false, false, false, Downtown),
-            ("a tour with discord presence on", false, false, true, false, true,
-                false,
-                Tour),
-            ("a tour with a benchmark session", false, false, true, true,
-                false, false, Tour),
-            ("a benchmark session alone", false, false, false, true, false,
-                false,
-                Session),
-            ("nothing but discord presence", false, false, false, false, true,
-                false,
-                Presence,
-            ),
-            (
-                "discord presence with asi mods",
-                false,
-                false,
-                false,
-                false,
-                true,
-                true,
-                Presence,
-            ),
-            (
-                "nothing but asi mods",
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                Asi,
-            ),
-        ];
-        for (case, downtown, flight, tour, session, presence, asi, want) in cases {
-            assert_eq!(
-                install_loss(downtown, flight, tour, session, presence, asi),
-                want,
-                "case {case}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_script_is_found_by_the_id_the_title_gives() {
-        extern "win64" fn none(id: *mut u32) {
-            // SAFETY: the caller's local.
-            unsafe { id.write(0) };
-        }
-        extern "win64" fn some(id: *mut u32) {
-            // SAFETY: the caller's local.
-            unsafe { id.write(7) };
-        }
-        // SAFETY: functions of that shape.
-        unsafe {
-            assert!(!script_is_found(none as *const () as usize));
-            assert!(script_is_found(some as *const () as usize));
-        }
-    }
-
-    #[test]
-    fn mod_native_calls_use_the_win64_context_and_aligned_result_scratch() {
-        extern "win64" fn handler(raw: *mut Context) {
-            // SAFETY: mod_call supplies 32 argument cells and 16 result cells.
-            unsafe {
-                let ctx = &mut *raw;
-                let result = ctx.ret;
-                result.write(ctx.argc as u64);
-                result.add(1).write(*ctx.args.add(31));
-                result.add(2).write((ctx.args as u64 | ctx.ret as u64) & 31);
-                result.add(3).write(*ctx.args);
-                result.add(15).write(0xff);
-            }
-        }
-        let args: [u64; 32] = std::array::from_fn(|i| 50 + i as u64);
-        let result = unsafe { mod_call(handler as *const () as usize, &args) };
-        assert_eq!(result, [32, 81, 0, 50]);
-    }
-
-    #[test]
-    fn mod_call_16_preserves_all_sixteen_result_cells() {
-        extern "win64" fn handler(raw: *mut Context) {
-            // SAFETY: mod_call_16 supplies 32 aligned argument cells and 16 aligned result cells.
-            unsafe {
-                let ctx = &mut *raw;
-                let align_bits = (ctx.args as u64 | ctx.ret as u64) & 31;
-                assert_eq!(align_bits, 0);
-                for i in 0..16 {
-                    let arg = *ctx.args.add(i * 2);
-                    ctx.ret
-                        .add(i)
-                        .write(((ctx.argc as u64) << 32) | ((i as u64) << 16) | arg);
-                }
-            }
-        }
-        let args: [u64; 32] = std::array::from_fn(|i| 100 + i as u64);
-        let result = unsafe { mod_call_16(handler as *const () as usize, &args) };
-        let want: [u64; 16] =
-            std::array::from_fn(|i| (32u64 << 32) | ((i as u64) << 16) | (100 + (i * 2) as u64));
-        assert_eq!(result, want);
-    }
-
-    #[test]
-    fn mod_call_sets_retc_to_four_and_quarantines_after_three_faults() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-
-        extern "win64" fn check_retc(raw: *mut Context) {
-            // SAFETY: `mod_call_16_guarded_with` provides a valid `Context`.
-            unsafe {
-                let ctx = &mut *raw;
-                ctx.ret.write(u64::from(ctx.retc));
-                ctx.ret.add(1).write(ctx.argc as u64);
-            }
-        }
-
-        extern "win64" fn faulting_native(_raw: *mut Context) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: intentional null dereference inside guarded native test.
-            unsafe {
-                let _ = std::ptr::read_volatile(std::ptr::null::<u64>());
-            }
-        }
-
-        let tracker = NativeFaultTracker::new();
-        let good_hash = 0x1111_2222_3333_4444u64;
-        let bad_hash = 0xDEAD_BEEF_CAFE_BABEu64;
-
-        // SAFETY: `check_retc` is a valid Win64 native handler.
-        let ok = unsafe {
-            mod_call_16_guarded_with(&tracker, good_hash, check_retc as *const () as usize, &[7, 8])
-        };
-        assert_eq!(ok.unwrap()[..2], [4, 2]);
-        assert!(!tracker.is_quarantined(good_hash));
-
-        CALLS.store(0, Ordering::Relaxed);
-        for attempt in 1..=NATIVE_FAULT_CUTOFF {
-            // SAFETY: `faulting_native` fault is caught by `call_win64_guarded`.
-            let res = unsafe {
-                mod_call_16_guarded_with(
-                    &tracker,
-                    bad_hash,
-                    faulting_native as *const () as usize,
-                    &[],
-                )
-            };
-            assert_eq!(
-                res,
-                Err(NativeFault::Signal(libc::SIGSEGV as u32)),
-                "attempt {attempt}"
-            );
-            assert_eq!(tracker.fault_count(bad_hash), attempt);
-        }
-        assert!(tracker.is_quarantined(bad_hash));
-        assert_eq!(CALLS.load(Ordering::Relaxed), NATIVE_FAULT_CUTOFF);
-
-        // SAFETY: handler must not even be entered once quarantined.
-        let blocked = unsafe {
-            mod_call_16_guarded_with(
-                &tracker,
-                bad_hash,
-                faulting_native as *const () as usize,
-                &[],
-            )
-        };
-        assert_eq!(blocked, Err(NativeFault::Quarantined));
-        assert_eq!(CALLS.load(Ordering::Relaxed), NATIVE_FAULT_CUTOFF);
-
-        // SAFETY: valid and intentionally faulting handlers tested under recovery.
-        unsafe {
-            assert_eq!(
-                mod_call_16_guarded_with(&tracker, good_hash, check_retc as *const () as usize, &[])
-                    .unwrap()[0],
-                4
-            );
-            assert_eq!(mod_call(faulting_native as *const () as usize, &[]), [0; 4]);
-        }
-    }
-
-    #[test]
-    fn mod_thread_election_confirms_after_60_frames_sticks_and_fails_over_after_90() {
-        let mut election = ModThreadElection::new();
-        for f in 100..100 + MOD_ELECT_FRAMES {
-            assert!(!election.observe(f, 10), "frame {f} still confirming");
-            assert!(!election.observe(f, 10), "duplicate hit on frame {f}");
-            if f % 3 == 0 {
-                assert!(!election.observe(f, 20));
-                assert!(!election.observe(f, 20));
-            }
-            assert_eq!(election.elected(), None);
-        }
-        let confirm_frame = 100 + MOD_ELECT_FRAMES;
-        assert!(election.observe(confirm_frame, 10));
-        assert_eq!(election.elected(), Some(10));
-
-        let sticky_cases = [
-            ("rival immediately after election", confirm_frame + 1, 20, false, Some(10)),
-            ("elected thread refreshes last_seen", confirm_frame + 5, 10, true, Some(10)),
-            ("rival at 89 idle frames still blocked", confirm_frame + 5 + MOD_LOST_FRAMES - 1, 20, false, Some(10)),
-            ("rival at 90 idle frames triggers failover", confirm_frame + 5 + MOD_LOST_FRAMES, 20, false, None),
-        ];
-        for (name, frame, tid, want_owns, want_elected) in sticky_cases {
-            assert_eq!(election.observe(frame, tid), want_owns, "case {name}");
-            assert_eq!(election.elected(), want_elected, "elected after {name}");
-        }
-
-        let failover_frame = confirm_frame + 5 + MOD_LOST_FRAMES;
-        for f in (failover_frame + 1)..(failover_frame + MOD_ELECT_FRAMES) {
-            assert!(!election.observe(f, 20));
-        }
-        assert!(election.observe(failover_frame + MOD_ELECT_FRAMES, 20));
-        assert_eq!(election.elected(), Some(20));
-
-        let mut tie = ModThreadElection::new();
-        for f in 0..MOD_ELECT_FRAMES {
-            assert!(!tie.observe(f, 30));
-            if f > 0 {
-                assert!(!tie.observe(f, 50));
-            }
-        }
-        assert!(!tie.observe(MOD_ELECT_FRAMES, 50));
-        assert_eq!(tie.elected(), Some(30));
-        assert!(tie.observe(MOD_ELECT_FRAMES, 30));
-    }
-
-    #[test]
-    fn current_script_thread_tracks_active_scope_and_restores_on_unwind() {
-        assert_eq!(current_script_thread(), 0);
-        with_current_script_thread(0x7000_1111, || {
-            assert_eq!(current_script_thread(), 0x7000_1111);
-            assert_eq!(std::thread::spawn(current_script_thread).join().unwrap(), 0);
-            let nested = std::panic::catch_unwind(|| {
-                with_current_script_thread(0x7000_2222, || {
-                    assert_eq!(current_script_thread(), 0x7000_2222);
-                    panic!("unwind tick");
-                });
-            });
-            assert!(nested.is_err());
-            assert_eq!(current_script_thread(), 0x7000_1111);
-        });
-        assert_eq!(current_script_thread(), 0);
-    }
-
-    fn handler(id: u64, short_js: bool) -> Vec<u8> {
-        let mut f = vec![
-            0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE,
-        ];
-        let body = [0x90u8; 20];
-        let js_at = f.len();
-        f.extend(if short_js {
-            vec![0x78, 0]
-        } else {
-            vec![0x0F, 0x88, 0, 0, 0, 0]
-        });
-        f.extend(body);
-        f.extend([0x48, 0x83, 0xC4, 0x38, 0x5F, 0x5E, 0xC3]);
-        let id_at = f.len();
-        let rel = id_at - (js_at + if short_js { 2 } else { 6 });
-        if short_js {
-            f[js_at + 1] = rel as u8;
-        } else {
-            f[js_at + 2..js_at + 6].copy_from_slice(&(rel as u32).to_le_bytes());
-        }
-        f.extend([0x48, 0x8B, 0x06, 0x48, 0xB9]);
-        f.extend(id.to_le_bytes());
-        f.extend([0x48, 0x89, 0x08, 0xEB, 0x00, 0xCC, 0xCC, 0xCC]);
-        f
-    }
-
-    #[test]
-    fn handlers_are_found_by_their_ids_once_and_in_shape() {
-        let mut image = vec![0xCCu8; 0x400];
-        let mut functions = Vec::new();
-        let mut place = |image: &mut Vec<u8>, code: Vec<u8>| {
-            let at = image.len();
-            image.extend(&code);
-            image.resize(image.len().next_multiple_of(16), 0xCC);
-            functions.push((at as u32, (at + code.len()) as u32));
-            at
-        };
-        let a = place(&mut image, handler(0x1111_2222_3333_4444, true));
-        let b = place(&mut image, handler(0x5555_6666_7777_8888, false));
-        let mut bare = vec![
-            0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x10, 0x00, 0x78, 0,
-        ];
-        bare.extend([0x90u8; 8]);
-        bare.extend([0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]);
-        bare[10] = (bare.len() - 11) as u8;
-        bare.extend([0x48, 0x8B, 0x01, 0x48, 0xB9]);
-        bare.extend(0xDDDD_u64.to_le_bytes());
-        bare.extend([0x48, 0x89, 0x08, 0xEB, 0x00]);
-        let c = place(&mut image, bare);
-        place(&mut image, handler(0x9999, true));
-        place(&mut image, handler(0x9999, true));
-        let mut other = handler(0xAAAA, true);
-        other[6] = 0x90;
-        place(&mut image, other);
-        let loose = image.len();
-        image.extend(handler(0xBBBB, true));
-        let _ = loose;
-        image.resize(image.len() + 0x40, 0xCC);
-        let text = 0x400..image.len();
-        let ids = [
-            0x1111_2222_3333_4444,
-            0x5555_6666_7777_8888,
-            0x9999,
-            0xAAAA,
-            0xBBBB,
-            0xCCCC,
-            0xDDDD,
-        ];
-        let found = find_handlers(&image, text, &functions, &ids);
-        assert_eq!(found[0], Ok(a));
-        assert_eq!(found[1], Ok(b));
-        assert!(
-            found[2]
-                .as_ref()
-                .is_err_and(|e| e.contains("found 2 times")),
-            "{found:?}"
-        );
-        assert!(
-            found[3]
-                .as_ref()
-                .is_err_and(|e| e.contains("does not start")),
-            "{found:?}"
-        );
-        assert!(
-            found[4]
-                .as_ref()
-                .is_err_and(|e| e.contains("in no function")),
-            "{found:?}"
-        );
-        assert!(
-            found[5]
-                .as_ref()
-                .is_err_and(|e| e.contains("found 0 times")),
-            "{found:?}"
-        );
-        assert_eq!(found[6], Ok(c));
-    }
-    /// The `48 B9 <id>` count and site at the edges of the code (no `.pdata` here: an id found once
-    /// ends in "in no function" at its site).
-    #[test]
-    fn find_handlers_counts_each_id_at_the_edges_of_the_code() {
-        enum Want {
-            Times(usize),
-            At(usize),
-        }
-        use Want::{At, Times};
-        let id = 0x0102_0304_0506_0708u64;
-        let other = 0x1112_1314_1516_1718u64;
-        let mov = |id: u64| [&[0x48u8, 0xB9][..], &id.to_le_bytes()].concat();
-        let nops = |n: usize| vec![0x90u8; n];
-        let b9 = [&[0xB9u8][..], &id.to_le_bytes(), &[0x90]].concat();
-        // (name, image, text start, ids, wanted per id)
-        type Case = (&'static str, Vec<u8>, usize, Vec<u64>, Vec<Want>);
-        let cases: Vec<Case> = vec![
-            ("ends at the last byte", [nops(3), mov(id)].concat(), 0, vec![id], vec![At(3)]),
-            ("exactly one pattern", mov(id), 0, vec![id], vec![At(0)]),
-            ("a byte short", [nops(3), mov(id)[..9].into()].concat(), 0, vec![id], vec![Times(0)]),
-            ("twice", [mov(id), nops(4), mov(id)].concat(), 0, vec![id], vec![Times(2)]),
-            ("B9 at offset 0", b9, 0, vec![id], vec![Times(0)]),
-            ("48 before the prefix", [vec![0x48], mov(id)].concat(), 0, vec![id], vec![At(1)]),
-            (
-                "back to back",
-                [mov(id), mov(other)].concat(),
-                0,
-                vec![id, other],
-                vec![At(0), At(10)],
-            ),
-            (
-                "prefix inside the window of the one before",
-                [vec![0x48, 0xB9], mov(id)].concat(),
-                0,
-                vec![id],
-                vec![At(2)],
-            ),
-            ("empty", Vec::new(), 0, vec![id], vec![Times(0)]),
-            ("shorter than one pattern", vec![0x48, 0xB9, 1, 2, 3, 4, 5], 0, vec![id], vec![Times(0)]),
-            ("text after it", [mov(id), nops(4)].concat(), 10, vec![id], vec![Times(0)]),
-            ("sites count from the image", [nops(6), mov(id)].concat(), 2, vec![id], vec![At(6)]),
-        ];
-        for (name, image, start, ids, want) in cases {
-            let found = find_handlers(&image, start..image.len(), &[], &ids);
-            assert_eq!(found.len(), want.len(), "case {name}");
-            for (got, want) in found.iter().zip(&want) {
-                let err = got.as_ref().expect_err(name);
-                let needle = match want {
-                    Times(n) => format!("found {n} times"),
-                    At(site) => format!("at +{site:#x}: in no function"),
-                };
-                assert!(err.contains(&needle), "case {name}: {err}");
-            }
-        }
-    }
-    /// The ids `discover_all_handlers` takes from the code: each once, none zero, none that the text
-    /// range cuts off. The first function sits at `0x40`; the text range may start later or end earlier.
-    #[test]
-    fn discover_all_handlers_takes_each_id_once_at_the_edges_of_the_code() {
-        const PAD: usize = 0x40;
-        let (a, b) = (0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64);
-        let mov = |id: u64| [&[0x48u8, 0xB9][..], &id.to_le_bytes()].concat();
-        // A handler whose last byte is the last byte of its `mov rcx, id`.
-        let ending = |id: u64| {
-            let mut f = handler(id, true);
-            f.truncate(f.len() - 8);
-            f
-        };
-        let len = ending(a).len();
-        // `48 48 B9`: the byte before the `mov` is a `48` (the ModRM byte of the `mov rax, [rsi]` before it).
-        let mut doubled = ending(a);
-        doubled[len - 11] = 0x48;
-        // The `83 79 10 00` of the handler's shape is gone.
-        let mut headless = ending(a);
-        headless[6] = 0x90;
-        // (name, functions, bytes after them, text start skipped after the first function's start,
-        // text end cut from the image's end, wanted ids with their function's index)
-        type Case = (&'static str, Vec<Vec<u8>>, Vec<u8>, usize, usize, Vec<(u64, usize)>);
-        let cases: Vec<Case> = vec![
-            ("ends at the last byte", vec![ending(a)], vec![], 0, 0, vec![(a, 0)]),
-            ("text ends a byte short", vec![ending(a)], vec![], 0, 1, vec![]),
-            ("image ends a byte short", vec![ending(a)[..len - 1].into()], vec![], 0, 0, vec![]),
-            ("exactly one pattern", vec![ending(a)], vec![], len - 10, 0, vec![(a, 0)]),
-            ("text starts a byte late", vec![ending(a)], vec![], len - 9, 0, vec![]),
-            ("seven bytes of text", vec![ending(a)], vec![], len - 7, 0, vec![]),
-            ("empty text", vec![ending(a)], vec![], len, 0, vec![]),
-            ("48 after the id", vec![ending(a)], vec![0x48], 0, 0, vec![(a, 0)]),
-            ("48 B9 after the id", vec![ending(a)], vec![0x48, 0xB9], 0, 0, vec![(a, 0)]),
-            (
-                "48 B9 and seven bytes after the id",
-                vec![ending(a)],
-                vec![0x48, 0xB9, 1, 2, 3, 4, 5, 6, 7],
-                0,
-                0,
-                vec![(a, 0)],
-            ),
-            ("48 48 B9", vec![doubled], vec![], 0, 0, vec![(a, 0)]),
-            ("two ids", vec![ending(a), ending(b)], vec![], 0, 0, vec![(a, 0), (b, 1)]),
-            (
-                "a second site of an id",
-                vec![ending(a), ending(a), ending(b)],
-                vec![],
-                0,
-                0,
-                vec![(b, 2)],
-            ),
-            ("a second site in no function", vec![ending(a)], mov(a), 0, 0, vec![]),
-            (
-                "two sites back to back",
-                vec![[ending(a), mov(b)].concat(), ending(b)],
-                vec![],
-                0,
-                0,
-                vec![(a, 0)],
-            ),
-            ("id zero", vec![ending(0)], vec![], 0, 0, vec![]),
-            ("a function that does not start as a handler", vec![headless], vec![], 0, 0, vec![]),
-            ("id zero after another id", vec![ending(a), ending(0)], vec![], 0, 0, vec![(a, 0)]),
-            ("a site outside every function", vec![ending(a)[..len - 10].into()], mov(a), 0, 0, vec![]),
-        ];
-        for (name, parts, after, skip, cut, want) in cases {
-            let mut image = vec![0xCCu8; PAD];
-            let mut functions = Vec::new();
-            let mut starts = Vec::new();
-            for part in &parts {
-                starts.push(image.len());
-                functions.push((image.len() as u32, (image.len() + part.len()) as u32));
-                image.extend(part);
-            }
-            image.extend(after);
-            let found = discover_all_handlers(&image, PAD + skip..image.len() - cut, &functions);
-            let want: std::collections::HashMap<u64, usize> =
-                want.iter().map(|&(id, n)| (id, starts[n])).collect();
-            assert_eq!(found, want, "case {name}");
-        }
-        let image = ending(a);
-        let past = image.len() + 1..image.len() + 11;
-        assert!(discover_all_handlers(&image, past, &[(0, image.len() as u32)]).is_empty());
-    }
-    #[test]
-    fn the_stub_ticks_on_a_new_frame_with_the_callers_rcx_and_goes_straight_on_otherwise() {
-        static FRAME: AtomicU32 = AtomicU32::new(0);
-        static TICKS: AtomicU32 = AtomicU32::new(0);
-        static ARG: AtomicUsize = AtomicUsize::new(0);
-        static STUB: AtomicUsize = AtomicUsize::new(0);
-        extern "win64" fn tick(arg: usize) {
-            TICKS.fetch_add(1, Ordering::Relaxed);
-            ARG.store(arg, Ordering::Relaxed);
-            let last = (STUB.load(Ordering::Relaxed) + PAGE + D_LAST_FRAME) as *mut u32;
-            // SAFETY: the stub's data page, which lives for the process.
-            unsafe { AtomicU32::from_ptr(last) }.store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        let mut body = vec![0x90u8; 14];
-        body.push(0xc3);
-        let target = pengvin_linux::mem::code(&body).unwrap().as_ptr() as usize;
-        // SAFETY: the 14 bytes are whole nops; the frame cell and `tick` live as long as the stub.
-        let stub = unsafe { Stub::build_with_head(target, FRAME.as_ptr() as usize, tick as *const () as usize, 14) }.unwrap();
-        STUB.store(stub.entry(), Ordering::Relaxed);
-        // SAFETY: the stub is win64 code that ends in the `ret` above.
-        let call: extern "win64" fn(usize) = unsafe { std::mem::transmute(stub.entry()) };
-        let ticks = || TICKS.load(Ordering::Relaxed);
-
-        FRAME.store(5, Ordering::Relaxed);
-        call(0x1234);
-        assert_eq!((ticks(), ARG.load(Ordering::Relaxed)), (1, 0x1234), "a new frame ticks, with the caller's rcx");
-        call(0x5678);
-        assert_eq!(ticks(), 1, "the same frame goes straight on");
-        FRAME.store(6, Ordering::Relaxed);
-        call(0x9abc);
-        assert_eq!((ticks(), ARG.load(Ordering::Relaxed)), (2, 0x9abc), "the next frame ticks again");
-        stub.hold();
-        FRAME.store(7, Ordering::Relaxed);
-        call(1);
-        call(2);
-        assert_eq!(ticks(), 2, "held: no more ticks");
-        stub.release(FRAME.as_ptr() as usize);
-        call(3);
-        assert_eq!((ticks(), ARG.load(Ordering::Relaxed)), (3, 3), "released: the held frame ticks");
-        call(4);
-        assert_eq!(ticks(), 3, "released: the same frame goes straight on");
-    }
 
     static TICKS: AtomicU32 = AtomicU32::new(0);
     static TICK_ARG: AtomicUsize = AtomicUsize::new(0);

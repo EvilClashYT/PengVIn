@@ -17,6 +17,7 @@ const INHERIT: u64 = 1 << 1;
 const COMM: u64 = 1 << 9;
 const EXCLUDE_KERNEL: u64 = 1 << 5;
 const EXCLUDE_HV: u64 = 1 << 6;
+const EXCLUDE_IDLE: u64 = 1 << 7;
 const SAMPLE_ID_ALL: u64 = 1 << 18;
 const USE_CLOCKID: u64 = 1 << 25;
 const CONTEXT_SWITCH: u64 = 1 << 26;
@@ -28,6 +29,7 @@ const RECORD_COMM: u32 = 3;
 const RECORD_EXIT: u32 = 4;
 const RECORD_SAMPLE: u32 = 9;
 const RECORD_SWITCH: u32 = 14;
+const RECORD_SWITCH_WIDE: u32 = 15;
 const MISC_SWITCH_OUT: u16 = 1 << 13;
 const MISC_SWITCH_OUT_PREEMPT: u16 = 1 << 14;
 const HEAD_AT: usize = 1024;
@@ -91,6 +93,7 @@ struct Ring {
 
 struct Layout {
     cpu: i32,
+    only: Option<u32>,
     fault_id: u64,
     counters: Vec<usize>,
     ops: Vec<u64>,
@@ -172,6 +175,7 @@ struct Ask {
 
 pub struct Plan {
     asks: Vec<Ask>,
+    only: Option<u32>,
     period: u64,
     kernel: bool,
 }
@@ -196,6 +200,11 @@ const EXCLUDE_CALLCHAIN_USER: u64 = 1 << 22;
 const OP_COUNT_OPS: u64 = 1 << 19;
 const OP_PERIOD: u64 = 1 << 20;
 const CONTEXT_MAX: u64 = (-4095i64) as u64;
+
+pub fn unthrottled(hz: u32) -> u32 {
+    let most = std::fs::read_to_string("/proc/sys/kernel/perf_event_max_sample_rate").ok().and_then(|text| text.trim().parse::<u32>().ok());
+    most.map_or(hz, |most| hz.min(most / 2))
+}
 
 impl Plan {
     pub fn new(pid: i32, hz: u32, stack: u32, kernel: bool, ops: Option<u32>) -> Self {
@@ -271,7 +280,21 @@ impl Plan {
                 ask(op, -1, -1, Role::Op);
             }
         }
-        Self { asks, period, kernel }
+        Self { asks, only: None, period, kernel }
+    }
+
+    pub fn wide(pid: i32, hz: u32, stack: u32) -> Self {
+        let mut plan = Self::new(pid, hz, stack, true, None);
+        plan.only = Some(pid as u32);
+        plan.asks.retain(|ask| !matches!(ask.role, Role::Counter(_)));
+        for ask in &mut plan.asks {
+            ask.pid = -1;
+            ask.attr.flags &= !INHERIT;
+            if ask.role == Role::Samples {
+                ask.attr.flags |= EXCLUDE_IDLE;
+            }
+        }
+        plan
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -326,7 +349,7 @@ impl Plan {
             let mut take = |role: Role| taken.iter().position(|(had, _)| *had == role).map(|index| taken.remove(index).1);
             let scheduled = take(Role::Scheduling).ok_or_else(|| refused("scheduling events"))?;
             let (base, got) = map(&scheduled, 16, 2).ok_or_else(|| format!("mapping the scheduling buffer: {}", std::io::Error::last_os_error()))?;
-            side.push((Ring { base, pages: got, _events: vec![scheduled] }, Layout { cpu, fault_id: u64::MAX, counters: Vec::new(), ops: Vec::new() }));
+            side.push((Ring { base, pages: got, _events: vec![scheduled] }, Layout { cpu, only: self.only, fault_id: u64::MAX, counters: Vec::new(), ops: Vec::new() }));
             let fd = take(Role::Samples).ok_or_else(|| refused("samples"))?;
             let (base, got) = map(&fd, pages, 8).ok_or_else(|| format!("mapping the sample buffer: {}", std::io::Error::last_os_error()))?;
             pages = got;
@@ -354,7 +377,7 @@ impl Plan {
                 }
             }
             let reader = side.len() % rings.len();
-            rings[reader].push((Ring { base, pages, _events: events }, Layout { cpu, fault_id, counters, ops: ring_ops }));
+            rings[reader].push((Ring { base, pages, _events: events }, Layout { cpu, only: self.only, fault_id, counters, ops: ring_ops }));
         }
         if side.is_empty() {
             return Err("no cpu to sample on".to_owned());
@@ -363,7 +386,7 @@ impl Plan {
         let said = format!(
             "{}{}{}",
             if self.kernel { "user and kernel" } else { "user" },
-            if counted == cpus * COUNTERS { ", counters" } else if counted > 0 { ", some counters" } else { ", no counters" },
+            if self.only.is_some() { ", in turns" } else if counted == cpus * COUNTERS { ", counters" } else if counted > 0 { ", some counters" } else { ", no counters" },
             if ops > 0 { ", ops" } else { "" }
         );
         Ok(Opened { scheduling: Sampler::reader(side, false), samples: rings.into_iter().filter(|rings| !rings.is_empty()).map(|rings| Sampler::reader(rings, self.kernel)).collect(), period: self.period, said })
@@ -505,6 +528,17 @@ impl Sampler {
                 let body = &bytes[8..len];
                 bytes = &bytes[len..];
                 let word = |i: usize| body.get(i * 8..i * 8 + 8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+                let whose = match kind {
+                    RECORD_SAMPLE => word(2),
+                    RECORD_SWITCH_WIDE => word(1),
+                    RECORD_COMM | RECORD_EXIT => word(0),
+                    _ => None,
+                };
+                if let (Some(only), Some(whose)) = (ring.only, whose)
+                    && whose as u32 != only
+                {
+                    continue;
+                }
                 match kind {
                     RECORD_SAMPLE => {
                         let (Some(event), Some(ip), Some(who), Some(time)) = (word(0), word(1), word(2), word(3)) else {
@@ -590,8 +624,9 @@ impl Sampler {
                             each(Record::Sample { tid, time, cpu: cpu as u32, gpr, rip, sp: gpr[4], stack: &bytes[..used], kernel, pmu, counts });
                         }
                     }
-                    RECORD_SWITCH => {
-                        let (Some(who), Some(time), Some(cpu)) = (word(0), word(1), word(2)) else {
+                    RECORD_SWITCH | RECORD_SWITCH_WIDE => {
+                        let at = usize::from(kind == RECORD_SWITCH_WIDE);
+                        let (Some(who), Some(time), Some(cpu)) = (word(at), word(at + 1), word(at + 2)) else {
                             continue;
                         };
                         each(Record::Switch {

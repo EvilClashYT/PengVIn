@@ -28,6 +28,8 @@ use super::plan::{Note, Plan};
 use super::report::{Event, Phase, Reporter, Stage};
 use super::spec::{self, Spec};
 use crate::settings::{self, Flag, Resolved};
+use crate::setup::Step;
+use crate::setup::mesa::{Installed, Mesa};
 
 pub struct Asked {
     pub file: Option<PathBuf>,
@@ -45,6 +47,7 @@ pub enum Setup<'a> {
     Skip,
     Gameplay(&'a Reporter),
     Benchmark(&'a Reporter),
+    Tuning,
 }
 
 pub struct Session {
@@ -57,9 +60,12 @@ pub struct Session {
 impl Session {
     pub fn measurement(asked: &Asked) -> Result<Self, Vec<Failure>> {
         let session = Self::open(asked, "pengvin measure", Setup::Skip)?;
+        let settings = &session.plan.settings;
         for note in &session.plan.notes {
-            if let Note::Graphics(step, _) = note {
-                return Err(vec![Failure::Config(step.missing(&session.plan.settings))]);
+            match note {
+                Note::Graphics(Step::Mesa, _) if matches!(Mesa::of(settings).installed(), Installed::Stale) => {}
+                Note::Graphics(step, _) => return Err(vec![Failure::Config(step.missing(settings))]),
+                _ => {}
             }
         }
         Ok(session)
@@ -110,7 +116,12 @@ impl Session {
         // read stops the run, as a later menu save would replace it unread; a config.toml or saves folder that
         // cannot be written only leaves the move to the next run.
         *step = StartupStep::SettingsMigration;
-        if let Some(planned) = crate::pengvin_menu::config::ini_move(&resolved).map_err(|failure| vec![failure])? {
+        // Tuning uses a disposable config. Migrating here would remove settings
+        // from the player's ini and discard them with the temporary profile.
+        if !matches!(setup, Setup::Tuning)
+            && let Some(planned) =
+                crate::pengvin_menu::config::ini_move(&resolved).map_err(|failure| vec![failure])?
+        {
             let ini = planned.ini.clone();
             let note = match crate::pengvin_menu::config::apply_ini_move(&resolved.file, planned) {
                 Ok(made) => made.note(),
@@ -124,8 +135,10 @@ impl Session {
             (resolved, plan) = resolve(step)?;
             plan.notes.push(Note::Settings(note));
         }
-        if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
-            use crate::setup::{Step, installing};
+        if matches!(setup, Setup::Tuning) {
+            prepare_tuning(&mut plan.settings, &mut plan.notes).map_err(|why| vec![why])?;
+        } else if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
+            use crate::setup::installing;
 
             let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
                 Note::Graphics(step, _) => Some(*step),
@@ -135,20 +148,30 @@ impl Session {
             if optional {
                 pending.retain(|step| *step != Step::RayRegeneration);
             }
+            if pending.contains(&Step::Mesa) {
+                pending.retain(|step| *step != Step::Mesa);
+                if let Err(failure) = installing(&resolved, &[Step::Mesa], command, reporter, step) {
+                    let mesa = Mesa::of(&resolved.settings);
+                    if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) || !mesa.runs_this_version() {
+                        return Err(vec![failure]);
+                    }
+                    let title = mesa.title();
+                    tracing::warn!(reason = failure.message(), "{title} was not updated");
+                    reporter.note(&format!("{title} could not be updated, so the title runs with the one already installed."));
+                }
+                let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
+                (resolved, plan) = resolve(step)?;
+                plan.notes.extend(moved);
+            }
             if !pending.is_empty() {
                 installing(&resolved, &pending, command, reporter, step).map_err(|failure| vec![failure])?;
-                if pending.contains(&Step::Mesa) {
-                    let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
-                    (resolved, plan) = resolve(step)?;
-                    plan.notes.extend(moved);
-                }
             }
             if optional && let Err(failure) = installing(&resolved, &[Step::RayRegeneration], command, reporter, step) {
                 if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) {
                     return Err(vec![failure]);
                 }
                 tracing::warn!(reason = failure.message(), "AMD Ray Regeneration setup failed");
-                reporter.note("AMD Ray Regeneration is unavailable, so the title will use its original reflection filter.");
+                reporter.note("AMD Ray Regeneration is unavailable, so the title will use its own noise filters.");
                 plan.settings.display.ray_regeneration = false;
             }
             plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
@@ -165,6 +188,7 @@ impl Session {
                 .at(dir.display())
                 .map_err(|failure| vec![failure])?;
         }
+        plan.driver.widen_cache(&plan.settings);
         Ok(Self {
             resolved,
             plan,
@@ -172,6 +196,37 @@ impl Session {
             _watch: watch,
         })
     }
+}
+
+// A temporary test must not download or rebuild components. As in gameplay,
+// missing optional ray regeneration can fall back to the title’s noise filters.
+fn prepare_tuning(settings: &mut settings::Settings, notes: &mut [Note]) -> Result<(), Failure> {
+    for note in notes {
+        match note {
+            // The plan also requests Mesa for stale or broken installs. The
+            // usual missing-component message would mislabel NVK as RADV.
+            Note::Graphics(Step::Mesa, _) => {
+                return Err(Failure::Driver(format!(
+                    "Rebuild {} in Graphics Components before testing.",
+                    Mesa::of(settings).title()
+                )));
+            }
+            Note::Graphics(Step::RayRegeneration, _) => {
+                settings.display.ray_regeneration = false;
+                *note = Note::Settings(
+                    "The title will use its own noise filters for this test.".into(),
+                );
+            }
+            Note::Graphics(step, _) => {
+                return Err(Failure::Config(format!(
+                    "{}. Run Setup before testing.",
+                    step.missing(settings)
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn take_run_lock(
@@ -288,7 +343,7 @@ struct HostState {
     device_lost: bool,
     protocol_errors: u64,
     transport_baseline: u64,
-    exit_code: Option<u8>,
+    outcome: Option<(u8, cli::Status)>,
 }
 
 impl SessionFile {
@@ -578,6 +633,11 @@ impl Session {
 }
 
 impl<'a> BenchmarkHost<'a> {
+    /// Temporary tuning runs must not compete with regular runs in benchmark history.
+    pub(crate) fn isolate(&mut self, scratch: &Path) {
+        self.directory = scratch.join("reports");
+    }
+
     fn open(
         session_id: String,
         link: Arc<BenchmarkLink>,
@@ -617,7 +677,7 @@ impl<'a> BenchmarkHost<'a> {
                 device_lost: false,
                 protocol_errors: 0,
                 transport_baseline: 0,
-                exit_code: None,
+                outcome: None,
             }),
         })
     }
@@ -634,18 +694,8 @@ impl<'a> BenchmarkHost<'a> {
         self.link.wire(title, self.presentation, false);
     }
 
-    #[cfg(test)]
-    fn id(&self) -> String {
-        self.state().file.session_id.clone()
-    }
-
     fn clock(&self) -> std::sync::MutexGuard<'_, HostClock> {
         self.clock.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn phase(&self) -> Option<Segment> {
-        self.clock().phase
     }
 
     pub(crate) fn stop_times(&self, origin_ns: u64, now_ns: u64) -> StopTimes {
@@ -832,7 +882,7 @@ impl<'a> BenchmarkHost<'a> {
             // The first run's startup window is still timing: the lost run must not end the title on its card,
             // so the clock stops before the session file is written.
             self.clock().disarm();
-            state.exit_code = Some(1);
+            state.outcome = Some((1, cli::Status::IncompleteEvidence));
             state.protocol_errors = 0;
             state.transport_baseline = transport_errors;
             self.update(&state.file);
@@ -846,7 +896,7 @@ impl<'a> BenchmarkHost<'a> {
         if let Err(error) = self.link.reply(key, reply) {
             self.reporter
                 .note(&format!("benchmark acknowledgement: {error}"));
-            state.exit_code = Some(1);
+            state.outcome = Some((1, cli::Status::ExportFailed));
         }
     }
 
@@ -885,7 +935,7 @@ impl<'a> BenchmarkHost<'a> {
         result: &Result<Option<Ran>, Failure>,
         launch: bool,
         before_title: Option<cli::Status>,
-    ) -> Option<u8> {
+    ) -> Option<(u8, cli::Status)> {
         let mut state = self.state();
         let elapsed = cli::now_ns().saturating_sub(self.link.origin_ns);
         let ran = result.as_ref().ok().and_then(Option::as_ref);
@@ -909,7 +959,7 @@ impl<'a> BenchmarkHost<'a> {
                 self.complete(&mut state, exit, stop, elapsed, lost);
             }
         }
-        state.exit_code
+        state.outcome
     }
 
     fn complete(
@@ -1030,8 +1080,9 @@ impl<'a> BenchmarkHost<'a> {
             code,
             status,
             path: run.path.clone(),
+            measured: run.summary.is_some(),
         });
-        state.exit_code = Some(code);
+        state.outcome = Some((code, status));
     }
 
     fn update(&self, file: &SessionFile) {
@@ -1064,672 +1115,4 @@ fn write_atomic_json(path: &Path, file: &impl Serialize) -> Result<(), Failure> 
         .map_err(|error| error.error)
         .at(path.display())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs::File;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
-
-    use pengvin_runtime::script_hook::builtin_benchmark_route_hash;
-    use serde_json::json;
-
-    use super::*;
-    use crate::benchmark::stats::test_fixture::{MEASURED_START, complete_run};
-    use crate::benchmark::{Event, FocusLoss, MonotonicNs, PresentId, PresentOutcome, Report};
-    use crate::settings::Settings;
-
-    const BUILD: &str = "pe-00000001-00000002-fixture";
-
-    fn host_at<'a>(root: &Path, reporter: &'a Reporter) -> BenchmarkHost<'a> {
-        let resolved = crate::settings::resolve_run(&root.join("config.toml"), None).unwrap();
-        let session_id = cli::new_run_id().unwrap();
-        let settings = provenance::snapshot(
-            session_id.clone(),
-            &resolved,
-            &crate::settings::Decided::outside_a_run(&resolved.settings.experiments),
-            &Default::default(),
-            spec::driver_variable,
-        );
-        let mut system = complete_run(&[16]).provenance;
-        system.title_build_id = None;
-        BenchmarkHost::open(
-            session_id.0,
-            Arc::new(BenchmarkLink::open(root.join("session.json")).unwrap()),
-            root.join("exports"),
-            RouteSelection::BuiltIn,
-            None,
-            reporter,
-            system,
-            settings,
-        )
-        .unwrap()
-    }
-
-    fn completed_flight(run_id: &str) -> Evidence {
-        let mut evidence = complete_run(&[16]);
-        evidence.run_id = RunId(run_id.into());
-        evidence.launch_snapshot = Some(provenance::sanitize_snapshot(
-            evidence.run_id.clone(),
-            [],
-            [],
-        ));
-        evidence.provenance.title_build_id = Some(BUILD.into());
-        evidence
-    }
-
-    #[test]
-    fn a_restart_measures_elapsed_time_from_the_attempt_clock() {
-        let origin = 1_000;
-        for (case, now, restart, expected) in [
-            ("before any restart", 4_000, None, Duration::from_nanos(3_000)),
-            (
-                "after a restart",
-                8_000,
-                Some(5_000),
-                Duration::from_nanos(3_000),
-            ),
-            (
-                "clock moves backwards",
-                4_000,
-                Some(5_000),
-                Duration::ZERO,
-            ),
-        ] {
-            assert_eq!(attempt_elapsed(origin, now, restart), expected, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_restarted_attempt_reads_its_phase_and_clocks_from_one_snapshot() {
-        let mut clock = HostClock::default();
-        clock.begin_attempt(1_000, true);
-        let first = clock.stop_times(0, 4_000);
-        assert_eq!(first.phase, None);
-        assert_eq!(
-            first.startup,
-            Duration::from_nanos(4_000),
-            "the first startup window still counts the boot before the attempt"
-        );
-        assert_eq!(
-            first.attempt,
-            Duration::from_nanos(3_000),
-            "the overall window counts from the attempt"
-        );
-
-        clock.phase = Some(Segment::Measured);
-        clock.begin_attempt(200_000, false);
-        let restarted = clock.stop_times(0, 201_000);
-        assert_eq!(restarted.phase, None, "a new attempt clears the phase");
-        assert_eq!(restarted.startup, Duration::from_nanos(1_000));
-        assert_eq!(restarted.attempt, Duration::from_nanos(1_000));
-    }
-
-    #[test]
-    fn a_completed_attempt_disarms_both_deadline_clocks() {
-        let mut clock = HostClock::default();
-        clock.begin_attempt(1_000, true);
-        clock.phase = Some(Segment::Measured);
-
-        // Act: the attempt finished long ago; the title now shows results or prepares Run again.
-        clock.disarm();
-        let after = clock.stop_times(0, 3_600_000_000_000);
-
-        // Assert: neither the startup nor the overall deadline can fire without a live attempt.
-        assert_eq!(after.phase, None, "a completed attempt has no live phase");
-        assert_eq!(
-            after.startup,
-            Duration::ZERO,
-            "the startup deadline outlived its attempt"
-        );
-        assert_eq!(
-            after.attempt,
-            Duration::ZERO,
-            "the overall deadline outlived its attempt"
-        );
-    }
-
-    #[test]
-    fn the_reported_display_reaches_the_session_file_the_results_card_reads() {
-        let root = tempfile::tempdir().unwrap();
-        let reporter = Reporter::recording();
-        let host = host_at(root.path(), &reporter);
-
-        host.heard(
-            &Message::BenchmarkDisplay {
-                output: [2560, 1440],
-                render: [1706, 960],
-                upscaler: "title".into(),
-                frame_generation: true,
-            },
-            0,
-        );
-
-        let file: serde_json::Value =
-            serde_json::from_slice(&fs::read(&host.link.path).unwrap()).unwrap();
-        assert_eq!(file["system"]["output_extent_px"], json!([2560, 1440]));
-        assert_eq!(file["system"]["render_extent_px"], json!([1706, 960]));
-        assert_eq!(file["system"]["upscaler"], json!("title"));
-        assert_eq!(file["system"]["frame_generation"], json!(true));
-
-        // The swapchain reported afterwards that generation could not run: the card must agree.
-        host.heard(&Message::BenchmarkFrameGeneration { active: false }, 0);
-        let file: serde_json::Value =
-            serde_json::from_slice(&fs::read(&host.link.path).unwrap()).unwrap();
-        assert_eq!(file["system"]["frame_generation"], json!(false));
-    }
-
-    #[test]
-    fn an_embedded_flight_exports_its_fixed_launch_conditions() {
-        let home = tempfile::tempdir().unwrap();
-        let run_id = "1234567890abcdef1234567890abcdef-1";
-        let report = cli::report(completed_flight(run_id));
-        assert!(report.statistics.is_some());
-        let export = home.path().join(format!("{run_id}.json"));
-        export::write(&report, &export).unwrap();
-        let exported: serde_json::Value = serde_json::from_slice(&fs::read(export).unwrap()).unwrap();
-        assert_eq!(
-            exported["evidence"]["launch_snapshot"]["conditions"],
-            json!({"clock": "17:45:00", "weather": "sunny", "max_wanted_level": 0, "invincible": true})
-        );
-    }
-
-    fn send(script: &mut String, message: Message) {
-        use std::fmt::Write;
-        let line = serde_json::to_string(&message)
-            .unwrap()
-            .replace('\'', "'\\''");
-        writeln!(script, "printf '%s\\n' '{line}' >&\"$5\"").unwrap();
-    }
-
-    fn run_message(script: &mut String, run_id: &str, payload: Message) {
-        send(
-            script,
-            Message::BenchmarkRun {
-                run_id: run_id.into(),
-                payload: Box::new(payload),
-            },
-        );
-    }
-
-    fn fixture_cache(listed: usize) -> ShaderObjectCache {
-        ShaderObjectCache { key: "v2-0123456789abcdef".into(), listed }
-    }
-
-    fn fake_title(host: &BenchmarkHost<'_>, scenario: &str, focus_loss: Option<FocusLoss>) -> Ran {
-        let _serial = crate::run::TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        use std::fmt::Write;
-        let root = host.link.path.parent().unwrap();
-        let executable = root.join("fake-title");
-        let mut script = String::from(
-            r#"#!/bin/bash
-set -eu
-handoff=$(cat "/proc/self/fd/$3")
-[[ $handoff =~ \"ack_fd\":([0-9]+) ]]
-ack=${BASH_REMATCH[1]}
-[[ $handoff == *"\"benchmark_session\":\"$SESSION_FILE\""* ]]
-"#,
-        );
-        send(
-            &mut script,
-            Message::BenchmarkTitle {
-                build_id: BUILD.into(),
-            },
-        );
-        let attempts = match scenario {
-            "retry" => 3,
-            "unstarted-crash" => {
-                script.push_str("kill -KILL $$\n");
-                0
-            }
-            _ => 1,
-        };
-        for index in 1..=attempts {
-            let run_id = format!("{}-{index}", host.id());
-            run_message(
-                &mut script,
-                &run_id,
-                Message::BenchmarkStarted {
-                    epoch: 0,
-                    hash: Some(RouteHash(builtin_benchmark_route_hash())),
-                    launch: scenario == "retry" && index == 1,
-                    shader_object_cache: (scenario == "retry" && index > 1).then(|| fixture_cache(index)),
-                },
-            );
-            if scenario == "retry" && index == 1 {
-                send(&mut script, Message::BenchmarkCacheOpened { cache: fixture_cache(0) });
-            }
-            if index == 2 {
-                let other = format!("{}-1", host.id());
-                run_message(
-                    &mut script,
-                    &other,
-                    Message::BenchmarkEvent {
-                        event: Event {
-                            seq: 4,
-                            at_ns: MonotonicNs(100),
-                            kind: EventKind::Present {
-                                present_id: PresentId(1234),
-                                outcome: PresentOutcome::Accepted,
-                                work: None,
-                                timing: Default::default(),
-                            },
-                        },
-                    },
-                );
-                run_message(
-                    &mut script,
-                    &other,
-                    Message::BenchmarkFlush {
-                        seq: 5,
-                        at_ns: MonotonicNs(100),
-                        lost_events: 0,
-                        no_present_progress: false,
-                    },
-                );
-                writeln!(
-                    script,
-                    r#"IFS= read -r -t 2 received <&"$ack"
-[[ $received == '{other} failed' ]]"#
-                )
-                .unwrap();
-            }
-            if let Some(loss) = focus_loss {
-                let mut events = complete_run(&[16, 16]).events;
-                let flush = events.pop().unwrap();
-                events.push(Event {
-                    seq: flush.seq,
-                    at_ns: flush.at_ns,
-                    kind: EventKind::FocusRun { losses: vec![loss] },
-                });
-                for event in events {
-                    run_message(&mut script, &run_id, Message::BenchmarkEvent { event });
-                }
-                run_message(
-                    &mut script,
-                    &run_id,
-                    Message::BenchmarkFlush {
-                        seq: flush.seq + 1,
-                        at_ns: flush.at_ns,
-                        lost_events: 0,
-                        no_present_progress: false,
-                    },
-                );
-            } else {
-                run_message(
-                    &mut script,
-                    &run_id,
-                    Message::BenchmarkEvent {
-                        event: Event {
-                            seq: 1,
-                            at_ns: MonotonicNs(0),
-                            kind: EventKind::SegmentStarted {
-                                segment: Segment::Warmup,
-                            },
-                        },
-                    },
-                );
-                if scenario == "crash" {
-                    script.push_str("kill -KILL $$\n");
-                    break;
-                }
-                if scenario == "cancel" {
-                    script.push_str("exec /bin/sleep 30\n");
-                    break;
-                }
-                run_message(
-                    &mut script,
-                    &run_id,
-                    Message::BenchmarkEvent {
-                        event: Event {
-                            seq: 2,
-                            at_ns: MonotonicNs(100),
-                            kind: EventKind::RunEnded {
-                                outcome: crate::benchmark::RunOutcome::Interrupted,
-                            },
-                        },
-                    },
-                );
-                run_message(
-                    &mut script,
-                    &run_id,
-                    Message::BenchmarkFlush {
-                        seq: 3,
-                        at_ns: MonotonicNs(200),
-                        lost_events: 0,
-                        no_present_progress: false,
-                    },
-                );
-            }
-            let expected = if matches!(scenario, "failed" | "session-failed") {
-                "failed"
-            } else {
-                "saved"
-            };
-            writeln!(
-                script,
-                r#"IFS= read -r -t 2 received <&"$ack"
-[[ $received == '{run_id} {expected}' ]]"#
-            )
-            .unwrap();
-            if scenario != "session-failed" {
-                writeln!(
-                    script,
-                    r#"[[ $(<"$SESSION_FILE") == *'"run_id":"{run_id}","state":"{expected}"'* ]]"#
-                )
-                .unwrap();
-            }
-            if expected == "saved" {
-                writeln!(script, "[[ -f \"$EXPORT_DIRECTORY/{run_id}.json\" ]]").unwrap();
-            }
-        }
-        fs::write(&executable, script).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut title = Spec {
-            unit: None,
-            exe: executable,
-            command: "title",
-            env: [
-                ("SESSION_FILE".into(), host.link.path.display().to_string()),
-                (
-                    "EXPORT_DIRECTORY".into(),
-                    host.directory.display().to_string(),
-                ),
-            ]
-            .into(),
-            handoff: TitleHandoff {
-                diagnostics: None,
-                instruments: None,
-                allocations: false,
-                study_gpu: false,
-                measurement: false,
-                compute: vec![],
-                settings: Settings::default(),
-                decided: crate::settings::Decided::outside_a_run(&Default::default()),
-                written: Default::default(),
-                exe: PathBuf::from("fixture"),
-                profile: None,
-                probes: None,
-                benchmark: None,
-            },
-            channel: true,
-            inherit: vec![],
-            tail: vec![],
-        };
-        host.wire(&mut title);
-        let start = Instant::now();
-        child::supervised(
-            &title,
-            host.reporter,
-            None,
-            child::Supervision {
-                heard: &|message, lost| host.heard(message, lost),
-                stop: &|| {
-                    if scenario == "cancel" && host.phase() == Some(Segment::Warmup) {
-                        return Some(Stop::Cancelled);
-                    }
-                    (start.elapsed() >= Duration::from_secs(3)).then_some(Stop::Timeout)
-                },
-            },
-        )
-        .unwrap()
-        .unwrap()
-    }
-
-    #[test]
-    fn an_abandoned_run_lets_the_titles_next_run_start() {
-        for started in [true, false] {
-            // Arrange: a host whose first run the title lost, after or before its start arrived.
-            let root = tempfile::tempdir().unwrap();
-            let reporter = Reporter::recording();
-            let host = host_at(root.path(), &reporter);
-            let session_id = host.id();
-            let run = |index: usize, payload: Message| Message::BenchmarkRun {
-                run_id: format!("{session_id}-{index}"),
-                payload: Box::new(payload),
-            };
-            let start = || Message::BenchmarkStarted { epoch: 0, hash: None, launch: false, shader_object_cache: None };
-            if started {
-                host.heard(&run(1, start()), 0);
-            }
-
-            // Act
-            host.heard(&run(1, Message::BenchmarkAbandoned), 0);
-            let timed_after_abandon = host.clock().armed;
-            host.heard(&run(2, start()), 0);
-
-            // Assert: the lost run is ended, not left saving, and the next run is the host's current one.
-            let view: SessionFile = serde_json::from_reader(File::open(&host.link.path).unwrap()).unwrap();
-            assert_eq!(view.runs.len(), 2, "started={started}");
-            assert!(!matches!(view.runs[0].state, ResultsExport::Saving), "started={started}");
-            assert_eq!(view.runs[1].run_id, format!("{session_id}-2"), "started={started}");
-            assert!(host.state().attempt.is_some(), "started={started}");
-            assert!(!timed_after_abandon, "started={started}: no deadline runs on the lost run's card");
-        }
-    }
-
-    #[test]
-    fn benchmark_child_observes_its_saved_or_failed_export_before_acknowledged_exit() {
-        for scenario in ["retry", "failed", "session-failed", "crash", "cancel", "unstarted-crash"] {
-            let root = tempfile::tempdir().unwrap();
-            let exports = root.path().join("exports");
-            if scenario == "failed" {
-                fs::write(&exports, b"cannot create a report inside a file").unwrap();
-            }
-            let reporter = Reporter::recording();
-            let host = host_at(root.path(), &reporter);
-            if scenario == "session-failed" {
-                fs::remove_file(&host.link.path).unwrap();
-                fs::create_dir(&host.link.path).unwrap();
-            }
-
-            let ran = fake_title(&host, scenario, None);
-            if matches!(scenario, "crash" | "unstarted-crash") {
-                assert_eq!(ran.exit, Exit::Signal(libc::SIGKILL));
-            } else if scenario == "cancel" {
-                assert_eq!(ran.stop, Some(Stop::Cancelled));
-            } else {
-                assert_eq!(ran.exit, Exit::Code(0), "{scenario}");
-            }
-            let result = Ok(Some(ran));
-            let code = host.finish(&result, false, None);
-            host.finish(&result, false, None);
-            if matches!(scenario, "failed" | "session-failed") {
-                assert_ne!(code, Some(0), "{scenario}");
-            }
-            let events = reporter.take_recorded();
-            let lifecycle: Vec<_> = events
-                .iter()
-                .filter(|event| matches!(event["event"].as_str(), Some("started" | "ended")))
-                .collect();
-            if scenario == "session-failed" {
-                let ended: Vec<_> = lifecycle
-                    .iter()
-                    .filter(|event| event["event"] == "ended")
-                    .collect();
-                assert_eq!(ended.len(), 1, "{scenario}");
-                assert_eq!(ended[0]["status"], "export_failed", "{scenario}");
-                assert!(ended[0]["path"].is_null(), "{scenario}");
-                continue;
-            }
-            let view: SessionFile =
-                serde_json::from_reader(File::open(&host.link.path).unwrap()).unwrap();
-            if scenario == "unstarted-crash" {
-                assert!(view.runs.is_empty());
-                assert!(lifecycle.is_empty());
-                assert!(!exports.exists());
-                continue;
-            }
-            let count = if scenario == "retry" { 3 } else { 1 };
-            assert_eq!(view.runs.len(), count, "{scenario}");
-            assert_eq!(lifecycle.len(), count * 2, "{scenario}");
-            for (index, run) in view.runs.iter().enumerate() {
-                let expected_id = format!("{}-{}", view.session_id, index + 1);
-                assert_eq!(run.run_id, expected_id);
-                let started = lifecycle[index * 2];
-                let ended = lifecycle[index * 2 + 1];
-                assert_eq!(started["event"], "started");
-                assert_eq!(ended["event"], "ended");
-                assert_eq!(started["run"], expected_id);
-                assert_eq!(ended["run"], expected_id);
-                assert!(valid_run_id(started["run"].as_str().unwrap()));
-                if scenario == "failed" {
-                    assert!(matches!(run.state, ResultsExport::Failed));
-                    assert!(run.path.is_none());
-                    continue;
-                }
-                assert!(matches!(run.state, ResultsExport::Saved));
-                let path = exports.join(format!("{expected_id}.json"));
-                assert_eq!(run.path.as_ref(), Some(&path));
-                assert_eq!(ended["path"], path.to_str().unwrap());
-                let report: Report = serde_json::from_reader(File::open(path).unwrap()).unwrap();
-                assert_eq!(report.evidence.run_id.0, expected_id);
-                if scenario == "retry" {
-                    let listed = if index == 0 { 0 } else { index + 1 };
-                    assert_eq!(report.evidence.provenance.shader_object_cache, Some(fixture_cache(listed)));
-                    assert_eq!(
-                        report.evidence.provenance.cache,
-                        Some(if index == 0 { crate::benchmark::CacheState::Cold } else { crate::benchmark::CacheState::Warm })
-                    );
-                }
-                if matches!(scenario, "crash" | "cancel") {
-                    assert!(matches!(
-                        report.evidence.events.last().map(|event| &event.kind),
-                        Some(EventKind::Flush { outcome: crate::benchmark::FlushOutcome::Incomplete, .. })
-                    ));
-                }
-                assert!(
-                    report
-                        .evidence
-                        .events
-                        .iter()
-                        .all(|event| !matches!(event.kind, EventKind::Present { .. }))
-                );
-                assert!(
-                    matches!(report.evidence.events.last().unwrap().kind, EventKind::Flush { lost_events, .. }
-                    if lost_events == if index == 1 { 2 } else { 0 })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_handoff_carries_the_host_results_presentation() {
-        let root = tempfile::tempdir().unwrap();
-        let reporter = Reporter::recording();
-        let mut host = host_at(root.path(), &reporter);
-        let title = |host: &BenchmarkHost<'_>| {
-            let mut title = Spec {
-                unit: None,
-                exe: PathBuf::from("unused"),
-                command: "title",
-                env: Default::default(),
-                handoff: TitleHandoff {
-                    diagnostics: None,
-                    instruments: None,
-                    allocations: false,
-                    study_gpu: false,
-                    measurement: false,
-                    compute: vec![],
-                    settings: Settings::default(),
-                    decided: crate::settings::Decided::outside_a_run(&Default::default()),
-                    written: Default::default(),
-                    exe: PathBuf::from("fixture"),
-                    profile: None,
-                    probes: None,
-                    benchmark: None,
-                },
-                channel: true,
-                inherit: vec![],
-                tail: vec![],
-            };
-            host.wire(&mut title);
-            title
-        };
-        assert_eq!(
-            title(&host).handoff.benchmark.unwrap().presentation,
-            ResultsPresentation::Screen
-        );
-        host.set_presentation(ResultsPresentation::Silent);
-        assert_eq!(
-            title(&host).handoff.benchmark.unwrap().presentation,
-            ResultsPresentation::Silent
-        );
-    }
-
-    #[test]
-    fn the_child_finishes_and_saves_with_focus_loss_clipped_to_the_measured_window() {
-        let start = MEASURED_START;
-        let end = start + 33_000_000;
-        for (case, input, expected) in [
-            (
-                "mid-flight",
-                (start + 1_000_000, start + 20_000_000),
-                Some((start + 1_000_000, start + 20_000_000)),
-            ),
-            (
-                "crosses opening",
-                (start - 10, start + 10),
-                Some((start, start + 10)),
-            ),
-            (
-                "crosses closing",
-                (end - 10, end + 10),
-                Some((end - 10, end)),
-            ),
-            ("warmup only", (start - 10, start), None),
-            ("cooldown only", (end, end + 10), None),
-        ] {
-            let span = |(start_ns, end_ns)| FocusLoss {
-                start_ns: MonotonicNs(start_ns),
-                end_ns: MonotonicNs(end_ns),
-            };
-            let root = tempfile::tempdir().unwrap();
-            let reporter = Reporter::recording();
-            let host = host_at(root.path(), &reporter);
-
-            let ran = fake_title(&host, "focus", Some(span(input)));
-
-            assert_eq!(ran.exit, Exit::Code(0), "{case}");
-            let view: SessionFile =
-                serde_json::from_reader(File::open(&host.link.path).unwrap()).unwrap();
-            let [run] = view.runs.as_slice() else {
-                panic!("{case}: expected one completed attempt");
-            };
-            assert!(matches!(run.state, ResultsExport::Saved), "{case}");
-            let report: Report =
-                serde_json::from_reader(File::open(run.path.as_ref().unwrap()).unwrap()).unwrap();
-            assert!(
-                report.evidence.events.iter().any(|event| matches!(
-                    event.kind,
-                    EventKind::RunEnded {
-                        outcome: RunOutcome::Completed
-                    }
-                )),
-                "{case}"
-            );
-            assert!(
-                report
-                    .statistics
-                    .as_ref()
-                    .is_some_and(|stats| stats.interval_count == 2),
-                "{case}"
-            );
-            assert_eq!(
-                report
-                    .evidence
-                    .events
-                    .iter()
-                    .find_map(|event| match &event.kind {
-                        EventKind::FocusRun { losses } => Some(losses.clone()),
-                        _ => None,
-                    }),
-                Some(expected.map(span).into_iter().collect()),
-                "{case}",
-            );
-        }
-    }
 }

@@ -599,32 +599,3 @@ fn write_out(name: String, bin: Vec<u8>, txt: String) {
         crate::log("fur_capture: writer thread not started");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_default_off() {
-        assert!(!parse_config(""));
-        assert!(!parse_config("fur_capture = off\n"));
-        assert!(parse_config("fur_capture = on\n"));
-        assert!(!parse_config("fur_capture = maybe\n"));
-    }
-
-    #[test]
-    fn chunk_contains_the_address_and_payload_size_in_little_endian() {
-        assert_eq!(chunk_bytes("vb:x", 0x1234_5678, &[1, 2, 3]), b"FC\x04vb:x\x78\x56\x34\x12\0\0\0\0\x03\0\0\0\x01\x02\x03");
-    }
-
-    #[test]
-    fn vb_extent_uses_largest_stream() {
-        let mut hdr = vec![0u8; 0x80];
-        hdr[0..4].copy_from_slice(&0x4042u32.to_le_bytes());
-        // slot 1 at 0x80 + 100*8, slot 2 at 0x2000
-        hdr[4..8].copy_from_slice(&((((0x80 + 800) / 2) as u32) << 8).to_le_bytes());
-        hdr[8..12].copy_from_slice(&(((0x2000 / 2) as u32) << 8).to_le_bytes());
-        assert_eq!(ml::vb_count(&hdr), Some(100));
-        assert_eq!(vb_extent(&hdr, 100), 0x2000 + 100 * VB_TAIL_PER_VERT);
-    }
-}

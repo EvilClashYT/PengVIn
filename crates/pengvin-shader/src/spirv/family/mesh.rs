@@ -24,6 +24,7 @@ fn supported(ms: &ShaderOptions) -> bool {
         && ms.rq_part_off.is_none()
         && ms.rq_null_tlas_counter.is_none()
         && !ms.mesh_rows
+        && !ms.mesh_table
         && !ms.mesh_statistics
         && ms.user_sgpr_base == 0
         && ms.user_sgpr_count < 32

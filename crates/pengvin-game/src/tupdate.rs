@@ -16,8 +16,6 @@ use crate::frame_rate::Patched;
 use crate::resolution::{Site, matches, write};
 
 const STREAM_BIT_BLAKE3: &str = "c3c8c94dc718b100c53d7b577a05f3e390fde2e24e20468b07f0943c6ea1158c";
-#[cfg(test)]
-const STREAM_BIT_TESTED_BLAKE3: &str = "2ea18b165e1d1921a34b7fd931c0680dc414112391c9bd02697800708082ed39";
 
 /// `and edx, 0x0FFFFFFF; cmp edx, 0x0FFFFFFF; je whole`, the slot and bit arithmetic,
 /// `shlx r8d, r9d, r8d; ...; lock or [rcx+rax*4], r8d; ret`, then the whole-entity path and padding.
@@ -68,16 +66,6 @@ const BODY: [u8; 205] = [
 const RECORD: usize = 0x4ee_aa03 - BODY_AT;
 const ABSENT: usize = 0x4ee_aa69 - BODY_AT;
 
-#[cfg(test)]
-const RECORD_ORIGINAL: [u8; 24] = [
-    0x89, 0xc0, // mov eax, eax
-    0x48, 0xc1, 0xe0, 0x05, // shl rax, 5
-    0xf6, 0x44, 0x03, 0x0c, 0x01, // test byte [rbx+rax+0xc], 1
-    0x74, 0x59, // je absent
-    0x48, 0x8b, 0x14, 0x03, // mov rdx, [rbx+rax]
-    0x48, 0x8b, 0x4a, 0x28, // mov rcx, [rdx+0x28]      <- the absent path's way back
-    0x48, 0x01, 0xd8, // add rax, rbx
-];
 const RECORD_PREFETCHED: [u8; 24] = [
     0x48, 0xc1, 0xe0, 0x05, // shl rax, 5
     0x48, 0x01, 0xd8, // add rax, rbx
@@ -87,8 +75,6 @@ const RECORD_PREFETCHED: [u8; 24] = [
     0x48, 0x8b, 0x10, // mov rdx, [rax]
     0x48, 0x8b, 0x4a, 0x28, // mov rcx, [rdx+0x28]      <- the absent path's way back
 ];
-#[cfg(test)]
-const ABSENT_ORIGINAL: [u8; 4] = [0x31, 0xd2, 0xeb, 0xa7]; // xor edx, edx; jmp 0x4EE_AA14
 const ABSENT_PREFETCHED: [u8; 4] = [0x31, 0xd2, 0xeb, 0xaa]; // xor edx, edx; jmp 0x4EE_AA17
 
 const PREFETCH: Site = Site {

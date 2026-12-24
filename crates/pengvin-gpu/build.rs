@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[path = "../pengvin-shader/glsl.rs"]
 mod glsl;
-use glsl::compile;
+use glsl::{Job, compile};
 
 const UNDEF: u32 = 1;
 const EXT_INST_IMPORT: u32 = 11;
@@ -69,7 +69,7 @@ fn float_modes(stage: &str, ftz: Option<bool>) -> FloatModes {
     }
 }
 
-fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
+fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
     let (chunks, tail) = bytes.as_chunks::<4>();
     assert!(tail.is_empty());
     let words: Vec<_> = chunks.iter().copied().map(u32::from_le_bytes).collect();
@@ -78,7 +78,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
     let mut capabilities = BTreeSet::new();
     let mut declared = BTreeSet::new();
     let mut glsl = None;
-    let mut radv = BTreeSet::new();
+    let mut custom = BTreeSet::new();
     let mut void = None;
     let mut uint = None;
     let mut wide = BTreeSet::new();
@@ -101,14 +101,14 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
                 let name = import.split(|&b| b == 0).next().unwrap();
                 match name {
                     b"GLSL.std.450" => glsl = Some(args[0]),
-                    b"RADV.raw_desc" | b"RADV.alu" if strip_radv => {
-                        radv.insert(args[0]);
+                    b"RADV.raw_desc" | b"RADV.alu" | b"NVK.pengvin.1" if strip_custom => {
+                        custom.insert(args[0]);
                         continue;
                     }
                     _ => {}
                 }
             }
-            EXT_INST if radv.contains(&args[2]) => {
+            EXT_INST if custom.contains(&args[2]) => {
                 if Some(args[0]) != void {
                     module.extend([3 << 16 | UNDEF, args[0], args[1]]);
                 }
@@ -129,7 +129,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
             EXECUTION_MODE if args.len() == 3 => {
                 declared.insert((args[1], args[2]));
             }
-            TYPE_VECTOR if strip_radv && Some(args[1]) == uint && args[2] == 8 => {
+            TYPE_VECTOR if strip_custom && Some(args[1]) == uint && args[2] == 8 => {
                 wide.insert(args[0]);
                 let length = module[3];
                 module[3] += 1;
@@ -182,18 +182,20 @@ fn write(name: &str, bytes: &[u8], modes: &FloatModes, strip: bool) {
 }
 
 macro_rules! build {
-    ($name:ident, $source:literal, $args:expr, $stage:ident;
+    ($jobs:ident, $name:ident, $source:literal, $args:expr, $stage:ident;
         $($address:ident($stem:literal, $defines:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+],)+
     ) => {{
         let source = concat!("src/d3d12x/", $source);
         println!("cargo:rerun-if-changed={source}");
         $(
-            let bytes = compile(concat!(stringify!($name), $stem), source, &$args, &$defines);
-            $(
-                let modes = float_modes(stringify!($stage), $ftz);
-                write(concat!(stringify!($name), $stem, $suffix), &bytes, &modes, false);
-                $(write(concat!(stringify!($name), $stem, $suffix, $strip), &bytes, &modes, true);)?
-            )+
+            $jobs.push(Box::new(move || {
+                let bytes = compile(concat!(stringify!($name), $stem), source, &$args, &$defines);
+                $(
+                    let modes = float_modes(stringify!($stage), $ftz);
+                    write(concat!(stringify!($name), $stem, $suffix), &bytes, &modes, false);
+                    $(write(concat!(stringify!($name), $stem, $suffix, $strip), &bytes, &modes, true);)?
+                )+
+            }));
         )+
     }};
 }
@@ -205,39 +207,125 @@ macro_rules! programs {
     ($vis:vis enum $kind:ident in $folder:literal;
      $($(#[$doc:meta])* pub const $key:ident: $ty:ty = $value:expr;)*
      => $($name:ident($source:literal, $label:literal $(, $flag:literal)*),)*) => {{
-        let constants = [$(format!("-D{}={}u", stringify!($key), $value)),*];
-        let args = ["--target-env", "spirv1.5"];
+        let constants = std::sync::Arc::new([$(format!("-D{}={}u", stringify!($key), $value)),*]);
+        let mut jobs: Vec<Job<'static>> = Vec::new();
         $(
             let source = concat!("src/", $folder, "/", $source, ".comp");
             println!("cargo:rerun-if-changed={source}");
-            let defines = [$(concat!("-D", $flag),)*];
-            let options: Vec<_> = constants.iter().map(String::as_str).chain(defines).collect();
-            compile(stringify!($name), source, &args, &options);
+            jobs.push({
+                let constants = constants.clone();
+                Box::new(move || {
+                    let defines = [$(concat!("-D", $flag),)*];
+                    let options: Vec<_> = constants.iter().map(String::as_str).chain(defines).collect();
+                    compile(stringify!($name), source, &["--target-env", "spirv1.5"], &options);
+                })
+            });
         )*
+        jobs
     }};
 }
 
-fn builtins() {
+fn ptxas_version() -> Option<String> {
+    println!("cargo:rerun-if-env-changed=PATH");
+    let path = std::env::var_os("PATH")?;
+    for bin in std::env::split_paths(&path).map(|dir| dir.join("ptxas")).filter(|bin| bin.is_file()) {
+        println!("cargo:rerun-if-changed={}", bin.display());
+    }
+    let output = std::process::Command::new("ptxas").arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().find(|word| {
+        word.strip_prefix('V').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    output.status.success().then(|| version.unwrap_or("unknown").to_owned())
+}
+
+fn sm120() {
+    use std::process::Command;
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=sm120.py");
+    let ptxas = ptxas_version();
+    let available = ptxas.is_some();
+    std::fs::write(out.join("ptxas.version"), ptxas.unwrap_or_default()).unwrap();
+    if !available {
+        println!("cargo:warning=ptxas not found: NVK uses SPIR-V for final gather on RTX 40 and 50. If you install ptxas without changing PATH, run `touch crates/pengvin-gpu/sm120.py` before rebuilding.");
+    }
+    for (name, transmission) in [("gather", false), ("transmission", true)] {
+        let natives = ["89", "120"].map(|sm| out.join(format!("{name}.sm{sm}")));
+        for native in &natives {
+            std::fs::write(native, []).unwrap();
+        }
+        if !available {
+            continue;
+        }
+        let input = out.join(format!("{name}.input"));
+        let mut glsl = Command::new("glslangValidator");
+        glsl.args(["-V", "-Os", "--target-env", "vulkan1.2", "-DREBASED", "-DSM120"]);
+        if transmission {
+            glsl.arg("-DFINAL_GATHER_TRANSMISSION");
+        }
+        let built = glsl.args(["src/d3d12x/final_gather.comp", "-o"]).arg(&input).status().is_ok_and(|s| s.success())
+            && Command::new("python3").args(["-I", "-B", "sm120.py"]).arg(&input).args(["89", "120"]).status().is_ok_and(|s| s.success());
+        if !built {
+            for native in natives {
+                std::fs::write(native, []).unwrap();
+            }
+            println!("cargo:warning={name} could not be assembled with ptxas, using Vulkan SPIR-V");
+        }
+    }
+}
+
+fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/host_rt/prep.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/kernels/programs.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/records.glsl");
-    include!("src/host_rt/prep.rs");
-    include!("src/d3d12x/kernels/programs.rs");
-    let resolve = "src/rt_shadow_composite/resolve.comp";
-    compile("unpack", resolve, &[], &["-DPLAIN"]);
-    compile("resolve_pow2", resolve, &[], &["-DPOWER_OF_TWO_PITCHES"]);
+    println!("cargo:rerun-if-changed=src/d3d12x/queued.glsl");
+    jobs.extend(include!("src/host_rt/prep.rs"));
+    jobs.extend(include!("src/d3d12x/kernels/programs.rs"));
+    const RESOLVE: &str = "src/rt_shadow_composite/resolve.comp";
+    for (name, define) in [
+        ("unpack", "-DPLAIN"),
+        ("resolve_pow2", "-DPOWER_OF_TWO_PITCHES"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, RESOLVE, &[], &[define]);
+        }));
+    }
+    for (name, source) in [("boxes_vertex", "src/d3d12x/boxes.vert"), ("boxes_pixel", "src/d3d12x/boxes.frag")] {
+        println!("cargo:rerun-if-changed={source}");
+        jobs.push(Box::new(move || drop(compile(name, source, &[], &[]))));
+    }
+    println!("cargo:rerun-if-changed=src/external/reflection.glsl");
+    println!("cargo:rerun-if-changed=src/external/raw.comp");
+    println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
+    println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
+    for (name, glass, water) in [
+        ("raw_opaque", "-DGLASS=0", "-DWATER=0"),
+        ("raw_water", "-DGLASS=0", "-DWATER=1"),
+        ("raw_glass", "-DGLASS=1", "-DWATER=0"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/raw.comp", &[], &[glass, water]);
+        }));
+    }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),
         ("external", "e5b9"),
         ("external", "hit"),
         ("external", "materials"),
-        ("d3d12x", "radiance"),
+        ("external", "layers"),
+        ("external", "thin"),
+        ("d3d12x/light_cache", "lookup"),
+        ("d3d12x/light_cache", "learn"),
+        ("d3d12x/light_cache", "settle"),
+        ("d3d12x/light_cache", "regions"),
+        ("d3d12x/light_cache", "reflect"),
+        ("d3d12x/light_cache", "fill"),
         ("d3d12x", "screen_look"),
     ] {
         let source = format!("src/{dir}/{name}.comp");
         println!("cargo:rerun-if-changed={source}");
-        compile(name, &source, &[], &[]);
+        jobs.push(Box::new(move || drop(compile(name, &source, &[], &[]))));
     }
 }
 
@@ -247,17 +335,25 @@ macro_rules! shaders {
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
-            builtins();
+            sm120();
+            let mut jobs = Vec::new();
+            builtins(&mut jobs);
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_buffers.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/turns.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/buffer_format.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/probe_trace.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_buffers.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_math.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_irradiance.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
             let mut modules = BTreeSet::new();
             $(
                 assert!(modules.insert(stringify!($name)), "duplicate native shader: {}", stringify!($name));
-                variants!($stage $(($lanes, $math))?, build, $name, $source, $args, $stage);
+                variants!($stage $(($lanes, $math))?, build, jobs, $name, $source, $args, $stage);
             )*
+            glsl::run(jobs);
         }
     };
 }

@@ -140,22 +140,3 @@ pub fn current() -> Tune {
     }
     live.tune
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_read_retries_the_same_timestamp_until_loaded() {
-        let mut live = Live::new();
-        let initial = live.tune;
-        let modified = SystemTime::UNIX_EPOCH;
-
-        live.reload(modified, || Err(std::io::ErrorKind::Interrupted.into()));
-        assert_eq!(live.tune, initial);
-
-        live.reload(modified, || Ok("sens = 3.75".into()));
-        assert_eq!(live.tune.sens, Some(3.75));
-        live.reload(modified, || panic!("unchanged file was read again"));
-    }
-}

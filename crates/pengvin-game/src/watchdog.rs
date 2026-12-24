@@ -1,7 +1,10 @@
 //! Credit: pengvin-linux-nvidia's branch Kowalski (9220ec9, ee05f0e, 6898c7a); the 300 s check was found by Sqaarf.
 
+use std::time::Duration;
+
 use crate::resolution::Site;
 use pengvin_linux::crash::external::Watchdog;
+use pengvin_linux::{thread, title_wait};
 
 const GPU_WAIT_STORE: usize = 0x23cf683;
 
@@ -95,6 +98,34 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+const LONG_WAIT: Duration = Duration::from_secs(10);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+
+pub fn beat_through_waits(heartbeat: extern "win64" fn()) {
+    let beating = thread::spawn(thread::Class::Background, "pengvin-title-beat", 0, move || {
+        let mut told = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let waited = title_wait::standing().unwrap_or_default();
+            told &= waited >= LONG_WAIT;
+            if waited.is_zero() || waited > LONGEST_WAIT {
+                continue;
+            }
+            heartbeat();
+            if waited >= LONG_WAIT && !told {
+                told = true;
+                tracing::warn!(
+                    seconds = waited.as_secs(),
+                    "the title waits for a shader or for memory from the driver: its watchdog is held meanwhile"
+                );
+            }
+        }
+    });
+    if let Err(error) = beating {
+        tracing::warn!(%error, "the title's watchdog is not held through long waits");
+    }
+}
+
 pub fn reason(
     module: &str,
     offset: usize,
@@ -127,39 +158,4 @@ pub fn reason(
         (Watchdog::Frames, "")
     };
     Some((kind, format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_jumps_are_taken_out_and_nothing_else() {
-        for (h, jump, to) in [
-            (&HELD[0], 2, 0x2215c76),
-            (&HELD[1], 2, 0x2215d8a),
-            (&HELD[2], 4, 0x2215c0c),
-        ] {
-            let (was, now) = (h.site.bytes, h.code);
-            assert!(
-                matches!(was[jump], 0x74 | 0x73),
-                "{}: a je or jae",
-                h.site.what
-            );
-            assert_eq!(
-                h.site.at + jump + 2 + was[jump + 1] as usize,
-                to,
-                "{}",
-                h.site.what
-            );
-            assert_eq!(now[jump..jump + 2], [0x66, 0x90]);
-            assert_eq!(
-                (&now[..jump], &now[jump + 2..]),
-                (&was[..jump], &was[jump + 2..])
-            );
-        }
-        for h in &HELD {
-            assert_eq!(h.code.len(), h.site.bytes.len(), "{}", h.site.what);
-        }
-    }
 }

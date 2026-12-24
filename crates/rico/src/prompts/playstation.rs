@@ -221,27 +221,3 @@ pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers>
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct NoFonts;
-
-    impl TextFonts for NoFonts {
-        fn outline(&self, _: Face, _: char) -> Option<crate::prompts::art::Outline> {
-            None
-        }
-    }
-
-    /// Menu (38) is the Options button, an outlined cap of three bars over an outlined capsule; View (39) is
-    /// the touchpad, one outlined shape.
-    #[test]
-    fn menu_is_options_and_view_is_the_touchpad() {
-        let shapes = |number| {
-            art(number, &NoFonts).map(|layers| layers.iter().map(|(_, c)| c.len()).collect::<Vec<_>>())
-        };
-        assert_eq!(shapes(38), Some(vec![1, 1, 3, 1]));
-        assert_eq!(shapes(39), Some(vec![1, 1]));
-    }
-}

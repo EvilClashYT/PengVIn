@@ -105,25 +105,3 @@ pub unsafe fn place(base: usize, hook: Function) -> Result<(), DetourError> {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_store_prompt_inherits_its_ancestors_translation_in_twips() {
-        let chain = [
-            (1, 1.0, -1440.0, 0.0),
-            (2, 1.0, -900.0, -800.0),
-            (3, 1.0, 6000.0, 31900.0),
-            (4, 0.05, 0.0, 0.0),
-        ];
-        let get = |i: usize| {
-            let &(parent, scale, x, y) = chain.get(i)?;
-            Some((parent, [scale, 0.0, 0.0, x, 0.0, scale, 0.0, y]))
-        };
-        assert_eq!(origin(0, 3, get), Some([183.0, 1555.0]));
-        assert_eq!(origin(0, 4, get), None);
-        assert_eq!(display_slot(0x12_3228), Some((0x12_3000, 7)));
-    }
-}

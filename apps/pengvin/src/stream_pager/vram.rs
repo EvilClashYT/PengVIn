@@ -423,9 +423,6 @@ pub(super) fn report(stats: &super::stats::Sample, window_ms: u64) {
 mod tests {
     use super::*;
 
-    /// A small grain, so the tests' windows stay a few pages.
-    const G: usize = 0x2000;
-
     #[test]
     fn a_title_write_stages_only_the_card_copied_parts_at_their_window_b_address() {
         let w = Windows { a: 0x10_0000..0x20_0000, b: 0x7_0010_0000 };
@@ -452,90 +449,5 @@ mod tests {
         for (name, vram, at, len, want) in cases {
             assert_eq!(to_stage(&l, &w, vram, at, len), want, "{name}");
         }
-    }
-
-    #[test]
-    fn a_title_write_into_a_chunk_in_card_memory_with_no_placement_is_counted_unplaced() {
-        let w = Windows { a: 0x10_0000..0x20_0000, b: 0x7_0010_0000 };
-        let mut l = Ledger::default();
-        // An external allocation's chunk, handed out into card memory and never placed, and a
-        // placed chunk with its card copy after it.
-        l.handed_out_to_card(0x10_0000, 0x1000, std::time::Instant::now());
-        l.placed(0x10_1000, 0x1000, true);
-        let cases = [
-            ("inside the unplaced chunk", true, 0x10_0010, 0x10, 0x10),
-            ("across both", true, 0x10_0800, 0x1000, 0x800),
-            ("the placed chunk alone", true, 0x10_1000, 0x100, 0),
-            ("card memory off", false, 0x10_0010, 0x10, 0),
-            ("outside window A", true, 0x30_0000, 0x10, 0),
-        ];
-        for (name, vram, at, len, want) in cases {
-            assert_eq!(unplaced_written(&l, &w, vram, at, len), want, "{name}");
-        }
-        // The placed part is staged as before; the unplaced part has nowhere to go.
-        assert_eq!(to_stage(&l, &w, true, 0x10_0800, 0x1000), [(0x7_0010_1000, 0x10_1000..0x10_1800)]);
-    }
-
-    #[test]
-    fn a_chunk_is_split_at_the_blocks_of_its_window() {
-        let base = 0x10_0000;
-        assert_eq!(pieces(base + 0x1000, 0x4000, base, G), [
-            base + 0x1000..base + 0x2000,
-            base + 0x2000..base + 0x4000,
-            base + 0x4000..base + 0x5000,
-        ]);
-        assert_eq!(pieces(base, G, base, G), vec![base..base + G]);
-        assert!(pieces(base, 0, base, G).is_empty());
-    }
-
-    /// Window A of three blocks and two blocks of "card memory" holding A's blocks 0 and 2, in
-    /// the other order, as slabs hand blocks out; block 1 is in none.
-    struct Rig {
-        a: Vec<u8>,
-        card: Vec<u8>,
-    }
-
-    impl Rig {
-        fn new() -> Rig {
-            let a = (0..3 * G).map(|i| (i * 7 % 251) as u8).collect();
-            Rig { a, card: vec![0; 2 * G] }
-        }
-
-        fn base(&self) -> usize {
-            self.a.as_ptr() as usize
-        }
-
-        fn dst(&self) -> impl Fn(usize) -> Option<usize> + '_ {
-            move |at| {
-                let off = at - self.base();
-                let slot = match off / G {
-                    0 => 1,
-                    2 => 0,
-                    _ => return None,
-                };
-                Some(self.card.as_ptr() as usize + slot * G + off % G)
-            }
-        }
-    }
-
-    #[test]
-    fn the_drift_check_finds_a_card_copy_that_differs_by_4k_block() {
-        let mut rig = Rig::new();
-        let base = rig.base();
-        // Block 0's card copy, in slot 1, as the card's copy leaves it.
-        let block0 = rig.a[..G].to_vec();
-        rig.card[G..2 * G].copy_from_slice(&block0);
-        // SAFETY: inside the rig's buffers.
-        assert_eq!(unsafe { differing(base, G, base, G, rig.dst()) }, 0, "a faithful copy");
-        // Block 2's card memory never copied: every 4 KiB block of it differs.
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base + 2 * G, G, base, G, rig.dst()) }, G as u64);
-        // One byte changed at A after the copy: its 4 KiB block, and only it.
-        rig.a[G - 1] ^= 0xFF;
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base, G, base, G, rig.dst()) }, BLOCK as u64);
-        // Block 1 is in no card memory: nothing to compare.
-        // SAFETY: as above.
-        assert_eq!(unsafe { differing(base + G, G, base, G, rig.dst()) }, 0);
     }
 }

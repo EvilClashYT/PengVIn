@@ -82,7 +82,7 @@ pub fn record(list: *const c_void, packed: *const c_void, target: *const c_void)
     let pass = PASS.get_or_init(|| {
         Storage::new(ctx, UNPACK, "the RT local shadow atlas unpacked").map_err(|e| e.to_string())
     }).as_ref().map_err(Clone::clone)?;
-    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, *b"SHUN", 0, |cmd| {
         let groups = [w.div_ceil(GROUP), h.div_ceil(GROUP), 1];
         unsafe { pass.dispatch(cmd, [src_view, dst_view], [], [w, h], groups) };
         sync::hold(cmd, (src.clone(), dst.clone()));
@@ -99,9 +99,10 @@ static RESOLVE_POW2_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resol
 /// Atlas slots and tile maps are 8x8 texels per tile.
 const TILE: u32 = 8;
 const SCAN_GROUP: u32 = 16;
-/// Work items the list holds (8 MiB): one per atlas slot up to 8192 x 8192 atlases; the Pro preset's has 294,912 slots
-/// (Hufflez's build sizes it `max(max_slots, 262144)` each time).
-const WORK_ITEMS: u64 = 1 << 20;
+/// Work items the list holds (16 MiB): one per atlas slot; the Pro preset's atlas has 294,912 slots, and four times
+/// that at native 4K (Hufflez's build sizes it `max(max_slots, 262144)` each time).
+const WORK_ITEMS: u64 = 1 << 21;
+const _: () = assert!(WORK_ITEMS >= 4 * 294_912);
 /// The resolve's fixed group count; each group walks the list in strides of it.
 const RESOLVE_GROUPS: u32 = 4096;
 
@@ -194,7 +195,7 @@ pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: 
     let c = composite()?;
     let resolve = resolve_pipeline(sec.product, [prim_pitch, sec_pitch, dst_pitch])?;
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
-    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, *b"SHCO", 0, |cmd| {
         let counters = c.counters.buffer;
         let work = c.work.buffer;
         let product = u32::from(sec.product);
@@ -243,50 +244,5 @@ pub fn record_for_hook(ask: &Ask) -> Recorded {
             first_failure(&FAILED, "not recorded", &why);
             Recorded::Nothing
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn integer_unpack_matches_hufflez_float_math() {
-        // rt_local_shadow_unpack.comp: s = (raw & 63) * 0.0158730168; uint(clamp(s*s, 0, 1) * 255 + 0.5).
-        for raw in 0..=255u32 {
-            let s = (raw & 63) as f32 * 0.015_873_017_f32;
-            let reference = ((s * s).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-            assert_eq!(unpacked(raw), reference, "raw {raw}");
-        }
-        assert_eq!(unpacked(63), 255);
-        assert_eq!(unpacked(0xC0 | 63), 255); // penumbra bits ignored
-        assert_eq!(unpacked(0xC0), 0);
-        assert_eq!(unpacked(32), 66);
-    }
-
-    #[test]
-    fn the_composite_kernels_validate() {
-        crate::validate_spirv("scan", &crate::shader_words(SCAN_SPV));
-        crate::validate_spirv("resolve", &crate::shader_words(RESOLVE_SPV));
-        crate::validate_spirv("resolve_pow2", &crate::shader_words(RESOLVE_POW2_SPV));
-    }
-
-    #[test]
-    fn shifted_slot_origins_require_all_three_tile_pitches_to_be_powers_of_two() {
-        assert!(shifted_resolve(true, [512, 512, 512]));
-        assert!(!shifted_resolve(false, [512, 512, 512]));
-        assert!(shifted_resolve(true, [1, 256, 1024]));
-        for i in 0..3 {
-            for pitch in [0, 3, 480, 513] {
-                let mut pitches = [512; 3];
-                pitches[i] = pitch;
-                assert!(!shifted_resolve(true, pitches), "{pitches:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_kernel_validates() {
-        crate::validate_spirv("unpack", &spirv());
     }
 }

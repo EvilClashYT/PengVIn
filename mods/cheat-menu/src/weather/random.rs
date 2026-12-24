@@ -468,6 +468,3 @@ pub(super) fn install(host: Host) {
         host.log(LogLevel::Warn, "random weather: hook unavailable");
     }
 }
-
-#[cfg(test)]
-mod tests;

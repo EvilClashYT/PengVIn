@@ -1,4 +1,7 @@
 pub mod controller;
+pub mod locale;
+#[cfg(interpreted)]
+mod interface;
 pub mod navigation;
 pub mod window;
 use std::cell::{Cell, RefCell};
@@ -9,6 +12,9 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 
 #[allow(clippy::all, clippy::todo)]
 mod ui {
+    #[cfg(interpreted)]
+    include!(concat!(env!("OUT_DIR"), "/interface.rs"));
+    #[cfg(not(interpreted))]
     slint::include_modules!();
 }
 

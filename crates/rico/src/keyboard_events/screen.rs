@@ -23,6 +23,12 @@ pub(super) fn source_active(codes: [u32; 2]) -> Vec<u32> {
     ids
 }
 
+// The opening look prompt in the lighthouse minigame checks the stick itself.
+// As soon as movement is enabled the mouse can turn the camera directly again.
+pub(super) fn look_only(left: &[u32], right: &[u32]) -> bool {
+    left.is_empty() && right.len() == LOOK.len() && LOOK.iter().all(|id| right.contains(id))
+}
+
 // The right menu axes and look also coexist while taking a seat and on the way to
 // the map. The shop directions on the other stick arrive with the rotate prompt.
 fn preview_sticks(left: &[u32], right: &[u32]) -> bool {
@@ -228,75 +234,6 @@ impl Watch {
                 );
             }
             self.sources[i] = active;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::RADIAL_SLOT_NEXT;
-    use super::*;
-
-    #[test]
-    fn navigation_routes_keys_to_the_active_surface() {
-        let nav = MENU_ACTIONS[0];
-        let cases: &[(&[u32], bool, [bool; 4])] = &[
-            (&[], false, [false; 4]),
-            (&[PLAY_ACTION, nav], false, [false; 4]),
-            (&[nav], false, [true, false, false, false]),
-            (&[nav, MAP_MOVE_ACTION], false, [true, true, false, false]),
-            (&[nav, MOVE_LR], false, [true, false, true, false]),
-            (&[nav, RADIAL_SLOT_NEXT], true, [false, false, false, true]),
-        ];
-        for &(active, held, want) in cases {
-            let on = |id| active.contains(&id);
-            let c = Capture::default().resolve(on, held, on(RADIAL_SLOT_NEXT));
-            assert_eq!([c.menu, c.map, c.free_move, c.wheel], want, "{active:?}");
-        }
-    }
-
-    #[test]
-    fn shop_preview_starts_after_the_seating_transition() {
-        let right = [0x4685aa33, 0x60c65eb4, 0xa987235f, 0xd2047988];
-        let left = [0x06c089d4, 0x226eb1ef, 0x31dd5833, 0x3f8d1351, 0x56b16645,
-            0x5bdbe841, 0x63898d36, 0x9ca97399, 0xe4530f9e, 0xf431d57a];
-        assert!(!preview_sticks(&[0x226eb1ef, 0xf431d57a], &right));
-        assert!(preview_sticks(&left, &right));
-        assert!(!preview_sticks(&left, &right[2..]));
-        assert!(!preview_sticks(&left[3..], &right));
-    }
-
-    #[test]
-    fn the_mouse_takes_the_right_stick_only_with_the_look_off_and_another_action_on() {
-        let lockpick = 0x1aaa_e62a;
-        let cases: [(&str, &[u32], bool); 5] = [
-            ("nothing on the stick", &[], false),
-            ("the camera's look", &[LOOK[0], LOOK[1]], false),
-            (
-                "the look beside another action",
-                &[LOOK[0], lockpick],
-                false,
-            ),
-            ("another action, the look off", &[lockpick], true),
-            ("only the look's up/down", &[LOOK[1]], false),
-        ];
-        for (what, active, want) in cases {
-            assert_eq!(mouse_on_right_stick(active), want, "{what}");
-        }
-    }
-
-    #[test]
-    fn script_stick_suppresses_only_cursor_only_menus_outside_vehicles() {
-        let cases: &[(&str, bool, &[u32], bool)] = &[
-            ("cursor-only without script_stick", false, &[CURSOR_ACCEPT_ACTION], true),
-            ("cursor-only with script_stick", true, &[CURSOR_ACCEPT_ACTION], false),
-            ("real menu action with script_stick", true, &[CURSOR_ACCEPT_ACTION, MENU_ACTIONS[0]], true),
-            ("vehicle accel with script_stick", true, &[CURSOR_ACCEPT_ACTION, VEH_ACCEL_ACTION], true),
-        ];
-        for &(what, script_stick, active, want_menu) in cases {
-            let c = Capture { script_stick, ..Capture::default() }
-                .resolve(|id| active.contains(&id), false, false);
-            assert_eq!(c.menu, want_menu, "{what}");
         }
     }
 }

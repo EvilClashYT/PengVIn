@@ -29,7 +29,8 @@ impl NativeWatchDesc {
 #[derive(Clone, Copy)]
 pub struct NativeWatchApi {
     pub ctx: usize,
-    /// A nonzero handle, or 0 when refused. Any thread.
+    /// A nonzero handle, or 0 when refused. Any thread. A watch set while mods load ends, and its
+    /// handle with it, when another mod changes the script interpreter so that nothing can be watched.
     pub watch: unsafe extern "C" fn(ctx: usize, desc: *const NativeWatchDesc) -> u64,
     /// Returns once no callback of the watch runs. Not from inside one of its callbacks.
     pub unwatch: unsafe extern "C" fn(ctx: usize, handle: u64) -> bool,

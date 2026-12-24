@@ -36,7 +36,7 @@ pub use seh::fault::install_signal_handlers;
 
 pub use seh::dispatch::set_unhandled_exception_filter;
 pub use seh::report::{report_unhandled, resolve_exception_access};
-pub use crash::{locate, log_crash, log_crashes_to, memory_at, note_title_output, report_crashes, save_on_crash, set_crash_supplement};
+pub use crash::{ExplainBreakpoint, explain_breakpoints, locate, log_crash, log_crashes_to, memory_at, note_title_output, report_crashes, save_on_crash, set_crash_supplement};
 pub use seh::table::{FunctionCallback, add_function_table, delete_function_table, install_function_table_callback};
 pub use seh::RuntimeFunction;
 pub use seh::offline::Frames as TitleFrames;
@@ -57,6 +57,7 @@ pub struct ImageServices {
     pub access_fault: fn(usize, usize, &[u64; 16]) -> Vec<String>,
     pub watchdog: fn(&str, usize, &[u8], u64, u64) -> Option<(pengvin_linux::crash::external::Watchdog, String)>,
     pub script_state: fn() -> Option<String>,
+    pub froze: fn(),
 }
 
 static SERVICES: std::sync::OnceLock<ImageServices> = std::sync::OnceLock::new();

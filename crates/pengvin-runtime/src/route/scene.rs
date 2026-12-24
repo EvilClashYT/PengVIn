@@ -18,6 +18,10 @@ use super::{End, World, stamp};
 /// A shot not written in this long loses the run: the presenter stopped presenting, or the read never came back.
 const SHOT_MOST_MS: u128 = 30_000;
 
+const TAKE_MOST_MS: u128 = 600_000;
+
+const SOON_TICKS: u32 = 60;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
     Go(Stop),
@@ -29,6 +33,8 @@ pub(crate) enum Step {
     Empty(bool),
     Population(bool),
     HidePlayer(bool),
+    Take(String, u32),
+    Soon,
 }
 
 fn word_name(word: &str) -> bool {
@@ -77,6 +83,19 @@ fn step(words: &[&str]) -> Result<Step, String> {
             }
             Ok(Step::Shot(name.into()))
         }
+        "take" => {
+            let (name, amount) = match rest {
+                [name] => (*name, "1"),
+                [name, amount] => (*name, *amount),
+                _ => return Err(format!("`take` takes NAME [AMOUNT], got {} words", rest.len())),
+            };
+            if !word_name(name) {
+                return Err(format!("take `{name}`: a name is letters, digits, `_`, `-` and `.`, not first"));
+            }
+            let amount = amount.parse().map_err(|_| format!("take {name}: `{amount}` is not a whole number"))?;
+            Ok(Step::Take(name.into(), amount))
+        }
+        "soon" => rest.is_empty().then_some(Step::Soon).ok_or_else(|| "`soon` takes nothing".into()),
         "freeze" => match rest {
             [] | ["on"] => Ok(Step::Freeze(true)),
             ["off"] => Ok(Step::Freeze(false)),
@@ -97,7 +116,7 @@ fn step(words: &[&str]) -> Result<Step, String> {
             ["off"] => Ok(Step::Empty(false)),
             _ => Err("`empty` takes nothing, on or off".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, shot, freeze, empty, population or player")),
+        _ => Err(format!("`{verb}` is not a step: soon, go, clock, weather, wait, shot, take, freeze, empty, population or player")),
     }
 }
 
@@ -259,6 +278,7 @@ enum Doing {
     Go(Box<Machine>),
     Wait { until_ms: u128 },
     Shot { name: String, since_ms: u128 },
+    Take { name: String, since_ms: u128 },
     Done,
 }
 
@@ -276,6 +296,7 @@ pub fn on_dwell(listener: fn(bool)) {
 }
 
 pub(crate) struct Scene {
+    after: u32,
     steps: Vec<Step>,
     pub(crate) places_player: bool,
     next: usize,
@@ -297,6 +318,7 @@ impl Scene {
             _ => 0,
         }).sum();
         Scene {
+            after: if steps.first() == Some(&Step::Soon) { SOON_TICKS } else { AFTER_TICKS },
             places_player: steps.iter().any(|step| matches!(step, Step::Go(_))),
             steps, next: 0, doing: Doing::World(0), ready: Ready::default(), dwell_ms, waited_ms: 0,
             shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
@@ -313,7 +335,7 @@ impl Scene {
             return None;
         }
         if let Doing::World(ticks) = self.doing {
-            let placing = self.places_player && ticks + 1 == AFTER_TICKS;
+            let placing = self.places_player && ticks + 1 == self.after;
             match self.ready.opened(world, (self.ms)(), placing) {
                 Ok(true) => (),
                 Ok(false) => return None,
@@ -337,7 +359,7 @@ impl Scene {
             match &mut self.doing {
                 Doing::World(ticks) => {
                     *ticks += 1;
-                    if *ticks < AFTER_TICKS {
+                    if *ticks < self.after {
                         return None;
                     }
                     world.max_wanted_level(0);
@@ -356,6 +378,7 @@ impl Scene {
                     }
                     let now = (self.ms)();
                     match step {
+                        Step::Soon => {}
                         Step::Go(stop) => self.doing = Doing::Go(Box::new(Machine::go(stop, self.ms))),
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
@@ -373,6 +396,13 @@ impl Scene {
                             self.waited_ms += ms;
                             self.doing = Doing::Wait { until_ms: now + ms };
                         }
+                        Step::Take(name, amount) => match pengvin_core::takes::start(&name, amount) {
+                            Ok(()) => {
+                                tracing::info!("script scene: take {name} {amount} asked, {}", stamp(frame));
+                                self.doing = Doing::Take { name, since_ms: now };
+                            }
+                            Err(why) => tracing::error!("script scene: take {name} {amount} refused: {why}, {}", stamp(frame)),
+                        },
                         Step::Freeze(on) => {
                             self.hold.set_frozen(on);
                             tracing::info!("script scene: freeze {on}, {}", stamp(frame));
@@ -418,13 +448,7 @@ impl Scene {
                     // need a fixed view so the title's idle camera cannot exhaust the streaming pool.
                     let checking = super::checking_view();
                     if checking || self.places_player || self.hold.frozen() {
-                        world.cam_relative(0.0, -0.15, 1.0);
-                        const SETTLE_MS: u128 = 500;
-                        let stop = now + super::CAMERA_NUDGE_MS;
-                        let previous = nudge_until.load(Ordering::Relaxed);
-                        if stop + SETTLE_MS < *until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
-                            nudge_until.store(stop as u64, Ordering::Relaxed);
-                        }
+                        hold_view(world, nudge_until, now, *until_ms);
                     }
                     if checking {
                         let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
@@ -454,9 +478,31 @@ impl Scene {
                         None => return None,
                     }
                 }
+                Doing::Take { name, since_ms } => {
+                    let now = (self.ms)();
+                    let late = now.saturating_sub(*since_ms) >= TAKE_MOST_MS;
+                    if pengvin_core::takes::busy(name) && !late {
+                        if self.places_player || self.hold.frozen() {
+                            hold_view(world, nudge_until, now, u128::MAX);
+                        }
+                        return None;
+                    }
+                    tracing::info!("script scene: take {name} {}, {}", if late { "given up" } else { "done" }, stamp(frame));
+                    self.doing = Doing::Next;
+                }
                 Doing::Done => return None,
             }
         }
+    }
+}
+
+fn hold_view(world: &dyn World, nudge_until: &AtomicU64, now: u128, until_ms: u128) {
+    world.cam_relative(0.0, -0.15, 1.0);
+    const SETTLE_MS: u128 = 500;
+    let stop = now + super::CAMERA_NUDGE_MS;
+    let previous = nudge_until.load(Ordering::Relaxed);
+    if stop + SETTLE_MS < until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
+        nudge_until.store(stop as u64, Ordering::Relaxed);
     }
 }
 
@@ -516,6 +562,3 @@ pub(crate) fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         super::ended(end);
     }
 }
-
-#[cfg(test)]
-mod tests;

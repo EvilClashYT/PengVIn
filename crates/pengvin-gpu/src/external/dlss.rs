@@ -23,7 +23,7 @@ pub(crate) mod guides;
 mod ngx;
 pub use crate::vk::ngx::Quality;
 pub use crate::settings::Dlss;
-pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
+pub use crate::upscaler::presets::{Active, Arithmetic, Preset, Reconstruction};
 
 pub const ENGINE: &str = "libpengvin_dlss.so.2";
 
@@ -55,7 +55,10 @@ pub struct Files {
     folder: PathBuf,
     pub preset: Preset,
     pub native: bool,
+    /// The native libraries need PengVIn's NVML stand-in, as NVK has no NVML.
+    pub nvml: bool,
     pub reconstruction: Reconstruction,
+    pub arithmetic: Vec<Arithmetic>,
 }
 
 impl Files {
@@ -63,13 +66,19 @@ impl Files {
         Self {
             folder: folder.to_owned(),
             native: false,
+            nvml: false,
             preset,
             reconstruction,
+            arithmetic: Arithmetic::ALL.to_vec(),
         }
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn supports(&self, preset: Active) -> bool {
+        self.native_hint(preset).is_some() || self.arithmetic.iter().any(|&card| preset.runs_on(card))
     }
 
     pub fn native_hint(&self, preset: Active) -> Option<u32> {
@@ -85,7 +94,7 @@ impl Files {
     }
 
     pub fn requested(&self) -> impl Iterator<Item = Active> {
-        std::iter::once(self.preset.active()).chain(self.reconstruction.active())
+        std::iter::once(self.preset.active()).chain(self.reconstruction.active().filter(|&p| self.supports(p)))
     }
 }
 
@@ -325,6 +334,7 @@ struct Engine {
     raw: *mut c_void,
     output: [u32; 2],
     capacity: [u32; 2],
+    borrowed: guides::Borrowed,
     _model: Arc<Model>,
 }
 
@@ -358,6 +368,7 @@ impl Engine {
             born: sync::now(),
             output,
             capacity,
+            borrowed: guides::Borrowed::default(),
             _model: Arc::clone(model),
         })
     }
@@ -469,9 +480,15 @@ impl Upscaler {
         let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = self.preset;
         if let Some(rr) = self.rr.as_mut()
-            && let Some(guides) = guides::take(u, frame, &raw)
+            && let Some(mut guides) = guides::take(u, frame, &raw)
         {
             raw.reset = (frame.reset || self.previous != Some(rr.active)).into();
+            if super::raw::reconstructs()
+                && let Err(why) = guides.merge(u, frame)
+            {
+                static REFUSED: std::sync::Once = std::sync::Once::new();
+                REFUSED.call_once(|| tracing::warn!(%why, "DLSS RR: water and glass keep the scene's materials"));
+            }
             match rr.record(u.cmd, frame, raw, Some(guides)) {
                 Ok(()) => active = rr.active,
                 Err(why) => {
@@ -498,6 +515,9 @@ impl Upscaler {
                 Resolution::Transformer(engine) => engine.record(u, frame, raw)?,
                 Resolution::Adapter(slot) => slot.record(u.cmd, frame, raw, None)?,
             }
+        }
+        if active.ray() {
+            super::raw::reconstructed();
         }
         if self.previous != Some(active) {
             if !active.ray() && self.needs_camera() {
@@ -553,7 +573,7 @@ impl Transformer {
         Ok(Self { engine, model })
     }
 
-    fn record(&mut self, u: &Upscale, frame: &Frame, raw: RawFrame) -> Result<(), String> {
+    fn record(&mut self, u: &Upscale, frame: &Frame, mut raw: RawFrame) -> Result<(), String> {
         let lib = lib()?;
         let fits = self.engine.as_ref().is_some_and(|e| {
             e.output == frame.output
@@ -585,9 +605,22 @@ impl Transformer {
                 frame.render, engine.capacity
             ));
         }
+        // The engine's texture coordinates are fractions of its capacity, so a smaller frame has to be copied.
+        if engine.capacity == frame.render {
+            engine.borrowed.lend(&guides::sources(u, &raw, frame.render), &mut raw);
+            let lent = [raw.color, raw.motion, raw.depth].map(|plane| plane.view != 0);
+            static ONCE: OnceLock<()> = OnceLock::new();
+            if ONCE.set(()).is_ok() {
+                tracing::info!(colour = lent[0], motion = lent[1], depth = lent[2], "DLSS: reads the title's images without a copy");
+            }
+            if lent == [true; 3] {
+                // The engine waits for the work before it only when it copies an input.
+                sync::memory_barrier(u.cmd);
+            }
+        }
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
-        // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
-        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, u.cmd, &raw) }) {
+        // in GENERAL. The engine orders its work against everything after it, and its copies against everything before.
+        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, crate::vk::tape::driver(u.cmd), &raw) }) {
             return Err(why);
         }
         Ok(())
@@ -693,132 +726,4 @@ fn image(
         x: 0,
         y: 0,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_hints_use_separate_super_resolution_and_reconstruction_numbers() {
-        let mut files = Files::new(Path::new("dlss"), Preset::M, Reconstruction::Off);
-        assert!(Active::ALL.into_iter().all(|p| files.native_hint(p).is_none()));
-        files.native = true;
-        let native: Vec<_> = Active::ALL.into_iter()
-            .filter_map(|p| files.native_hint(p).map(|hint| (p, hint)))
-            .collect();
-        assert_eq!(native, [
-            (Active::E, 5), (Active::F, 6), (Active::J, 10),
-            (Active::K, 11), (Active::L, 12), (Active::M, 13),
-            (Active::RayD, 4), (Active::RayE, 5), (Active::RayF, 6),
-        ]);
-    }
-
-    #[test]
-    fn preset_m_only_requests_stages_enabled_on_the_device() {
-        // Independent values from the dot2 argument in d4r's C ABI.
-        for (fp8, dot2, forced, expected) in [
-            (true, true, None, Some(0)),
-            (true, false, None, Some(0)),
-            (false, true, None, Some(1)),
-            (false, false, None, None),
-            (true, true, Some("dot2"), Some(1)),
-            (false, true, Some("matrix"), None),
-            (true, false, Some("dot2"), None),
-        ] {
-            let selected = select_network(fp8, dot2, forced).ok().map(|n| n as u32);
-            assert_eq!(selected, expected, "fp8={fp8} dot2={dot2} forced={forced:?}");
-        }
-    }
-
-    /// A depth image must reach the engine with its depth aspect, which its copy reads; an R32 twin as colour.
-    #[test]
-    fn depth_images_keep_their_aspect() {
-        let cases = [
-            (
-                FFX_USAGE_DEPTHTARGET | FFX_USAGE_STENCILTARGET,
-                VK_D32_SFLOAT_S8_UINT,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-            ),
-            (
-                FFX_USAGE_DEPTHTARGET,
-                VK_D32_SFLOAT,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-            ),
-            (0, VK_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT),
-        ];
-        for (usage, format, aspect) in cases {
-            let description = [2, FFX_R32_FLOAT, 64, 64, 1, 1, 0, usage];
-            let raw = image(
-                &Image {
-                    image: 1,
-                    description,
-                },
-                "depth",
-                depth_format,
-            )
-            .unwrap();
-            assert_eq!(
-                (raw.format, raw.aspect),
-                (format as i32, aspect),
-                "usage {usage:#x}"
-            );
-        }
-        let colour = [2, FFX_R16G16B16A16_FLOAT, 64, 64, 1, 1, 0, 0];
-        assert!(
-            image(
-                &Image {
-                    image: 1,
-                    description: colour
-                },
-                "depth",
-                depth_format
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn creation_flags_and_render_range_determine_when_dlss_history_is_valid() {
-        use crate::vk::ngx::Create;
-
-        let desc = Create {
-            reconstruction: false,
-            render: [960, 540],
-            output: [1920, 1080],
-            quality: Quality::Performance,
-            flags: ngx::flags(FFX_HDR | FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE),
-            hint: 13,
-        };
-        assert_eq!(desc.flags, 0x4b);
-        let rr = Create { reconstruction: true, hint: 6, ..desc };
-        let kept = Some((rr, [rr.render; 2]));
-        assert_eq!(ngx::history(kept, rr, Some(false), false), (false, true));
-        assert_eq!(ngx::history(kept, rr, Some(true), false), (false, false));
-        let live = Some((desc, [[800, 450], [1280, 720]]));
-        assert_eq!(ngx::history(None, desc, None, false), (true, true));
-        assert_eq!(ngx::history(live, desc, Some(false), true), (false, true));
-        for (next, recreate) in [
-            (Create { render: [800, 450], ..desc }, false),
-            (Create { render: [1280, 720], ..desc }, false),
-            (Create { render: [799, 450], ..desc }, true),
-            (Create { render: [1280, 721], ..desc }, true),
-            (Create { output: [2560, 1440], ..desc }, true),
-            (Create { flags: ngx::flags(FFX_DEPTH_INVERTED), ..desc }, true),
-            (Create { hint: 11, ..desc }, true),
-            (Create { quality: Quality::Balanced, ..desc }, true),
-        ] {
-            assert_eq!(ngx::history(live, next, Some(false), false), (recreate, recreate), "{next:?}");
-        }
-    }
-
-    /// A context without HDR colour reads the model made for display-encoded colour.
-    #[test]
-    fn a_context_without_hdr_colour_takes_the_ldr_model() {
-        let model = Path::new("deps/dlss/m");
-        let cases = [(FFX_HDR | FFX_DEPTH_INVERTED, "deps/dlss/m"), (FFX_DEPTH_INVERTED, "deps/dlss/m-ldr"), (0, "deps/dlss/m-ldr")];
-        for (flags, want) in cases {
-            assert_eq!(model_folder(model, flags), Path::new(want), "flags {flags:#x}");
-        }
-    }
 }

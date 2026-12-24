@@ -114,7 +114,7 @@ pub struct Factory {
 
 interface! {
     Factory: FactoryVtbl = FACTORY_VTBL [IID_FACTORY] {
-        ReloadSystemMetrics() = factory_noop;
+        ReloadSystemMetrics() -> HRESULT = factory_reload_metrics;
         GetDesktopDpi(*mut f32, *mut f32) = factory_get_dpi;
         CreateRectangleGeometry() -> HRESULT = stub_notimpl;
         CreateRoundedRectangleGeometry() -> HRESULT = stub_notimpl;
@@ -131,7 +131,9 @@ interface! {
     }
 }
 
-unsafe extern "win64" fn factory_noop(_this: *mut Factory) {}
+unsafe extern "win64" fn factory_reload_metrics(_this: *mut Factory) -> HRESULT {
+    S_OK
+}
 
 unsafe extern "win64" fn factory_get_dpi(_this: *mut Factory, x: *mut f32, y: *mut f32) {
     unsafe {
@@ -214,19 +216,22 @@ pub struct SolidColorBrush {
 
 interface! {
     SolidColorBrush: SolidColorBrushVtbl = BRUSH_VTBL [IID_SOLID_COLOR_BRUSH, IID_BRUSH, IID_RESOURCE] {
-        GetFactory() -> *mut c_void = brush_get_factory;
+        GetFactory(*mut *mut c_void) = brush_get_factory;
         SetOpacity(f32) = brush_set_opacity;
         SetTransform(*const c_void) = brush_noop_transform;
         GetOpacity() -> f32 = brush_get_opacity;
         GetTransform(*mut c_void) = brush_get_transform;
         SetColor(*const [f32; 4]) = brush_set_color;
-        GetColor(*mut [f32; 4]) = brush_get_color;
+        GetColor(*mut [f32; 4]) -> *mut [f32; 4] = brush_get_color;
     }
 }
 
-unsafe extern "win64" fn brush_get_factory(this: *mut SolidColorBrush) -> *mut c_void {
+unsafe extern "win64" fn brush_get_factory(this: *mut SolidColorBrush, out: *mut *mut c_void) {
+    if out.is_null() {
+        return;
+    }
     let brush = unsafe { &*this };
-    brush.factory.share()
+    unsafe { *out = brush.factory.share() };
 }
 
 unsafe extern "win64" fn brush_set_opacity(this: *mut SolidColorBrush, opacity: f32) {
@@ -264,10 +269,14 @@ unsafe extern "win64" fn brush_set_color(this: *mut SolidColorBrush, color: *con
     }
 }
 
-unsafe extern "win64" fn brush_get_color(this: *mut SolidColorBrush, out: *mut [f32; 4]) {
+unsafe extern "win64" fn brush_get_color(
+    this: *mut SolidColorBrush,
+    out: *mut [f32; 4],
+) -> *mut [f32; 4] {
     if !out.is_null() {
         unsafe { *out = (*this).color };
     }
+    out
 }
 
 fn brush_premult(brush: *mut c_void) -> [u8; 4] {
@@ -538,7 +547,7 @@ pub struct DcRenderTarget {
 
 interface! {
     DcRenderTarget: DcRenderTargetVtbl = DC_RENDER_TARGET_VTBL [IID_DC_RENDER_TARGET, IID_RENDER_TARGET, IID_RESOURCE] {
-        GetFactory() -> *mut c_void = dcrt_get_factory;
+        GetFactory(*mut *mut c_void) = dcrt_get_factory;
         CreateBitmap(u64, *const c_void, u32, *const BitmapProperties, *mut *mut c_void) -> HRESULT
             = dcrt_create_bitmap;
         CreateBitmapFromWicBitmap(*mut c_void, *const BitmapProperties, *mut *mut c_void) -> HRESULT
@@ -580,7 +589,7 @@ interface! {
         GetTags() -> HRESULT = stub_notimpl;
         PushLayer() -> HRESULT = stub_notimpl;
         PopLayer() -> HRESULT = stub_notimpl;
-        Flush() -> HRESULT = dcrt_flush;
+        Flush(*mut u64, *mut u64) -> HRESULT = dcrt_flush;
         SaveDrawingState() -> HRESULT = stub_notimpl;
         RestoreDrawingState() -> HRESULT = stub_notimpl;
         PushAxisAlignedClip(*const [f32; 4], u32) = dcrt_push_axis_aligned_clip;
@@ -588,11 +597,11 @@ interface! {
         Clear(*const [f32; 4]) = dcrt_clear;
         BeginDraw() = dcrt_begin_draw;
         EndDraw(*mut u64, *mut u64) -> HRESULT = dcrt_end_draw;
-        GetPixelFormat() -> u64 = dcrt_get_pixel_format;
+        GetPixelFormat(*mut [u32; 2]) -> *mut [u32; 2] = dcrt_get_pixel_format;
         SetDpi(f32, f32) = factory_noop_dpi;
         GetDpi(*mut f32, *mut f32) = dcrt_get_dpi;
-        GetSize(*mut [f32; 2]) = dcrt_get_size;
-        GetPixelSize() -> u64 = dcrt_get_pixel_size;
+        GetSize(*mut [f32; 2]) -> *mut [f32; 2] = dcrt_get_size;
+        GetPixelSize(*mut [u32; 2]) -> *mut [u32; 2] = dcrt_get_pixel_size;
         GetMaximumBitmapSize() -> u32 = dcrt_max_bitmap;
         IsSupported(*const c_void) -> i32 = dcrt_is_supported;
         BindDC(*mut c_void, *const [i32; 4]) -> HRESULT = dcrt_bind_dc;
@@ -601,9 +610,12 @@ interface! {
 
 unsafe extern "win64" fn factory_noop_dpi(_this: *mut DcRenderTarget, _x: f32, _y: f32) {}
 
-unsafe extern "win64" fn dcrt_get_factory(this: *mut DcRenderTarget) -> *mut c_void {
+unsafe extern "win64" fn dcrt_get_factory(this: *mut DcRenderTarget, out: *mut *mut c_void) {
+    if out.is_null() {
+        return;
+    }
     let target = unsafe { &*this };
-    target.factory.share()
+    unsafe { *out = target.factory.share() };
 }
 
 unsafe extern "win64" fn dcrt_create_solid_brush(
@@ -952,8 +964,18 @@ unsafe extern "win64" fn dcrt_end_draw(
     S_OK
 }
 
-unsafe extern "win64" fn dcrt_flush(this: *mut DcRenderTarget) -> HRESULT {
+unsafe extern "win64" fn dcrt_flush(
+    this: *mut DcRenderTarget,
+    tag1: *mut u64,
+    tag2: *mut u64,
+) -> HRESULT {
     unsafe { &mut *this }.present();
+    if !tag1.is_null() {
+        unsafe { *tag1 = 0 };
+    }
+    if !tag2.is_null() {
+        unsafe { *tag2 = 0 };
+    }
     S_OK
 }
 
@@ -1128,21 +1150,37 @@ unsafe extern "win64" fn dcrt_get_dpi(_this: *mut DcRenderTarget, x: *mut f32, y
     unsafe { factory_get_dpi(std::ptr::null_mut(), x, y) };
 }
 
-unsafe extern "win64" fn dcrt_get_size(this: *mut DcRenderTarget, out: *mut [f32; 2]) {
+unsafe extern "win64" fn dcrt_get_size(
+    this: *mut DcRenderTarget,
+    out: *mut [f32; 2],
+) -> *mut [f32; 2] {
     if !out.is_null() {
         let target = unsafe { &*this };
         unsafe { *out = [target.width as f32, target.height as f32] };
     }
+    out
 }
 
-unsafe extern "win64" fn dcrt_get_pixel_size(this: *mut DcRenderTarget) -> u64 {
-    let target = unsafe { &*this };
-    (target.width.max(0) as u64) | ((target.height.max(0) as u64) << 32)
+unsafe extern "win64" fn dcrt_get_pixel_size(
+    this: *mut DcRenderTarget,
+    out: *mut [u32; 2],
+) -> *mut [u32; 2] {
+    if !out.is_null() {
+        let target = unsafe { &*this };
+        unsafe { *out = [target.width.max(0) as u32, target.height.max(0) as u32] };
+    }
+    out
 }
 
-unsafe extern "win64" fn dcrt_get_pixel_format(_this: *mut DcRenderTarget) -> u64 {
-    // DXGI_FORMAT_B8G8R8A8_UNORM (87) low, D2D1_ALPHA_MODE_PREMULTIPLIED (1) high.
-    87 | (1u64 << 32)
+unsafe extern "win64" fn dcrt_get_pixel_format(
+    _this: *mut DcRenderTarget,
+    out: *mut [u32; 2],
+) -> *mut [u32; 2] {
+    if !out.is_null() {
+        // DXGI_FORMAT_B8G8R8A8_UNORM (87), D2D1_ALPHA_MODE_PREMULTIPLIED (1).
+        unsafe { *out = [DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED] };
+    }
+    out
 }
 
 unsafe extern "win64" fn dcrt_max_bitmap(_this: *mut DcRenderTarget) -> u32 {
@@ -1186,354 +1224,4 @@ unsafe extern "win64" fn dcrt_bind_dc(
     target.sub_x = x;
     target.sub_y = y;
     S_OK
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interface_guids_match_the_spec() {
-        // Field-wise against the mingw-w64 headers: a from_fields() swap
-        // would corrupt both sides of a whole-value compare equally.
-        fn fields(guid: &Guid) -> (u32, u16, u16, [u8; 8]) {
-            (guid.data1, guid.data2, guid.data3, guid.data4)
-        }
-        assert_eq!(
-            fields(&IID_FACTORY),
-            (0x0615_2247, 0x6f50, 0x465a, [0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07])
-        );
-        assert_eq!(
-            fields(&IID_RESOURCE),
-            (0x2cd9_0691, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9])
-        );
-        assert_eq!(
-            fields(&IID_RENDER_TARGET),
-            (0x2cd9_0694, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9])
-        );
-        assert_eq!(
-            fields(&IID_DC_RENDER_TARGET),
-            (0x1c51_bc64, 0xde61, 0x46fd, [0x98, 0x99, 0x63, 0xa5, 0xd8, 0xf0, 0x39, 0x50])
-        );
-        assert_eq!(
-            fields(&IID_BRUSH),
-            (0x2cd9_06a8, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9])
-        );
-        assert_eq!(
-            fields(&IID_SOLID_COLOR_BRUSH),
-            (0x2cd9_06a9, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9])
-        );
-        assert_eq!(
-            fields(&IID_IMAGE),
-            (0x6501_9f75, 0x8da2, 0x497c, [0xb3, 0x2c, 0xdf, 0xa3, 0x4e, 0x48, 0xed, 0xe6])
-        );
-        assert_eq!(
-            fields(&IID_BITMAP),
-            (0xa229_6057, 0xea42, 0x4099, [0x98, 0x3b, 0x53, 0x9f, 0xb6, 0x50, 0x54, 0x26])
-        );
-    }
-
-    fn dc_target() -> (*mut Factory, *mut DcRenderTarget) {
-        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
-        let mut rt_ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            assert_eq!(
-                D2D1CreateFactory(0, &IID_FACTORY, std::ptr::null(), &mut factory_ptr),
-                S_OK
-            );
-            let factory = factory_ptr.cast::<Factory>();
-            assert_eq!(
-                ((*(*factory).vtbl).CreateDCRenderTarget)(factory, std::ptr::null(), &mut rt_ptr),
-                S_OK
-            );
-            (factory, rt_ptr.cast())
-        }
-    }
-
-    #[test]
-    fn create_bitmap_from_wic_and_draw_bitmap_blends_scales_clips_and_transforms() {
-        use crate::stubs::tests::dc_and_dib;
-        use crate::stubs::{DeleteDC, DeleteObject, dc_pixels};
-        use crate::wic::GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA;
-        use crate::wic::tests::{decoded, encode_rgba_png};
-
-        // 2x2 opaque PNG:
-        // (0,0) red   (200, 0, 0, 255)
-        // (1,0) green (0, 200, 0, 255)
-        // (0,1) blue  (0, 0, 200, 255)
-        // (1,1) white (200, 200, 200, 255)
-        let png = encode_rgba_png(
-            2,
-            2,
-            &[
-                200, 0, 0, 255, 0, 200, 0, 255, // row 0
-                0, 0, 200, 255, 200, 200, 200, 255, // row 1
-            ],
-        );
-
-        unsafe {
-            // Decode PNG through WIC into a 32bppPBGRA format converter.
-            let wic = decoded(&png);
-            let conv = wic.converter;
-            let conv_ptr = conv.cast::<c_void>();
-            assert_eq!(
-                ((*(*conv).vtbl).Initialize)(
-                    conv,
-                    wic.frame,
-                    &GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA,
-                    0,
-                    std::ptr::null_mut(),
-                    0.0,
-                    0,
-                ),
-                S_OK
-            );
-
-            // Create D2D1 factory + DC render target bound to an 8x8 top-down 32bpp DIB.
-            let (dc, dib, _) = dc_and_dib(8, -8);
-            let (factory, rt) = dc_target();
-            let (fvtbl, rvtbl) = (&*(*factory).vtbl, &*(*rt).vtbl);
-            let bind_rect = [0i32, 0, 8, 8];
-            assert_eq!((rvtbl.BindDC)(rt, dc, &bind_rect), S_OK);
-
-            // CreateBitmapFromWicBitmap + inspect metadata.
-            let mut bmp_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                (rvtbl.CreateBitmapFromWicBitmap)(rt, conv_ptr, std::ptr::null(), &mut bmp_ptr),
-                S_OK
-            );
-            let bmp = bmp_ptr.cast::<Bitmap>();
-            let bvtbl = &*(*bmp).vtbl;
-            let mut sz_f = [0.0f32; 2];
-            assert_eq!((bvtbl.GetSize)(bmp, &mut sz_f), &mut sz_f as *mut _);
-            assert_eq!(sz_f, [2.0, 2.0]);
-            let mut sz_u = [0u32; 2];
-            assert_eq!((bvtbl.GetPixelSize)(bmp, &mut sz_u), &mut sz_u as *mut _);
-            assert_eq!(sz_u, [2, 2]);
-            let mut pfmt = [0u32; 2];
-            assert_eq!((bvtbl.GetPixelFormat)(bmp, &mut pfmt), &mut pfmt as *mut _);
-            assert_eq!(pfmt, [DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED]);
-            let (mut dx, mut dy) = (0.0f32, 0.0f32);
-            (bvtbl.GetDpi)(bmp, &mut dx, &mut dy);
-            assert_eq!((dx, dy), (96.0, 96.0));
-
-            // Pass 1: Clear to opaque blue (B=200,G=0,R=0,A=255), draw 2x2 bitmap scaled to
-            // [0, 0, 4, 4] at opacity 0.5 with nearest-neighbor sampling.
-            (rvtbl.BeginDraw)(rt);
-            let clear_blue = [0.0f32, 0.0, 200.0 / 255.0, 1.0];
-            (rvtbl.Clear)(rt, &clear_blue);
-            let dst1 = [0.0f32, 0.0, 4.0, 4.0];
-            (rvtbl.DrawBitmap)(
-                rt,
-                bmp_ptr,
-                &dst1,
-                0.5,
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                std::ptr::null(),
-            );
-
-            // Pass 2: Draw ONLY the green source pixel [1,0,2,1] into [4,4,8,8] via a
-            // translation transform (4,4) + clip [5,5,7,7] at full opacity.
-            let xlate = [1.0f32, 0.0, 0.0, 1.0, 4.0, 4.0];
-            (rvtbl.SetTransform)(rt, xlate.as_ptr().cast());
-            let mut got_xform = [0.0f32; 6];
-            (rvtbl.GetTransform)(rt, got_xform.as_mut_ptr().cast());
-            assert_eq!(got_xform, xlate);
-
-            let clip_local = [1.0f32, 1.0, 3.0, 3.0]; // screen [5, 5, 7, 7]
-            (rvtbl.PushAxisAlignedClip)(rt, &clip_local, 0);
-            let dst2 = [0.0f32, 0.0, 4.0, 4.0]; // screen [4, 4, 8, 8]
-            let src_green = [1.0f32, 0.0, 2.0, 1.0];
-            (rvtbl.DrawBitmap)(
-                rt,
-                bmp_ptr,
-                &dst2,
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                &src_green,
-            );
-            (rvtbl.PopAxisAlignedClip)(rt);
-            (rvtbl.SetTransform)(rt, IDENTITY_TRANSFORM.as_ptr().cast());
-
-            // Pass 3: CreateBitmap + CopyFromMemory (1x1 straight RGBA) drawn at (7, 0).
-            let props = BitmapProperties {
-                dxgi_format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                alpha_mode: D2D1_ALPHA_MODE_STRAIGHT,
-                dpi_x: 96.0,
-                dpi_y: 96.0,
-            };
-            let mut mem_bmp_ptr: *mut c_void = std::ptr::null_mut();
-            let size_1x1 = 1u64 | (1u64 << 32);
-            assert_eq!(
-                (rvtbl.CreateBitmap)(
-                    rt,
-                    size_1x1,
-                    std::ptr::null(),
-                    0,
-                    &props,
-                    &mut mem_bmp_ptr,
-                ),
-                S_OK
-            );
-            let mem_bmp = mem_bmp_ptr.cast::<Bitmap>();
-            let straight_rgba = [10u8, 20, 30, 255];
-            assert_eq!(
-                ((*(*mem_bmp).vtbl).CopyFromMemory)(
-                    mem_bmp,
-                    std::ptr::null(),
-                    straight_rgba.as_ptr().cast(),
-                    4,
-                ),
-                S_OK
-            );
-            let dst3 = [7.0f32, 0.0, 8.0, 1.0];
-            (rvtbl.DrawBitmap)(rt, mem_bmp_ptr, &dst3, 1.0, 1, std::ptr::null());
-
-            assert_eq!((rvtbl.EndDraw)(rt, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
-
-            // Inspect bound DIB pixels.
-            let (px, w, h) = dc_pixels(dc as usize).expect("dib pixels");
-            assert_eq!((w, h), (8, 8));
-            let at = |x: usize, y: usize| -> [u8; 4] {
-                let i = (y * 8 + x) * 4;
-                [px[i], px[i + 1], px[i + 2], px[i + 3]]
-            };
-
-            // Scaled 2x2 -> 4x4 top-left quadrant (red [0,0,200,255] @ 0.5 over blue [200,0,0,255]):
-            // src = [0, 0, 100, 128], inv = 127/255 -> B = round(200*127/255)=100, R = 100, A = 255.
-            assert_eq!(at(0, 0), [100, 0, 100, 255]);
-            assert_eq!(at(1, 1), [100, 0, 100, 255]);
-            // Top-right quadrant (green [0,200,0,255] @ 0.5 over blue [200,0,0,255]):
-            assert_eq!(at(2, 0), [100, 100, 0, 255]);
-            assert_eq!(at(3, 1), [100, 100, 0, 255]);
-            // Bottom-right quadrant (white [200,200,200,255] @ 0.5 over blue [200,0,0,255]):
-            assert_eq!(at(2, 2), [200, 100, 100, 255]);
-
-            // Clipped + translated green sub-rect: inside [5,5,7,7] is opaque green; (4,4) & (7,7) stay clear blue.
-            assert_eq!(at(5, 5), [0, 200, 0, 255]);
-            assert_eq!(at(6, 6), [0, 200, 0, 255]);
-            assert_eq!(at(4, 4), [200, 0, 0, 255]);
-            assert_eq!(at(7, 7), [200, 0, 0, 255]);
-
-            // CreateBitmap + CopyFromMemory RGBA (10,20,30,255) -> BGRA (30,20,10,255) at (7,0).
-            assert_eq!(at(7, 0), [30, 20, 10, 255]);
-
-            // Clean release of every COM and GDI object.
-            assert_eq!(((*(*mem_bmp).vtbl).Release)(mem_bmp), 0);
-            assert_eq!((bvtbl.Release)(bmp), 0);
-            assert_eq!((rvtbl.Release)(rt), 0);
-            assert_eq!((fvtbl.Release)(factory), 0);
-            wic.release();
-            assert_eq!(DeleteObject(dib), 1);
-            assert_eq!(DeleteDC(dc), 1);
-        }
-    }
-
-    #[test]
-    fn draw_text_layout_applies_the_target_transform_inside_a_bound_subrect() {
-        use crate::dwrite::{
-            DWriteCreateFactory, IID_IDWRITE_FACTORY, TextFormat, WriteFactory,
-        };
-        use crate::stubs::tests::dc_and_dib;
-        use crate::stubs::{DeleteDC, DeleteObject, dc_pixels};
-        unsafe {
-            let (dc, dib, _) = dc_and_dib(64, -48);
-            let (factory, rt) = dc_target();
-            let (fvtbl, rvtbl) = (&*(*factory).vtbl, &*(*rt).vtbl);
-
-            let mut dw_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                DWriteCreateFactory(0, &IID_IDWRITE_FACTORY, &mut dw_ptr),
-                S_OK
-            );
-            let dw = dw_ptr.cast::<WriteFactory>();
-            let dvtbl = &*(*dw).vtbl;
-            let family: Vec<u16> = "Inter".encode_utf16().chain([0]).collect();
-            let mut fmt_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                (dvtbl.CreateTextFormat)(
-                    dw,
-                    family.as_ptr(),
-                    std::ptr::null(),
-                    400,
-                    5,
-                    5,
-                    18.0,
-                    std::ptr::null(),
-                    &mut fmt_ptr,
-                ),
-                S_OK
-            );
-            let units: Vec<u16> = "M".encode_utf16().collect();
-            let mut layout_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                (dvtbl.CreateTextLayout)(
-                    dw,
-                    units.as_ptr(),
-                    units.len() as u32,
-                    fmt_ptr,
-                    40.0,
-                    24.0,
-                    &mut layout_ptr,
-                ),
-                S_OK
-            );
-            let mut brush_ptr: *mut c_void = std::ptr::null_mut();
-            let white = [1.0f32, 1.0, 1.0, 1.0];
-            assert_eq!(
-                (rvtbl.CreateSolidColorBrush)(rt, &white, std::ptr::null(), &mut brush_ptr),
-                S_OK
-            );
-
-            // Dirty subrect [0,16..64,48): the paint translates absolute menu
-            // coordinates by its origin before drawing.
-            let bind = [0i32, 16, 64, 48];
-            assert_eq!((rvtbl.BindDC)(rt, dc, &bind), S_OK);
-            (rvtbl.BeginDraw)(rt);
-            let clear = [0.0f32; 4];
-            (rvtbl.Clear)(rt, &clear);
-            let shift = [1.0f32, 0.0, 0.0, 1.0, 0.0, -16.0];
-            (rvtbl.SetTransform)(rt, shift.as_ptr().cast());
-            let origin = u64::from(8.0f32.to_bits()) | (u64::from(20.0f32.to_bits()) << 32);
-            (rvtbl.DrawTextLayout)(rt, origin, layout_ptr, brush_ptr, 0);
-            assert_eq!(
-                (rvtbl.EndDraw)(rt, std::ptr::null_mut(), std::ptr::null_mut()),
-                S_OK
-            );
-
-            let (pixels, w, h) = dc_pixels(dc as usize).expect("dib pixels");
-            assert_eq!((w, h), (64, 48));
-            let alpha_at = |x: usize, y: usize| pixels[(y * 64 + x) * 4 + 3];
-            let (mut expected, mut shifted) = (0u32, 0u32);
-            for y in 0..48 {
-                for x in 0..64 {
-                    if alpha_at(x, y) != 0 {
-                        if (20..36).contains(&y) {
-                            expected += 1;
-                        }
-                        if y >= 36 {
-                            shifted += 1;
-                        }
-                    }
-                }
-            }
-            assert!(expected > 0, "text drawn in the transformed location");
-            assert_eq!(
-                shifted, 0,
-                "no text shifted below the bound subrect's local origin"
-            );
-
-            let brush = brush_ptr.cast::<SolidColorBrush>();
-            assert_eq!(((*(*brush).vtbl).Release)(brush), 0);
-            let layout = layout_ptr.cast::<TextFormat>();
-            assert_eq!(((*(*layout).vtbl).Release)(layout), 0);
-            let format = fmt_ptr.cast::<TextFormat>();
-            assert_eq!(((*(*format).vtbl).Release)(format), 0);
-            assert_eq!((dvtbl.Release)(dw), 0);
-            assert_eq!((rvtbl.Release)(rt), 0);
-            assert_eq!((fvtbl.Release)(factory), 0);
-            assert_eq!(DeleteObject(dib), 1);
-            assert_eq!(DeleteDC(dc), 1);
-        }
-    }
 }

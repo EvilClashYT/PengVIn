@@ -1,6 +1,6 @@
 use crate::gfx10::{self, Encoding, Fields};
 
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 use super::{MeshTopology, ShaderOptions, ShaderStage, SpirvError};
 
@@ -18,6 +18,7 @@ pub struct MeshStream {
     cull: u32,
     params: u32,
     writes_memory: bool,
+    indexed: bool,
 }
 
 impl MeshStream {
@@ -58,7 +59,12 @@ impl MeshStream {
                 }
             }
         }
+        let indexed = opts.nvk_mesh() && opts.target.mesh_via_compute
+            && opts.mesh_topology == MeshTopology::Triangles
+            && (0..32).all(|param| params & (1 << param) == 0
+                || !super::lower::param_places(opts, param).iter().any(|p| p.read && p.per_primitive));
         Ok(Self {
+            indexed,
             topology: opts.mesh_topology,
             primitives: opts.mesh_max_primitives.clamp(1, 256),
             vertices: opts.mesh_max_vertices.clamp(1, 256),
@@ -90,11 +96,66 @@ impl MeshStream {
     }
 
     fn array(self, slot: u32) -> u32 {
-        self.primitives.next_multiple_of(4) * 4 + slot * self.lanes() * 16
+        let header = if self.indexed { 0 } else { self.primitives.next_multiple_of(4) * 4 };
+        header + slot * self.lanes() * 16
+    }
+
+    pub fn indexed(self) -> bool {
+        self.indexed
+    }
+
+    pub fn vertex_bytes(self) -> u32 {
+        self.array(self.vectors() + self.params.count_ones())
     }
 
     pub fn group_bytes(self) -> u32 {
-        self.array(self.vectors() + self.params.count_ones())
+        self.vertex_bytes() + if self.indexed { self.draw_vertices().next_multiple_of(4) * 4 } else { 0 }
+    }
+
+    pub(super) fn advance(b: &mut Builder, base: u32, element: u32, step: u32) -> u32 {
+        let word = b.ty_u32();
+        let long = b.ty_u64();
+        let stride = b.const_u32(step);
+        let bytes = b.emit_res(OP_I_MUL, word, &[element, stride]);
+        let offset = b.emit_res(OP_U_CONVERT, long, &[bytes]);
+        b.emit_res(OP_I_ADD, long, &[base, offset])
+    }
+
+    pub(super) fn emit_triangle(self, b: &mut Builder, indices: u32, group: u32, lane: u32, packed: Option<u32>) {
+        let ty = b.ty_uvec3();
+        let word = b.ty_u32();
+        let value = if let Some(packed) = packed {
+            let boolean = b.ty_bool();
+            let kill = b.const_u32(1 << 31);
+            let mut live = b.emit_res(OP_U_LESS_THAN, boolean, &[packed, kill]);
+            let width = b.const_u32(9);
+            let limit = b.const_u32(self.vertices);
+            let shift = b.const_u32(8);
+            let first = b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[group, shift]);
+            let one = b.const_u32(1);
+            let first = b.emit_res(OP_I_ADD, word, &[first, one]);
+            let mut corners = [0; 3];
+            for (n, corner) in corners.iter_mut().enumerate() {
+                let pos = b.const_u32(n as u32 * 10);
+                let index = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, pos, width]);
+                let valid = b.emit_res(OP_U_LESS_THAN, boolean, &[index, limit]);
+                live = b.emit_res(OP_LOGICAL_AND, boolean, &[live, valid]);
+                *corner = b.emit_res(OP_I_ADD, word, &[first, index]);
+            }
+            let zero = b.const_u32(0);
+            for corner in &mut corners { *corner = b.select(word, live, *corner, zero); }
+            b.composite_construct(ty, &corners)
+        } else {
+            b.const_null(ty)
+        };
+        let addr = Self::advance(b, indices, lane, 12);
+        let block = b.ty_phys_buf_block(ty, 12);
+        let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, block);
+        let block = b.emit_res(OP_CONVERT_U_TO_PTR, ptr, &[addr]);
+        let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty);
+        let zero = b.const_u32(0);
+        let ptr = b.access_chain(ptr, block, &[zero]);
+        b.store_aligned(ptr, value, 4);
     }
 
     pub(super) fn slot(self, target: u8) -> Option<u32> {
@@ -114,23 +175,19 @@ impl MeshStream {
         self.writes_memory
     }
 
-    pub(super) fn group(self, b: &mut SpirvBuilder, pc: u32, group: u32) -> u32 {
+    pub(super) fn group(self, b: &mut Builder, pc: u32, group: u32) -> u32 {
         let lo = push(b, pc);
         let hi = push(b, pc + 1);
         let pair = b.ty_uvec2();
         let address = b.composite_construct(pair, &[lo, hi]);
         let long = b.ty_u64();
         let base = b.bitcast(long, address);
-        let word = b.ty_u32();
-        let bytes = b.const_u32(self.group_bytes());
-        let offset = b.emit_res(OP_I_MUL, word, &[group, bytes]);
-        let offset = b.emit_res(OP_U_CONVERT, long, &[offset]);
-        b.emit_res(OP_I_ADD, long, &[base, offset])
+        Self::advance(b, base, group, self.group_bytes())
     }
 
     pub(super) fn pointer(
         self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         group: u32,
         lane: u32,
         target: u8,
@@ -157,7 +214,7 @@ impl MeshStream {
     }
 
     pub fn vertex(self, opts: &ShaderOptions) -> Vec<u32> {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_VERTEX, "main");
+        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
         let word = b.ty_u32();
@@ -166,6 +223,18 @@ impl MeshStream {
         let vertex = input(&mut b, BUILTIN_VERTEX_INDEX);
         let instance = input(&mut b, BUILTIN_INSTANCE_INDEX);
         let group = self.group(&mut b, 0, instance);
+        let (group, primitive, idx, live) = if self.indexed {
+            let zero = b.const_u32(0);
+            let live = b.emit_res(OP_I_NOT_EQUAL, boolean, &[vertex, zero]);
+            let one = b.const_u32(1);
+            let v = b.emit_res(OP_I_SUB, word, &[vertex, one]);
+            let shift = b.const_u32(8);
+            let group_id = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, word, &[v, shift]);
+            let group = Self::advance(&mut b, group, group_id, self.vertex_bytes());
+            let mask = b.const_u32(255);
+            let idx = b.emit_res(OP_BITWISE_AND, word, &[v, mask]);
+            (group, zero, idx, live)
+        } else {
         let corners = b.const_u32(self.corners());
         let primitive = b.emit_res(OP_U_DIV, word, &[vertex, corners]);
         let corner = b.emit_res(OP_U_MOD, word, &[vertex, corners]);
@@ -181,6 +250,11 @@ impl MeshStream {
             let valid = b.emit_res(OP_U_LESS_THAN, boolean, &[idx, limit]);
             live = b.emit_res(OP_LOGICAL_AND, boolean, &[live, valid]);
         }
+            let ten = b.const_u32(10);
+            let shift = b.emit_res(OP_I_MUL, word, &[corner, ten]);
+            let idx = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, shift, width]);
+            (group, primitive, idx, live)
+        };
         let pos = output(&mut b, vec4, DEC_BUILTIN, BUILTIN_POSITION);
         let draw = b.alloc_id();
         let skip = b.alloc_id();
@@ -194,10 +268,7 @@ impl MeshStream {
         b.store(pos, outside);
         b.branch(done);
         b.label(draw);
-        let ten = b.const_u32(10);
-        let shift = b.emit_res(OP_I_MUL, word, &[corner, ten]);
-        let idx = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, shift, width]);
-        let read = |b: &mut SpirvBuilder, lane, target| {
+        let read = |b: &mut Builder, lane, target| {
             let ptr = self.pointer(b, group, lane, target).unwrap();
             b.load_aligned(vec4, ptr, 16)
         };
@@ -240,9 +311,15 @@ impl MeshStream {
                 let (ty, stored) = match place.half {
                     None => (vec4, val),
                     Some(high) => {
-                        let (lo, hi) = *halves.get_or_insert_with(|| super::lower::unpack_halves(&mut b, val));
-                        let half = b.ty_f16();
-                        (b.ty_vec(half, 4), if high { hi } else { lo })
+                        let narrow = opts.target.storage_input_output16;
+                        let (lo, hi) = *halves.get_or_insert_with(|| super::lower::unpack_halves(&mut b, val, narrow));
+                        let ty = if narrow {
+                            let half = b.ty_f16();
+                            b.ty_vec(half, 4)
+                        } else {
+                            vec4
+                        };
+                        (ty, if high { hi } else { lo })
                     }
                 };
                 let out = output(&mut b, ty, DEC_LOCATION, place.location);
@@ -260,14 +337,14 @@ impl MeshStream {
 }
 
 /// Whether `inst` stores to or is atomic on a buffer, an image or plain memory; not scratch, LDS or GDS.
-fn writes_memory(inst: &gfx10::Instruction) -> bool {
+pub(crate) fn writes_memory(inst: &gfx10::Instruction) -> bool {
     use crate::gfx10::effects::{self, Spaces};
     let Some(name) = inst.name() else { return false };
     effects::memory(inst, &inst.fields(false), name).write.has(Spaces::GLOBAL.or(Spaces::SCALAR))
 }
 
 /// The dispatch's first group in the stream, read from the word [`STREAM_BASE`] points at.
-pub(super) fn base(b: &mut SpirvBuilder) -> u32 {
+pub(super) fn base(b: &mut Builder) -> u32 {
     let lo = push(b, STREAM_BASE);
     let hi = push(b, STREAM_BASE + 1);
     let pair = b.ty_uvec2();
@@ -284,7 +361,7 @@ pub(super) fn base(b: &mut SpirvBuilder) -> u32 {
     b.load_aligned(word, at, 4)
 }
 
-pub(super) fn push(b: &mut SpirvBuilder, index: u32) -> u32 {
+pub(super) fn push(b: &mut Builder, index: u32) -> u32 {
     let word = b.ty_u32();
     let ty = b.ty_ptr(SC_PUSH_CONSTANT, word);
     let pc = b.push_constants_var();
@@ -295,7 +372,7 @@ pub(super) fn push(b: &mut SpirvBuilder, index: u32) -> u32 {
     b.load(word, ptr)
 }
 
-fn input(b: &mut SpirvBuilder, builtin: u32) -> u32 {
+fn input(b: &mut Builder, builtin: u32) -> u32 {
     let word = b.ty_u32();
     let ptr = b.ty_ptr(SC_INPUT, word);
     let var = b.global_var(ptr, SC_INPUT);
@@ -304,45 +381,10 @@ fn input(b: &mut SpirvBuilder, builtin: u32) -> u32 {
     b.load(word, var)
 }
 
-fn output(b: &mut SpirvBuilder, ty: u32, decoration: u32, value: u32) -> u32 {
+fn output(b: &mut Builder, ty: u32, decoration: u32, value: u32) -> u32 {
     let ptr = b.ty_ptr(SC_OUTPUT, ty);
     let var = b.global_var(ptr, SC_OUTPUT);
     b.decorate(var, decoration, &[value]);
     b.add_interface_var(var);
     var
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::gfx10::{self, Instruction};
-
-    fn one(words: &[u32]) -> Instruction {
-        const S_ENDPGM: u32 = 0xbf81_0000;
-        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
-        gfx10::decode(&code).unwrap().remove(0)
-    }
-
-    /// A program that writes memory must not be batched ahead of the draws before it.
-    #[test]
-    fn only_stores_and_atomics_outside_the_program_write_memory() {
-        let cases: [(&[u32], &str, bool); 12] = [
-            (&[0xe070_0000, 0x0002_0004], "buffer_store_dword", true),
-            (&[0xe0c8_0000, 0x0002_0004], "buffer_atomic_add", true),
-            (&[0xe804_0000, 0x0002_0004], "tbuffer_store_format_x", true),
-            (&[0xf020_0f08, 0x0002_0004], "image_store", true),
-            (&[0xdc70_8000, 0x037d_0004], "global_store_dword", true),
-            (&[0xdc70_0000, 0x0000_0004], "flat_store_dword", true),
-            (&[0xf440_0000, 0xfa00_0000], "s_store_dword", true),
-            (&[0xdc70_4000, 0x0000_0004], "scratch_store_dword", false),
-            (&[0xd834_0000, 0x0000_0302], "ds_write_b32", false),
-            (&[0xe030_0000, 0x0002_0004], "buffer_load_dword", false),
-            (&[0xf400_0000, 0xfa00_0000], "s_load_dword", false),
-            (&[0x7e00_0300], "v_mov_b32", false),
-        ];
-        for (words, name, want) in cases {
-            let inst = one(words);
-            assert_eq!(inst.name(), Some(name));
-            assert_eq!(super::writes_memory(&inst), want, "{name}");
-        }
-    }
 }

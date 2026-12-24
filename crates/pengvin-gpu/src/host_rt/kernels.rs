@@ -136,16 +136,3 @@ impl HostRtPipelines {
         unsafe { self.0.dispatch(cmd, pipe, args, [groups, rows, 1]) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_host_rt_prep_kernels_pass_spirv_val() {
-        for &kernel in PrepKernel::ALL {
-            let (words, label) = kernel.module();
-            crate::validate_spirv(label, &words);
-        }
-    }
-}

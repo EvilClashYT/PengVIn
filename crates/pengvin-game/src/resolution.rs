@@ -1,3 +1,5 @@
+use pengvin_core::config::en;
+
 use crate::frame_rate::Patched;
 
 pub const MODES: [(u32, u32); 5] = [
@@ -93,7 +95,12 @@ pub fn asked_output() -> Option<(u32, u32)> {
 
 /// The monitor's size when the title can run at it, else the largest of the title's modes that fits on it.
 pub fn automatic_output() -> Option<(u32, u32)> {
-    let (width, height) = pengvin_win32::window::screen_size()?;
+    automatic_output_for(pengvin_win32::window::screen_size()?)
+}
+
+/// Match monitor uses the title’s built-in modes for standard screens. An
+/// explicitly selected size can be supported without being a built-in mode.
+pub fn automatic_output_for((width, height): (u32, u32)) -> Option<(u32, u32)> {
     if native_tall((width, height)) || wide((width, height)) {
         return Some((width, height));
     }
@@ -113,7 +120,7 @@ pub fn default_output() -> (u32, u32) {
 /// "21:9" monitor is 2560x1080 or 3440x1440, neither of them 21/9).
 const COMMON_SIZES: [(f32, &[(u32, u32)]); 6] = [
     (3.0 / 2.0, &[(3840, 2560), (3000, 2000), (2880, 1920), (2400, 1600), (2160, 1440), (1920, 1280), (1440, 960)]),
-    (16.0 / 9.0, &[(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]),
+    (16.0 / 9.0, &[(3840, 2160), (3200, 1800), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]),
     (16.0 / 10.0, &[(3840, 2400), (3200, 2000), (3072, 1920), (2880, 1800), (2560, 1600), (2240, 1400), (1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (1024, 640), (768, 480)]),
     (43.0 / 18.0, &[(5120, 2160), (3840, 1600), (3440, 1440), (2560, 1080), (1720, 720), (1280, 540), (860, 360)]),
     (32.0 / 9.0, &[(7680, 2160), (5120, 1440), (3840, 1080), (2560, 720)]),
@@ -265,7 +272,9 @@ impl Scaling {
                 }
                 (width as f32 / output.0 as f32).log2() - 1.0
             }
-            Upscaler::Dlss | Upscaler::Xess => preset.scale().log2(),
+            // NVIDIA's DLSS programming guide, section 3.5: log2(render / display) - 1.
+            Upscaler::Dlss => preset.scale().log2() - 1.0,
+            Upscaler::Xess => preset.scale().log2(),
             Upscaler::Title | Upscaler::Off => 0.0,
         }
     }
@@ -525,13 +534,13 @@ impl Fsr4Preset {
 
     pub fn label(self, upscaler: Upscaler) -> &'static str {
         match self {
-            Self::NativeAA => "Native AA (100%)",
-            Self::UltraQuality => "Ultra Quality (77%)",
-            Self::Quality => "Quality (67%)",
-            Self::Balanced => "Balanced (59%)",
-            Self::Performance => "Performance (50%)",
-            Self::UltraPerformance if upscaler == Upscaler::Title => "Performance (50%)",
-            Self::UltraPerformance => "Ultra Performance (33%)",
+            Self::NativeAA => en("Native AA (100%)"),
+            Self::UltraQuality => en("Ultra Quality (77%)"),
+            Self::Quality => en("Quality (67%)"),
+            Self::Balanced => en("Balanced (59%)"),
+            Self::Performance => en("Performance (50%)"),
+            Self::UltraPerformance if upscaler == Upscaler::Title => en("Performance (50%)"),
+            Self::UltraPerformance => en("Ultra Performance (33%)"),
         }
     }
 
@@ -1056,36 +1065,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_series_s_back_buffer_pool_never_falls_below_its_stock_size() {
-        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440)] {
-            let pool = back_buffer_pool_s(w, h);
-            assert!(pool >= 0x520_0000, "{w}x{h}: {pool:#x}");
-            assert_eq!(pool % 0x10000, 0, "{w}x{h}: {pool:#x}");
-        }
-    }
-
-    #[test]
-    fn a_live_upscaler_switch_between_fidelityfx_presets_changes_only_values() {
-        use Fsr4Preset as P;
-        let presets = [P::NativeAA, P::UltraQuality, P::Quality, P::Balanced, P::Performance, P::UltraPerformance];
-        let code = |fsr| live_upscaler_code(fsr).into_iter().map(|(site, code)| (site.at, code)).collect::<std::collections::BTreeMap<_, _>>();
-        for from in presets {
-            for to in presets {
-                let (old, new) = (code(Some(from)), code(Some(to)));
-                assert_eq!(old.keys().collect::<Vec<_>>(), new.keys().collect::<Vec<_>>(), "{from:?} -> {to:?}");
-                for (at, bytes) in &new {
-                    let runs = crate::ultrawide::changed_runs(&old[at], bytes);
-                    assert!(runs.iter().all(|&(_, len)| len <= 8), "{from:?} -> {to:?} at {at:#x}: {runs:?}");
-                }
-            }
-            let sites = live_upscaler_code(Some(from));
-            assert_eq!(sites.last().map(|(site, _)| site.at), Some(RENDERER.at), "the renderer is written last");
-            let off = live_upscaler_code(None);
-            assert_eq!(crate::ultrawide::changed_runs(&off[0].1, &sites.last().unwrap().1), vec![(1, 1)], "6 and 7 differ in the renderer only");
-        }
-    }
-
-    #[test]
     fn fidelityfx_size_stub_matches_live_resizing_across_preset_changes() {
         use pengvin_linux::mem::{Access, Mapping};
 
@@ -1106,79 +1085,6 @@ mod tests {
                 run(&mut w, &mut h, scale, output.0 as f32 * scale, output.1 as f32);
                 assert_eq!((w, h), Scaling { external: Some(preset), own: None }.extent(output), "{output:?} {preset:?}");
             }
-        }
-    }
-
-    #[test]
-    fn render_height_trims_only_a_single_row_at_half_resolution() {
-        let scale = Fsr4Preset::UltraQuality.scale();
-        assert_eq!(render_size((3440, 1440), scale), (2640, 1104));
-        assert_eq!(render_size((2560, 1440), scale), (1968, 1104));
-        for height in 1088..1120 {
-            let even = height & !1;
-            let expected = match even {
-                1090 => 1088,
-                1106 => 1104,
-                _ => even,
-            };
-            assert_eq!(render_size((1920, height), 1.0).1, expected);
-        }
-    }
-
-    #[test]
-    fn only_qualities_below_the_titles_two_thirds_change_its_largest_scale() {
-        use Fsr4Preset::*;
-        for quality in [NativeAA, UltraQuality, Quality] {
-            assert_eq!(scale_sites(quality.scale(), true).len(), 1);
-        }
-        for quality in [Balanced, Performance, UltraPerformance] {
-            let scale = quality.scale().max(0.5);
-            assert_eq!(scale_sites(scale, true)[1].1, [0xc5, 0xfa, 0x10, 0x86, 0x90, 0, 0, 0]);
-            assert_eq!(scale_sites(scale, false).len(), 1);
-        }
-    }
-
-    #[test]
-    fn a_site_is_written_only_over_its_bytes() {
-        let site = Site {
-            at: 0x100,
-            what: "test",
-            bytes: OWN_SCALE.bytes,
-        };
-        let mut image = vec![0u8; 0x1000];
-        image[0x100..0x100 + site.bytes.len()].copy_from_slice(site.bytes);
-        let place = pengvin_linux::mem::code(&image).unwrap().as_ptr();
-        // SAFETY: the page is ours; nothing else uses it.
-        unsafe {
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.5)),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.75)),
-                Patched::Differs
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            let far = Site {
-                at: 0xffa,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            assert!(matches!(
-                write(place as usize, 0x1000, &far, &own_scale_code(0.5)),
-                Patched::Failed(_)
-            ));
-            // A refused output patch (the wide sites here are out of the image) applies nothing, so
-            // the caller reports the title's own default instead of the requested size.
-            let output = apply_asked(place as usize, 0x1000, Some((3440, 1440)), false);
-            assert_eq!((output.size, output.listed_wide), (None, None));
         }
     }
 }

@@ -116,6 +116,8 @@ const FRAMEHEAP_LEAS: [(usize, [u8; 7], usize); 5] = [
     (0x3_1EE0, [0x48, 0x8D, 0x05, 0x59, 0xC4, 0x77, 0x07], 0x77A_E340),
 ];
 const FRAMEHEAP_BUFFER_STRIDE: usize = 0x18;
+const FRAMEHEAP_TURN_AT: usize = 0x267_84B0;
+const FRAMEHEAP_TURN: [u8; 7] = [0x0F, 0xB6, 0x05, 0x4D, 0x5E, 0x13, 0x05];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -199,12 +201,103 @@ unsafe fn mpmc_pop(base: usize, size: usize) -> Outcome {
 
 mod frameheap {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU32;
 
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
     /// The tables `FRAMEHEAP_LEAS` names, absolute: alignments, bias, base, buffers, states.
     static TABLES: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
     type Alloc = extern "win64" fn(u64, u64, u64, u64, u64) -> u64;
+
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+    static EPOCH: AtomicU32 = AtomicU32::new(0);
+
+    const PIECE: u32 = 8192;
+    const SMALL: u32 = 1024;
+    const HEAPS: usize = 6;
+
+    #[derive(Clone, Copy)]
+    struct Piece {
+        epoch: u32,
+        start: u32,
+        end: u32,
+    }
+
+    thread_local! {
+        static PIECES: [[Cell<Piece>; 2]; HEAPS] = const {
+            [const { [const { Cell::new(Piece { epoch: 0, start: 0, end: 0 }) }; 2] }; HEAPS]
+        };
+    }
+
+    impl Piece {
+        #[inline(always)]
+        fn take(&mut self, size: u32, reverse: bool, delta: u64, align: u64) -> Option<u32> {
+            if reverse {
+                let top = self.end.checked_sub(size)? & 0xFFFF_FF80;
+                let placed = u32::try_from(align_down(u64::from(top), delta, align)).ok()?;
+                if placed > top || placed < self.start {
+                    return None;
+                }
+                self.end = placed;
+                Some(placed)
+            } else {
+                let placed = u32::try_from(align_up(u64::from(self.start), delta, align)).ok()?;
+                let end = placed.checked_add(size)?;
+                if placed < self.start || end > self.end {
+                    return None;
+                }
+                self.start = end;
+                Some(placed)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn small(
+        state: &AtomicU64,
+        heap: usize,
+        size: u32,
+        reverse: bool,
+        delta: u64,
+        align: u64,
+    ) -> Option<u32> {
+        if size == 0 || size > SMALL || align > u64::from(SMALL) || heap >= HEAPS {
+            return None;
+        }
+        let epoch = EPOCH.load(Ordering::Acquire);
+        if epoch == 0 {
+            return None;
+        }
+        PIECES
+            .try_with(|pieces| {
+                let slot = &pieces[heap][usize::from(reverse)];
+                let mut piece = slot.get();
+                if piece.epoch == epoch
+                    && let Some(placed) = piece.take(size, reverse, delta, align)
+                {
+                    slot.set(piece);
+                    return Some(placed);
+                }
+                let start = bump(state, PIECE, reverse, delta, 128)?;
+                piece = Piece {
+                    epoch,
+                    start,
+                    end: start + PIECE,
+                };
+                let placed = piece.take(size, reverse, delta, align);
+                slot.set(piece);
+                placed
+            })
+            .ok()
+            .flatten()
+    }
+
+    extern "win64" fn turn() {
+        let original = unsafe { std::mem::transmute::<usize, extern "win64" fn()>(TURN.load(Ordering::Acquire)) };
+        original();
+        EPOCH.store(EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1), Ordering::Release);
+    }
 
     fn gcd(mut u: u64, mut v: u64) -> u64 {
         if u == 0 || v == 0 {
@@ -226,6 +319,7 @@ mod frameheap {
 
     /// `table * caller / gcd`, wrapping as the title's `imul` and `div` do; `None` for a zero
     /// alignment, which the original divides by.
+    #[inline(always)]
     pub(super) fn lcm(table: u64, caller: u64) -> Option<u64> {
         if table == 0 || caller == 0 {
             return None;
@@ -240,12 +334,14 @@ mod frameheap {
         (lcm != 0).then_some(lcm)
     }
 
+    #[inline(always)]
     fn rem(x: u64, align: u64) -> u64 {
         if align.is_power_of_two() { x & (align - 1) } else { x % align }
     }
 
     /// The title's `+0x55B_0890`: the first offset from `off` whose address (`delta + off`) is
     /// aligned.
+    #[inline(always)]
     pub(super) fn align_up(off: u64, delta: u64, align: u64) -> u64 {
         let sum = delta.wrapping_add(off);
         if rem(sum, align) == 0 {
@@ -256,6 +352,7 @@ mod frameheap {
     }
 
     /// The title's `+0x55B_0C00`: the last aligned offset at or below `off`.
+    #[inline(always)]
     pub(super) fn align_down(off: u64, delta: u64, align: u64) -> u64 {
         off.wrapping_sub(rem(delta.wrapping_add(off), align))
     }
@@ -317,7 +414,8 @@ mod frameheap {
     }
 
     extern "win64" fn alloc(size: u64, reverse: u64, class: u64, align: u64, heap: u64) -> u64 {
-        let [aligns, bias, bases, buffers, states] = TABLES.each_ref().map(|t| t.load(Ordering::Relaxed));
+        let table = |i: usize| TABLES[i].load(Ordering::Relaxed);
+        let (aligns, bias, bases, buffers, states) = (table(0), table(1), table(2), table(3), table(4));
         // SAFETY: the title's alignment table, indexed by the class it passes.
         let table = unsafe { *((aligns + (class as u32 as usize) * 8) as *const u64) };
         let Some(lcm) = lcm(table, align) else {
@@ -335,7 +433,11 @@ mod frameheap {
         let Some(size32) = u32::try_from(size).ok().filter(|&s| s <= i32::MAX as u32) else {
             return original(size, reverse, class, align, heap);
         };
-        match bump(state, size32, reverse as u8 != 0, delta, lcm) {
+        let reverse_end = reverse as u8 != 0;
+        if let Some(offset) = small(state, heap_at, size32, reverse_end, delta, lcm) {
+            return u64::from(offset).wrapping_add(heap_base);
+        }
+        match bump(state, size32, reverse_end, delta, lcm) {
             Some(offset) => u64::from(offset).wrapping_add(heap_base),
             None => original(size, reverse, class, align, heap),
         }
@@ -360,7 +462,21 @@ mod frameheap {
         match unsafe {
             pengvin_loader::detour::detour(base + FRAMEHEAP_AT, &FRAMEHEAP_ENTRY, &[], alloc as *const () as usize, &ORIGINAL)
         } {
-            Ok(()) => Outcome::Placed,
+            Ok(()) => {
+                let turned = unsafe {
+                    pengvin_loader::detour::detour(
+                        base + FRAMEHEAP_TURN_AT,
+                        &FRAMEHEAP_TURN,
+                        &[3],
+                        turn as *const () as usize,
+                        &TURN,
+                    )
+                };
+                if let Err(error) = turned {
+                    tracing::warn!(%error, "spin fixes: every frame heap allocation stays shared");
+                }
+                Outcome::Placed
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "spin fixes: frame heap detour");
                 Outcome::Failed("the detour could not be placed")

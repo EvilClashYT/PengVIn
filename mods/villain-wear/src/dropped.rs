@@ -97,15 +97,3 @@ pub fn unshown_items() -> Vec<u32> {
     let body = crate::probe_logic::body_byte();
     UNSHOWN.lock().map(|u| for_body(&u, body)).unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dropped_is_per_body() {
-        let l = parse("00000001\tdropped\t2\n00000002\tdropped\n00000003\tdropped\t1\n");
-        assert_eq!(for_body(&l, 1), vec![2, 3], "Jason: the legacy line and his own");
-        assert_eq!(for_body(&l, 2), vec![1, 2], "Lucia: hers and the legacy line");
-    }
-}

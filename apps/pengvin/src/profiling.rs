@@ -186,6 +186,8 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
+    /// A lap of benchmark --profiling as one table: the frame rate from its clean stretches, where the time goes, what each piece costs, and what this lap could not switch.
+    Lap,
     /// What a recording holds: each table, its rows and its size in the file.
     Tables,
     Tasks {
@@ -531,6 +533,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             let ask = read::mem::Mem { frames: within(&recording, &only, &at)?, deep, by, filters: &filters, limit, json };
             read::mem::mem(&recording, &ask).map_err(failed)?
         }
+        Some(Command::Lap) => read::lap::lap(&open(run)?, json).map_err(failed)?,
         Some(Command::Schema { c }) => {
             if c {
                 pengvin_probe::facts::c_header()

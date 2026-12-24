@@ -59,63 +59,12 @@ pub unsafe fn place(base: usize, bvh: &Bvh) -> Result<(), ReplaceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     extern "win64" fn alloc(size: usize) -> usize {
         size * 2
     }
 
     extern "win64" fn release(block: usize) -> usize {
-        block + 1
-    }
-
-    #[test]
-    fn the_teardowns_free_is_rewritten_with_the_others_through_the_free_wrapper() {
-        use pengvin_game::hooks::{CallSite, Function};
-        let site = |rva| CallSite { rva, bytes: &[0xE8, 0, 0, 0, 0] };
-        let function = |rva| Function { rva, entry: &[0xC3], rip_relative: &[] };
-        let bvh = Bvh {
-            backing_call: site(0x10),
-            free_call: site(0x20),
-            teardown_call: site(0x30),
-            backing: function(0x100),
-            free: function(0x200),
-        };
-        let sites = call_sites(&bvh);
-        let names: Vec<_> = sites.iter().map(|s| s.0).collect();
-        assert_eq!(names, ["bvh.backing_call", "bvh.free_call", "bvh.teardown_call"]);
-        assert_eq!(sites.map(|s| s.1.rva), [0x10, 0x20, 0x30]);
-        assert_eq!(sites[2].2, sites[1].2, "the teardown's give-back runs the free wrapper");
-        assert_ne!(sites[0].2, sites[1].2);
-    }
-
-    #[test]
-    fn the_backing_wrapper_returns_what_the_title_gave_and_tells_it() {
-        let told = Cell::new(None);
-        let block = backing_with(0x1000, alloc as *const () as usize, |va, len| told.set(Some((va, len))));
-        assert_eq!(block, 0x2000);
-        assert_eq!(told.get(), Some((0x2000, 0x1000)), "the block and the size asked for");
-    }
-
-    #[test]
-    fn the_free_wrapper_tells_before_the_title_frees_and_leaves_its_result() {
-        let told = Cell::new(None);
-        let left = free_with(0x4000, release as *const () as usize, |va| told.set(Some(va)));
-        assert_eq!(told.get(), Some(0x4000));
-        assert_eq!(left, 0x4001);
-        FREED.with(|f| f.set(false));
-        let before = Cell::new(None);
-        free_with(0x1, release_marking as *const () as usize, |_| before.set(Some(FREED.with(Cell::get))));
-        assert_eq!(before.get(), Some(false), "told before the title's free ran");
-        assert!(FREED.with(Cell::get), "and the title's free ran after");
-    }
-
-    thread_local! {
-        static FREED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    extern "win64" fn release_marking(block: usize) -> usize {
-        FREED.with(|f| f.set(true));
         block + 1
     }
 

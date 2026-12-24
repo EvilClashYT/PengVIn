@@ -8,14 +8,15 @@ use std::rc::Rc;
 use pengvin_core::diagnostics::perf::{Clip, ClipPhase, Incident, IncidentKind, Phase};
 use pengvin_core::diagnostics::{Environment, TEXT_LIMIT, TeamReply};
 use crate::logging::{Level, Line};
+use pengvin_gui::locale::{self, en};
 use pengvin_gui::slint::{self, ComponentHandle, SharedString};
 use pengvin_gui::{Cover, DataRow, LocalFile, Note, Offer, Page, ReportItem, Reports};
 
 use super::logs::Output;
 use super::privacy::{
-    day, evidence_kind, is_dump, is_image, local_file, record, size, stamp, status,
+    day, evidence_kind, is_dump, is_image, local_file, record, size, stamp, stamped, status,
 };
-use super::{App, post, s, view};
+use super::{App, post, s, said, view, worded};
 use crate::diagnostics::marker::{Mark, Origin};
 use crate::diagnostics::{
     self, Category, Delivery, Draft, EXTENSIONS, Entry, Evidence, FILE_BYTES, MAX_FILES, Snapshot,
@@ -23,18 +24,18 @@ use crate::diagnostics::{
 };
 use crate::revision;
 use crate::run::failure::Failure;
-use super::Setup;
+use crate::setup::Step;
 
 const CATEGORIES: [(Category, &str, &str); 9] = [
-    (Category::Graphics, "graphics", "Graphics"),
-    (Category::Performance, "performance", "Performance"),
-    (Category::Controls, "controls", "Controls"),
-    (Category::Mission, "mission", "Mission"),
-    (Category::Audio, "audio", "Audio"),
-    (Category::Mods, "mods", "Mods"),
-    (Category::Installation, "installation", "Installation"),
-    (Category::Crash, "crash", "Crash"),
-    (Category::Other, "other", "Other"),
+    (Category::Graphics, "graphics", en("Graphics")),
+    (Category::Performance, "performance", en("Performance")),
+    (Category::Controls, "controls", en("Controls")),
+    (Category::Mission, "mission", en("Mission")),
+    (Category::Audio, "audio", en("Audio")),
+    (Category::Mods, "mods", en("Mods")),
+    (Category::Installation, "installation", en("Installation")),
+    (Category::Crash, "crash", en("Crash")),
+    (Category::Other, "other", en("Other")),
 ];
 
 const OFFERED_MOST: usize = 5;
@@ -88,7 +89,7 @@ impl Told {
         CATEGORIES
             .iter()
             .find(|(_, key, _)| *key == self.category)
-            .map_or("Problem report", |(.., label)| *label)
+            .map_or(en("Problem report"), |(.., label)| *label)
     }
 }
 
@@ -105,7 +106,9 @@ struct Exported {
     id: String,
     name: String,
     title: String,
+    /// English, with `when_time` in place of its placeholder, if it has one.
     when: String,
+    when_time: String,
     content: Vec<u8>,
     origin: Option<PathBuf>,
     sensitive: bool,
@@ -144,7 +147,7 @@ enum Body {
 }
 
 pub(super) struct Trouble {
-    step: Option<Setup>,
+    step: Option<Step>,
     id: String,
     title: String,
     name: &'static str,
@@ -224,7 +227,7 @@ impl Desk {
         self.trouble = Some(trouble);
     }
 
-    pub(super) fn mended(&mut self, step: Option<Setup>) {
+    pub(super) fn mended(&mut self, step: Option<Step>) {
         if self
             .trouble
             .as_ref()
@@ -279,9 +282,18 @@ fn scrub(line: &str, home: &str) -> String {
     text
 }
 
+/// What a screenshot is called once `areas` of it are covered.
+pub(super) fn hidden(areas: usize) -> String {
+    match areas {
+        0 => en("Screenshot").to_owned(),
+        1 => en("1 area hidden").to_owned(),
+        count => said(en("{count} areas hidden"), &[("count", &count.to_string())]),
+    }
+}
+
 impl Trouble {
     pub(super) fn new(
-        step: Option<Setup>,
+        step: Option<Step>,
         stage: &str,
         target: &str,
         failure: &Failure,
@@ -291,17 +303,17 @@ impl Trouble {
         let home = home.to_string_lossy();
         let (title, name, mut text) = match step {
             Some(step) => (
-                format!("{} installation error", step.title()),
+                said(en("{component} installation error"), &[("component", &said(step.title(), &[]))]),
                 "pengvin-installation-error.txt",
                 format!("Dependency: {}\n", step.title()),
             ),
             None if target.is_empty() => (
-                "PengVIn update error".to_owned(),
+                en("PengVIn update error").to_owned(),
                 "pengvin-update-error.txt",
                 String::new(),
             ),
             None => (
-                "PengVIn update error".to_owned(),
+                en("PengVIn update error").to_owned(),
                 "pengvin-update-error.txt",
                 format!("Update to: {target}\n"),
             ),
@@ -509,8 +521,8 @@ impl Chart {
             peak = 0;
         }
         chart.mark = across(marked);
-        chart.before = format!("{:.1} s before", marked / 1e6);
-        chart.after = format!("{:.1} s after", (total - marked) / 1e6);
+        chart.before = format!("{:.1}", marked / 1e6);
+        chart.after = format!("{:.1}", (total - marked) / 1e6);
         Some(chart)
     }
 }
@@ -563,11 +575,11 @@ fn file_kind(path: &Path) -> &'static str {
         .to_ascii_lowercase()
         .as_str()
     {
-        "dmp" => "Crash dump",
-        "pvlight" => "Performance capture",
-        "pvprof" => "Profile",
-        "log" | "txt" => "Log",
-        _ => "File",
+        "dmp" => en("Crash dump"),
+        "pvlight" => en("Performance capture"),
+        "pvprof" => en("Profile"),
+        "log" | "txt" => en("Log"),
+        _ => en("File"),
     }
 }
 
@@ -610,7 +622,7 @@ impl App {
                 .borrow()
                 .told
                 .get(&entry.id)
-                .map_or("Problem report", Told::title)),
+                .map_or(en("Problem report"), Told::title)),
             when: s(day(entry.created)),
             status: s(label),
             tone,
@@ -739,7 +751,7 @@ impl App {
         match flagged {
             Some(entry) if new_reply(entry) => {
                 reports.set_news_id(s(&entry.id));
-                reports.set_news_title(s("The team replied to your report"));
+                reports.set_news_title(s(en("The team replied to your report")));
                 reports.set_news_detail(s(self
                     .desk
                     .borrow()
@@ -749,16 +761,16 @@ impl App {
             }
             Some(entry) if entry.status == "fixed" => {
                 reports.set_news_id(s(&entry.id));
-                reports.set_news_title(s("A problem you reported is fixed"));
+                reports.set_news_title(s(en("A problem you reported is fixed")));
                 reports.set_news_detail(s(entry
                     .fixed_in
                     .as_ref()
-                    .map(|build| format!("Build {build}"))
+                    .map(|build| said(en("Build {build}"), &[("build", build)]))
                     .unwrap_or_default()));
             }
             Some(entry) => {
                 reports.set_news_id(s(&entry.id));
-                reports.set_news_title(s("A report of yours needs more details"));
+                reports.set_news_title(s(en("A report of yours needs more details")));
                 reports.set_news_detail(s(""));
             }
             None => reports.set_news_id(s("")),
@@ -767,11 +779,11 @@ impl App {
         match self.fresh().first() {
             Some(lead) => {
                 reports.set_offer_title(s(if lead.kind == "crash" {
-                    "The title crashed"
+                    en("The title crashed")
                 } else {
-                    "You marked a problem during play"
+                    en("You marked a problem during play")
                 }));
-                reports.set_offer_detail(s(stamp(lead.created)));
+                reports.set_offer_detail(s(stamped(lead.created)));
             }
             None => reports.set_offer_title(s("")),
         }
@@ -808,20 +820,18 @@ impl App {
                     path: s(index.to_string()),
                     name: s(&entry.file.name),
                     kind: s(&entry.kind),
-                    when: s(""),
                     size: s(size(entry.file.content.len() as u64)),
                     image: is_image(Path::new(&entry.file.name)),
                     sensitive: entry.sensitive,
                     attached: true,
+                    ..Default::default()
                 })
+
                 .collect(),
         ));
         let total = desk.bytes() as u64;
-        reports.set_attachments_size(s(if desk.files.is_empty() {
-            String::new()
-        } else {
-            format!("{} of {}", size(total), size(TOTAL_BYTES as u64))
-        }));
+        reports.set_attachments_size(s(if desk.files.is_empty() { String::new() } else { size(total) }));
+        reports.set_attachments_limit(s(size(TOTAL_BYTES as u64)));
         let kinds = wanted(desk.category);
         let taken = |path: &Path| {
             desk.files
@@ -885,7 +895,7 @@ impl App {
                 .iter()
                 .any(|file| file.kind == "Controls capture");
         reports.set_hint(s(if missing {
-            "No controls capture yet. Record one from the PengVIn menu during play."
+            en("No controls capture yet. Record one from the PengVIn menu during play.")
         } else {
             ""
         }));
@@ -922,7 +932,8 @@ impl App {
         reports.set_trouble(
             trouble.map_or_else(LocalFile::default, |trouble| LocalFile {
                 kind: s(&trouble.title),
-                when: s(stamp(trouble.at)),
+                when: s(stamp(trouble.at).0),
+                when_time: s(stamp(trouble.at).1),
                 size: s(size(trouble.text.len() as u64)),
                 ..Default::default()
             }),
@@ -946,9 +957,9 @@ impl App {
         reports.set_open_step(step(&entry.status));
         reports.set_open_stuck(entry.status == "needs_info");
         reports.set_open_note(s(if entry.status == "local" {
-            "This report is saved only on this PC."
+            en("This report is saved only on this PC.")
         } else if entry.status == "unconfirmed" {
-            "Delivery stopped. The team may have received a copy."
+            en("Delivery stopped. The team may have received a copy.")
         } else {
             ""
         }));
@@ -966,25 +977,27 @@ impl App {
             .into_iter()
             .flat_map(|told| &told.replies)
             .rev()
-            .map(|reply| pengvin_gui::TeamMessage {
-                text: s(&reply.text),
-                when: s(stamp(reply.created)),
+            .map(|reply| {
+                let (when, time) = stamp(reply.created);
+                pengvin_gui::TeamMessage { text: s(&reply.text), when: s(when), when_time: s(time) }
             })
             .collect::<Vec<_>>();
         if replies.is_empty() && !entry.reply.is_empty() {
             replies.push(pengvin_gui::TeamMessage {
                 text: s(&entry.reply),
-                when: s(""),
+                ..Default::default()
             });
         }
         reports.set_open_replies(view::model(replies));
         reports.set_open_actual(s(told.map_or("", |told| told.actual.as_str())));
         reports.set_open_expected(s(told.map_or("", |told| told.expected.as_str())));
-        reports.set_open_files(s(match told.map_or(0, |told| told.files) {
-            0 => String::new(),
-            1 => "1 file attached".to_owned(),
-            count => format!("{count} files attached"),
+        let files = told.map_or(0, |told| told.files);
+        reports.set_open_files(s(match files {
+            0 => "",
+            1 => en("1 file attached"),
+            _ => en("{count} files attached"),
         }));
+        reports.set_open_file_count(i32::try_from(files).unwrap_or(i32::MAX));
         reports.set_open_context(told.is_some_and(|told| told.context));
         reports.set_open_notes(view::model(
             told.into_iter()
@@ -1053,28 +1066,20 @@ impl App {
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()));
         let total = desk.bytes() as u64;
+        let file = name(path);
         if !known {
-            Some(format!(
-                "{} is not a kind of file a report takes.",
-                name(path)
-            ))
+            Some(worded(&self.ui, en("{file} is not a kind of file a report takes."), &[("file", &file)]))
         } else if bytes == 0 {
-            Some(format!("{} is empty.", name(path)))
+            Some(worded(&self.ui, en("{file} is empty."), &[("file", &file)]))
         } else if bytes > FILE_BYTES as u64 {
-            Some(format!(
-                "{} is larger than {}.",
-                name(path),
-                size(FILE_BYTES as u64)
-            ))
+            let text = worded(&self.ui, en("{file} is larger than {size}."), &[("file", &file)]);
+            Some(locale::fill(&text, "size", &size(FILE_BYTES as u64)))
         } else if desk.files.len() + desk.waiting.len() + usize::from(desk.review.is_some())
             >= MAX_FILES
         {
-            Some(format!("A report holds up to {MAX_FILES} files."))
+            Some(worded(&self.ui, en("A report holds up to {count} files."), &[("count", &MAX_FILES.to_string())]))
         } else if total + bytes > TOTAL_BYTES as u64 {
-            Some(format!(
-                "Attachments hold up to {} in total.",
-                size(TOTAL_BYTES as u64)
-            ))
+            Some(worded(&self.ui, en("Attachments hold up to {size} in total."), &[("size", &size(TOTAL_BYTES as u64))]))
         } else {
             None
         }
@@ -1097,7 +1102,7 @@ impl App {
             Err(error) => {
                 return self
                     .reports()
-                    .set_problem(s(format!("Couldn’t open {}: {error}", name(&path))));
+                    .set_problem(s(locale::fill(&worded(&self.ui, en("Couldn’t open {file}: {error}"), &[("file", &name(&path))]), "error", &error.to_string())));
             }
         };
         if let Some(problem) = self.refuse(&path, selection.size()) {
@@ -1183,7 +1188,7 @@ impl App {
                 self.next_review();
             }
             Err(error) => {
-                reports.set_problem(s(format!("Couldn’t prepare the attachment: {error}")));
+                reports.set_problem(s(worded(&self.ui, en("Couldn’t prepare the attachment: {error}"), &[("error", &error.to_string())])));
                 self.next_review();
             }
         }
@@ -1227,18 +1232,14 @@ impl App {
                 match result {
                     Ok(content) => app.attach(Exported {
                         name: name(&source),
-                        title: match covers.len() {
-                            0 => "Screenshot".to_owned(),
-                            1 => "1 area hidden".to_owned(),
-                            count => format!("{count} areas hidden"),
-                        },
+                        title: hidden(covers.len()),
                         origin: Some(source),
                         content,
                         ..Default::default()
                     }),
                     Err(error) => app
                         .reports()
-                        .set_problem(s(format!("Couldn’t prepare the screenshot: {error}"))),
+                        .set_problem(s(worded(&app.ui, en("Couldn’t prepare the screenshot: {error}"), &[("error", &error.to_string())]))),
                 }
                 app.next_review();
             });
@@ -1270,14 +1271,14 @@ impl App {
         else {
             return;
         };
-        let Some(path) = pengvin_gui::pick_save_file("Save a copy", &file.name) else {
+        let Some(path) = pengvin_gui::pick_save_file(&worded(&self.ui, en("Save a copy"), &[]), &file.name) else {
             return;
         };
         std::thread::spawn(move || {
             if let Err(error) = diagnostics::save_copy(&path, &file.content) {
                 post(move |app| {
                     app.reports()
-                        .set_problem(s(format!("Couldn’t save the copy: {error}")))
+                        .set_problem(s(worded(&app.ui, en("Couldn’t save the copy: {error}"), &[("error", &error.to_string())])))
                 });
             }
         });
@@ -1296,8 +1297,8 @@ impl App {
     fn add_files(&self) {
         self.reports().set_problem(s(""));
         for path in pengvin_gui::pick_files(
-            "Add files to the report",
-            "Screenshots, captures and logs",
+            &worded(&self.ui, en("Add files to the report"), &[]),
+            &worded(&self.ui, en("Screenshots, captures and logs"), &[]),
             EXTENSIONS,
         ) {
             self.offer_file(path);
@@ -1337,7 +1338,7 @@ impl App {
                     let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
                     Some(diagnostics::manual(
                         &loaded.resolved.settings,
-                        loaded.driver.family,
+                        &loaded.driver,
                         state.gpus.get(state.gpu),
                     ))
                 })
@@ -1350,7 +1351,7 @@ impl App {
             Ok(rows) => self.show_sheet(Sheet::Context(context), Body::Rows(rows)),
             Err(error) => self
                 .reports()
-                .set_problem(s(format!("Couldn’t read the system details: {error}"))),
+                .set_problem(s(worded(&self.ui, en("Couldn’t read the system details: {error}"), &[("error", &error)]))),
         }
     }
 
@@ -1396,6 +1397,7 @@ impl App {
                 name: file,
                 title: shown.title.to_string(),
                 when: shown.when.to_string(),
+                when_time: shown.when_time.to_string(),
                 ..Default::default()
             }));
         self.next_review();
@@ -1417,7 +1419,8 @@ impl App {
                 id: trouble.id.clone(),
                 name: trouble.name.to_owned(),
                 title: trouble.title.clone(),
-                when: stamp(trouble.at),
+                when: stamp(trouble.at).0,
+                when_time: stamp(trouble.at).1,
                 content: trouble.text.clone().into_bytes(),
                 ..Default::default()
             }
@@ -1433,18 +1436,20 @@ impl App {
 
     fn show_sheet(&self, sheet: Sheet, body: Body) {
         let reports = self.reports();
-        let (title, detail, accept, decline) = match &sheet {
+        let (title, detail, time, accept, decline) = match &sheet {
             Sheet::Context(_) => (
-                "System details",
-                "Only for this report",
-                "Include in report",
-                "Don’t include",
+                en("System details"),
+                en("Only for this report"),
+                "",
+                en("Include in report"),
+                en("Don’t include"),
             ),
             Sheet::Record(exported) => (
                 exported.title.as_str(),
                 exported.when.as_str(),
-                "Attach to report",
-                "Cancel",
+                exported.when_time.as_str(),
+                en("Attach to report"),
+                en("Cancel"),
             ),
         };
         let (rows, lines, chart) = match body {
@@ -1467,6 +1472,7 @@ impl App {
         reports.set_sheet_lines(lines);
         reports.set_sheet_title(s(title));
         reports.set_sheet_detail(s(detail));
+        reports.set_sheet_time(s(time));
         reports.set_sheet_accept(s(accept));
         reports.set_sheet_decline(s(decline));
         reports.set_sheet_rows(rows);
@@ -1610,7 +1616,7 @@ impl App {
                 }
                 reports.set_actual(s(""));
                 reports.set_expected(s(""));
-                self.success("Report queued to send".to_owned());
+                self.success(en("Report queued to send").to_owned());
                 self.read_diagnostics(true);
             }
             Err(error) => reports.set_problem(s(error)),
@@ -1633,7 +1639,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         reports.set_follow_up(s(""));
-                        app.success("Details added to the report".to_owned());
+                        app.success(en("Details added to the report").to_owned());
                         app.read_diagnostics(true);
                         app.select_report(&id);
                     }
@@ -1922,6 +1928,7 @@ pub(super) fn screenshots(
             consent: Consent {
                 performance: true,
                 stability: true,
+                mods: false,
                 dumps: false,
             },
             invite: true,
@@ -1989,7 +1996,7 @@ pub(super) fn screenshots(
         desk.files.clear();
         desk.context = None;
         desk.failed(Trouble::new(
-            Some(Setup::Component(crate::setup::Step::RayRegeneration)),
+            Some(Step::RayRegeneration),
             stage,
             "",
             &failure,
@@ -2003,6 +2010,7 @@ pub(super) fn screenshots(
             name: "pengvin-stability.json".to_owned(),
             title: shown.title.to_string(),
             when: shown.when.to_string(),
+            when_time: shown.when_time.to_string(),
             content: stored.to_string().into_bytes(),
             ..Default::default()
         };

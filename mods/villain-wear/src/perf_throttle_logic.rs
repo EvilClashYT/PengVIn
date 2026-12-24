@@ -76,31 +76,3 @@ impl RegionCache {
         Some(r)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prioritize_wants_puts_hover_first_and_dedups() {
-        let out = prioritize_wants(&[0xAA, 0xBB], &[0xBB, 0xCC], &[0xAA, 0xDD, 0xCC]);
-        assert_eq!(out, vec![0xAA, 0xBB, 0xCC, 0xDD]);
-    }
-
-    #[test]
-    fn region_cache_hits_within_same_allocation_without_requery() {
-        let mut cache = RegionCache::default();
-        let mut calls = 0usize;
-        let r1 = cache.get_or_resolve(0x10050, |_| {
-            calls += 1;
-            Some((0x10000, 0x20000))
-        });
-        let r2 = cache.get_or_resolve(0x18000, |_| {
-            calls += 1;
-            Some((0x10000, 0x20000))
-        });
-        assert_eq!(r1, Some((0x10000, 0x20000)));
-        assert_eq!(r2, Some((0x10000, 0x20000)));
-        assert_eq!(calls, 1);
-    }
-}

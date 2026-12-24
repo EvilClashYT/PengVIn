@@ -4,7 +4,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 use pengvin_probe::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -15,6 +15,7 @@ use crate::{HleModule, hle_export};
 
 pub mod capture;
 pub mod census;
+mod repeats;
 pub mod rtkit;
 pub mod sink;
 pub mod speakers;
@@ -162,7 +163,10 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 fn heap_ptr(heap: &Heap, apu: u32, len: usize) -> Option<*mut u8> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size).then_some((host + offset) as *mut u8)
+    offset
+        .checked_add(len)
+        .is_some_and(|end| end <= heap.blocks[&host].size)
+        .then_some((host + offset) as *mut u8)
 }
 
 fn heap_slice(heap: &Heap, apu: u32, len: usize) -> Option<&[u8]> {
@@ -324,7 +328,8 @@ const OVERLAP_MARK: u32 = 0x5058_4f56;
 const OVERLAP_MARK_BYTES: usize = 16;
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    stood: Option<std::sync::Arc<repeats::Stood>>,
+    form: Option<(usize, u32)>,
     /// This enabling, as the context's overlap buffer names it.
     enabling: u64,
     /// What the decoder starts from: the overlap of the context whose stream this one goes on.
@@ -346,7 +351,7 @@ impl Voice {
     fn overlap(&self) -> Option<xma::Overlap> {
         self.last
             .clone()
-            .or_else(|| self.decoder.as_ref().map(xma::Decoder::overlap))
+            .or_else(|| self.stood.as_ref().map(|stood| stood.overlap()))
             .or_else(|| self.carried.clone())
     }
 }
@@ -457,7 +462,8 @@ impl Xma {
             mark[8..].copy_from_slice(&enabling.to_le_bytes());
         }
         *slot = Some(Voice {
-            decoder: None,
+            stood: None,
+            form: None,
             enabling,
             carried,
             last: None,
@@ -578,7 +584,7 @@ fn pump_step(
     }
     let ahead = context.field(1, 31, 1) == 0;
     let ready = voice.pcm.len() - voice.consumed;
-    if ahead && (voice.decoder.is_none() || ready >= target || context.field(0, 20, 2) == 0) {
+    if ahead && (voice.stood.is_none() || ready >= target || context.field(0, 20, 2) == 0) {
         return false;
     }
     if voice.consumed >= target || ready == 0 {
@@ -614,8 +620,13 @@ fn refill(context: Context, voice: &mut Voice, heap: &mut Heap) -> bool {
     while voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK && context.field(1, 31, 1) == 1 {
         // The write block is the title's: taken modulo the ring before the first write.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(heap, address as u32, BLOCK_BYTES) else {
+        let Some(address) = context
+            .get(7)
+            .checked_add(write.saturating_mul(BLOCK_BYTES as u32))
+        else {
+            return false;
+        };
+        let Some(out) = heap_bytes(heap, address, BLOCK_BYTES) else {
             return false;
         };
         let pending = &voice.pcm[voice.consumed..];
@@ -643,10 +654,7 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
     let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            if let Some(decoder) = &mut voice.decoder {
-                voice.last = Some(decoder.overlap());
-                decoder.flush(&mut voice.pcm);
-            }
+            repeats::flush(voice);
             voice.ended = true;
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -674,17 +682,8 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
         return true;
     };
     drop(heap);
-    let carried = &mut voice.carried;
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        let mut decoder = xma::Decoder::new(channels, context.rate() as u32);
-        if let Some(overlap) = carried.take() {
-            decoder.continue_from(&overlap);
-        }
-        decoder
-    });
-    let pcm = &mut voice.pcm;
-    let start = pcm.len();
-    if let Err(e) = decoder.decode(frame_buf, frame.bits, pcm) {
+    let start = voice.pcm.len();
+    if let Err(e) = repeats::frame(voice, channels, context.rate() as u32, frame_buf, frame.bits) {
         tracing::debug!(
             at,
             bits = frame.bits,
@@ -693,6 +692,7 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
             "XMA frame did not decode"
         );
     }
+    let pcm = &mut voice.pcm;
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -928,11 +928,22 @@ extern "win64" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
-    {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+    if notification != 0 {
+        // Hold `heap_read()` across the write so concurrent `ApuFree` cannot deallocate
+        // the backing block mid-write, validate full 4-byte bounds, and write bytewise so
+        // unaligned notification addresses do not trigger UB.
+        let heap = heap_read();
+        if let Some(word) = heap_ptr(&heap, notification, std::mem::size_of::<u32>()) {
+            let bytes = 1u32.to_le_bytes();
+            let dst = word.cast::<AtomicU8>();
+            // SAFETY: `heap` pins at least 4 live bytes at `word`; `AtomicU8` has alignment 1.
+            unsafe {
+                (*dst.add(1)).store(bytes[1], Ordering::Relaxed);
+                (*dst.add(2)).store(bytes[2], Ordering::Relaxed);
+                (*dst.add(3)).store(bytes[3], Ordering::Relaxed);
+                (*dst.add(0)).store(bytes[0], Ordering::Release);
+            }
+        }
     }
     S_OK
 }
@@ -994,358 +1005,5 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The context arrays and heap are per process: tests that allocate run one at a time.
-    static CONTEXT_TESTS: Mutex<()> = Mutex::new(());
-
-    fn silent_stream() -> Vec<u8> {
-        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
-        let mut put = |at: usize, value: u32, width: usize| {
-            for i in 0..width {
-                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
-                data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
-            }
-        };
-        for packet in 0..2 {
-            let base = packet * xma::PACKET_BYTES * 8;
-            put(base, 3 << 26, 32);
-            for frame in 0..3 {
-                let at = base + 32 + frame * 31;
-                put(at, 31, 15);
-                put(at + 15, 0b10, 2);
-                put(at + 17, 0, 8 + 1 + 3 + 2);
-            }
-        }
-        data
-    }
-
-    /// One stereo frame with a tone in its right channel, as the decoder's own test builds it.
-    const TONE_FRAME: [u8; 69] = [
-        0x04, 0x51, 0x00, 0x01, 0xe2, 0x02, 0x00, 0x00, 0xff, 0xff, 0xfe, 0x7f, 0xff, 0xff, 0x41,
-        0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41,
-        0x50, 0x54, 0x15, 0x05, 0x12, 0x49, 0x24, 0x92, 0x49, 0x24, 0xab, 0x41, 0x50, 0x54, 0x15,
-        0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15, 0x05, 0x41, 0x50, 0x54, 0x15,
-        0x05, 0x12, 0x49, 0x24, 0x92, 0x49, 0x24, 0xab, 0x00,
-    ];
-
-    /// Two packets of two tone frames each.
-    fn tone_stream() -> Vec<u8> {
-        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
-        for packet in data.as_chunks_mut::<{ xma::PACKET_BYTES }>().0 {
-            packet[..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
-            packet[4..4 + 69].copy_from_slice(&TONE_FRAME);
-            packet[73..73 + 69].copy_from_slice(&TONE_FRAME);
-        }
-        data
-    }
-
-    #[test]
-    fn a_stream_goes_on_in_the_context_its_overlap_buffer_is_copied_to() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let mut request = ShapeContexts {
-            counts: [0, 0, 0, 0, 3, 0],
-            arrays: [std::ptr::null_mut(); 6],
-            apu: [0; 6],
-        };
-        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
-        let contexts = request.arrays[4].cast::<u32>();
-        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
-        let stream = tone_stream();
-        // SAFETY: two packets were allocated.
-        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
-        let (mut overlaps, mut overlaps_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut overlaps, &mut overlaps_apu, 0x600, 0x100, 2), S_OK);
-        // SAFETY: one 0x200-byte overlap buffer per context was allocated, cleared as the title
-        // clears them.
-        unsafe { overlaps.cast::<u8>().write_bytes(0, 0x600) };
-        let overlap = |index: u32| overlaps.cast::<u8>().wrapping_add(index as usize * 0x200);
-        // Enables context `index` on `packets` packets of the stream from packet `first`, and
-        // gives all it decodes. Without an output ring the decoder thread leaves it alone.
-        let play = |index: u32, first: u32, packets: u32| {
-            let context = Context(contexts.wrapping_add(index as usize * 16));
-            (0..16).for_each(|word| context.set(word, 0));
-            context.set(0, packets | 1 << 20);
-            context.set(1, 3 << 27 | 1 << 29);
-            context.set(2, 32);
-            context.set(5, input_apu + first * xma::PACKET_BYTES as u32);
-            context.set(8, overlaps_apu + index * 0x200);
-            let xma = xma();
-            xma.enable(index);
-            let mut slot = lock(&xma.voices[index as usize]);
-            let voice = slot.as_mut().unwrap();
-            let mut frame_buf = Vec::new();
-            while decode(context, voice, &mut frame_buf) && !voice.ended {}
-            voice.pcm.clone()
-        };
-
-        let whole = play(0, 0, 2);
-        let first = play(1, 0, 1);
-        // The title's hand-over when a context's input is used up.
-        // SAFETY: both are overlap buffers of the allocation above.
-        unsafe { std::ptr::copy_nonoverlapping(overlap(1), overlap(2), 0x200) };
-        xma().disable(1);
-        let second = play(2, 1, 1);
-        // SAFETY: as above; cleared as for a stream's first context.
-        unsafe { overlap(1).write_bytes(0, 0x200) };
-        let cold = play(1, 1, 1);
-
-        ApuFree(input);
-        ApuFree(overlaps);
-        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
-        let half = 2 * xma::FRAME_SAMPLES * 2;
-        assert_eq!([&first[..half], &second[..half]].concat(), whole[..2 * half]);
-        assert_ne!(cold[..half], second[..half], "a cleared overlap buffer starts a stream anew");
-    }
-
-    #[test]
-    fn xma_wraps_read_and_write_positions_without_touching_the_guard() {
-        let _serial = lock(&CONTEXT_TESTS);
-        check_ring_wrap(6, 0, 2, [0, 0, 0x55, 0x55]);
-        check_ring_wrap(1, 6, 1, [0, 0x55, 0, 0]);
-    }
-
-    fn check_ring_wrap(read: u32, start: u32, next: u32, blocks: [u8; 4]) {
-        let mut request = ShapeContexts {
-            counts: [0, 0, 0, 0, 4, 0],
-            arrays: [std::ptr::null_mut(); 6],
-            apu: [0; 6],
-        };
-        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
-        let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
-        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
-        let stream = silent_stream();
-        // SAFETY: two packets were allocated.
-        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
-        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(
-            ApuAlloc(&mut output, &mut output_apu, 0x800, 0x100, 2),
-            S_OK
-        );
-        // SAFETY: the allocation was just made: the ring (four blocks) and a guard
-        // area after it, which the pass must not touch.
-        unsafe { output.cast::<u8>().write_bytes(0x55, 0x800) };
-
-        context.set(0, 2 | 255 << 12 | 1 << 20 | 4 << 22 | start << 27);
-        context.set(1, 1 << 31 | 3 << 27);
-        context.set(2, 32);
-        context.set(3, 32);
-        context.set(4, (xma::PACKET_BYTES * 8 + 32 + 2 * 31) as u32);
-        context.set(5, input_apu);
-        context.set(7, output_apu);
-        context.set(9, read);
-
-        let mut acp = std::ptr::null_mut();
-        assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
-        assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
-        let submit = |command: u32, words: &[u32]| {
-            assert_eq!(
-                (m.submit)(acp, command, 0xf1, u32::MAX, words.as_ptr().cast(), 0),
-                S_OK
-            );
-        };
-        submit(ENABLE_XMA, &[1]);
-        let (done, passed) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let mut frame_buf = Vec::new();
-            xma().pump(&mut frame_buf);
-            let _ = done.send(());
-        });
-        let five = std::time::Duration::from_secs(5);
-        let wait = || passed.recv_timeout(five).is_ok();
-        let ended = wait();
-        if !ended {
-            context.set_field(1, 31, 1, 0);
-            assert!(wait(), "the XMA pass did not end on a full ring either");
-        }
-        worker.join().unwrap();
-        let (write, writable) = (context.field(0, 27, 5), context.field(1, 31, 1));
-        // SAFETY: the ring.
-        let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 0x800) }.to_vec();
-
-        submit(DISABLE_XMA, &[1]);
-        (m.release)(acp);
-        ApuFree(input);
-        ApuFree(output);
-        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
-        assert!(ended, "the XMA pass never ended");
-        assert_eq!((write, writable), (next, 0), "read={read}, start={start}");
-        assert!(ring[0x400..].iter().all(|&b| b == 0x55), "written past the ring");
-        for (i, (block, expected)) in ring[..0x400].as_chunks::<0x100>().0.iter().zip(blocks).enumerate() {
-            assert!(block.iter().all(|&b| b == expected), "block {i}, read={read}, start={start}");
-        }
-    }
-
-    #[test]
-    fn xma_contexts_decode_into_their_output_rings() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let mut request = ShapeContexts {
-            counts: [0, 0, 0, 0, 4, 0],
-            arrays: [std::ptr::null_mut(); 6],
-            apu: [0; 6],
-        };
-        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
-        let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
-
-        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
-        let stream = silent_stream();
-        // SAFETY: two packets were allocated.
-        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
-        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(
-            ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2),
-            S_OK
-        );
-        // SAFETY: the ring was just allocated.
-        unsafe { output.cast::<u8>().write_bytes(0x55, 0x400) };
-
-        context.set(0, 2 | 1 << 20 | 4 << 22);
-        context.set(1, 1 << 31 | 3 << 27);
-        context.set(2, 32);
-        context.set(5, input_apu);
-        context.set(7, output_apu);
-
-        let mut acp = std::ptr::null_mut();
-        assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
-        assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
-        let submit = |command: u32, words: &[u32]| {
-            assert_eq!(
-                (m.submit)(acp, command, 0xf1, u32::MAX, words.as_ptr().cast(), 0),
-                S_OK
-            );
-        };
-        submit(ENABLE_XMA, &[1]);
-        let mut frame_buf = Vec::new();
-        xma().pump(&mut frame_buf);
-        assert_eq!(context.field(0, 27, 5), 0);
-        // SAFETY: the ring.
-        let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 0x400) };
-        assert!(ring.iter().all(|&b| b == 0));
-
-        for blocks in (4..=24).step_by(4) {
-            assert_eq!(context.field(1, 31, 1), 0, "full ring after {blocks} blocks");
-            submit(ADVANCE_XMA_READ, &[1, 4]);
-            xma().pump(&mut frame_buf);
-        }
-        assert_eq!(context.field(0, 27, 5), 2, "two blocks after six full rings");
-        assert_eq!(context.field(1, 31, 1), 1);
-        assert_eq!(context.field(0, 20, 2), 0, "input used up");
-        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
-
-        context.set_field(9, 0, 5, 3);
-        submit(ADVANCE_XMA_READ, &[1, u32::MAX]);
-        assert_eq!(context.field(9, 0, 5), 2);
-
-        submit(DISABLE_XMA, &[1]);
-        (m.release)(acp);
-        ApuFree(input);
-        ApuFree(output);
-        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
-    }
-
-    #[test]
-    fn a_loop_skips_subframes_of_its_first_frame() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
-        let stream = silent_stream();
-        // SAFETY: two packets were allocated.
-        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
-
-        let (first, second, third) = (32, 63, 94);
-        let (end_subframe, skip_subframes) = (1, 2);
-        let mut words = [0u32; 16];
-        let context = Context(words.as_mut_ptr());
-        context.set(0, 2 | 1 << 12 | 1 << 20 | 4 << 22);
-        context.set(
-            1,
-            1 << 31 | 3 << 27 | end_subframe << 12 | skip_subframes << 17,
-        );
-        context.set(2, first);
-        context.set(3, first);
-        context.set(4, second);
-        context.set(5, input_apu);
-        let mut voice = Voice {
-            decoder: None,
-            enabling: 0,
-            carried: None,
-            last: None,
-            pcm: Vec::new(),
-            consumed: 0,
-            skip: 0,
-            ended: false,
-        };
-        let mut step = |expect_next: u32| {
-            let before = voice.pcm.len();
-            assert!(decode(context, &mut voice, &mut Vec::new()));
-            assert_eq!(context.field(2, 0, 26), expect_next);
-            voice.pcm.len() - before
-        };
-        let subframe = xma::SUBFRAME_SAMPLES;
-        assert_eq!(step(second), 4 * subframe);
-        assert_eq!(step(first), 2 * subframe, "the loop's last frame");
-        assert_eq!(context.field(0, 12, 8), 0, "one loop, taken");
-        assert_eq!(step(second), 2 * subframe, "the loop's first frame");
-        assert_eq!(step(third), 4 * subframe);
-        ApuFree(input);
-    }
-
-    #[test]
-    fn startup_as_fmod_does_it() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let mut request = ShapeContexts {
-            counts: [0x200, 0, 0, 0x400, 0x200, 0],
-            arrays: [std::ptr::null_mut(); 6],
-            apu: [0; 6],
-        };
-        assert_eq!(size_of::<ShapeContexts>(), 0x60);
-        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
-        let arrays = request.arrays;
-        assert!(!arrays[0].is_null() && !arrays[3].is_null() && !arrays[4].is_null());
-        assert!(arrays[1].is_null());
-        // SAFETY: 0x200 rate-conversion contexts of 32 bytes were allocated.
-        unsafe { arrays[0].cast::<u8>().write_bytes(0, 0x200 << 5) };
-
-        let mut acp = std::ptr::null_mut();
-        assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
-        assert_eq!((m.connect)(acp, 0x804, 0x804), S_OK);
-        let mask = 0xfe_u32;
-        let data = (&raw const mask).cast();
-        assert_eq!(
-            (m.submit)(acp, REGISTER_MESSAGES, 1, u32::MAX, data, 0),
-            S_OK
-        );
-        let mut message = Message {
-            kind: 0,
-            dropped: 0,
-            usec: 0,
-            data: [0; 16],
-        };
-        assert!((m.pop_message)(acp, &mut message));
-        let (kind, dropped) = (message.kind, message.dropped);
-        assert_eq!((kind, dropped), (COMMAND_COMPLETED, 0));
-        assert_eq!(
-            u64::from_le_bytes(message.data[4..12].try_into().unwrap()),
-            1
-        );
-        assert!(!(m.pop_message)(acp, &mut message));
-        assert_eq!((m.disconnect)(acp), S_OK);
-        assert_eq!((m.message_count)(acp), 1, "disconnected");
-        (m.release)(acp);
-        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 }

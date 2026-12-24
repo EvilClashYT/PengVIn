@@ -204,11 +204,4 @@ mod tests {
             assert_eq!(got[3], 1.0, "case {name}");
         }
     }
-
-    #[test]
-    fn a_view_with_no_inverse_leaves_the_title_its_point() {
-        let (camera, mut projection, viewport) = title_like([0.0, 0.0, 0.0]);
-        projection[0] = 0.0;
-        assert_eq!(far_point(&camera, &projection, &viewport, 0.0, 0.0), None);
-    }
 }

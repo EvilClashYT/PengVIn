@@ -13,11 +13,11 @@ members = [
     "mods/wasted-extender",
 ]
 # Fixtures are standalone crates built on demand by integration tests;
-# example-mod stays standalone to demonstrate out-of-tree native mod builds.
-exclude = ["tests/fixtures", "mods/example-mod"]
+# the example mods stay standalone to demonstrate out-of-tree native mod builds.
+exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -44,8 +44,8 @@ pengvin-win32 = { path = "crates/pengvin-win32" }
 pengvin-linux = { path = "crates/pengvin-linux" }
 rico = { path = "crates/rico" }
 pengvin-probe = { path = "crates/pengvin-probe" }
-pengvin-profile = { path = "crates/pengvin-profile" }
-pengvin-gui = { path = "crates/pengvin-gui" }
+pengvin-profile = { path = "crates/pengvin-profile", default-features = false }
+pengvin-gui = { path = "crates/pengvin-gui", default-features = false }
 
 # External crates
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
@@ -74,6 +74,8 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # files with cc (no network, no processes).
 libdeflater = "=1.26.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# BC1, BC2, BC3 and BC7 blocks to pixels (MIT), no dependencies.
+bcdec_rs = "0.2.1"
 # BCPack, AVX2 with a scalar fallback (MIT OR Apache-2.0). Its output must stay the decoder's own.
 fast-bcpack = "=0.2.0"
 # The splash logo; text and raster images off, it is paths only.
@@ -108,19 +110,41 @@ todo = "warn"
 unimplemented = "warn"
 let_underscore_future = "warn"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
+debug = false
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+
+[profile.release.package."*"]
+codegen-units = 1
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 1
+
+[profile.release.package.pengvin-experiments]
+opt-level = 1
+
+[profile.release.package.pengvin-gui]
+opt-level = "s"
+debug = false
+
+[profile.release.package.pengvin-link]
+opt-level = 1
 
 [profile.quick]
 inherits = "release"
 lto = "off"
 incremental = true
+
+[profile.quick.package.pengvin-gui]
+opt-level = 1
 
 # The profiling build: release code generation plus the probes
 # (`cargo profiling run --profiling`), in its own folder.

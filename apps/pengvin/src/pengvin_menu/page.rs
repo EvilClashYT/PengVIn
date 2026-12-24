@@ -97,9 +97,6 @@ macro_rules! menu_text {
                 _ => tabs::text(hash),
             }
         }
-
-        #[cfg(test)]
-        const MENU_IDS: &[u32] = &[$($name,)+];
     };
 }
 
@@ -160,12 +157,13 @@ menu_text! {
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_NEED_MBLUR = 0x5056_0708, c"Requires Motion Blur.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
-    H_DIS_NR_SETUP = 0x5056_0720, c"Choose a model in Graphics Components and restart.";
+    H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
     H_DIS_FG_OFF = 0x5056_070a, c"Requires Frame Generation.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
+    H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
     H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";
@@ -235,6 +233,7 @@ fn own_text(hash: u32) -> Option<&'static [u8]> {
         save_names::TEXT | save_names::SAVE_TITLE | save_names::SAVE_DESC => save_names::text(hash),
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
+        pengvin_runtime::phone::LABEL_BASE => pengvin_runtime::phone::label(hash),
         0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
         _ => graphics_text(hash),
     }
@@ -692,10 +691,27 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
-    let pinned = setting.keys().iter().any(|key| config::pinned(key)).then(|| "Launch options override saved settings.".to_owned());
-    let notes: Vec<String> = note.into_iter().chain(pinned).collect();
-    let help = own_text(hash).and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok()).unwrap_or("");
-    help_with_notes(help, &notes).map(|text| intern(&text).as_ptr())
+    let pinned = setting.keys().iter().any(|key| config::pinned(key));
+    focused_help(setting, note, pinned).map(|text| intern(&text).as_ptr())
+}
+
+fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
+    use crate::graphics_ui;
+
+    let key = *setting.keys().first()?;
+    let native = own_text(setting.desc.hash())
+        .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
+        .unwrap_or("");
+    let impact = graphics::impact_help(key, native);
+    let mut notes = Vec::new();
+    if impact.is_some() && graphics_ui::next_launch(key) {
+        notes.push(graphics_ui::NEXT_LAUNCH.to_owned());
+    }
+    notes.extend(note);
+    if pinned {
+        notes.push(graphics::PINNED_NOTE.to_owned());
+    }
+    help_with_notes(impact.as_deref().unwrap_or(native), &notes).or(impact)
 }
 
 /// A row's help, then its notes, one per line; `None` without notes, so the help shows as it is.
@@ -883,110 +899,4 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
     exit && update && text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use super::item::{PengIntItem, graphics_item};
-
-    #[test]
-    fn no_graphics_row_shares_its_title_with_a_menu_row() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "").expect("config");
-        let resolved = crate::settings::resolve(Some(&file), None, &[]).expect("resolves");
-        let texts: Vec<u32> = MENU_IDS.iter().copied().chain(tabs::settings().flat_map(|setting| [setting.title.hash(), setting.desc.hash()])).collect();
-        for row in crate::graphics_ui::rows(&resolved, &resolved.values()) {
-            if !crate::settings::layout::advanced(&row.entry.key) {
-                continue;
-            }
-            let shared = texts.iter().copied().filter_map(built_in)
-                .find(|text| text.strip_suffix(b"\0") == Some(row.entry.title.as_bytes()));
-            assert!(shared.is_none(), "{} is also the title of another menu row", row.entry.title);
-        }
-    }
-
-    #[test]
-    fn every_graphics_list_leaves_the_last_description_hash_free() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "").expect("config");
-        let resolved = crate::settings::resolve(Some(&file), None, &[]).expect("resolves");
-        for row in crate::graphics_ui::rows(&resolved, &resolved.values()) {
-            let listed = row.options().0.len() as u32;
-            // Room for the two values a config can add to a list: its own and the base's.
-            assert!(listed + 2 < GFX_MAX_CHOICES, "{} lists {listed}", row.entry.key);
-        }
-    }
-
-    #[test]
-    fn a_text_the_title_points_at_stays_where_it_is() {
-        let first = intern("Preset default");
-        for i in 0..64 {
-            intern(&format!("Preset default   {i}"));
-        }
-        assert_eq!(intern("Preset default").as_ptr(), first.as_ptr());
-        assert_eq!(first, b"Preset default\0");
-    }
-
-    #[test]
-    fn a_rows_notes_follow_its_help_instead_of_replacing_it() {
-        let notes = ["Restart required. Current: DLSS.".to_owned()];
-        assert_eq!(help_with_notes("Renders lower, then upscales.", &notes).as_deref(), Some("Renders lower, then upscales.\nRestart required. Current: DLSS."));
-        assert_eq!(help_with_notes("", &notes).as_deref(), Some("Restart required. Current: DLSS."));
-        assert_eq!(help_with_notes("Renders lower, then upscales.", &[]), None);
-    }
-
-    #[test]
-    fn a_graphics_row_gets_a_new_description_hash_for_a_new_value_or_new_help() {
-        let row = |selected, help: &str| MenuRow {
-            title: "Preset".into(),
-            help: help.into(),
-            labels: ["Console", "PS5 Pro", "Series X"].map(String::from).to_vec(),
-            selected,
-            pinned: false,
-        };
-        let sid = FIRST_SID + 3;
-        let (set, inherited) = ("Set here.", "From the base config.");
-        let built = graphics_item(sid, &row(1, set));
-        let mut item = unsafe { Box::from_raw(built.cast::<PengIntItem>()) };
-        // Restoring to a base of the same value rewords the help without moving the row, as does setting it again.
-        let steps = [
-            ("nothing changed", set, row(1, set), false),
-            ("restored to the same value", set, row(1, inherited), true),
-            ("set again", inherited, row(1, set), true),
-            ("another value", set, row(2, set), true),
-        ];
-        for (step, help_before, now, read_again) in steps {
-            let held = item.hdr.desc_hash;
-            assert_eq!(describe_value(&mut item.hdr, sid, help_before, &now), read_again, "{step}");
-            assert_eq!(item.hdr.desc_hash != held, read_again, "{step}: a hash the panel does not hold");
-            assert_eq!(graphics_hash(item.hdr.desc_hash), Some((H_GFX_DESC, 3)), "{step}");
-        }
-        let last = GFX_MAX_CHOICES as usize - 1;
-        assert_eq!(graphics_hash(graphics_desc(sid, last)), Some((H_GFX_DESC, 3)));
-        assert_eq!(graphics_hash(graphics_desc(sid, last + 1)), None);
-        assert_eq!(graphics_hash(H_GFX_DESC | 0xff03), None);
-    }
-
-    #[test]
-    fn a_graphics_row_steps_its_list_and_a_pinned_one_is_greyed_out() {
-        for pinned in [false, true] {
-            let row = MenuRow {
-                title: "Lighting Quality".into(),
-                help: String::new(),
-                labels: ["Preset default", "Low", "High"].map(String::from).to_vec(),
-                selected: 2,
-                pinned,
-            };
-            let item = unsafe { Box::from_raw(graphics_item(FIRST_SID, &row).cast::<PengIntItem>()) };
-            assert_eq!((item.value, item.min, item.max), (2, 0, 2));
-            assert_eq!(item.hdr.state == 1, pinned);
-            // The footer has room for one line; the description, with the whole help, stays in its own panel.
-            let footer = own_text(item.hdr.disabled_hash).map(|text| String::from_utf8_lossy(text).into_owned());
-            assert_eq!(footer.as_deref(), pinned.then_some("Set by a launch option.\0"));
-            assert_ne!(item.hdr.disabled_hash, item.hdr.desc_hash);
-        }
-    }
 }

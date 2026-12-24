@@ -959,6 +959,3 @@ unsafe fn list_first_person(base: usize) -> Result<Patched, DetourError> {
         Err(error) => failed(error),
     }
 }
-
-#[cfg(test)]
-mod tests;

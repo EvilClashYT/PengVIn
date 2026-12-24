@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod mem;
 pub mod holds;
 pub mod entries;
+pub mod lap;
 pub mod limits;
 pub mod locks;
 pub mod memory;
@@ -298,6 +299,7 @@ pub struct Recording {
     pub facts: HashMap<String, facts::FactDef>,
     gpu_stamps: bool,
     card: OnceLock<card::Card>,
+    asked: OnceLock<(u64, u64)>,
     pub ended: u64,
     symbols: OnceLock<Symbols>,
     sampled: OnceLock<Sampled>,
@@ -409,7 +411,7 @@ impl Recording {
         let gpu_stamps = facts.get("stamps").is_some_and(|def| {
             reader.blocks(schema::FACT_KINDS + def.code).any(|entry| entry.count > 0)
         });
-        Ok(Self {
+        let mut recording = Self {
             path: path.to_path_buf(),
             reader,
             meta,
@@ -425,13 +427,54 @@ impl Recording {
             facts,
             gpu_stamps,
             card: OnceLock::new(),
+            asked: OnceLock::new(),
             ended,
             symbols: OnceLock::new(),
             sampled: OnceLock::new(),
             labels: OnceLock::new(),
             deep: OnceLock::new(),
             bare: OnceLock::new(),
-        })
+        };
+        if recording.in_turns() {
+            let recorded = recording.recorded();
+            recording.frames.retain(|frame| {
+                let after = recorded.partition_point(|&(from, _)| from <= frame.at);
+                after.checked_sub(1).is_some_and(|at| frame.at + frame.took <= recorded[at].1)
+            });
+        }
+        Ok(recording)
+    }
+
+    pub fn in_turns(&self) -> bool {
+        self.meta.get("sampled").is_some_and(|sampled| sampled == schema::IN_TURNS)
+    }
+
+    pub fn instruments(&self) -> Vec<(bool, u64, u64)> {
+        let Some(rows) = self.table("instruments", 0, u64::MAX) else {
+            return Vec::new();
+        };
+        let (on, took) = (self.column("instruments", &rows, "on"), self.column("instruments", &rows, "took"));
+        (0..rows.len()).map(|i| (on[i] != 0, rows.t[i], rows.t[i] + took[i])).collect()
+    }
+
+    fn recorded(&self) -> Vec<(u64, u64)> {
+        let instruments = self.instruments();
+        let on = instruments.iter().enumerate().filter(|(_, (on, ..))| *on);
+        on.map(|(i, &(.., turned))| (turned, instruments[i + 1..].iter().find(|(on, ..)| !on).map_or(self.ended, |&(_, began, _)| began))).collect()
+    }
+
+    pub fn losses(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(lost) = self.sample_loss_ceiling() {
+            out.push(format!("up to {:.1}% of cpu samples lost across the run; the same ring also carries faults and tagged ops", lost * 100.0));
+        }
+        if self.fact("lost_events") > 0 {
+            out.push(format!("{} events were lost over the run: spans and waits are short", text::grouped(self.fact("lost_events"))));
+        }
+        if self.fact("lost_switches") > 0 {
+            out.push(format!("{} scheduling records were lost over the run: the times on cpu and blocked are off around them", text::grouped(self.fact("lost_switches"))));
+        }
+        out
     }
 
     pub fn bare(&self) -> &[(u64, bool)] {
@@ -557,6 +600,14 @@ impl Recording {
         self.names.get(&(NAME_PROGRAM, hash)).map(String::as_str)
     }
 
+    pub fn only(&self, from: u64, to: u64) {
+        let _ = self.asked.set((from, to));
+    }
+
+    pub(crate) fn asked(&self) -> (u64, u64) {
+        self.asked.get().copied().unwrap_or((0, u64::MAX))
+    }
+
     pub fn card(&self) -> &card::Card {
         self.card.get_or_init(|| card::Card::read(self))
     }
@@ -565,7 +616,8 @@ impl Recording {
         let Some(sites) = self.sites.iter().position(|site| site.name == name) else {
             return 0;
         };
-        let Some(rows) = self.table("counters", 0, u64::MAX) else {
+        let (from, to) = self.asked();
+        let Some(rows) = self.table("counters", from, to) else {
             return 0;
         };
         let def = &self.facts["counters"];

@@ -73,6 +73,9 @@ pub fn context(recording: &Recording) -> BTreeMap<String, String> {
             out.insert(key.clone(), value.clone());
         }
     }
+    if let Some(hz) = recording.meta.get("sample_hz") {
+        out.insert("profiling.sample_hz".to_owned(), hz.clone());
+    }
     for ((space, _), text) in &recording.names {
         if *space == NAME_CONTEXT
             && let Some((key, value)) = text.split_once('=')
@@ -105,8 +108,8 @@ pub fn header(recording: &Recording) -> String {
     let get = |key: &str| context.get(key).map(String::as_str).filter(|value| !value.is_empty());
     let mut out = String::new();
     let run = recording.meta.get("run").map_or("?", String::as_str);
-    let frames = recording.frames.len();
-    let _ = writeln!(out, "run {run} · commit {} · {frames} frames in {}", get("commit").unwrap_or("?"), length(recording.ended));
+    let frames = format!("{} {}", recording.frames.len(), if recording.in_turns() { "recorded frames" } else { "frames" });
+    let _ = writeln!(out, "run {run} · commit {} · {frames} in {}", get("commit").unwrap_or("?"), length(recording.ended));
     let mut machine = Vec::new();
     if let Some(cpu) = get("machine.cpu") {
         machine.push(match get("machine.threads") {

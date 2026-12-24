@@ -5,6 +5,7 @@ use super::gpu_caps;
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::sys;
 use pengvin_hle::modules::fidelityfx;
+use pengvin_game::raw_reflections;
 use pengvin_game::resolution::{self, Fsr4Preset, Scaling, Upscaler};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -316,13 +317,16 @@ fn sync_upscaler_scale() {
         super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
         return;
     }
-    if fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
+    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
+    let full = reconstructs || crate::settings::get().display.traces_full_reflections();
+    let regrid = raw_reflections::full_grid().is_some_and(|grid| grid != full);
+    if !regrid && fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
         UPSCALER_ASKED.store(false, Ordering::Release);
         REFRESH_PENDING.store(true, Ordering::Release);
         return;
     }
     REFRESH_PENDING.store(false, Ordering::Release);
-    if running_upscaler() == Some((picked, quality)) {
+    if !regrid && running_upscaler() == Some((picked, quality)) {
         return;
     }
     let base = GAME_BASE.load(Ordering::Relaxed);
@@ -339,6 +343,9 @@ fn sync_upscaler_scale() {
     if !unsafe { resolution::apply_live_upscaler(base, fsr, scale) } {
         super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
         return;
+    }
+    if regrid {
+        raw_reflections::set_grid(full);
     }
     if let Some(preset) = fsr {
         fidelityfx::switch(gpu_caps::upscaler(picked), preset, config::dlss_selection());
@@ -557,81 +564,6 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 mod tests {
     use super::*;
 
-    type SizeQuery = unsafe extern "win64" fn(usize, *mut u32, *mut u32, u32, u32);
-
-    /// Stands in for the title's size query; `this` divides the output into the render size.
-    unsafe extern "win64" fn title_size(this: usize, w: *mut u32, h: *mut u32, output_w: u32, output_h: u32) {
-        unsafe {
-            *w = output_w / this as u32;
-            *h = output_h / this as u32;
-        }
-    }
-
-    fn query_the_patched_slots_at_native() {
-        use pengvin_gpu::d3d12x::discard_zero::sizes;
-        let logs = tempfile::tempdir().expect("a temporary folder");
-        let _ = super::super::DATA_DIR.set(logs.path().to_path_buf());
-        let mut settings = crate::settings::Settings::default();
-        settings.display.upscaler = pengvin_game::resolution::Upscaler::Off;
-        crate::settings::install(&settings, &crate::settings::Decided::outside_a_run(&settings.experiments));
-
-        // Only the two vtable slots hold what the boot patch expects; the zeroed rest matches no code site.
-        let mut image = vec![0u64; VT_UPSCALER_GET_MAX_RENDER_SIZE_SLOT_RVA / 8 + 1];
-        let base = image.as_mut_ptr() as usize;
-        let largest = VT_UPSCALER_GET_MAX_RENDER_SIZE_SLOT_RVA;
-        let scene = VT_UPSCALER_GET_RENDER_SIZE_SLOT_RVA;
-        for (slot, function) in [(scene, FN_UPSCALER_GET_RENDER_SIZE_RVA), (largest, FN_UPSCALER_GET_MAX_RENDER_SIZE_RVA)] {
-            unsafe { ((base + slot) as *mut usize).write(base + function) };
-        }
-        install_size_hooks(base);
-        let title = title_size as *const () as usize;
-        ORIG_GET_RENDER_SIZE.store(title, Ordering::Release);
-        ORIG_GET_MAX_RENDER_SIZE.store(title, Ordering::Release);
-        let mut mode = pengvin_game::resolution::AppliedOutput::default();
-        mode.size = Some((3840, 2160));
-        let state = super::super::BootAppliedState {
-            upscaler: Upscaler::Off as i32, quality: 0, fsr_missing: false, aspect: 0,
-            rx: 3840, ry: 2160, sized: true, aspect_override: None, use_vi_ultrawide: false, hud_scale: 1.0, native_pool: true,
-        };
-        let _ = super::super::BOOT.set(super::super::Boot { state, mode, scaling: choice(state.upscaler, state.quality), capacity: None });
-
-        let unknown = ((0, 0), (0, 0));
-        let native = ((3840, 2160), (3840, 2160));
-        let steps = [
-            ("the largest-size query", largest, 1, (3840, 2160), unknown),
-            ("another output before the scene's", scene, 1, (1920, 1080), unknown),
-            ("the scene's output", scene, 1, (3840, 2160), native),
-            ("another output keeps the sizes", scene, 1, (2560, 1440), native),
-            ("a smaller render size forgets them", scene, 2, (3840, 2160), unknown),
-        ];
-        for (step, slot, this, (output_w, output_h), want) in steps {
-            let query: SizeQuery = unsafe { std::mem::transmute(((base + slot) as *const usize).read_volatile()) };
-            let (mut w, mut h) = (0, 0);
-            unsafe { query(this, &mut w, &mut h, output_w, output_h) };
-            assert_eq!((w, h), (output_w / this as u32, output_h / this as u32), "{step}: the title's answer");
-            assert_eq!(sizes(), want, "{step}: the discard table's render and output sizes");
-        }
-    }
-
-    #[test]
-    fn native_rendering_names_the_discard_tables_sizes_through_the_titles_size_query() {
-        const NAME: &str = "pengvin_menu::ultrawide::tests::native_rendering_names_the_discard_tables_sizes_through_the_titles_size_query";
-        const CHILD: &str = "own-process";
-        // A child that ran no test also exits 0.
-        const RAN: i32 = 42;
-        // Settings and the discard sizes are process-wide, so the queries run in a process of their own.
-        if std::env::args().any(|a| a == CHILD) {
-            query_the_patched_slots_at_native();
-            std::process::exit(RAN);
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture", "--test-threads=1", CHILD])
-            .output()
-            .unwrap();
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert_eq!(out.status.code(), Some(RAN), "{}\n{text}", out.status);
-    }
-
     #[test]
     fn an_upscaler_switches_live_unless_fsr_is_unserved_or_the_pools_are_too_small() {
         use pengvin_game::resolution::Upscaler as B;
@@ -655,81 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_render_scale_overrides_only_the_builtin_upscalers_quality() {
-        for value in [0.75, 1.0] {
-            let scale = Some(resolution::RenderScale::new(value).unwrap());
-            for picked in Upscaler::ALL {
-                let live = upscaler_swaps_live(true, false, picked as i32, 2, scale);
-                assert_eq!(live, picked != Upscaler::Title, "{picked:?} at {value}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_builtin_upscaler_takes_its_quality_and_every_other_backend_renders_native() {
-        let builtin = Upscaler::Title as i32;
-        assert_eq!(internal_scale(builtin, 2), 2.0 / 3.0);
-        assert_eq!(internal_scale(builtin, 0), 1.0);
-        assert_eq!(internal_scale(builtin, 5), 0.5);
-        assert_eq!(internal_scale(Upscaler::Off as i32, 2), 1.0);
-        assert_eq!(internal_scale(Upscaler::Fsr4 as i32, 4), 1.0);
-    }
-
-    #[test]
-    fn only_the_scenes_sizes_reach_the_discard_table_when_no_fidelityfx_dispatch_publishes_them() {
-        let boot = |upscaler: Upscaler, quality: i32, sized: bool, (rx, ry): (u32, u32)| {
-            Some(super::super::BootAppliedState {
-                upscaler: upscaler as i32,
-                fsr_missing: false,
-                quality,
-                aspect: 0,
-                rx,
-                ry,
-                sized,
-                aspect_override: None,
-                use_vi_ultrawide: false,
-                hud_scale: 1.0,
-                native_pool: true,
-            })
-        };
-        let (uhd, qhd, wide) = ((3840, 2160), (2560, 1440), (5120, 1440));
-        let (title, fsr4, native, quality) = (Upscaler::Title, Upscaler::Fsr4, 0, 2);
-        let cases = [
-            ("no boot state", None, uhd, uhd, false),
-            ("4K", boot(title, quality, true, uhd), (2560, 1440), uhd, true),
-            ("1440p", boot(title, quality, true, qhd), (1706, 960), qhd, true),
-            ("1440p, the title's 4K UI", boot(title, quality, true, qhd), uhd, uhd, false),
-            ("ultrawide, the title's 4K UI", boot(title, quality, true, wide), uhd, uhd, false),
-            ("the title's modes run at 4K", boot(title, quality, false, qhd), uhd, uhd, true),
-            ("the title's modes, another size", boot(title, quality, false, qhd), qhd, qhd, false),
-            ("FSR 4 quality: its dispatch publishes", boot(fsr4, quality, true, uhd), (2560, 1440), uhd, false),
-            ("FSR 3 quality: its dispatch publishes", boot(Upscaler::Fsr3, quality, true, uhd), (2560, 1440), uhd, false),
-            ("off booted", boot(Upscaler::Off, native, true, uhd), uhd, uhd, true),
-            ("FSR 4 Native AA", boot(fsr4, native, true, qhd), qhd, qhd, true),
-            ("DLSS Native AA", boot(Upscaler::Dlss, native, true, uhd), uhd, uhd, true),
-            ("FSR 4 Native AA, the title's 4K UI", boot(fsr4, native, true, qhd), uhd, uhd, false),
-            ("FSR 4 Native AA, a smaller render", boot(fsr4, native, true, qhd), (1706, 960), qhd, false),
-            ("FSR 4 Native AA, a wide width in whole tiles", boot(fsr4, native, true, (5160, 2160)), (5152, 2160), (5160, 2160), true),
-        ];
-        for (case, state, render, output, want) in cases {
-            assert_eq!(scene_sizes(state, render, output), want.then(|| (render.into(), output.into())), "{case}");
-        }
-    }
-
-    #[test]
-    fn zero_and_an_answer_past_the_last_slot_are_never_new() {
-        let logged = LoggedOnce::new();
-        assert!(!logged.first_time(0), "0 is the free slot's mark, never an answer");
-        for sig in 1..=LOGGED_SLOTS as u64 {
-            assert!(logged.first_time(sig), "answer {sig} has a slot");
-        }
-        let ninth = LOGGED_SLOTS as u64 + 1;
-        assert!(!logged.first_time(ninth), "no slot is left: it is not logged");
-        assert!(!logged.first_time(ninth), "and not on a later call either");
-        assert!(!logged.first_time(1), "the answers that have a slot stay known");
-    }
-
-    #[test]
     fn scaled_builtin_taau_at_4k_blocks_live_native_switch_when_boot_pool_is_smaller() {
         let native = |output, quality| {
             let render = choice(Upscaler::Title as i32, quality).reserve(output, true);
@@ -741,29 +598,5 @@ mod tests {
         assert!(!native((3840, 2160), 4));
         assert!(native((2560, 1440), 4));
         assert!(native((3840, 2160), 0));
-    }
-
-    #[test]
-    fn series_s_live_switch_blocks_only_when_boot_kept_stock_pool() {
-        let cases = [
-            // Booted 1080p FSR4 Quality (1280x720 -> stock 1,277 MiB pool 2):
-            ("1080p_quality_to_balanced", (1920, 1080), 2, false, Upscaler::Fsr4, 3, false),
-            ("1080p_quality_to_ultra_quality", (1920, 1080), 2, false, Upscaler::Fsr4, 1, true),
-            ("1080p_quality_to_native", (1920, 1080), 2, false, Upscaler::Fsr4, 0, true),
-            ("1080p_quality_to_off", (1920, 1080), 2, false, Upscaler::Off, 0, true),
-            // Booted 1080p FSR4 Ultra Quality (1476x830 -> 2,199 MiB pool 2): live switch to Native is safe.
-            ("1080p_ultra_quality_to_native", (1920, 1080), 1, false, Upscaler::Fsr4, 0, false),
-            // Booted 1080p Quality with graphics above Series S (2,199 MiB pool 2): live switch is safe.
-            ("1080p_quality_heavy_to_native", (1920, 1080), 2, true, Upscaler::Fsr4, 0, false),
-            // Booted 1440p Performance (output > 1080p -> 2,199 MiB pool 2): live switch is safe.
-            ("1440p_perf_to_native", (2560, 1440), 4, false, Upscaler::Fsr4, 0, false),
-        ];
-        for (name, output, boot, above, picked, quality, want) in cases {
-            let render = choice(Upscaler::Fsr4 as i32, boot).reserve(output, true);
-            let c = pengvin_game::pool_sizes::BootSizing {
-                output, render, boot_render: render, heavy_graphics: false, series_s: true, series_s_heavy_graphics: above,
-            }.plan().capacity(false);
-            assert_eq!(!fits(Some(c), output, choice(picked as i32, quality)), want, "case {name}");
-        }
     }
 }

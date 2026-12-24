@@ -50,7 +50,7 @@ impl Requirements {
         if staged.len() != 2
             || staged.iter().any(|s| {
                 let opts = &s.recipe.options;
-                !matches!(s.recipe.program, super::Program::Title) || opts.mesh_rows || opts.variants.is_some()
+                !matches!(s.recipe.program, super::Program::Title) || opts.mesh_rows || opts.mesh_table || opts.variants.is_some()
             })
         {
             return None;

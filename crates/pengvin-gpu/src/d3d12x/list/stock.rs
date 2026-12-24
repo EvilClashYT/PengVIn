@@ -1,18 +1,46 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::sync::{LazyLock, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{self, VkCommandBuffer, VkCommandPool};
+use crate::fast_hash::FastHasher;
+use crate::vk::tape;
 
 const MAX_PENDING: usize = 512;
+const RESET_TOGETHER: usize = 32;
+const SPARE: usize = 16;
+const LOCAL_BATCH: usize = 4;
 const IDLE: Duration = Duration::from_secs(5);
+
+struct LocalCache(SmallVec<[(u32, VkCommandBuffer); LOCAL_BATCH]>);
+
+impl Drop for LocalCache {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = stock();
+        for (family, cmd) in self.0.drain(..) {
+            s.free.entry(family).or_default().push_back((cmd, now));
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_FREE: RefCell<LocalCache> = const { RefCell::new(LocalCache(SmallVec::new_const())) };
+}
 
 #[derive(Default)]
 struct Stock {
-    pools: HashMap<VkCommandBuffer, VkCommandPool>,
+    pools: HashMap<VkCommandBuffer, VkCommandPool, BuildHasherDefault<FastHasher<32>>>,
     free: BTreeMap<u32, VecDeque<(VkCommandBuffer, Instant)>>,
     used: Vec<(u32, VkCommandBuffer)>,
+    quiet: bool,
     stopping: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -26,9 +54,48 @@ fn stock() -> MutexGuard<'static, Stock> {
 }
 
 pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
+    let cached = LOCAL_FREE
+        .try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache
+                .0
+                .iter()
+                .rposition(|&(f, _)| f == family)
+                .map(|i| cache.0.swap_remove(i).1)
+        })
+        .ok()
+        .flatten();
+    if let Some(cmd) = cached {
+        return Some(cmd);
+    }
     let pending = {
         let mut s = stock();
-        if let Some((cmd, _)) = s.free.get_mut(&family).and_then(VecDeque::pop_back) {
+        let free = s.free.get_mut(&family).and_then(|free| {
+            let (cmd, _) = free.pop_back()?;
+            let mut extra = SmallVec::<[VkCommandBuffer; LOCAL_BATCH]>::new();
+            while extra.len() < LOCAL_BATCH - 1 && free.len() > SPARE {
+                if let Some((next, _)) = free.pop_back() {
+                    extra.push(next);
+                } else {
+                    break;
+                }
+            }
+            Some((cmd, extra, free.len()))
+        });
+        if let Some((cmd, extra, left)) = free {
+            let wake = left <= SPARE && s.quiet;
+            drop(s);
+            if !extra.is_empty() {
+                let _ = LOCAL_FREE.try_with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    for c in extra {
+                        cache.0.push((family, c));
+                    }
+                });
+            }
+            if wake {
+                USED.notify_one();
+            }
             return Some(cmd);
         }
         s.used.iter().rposition(|&(f, _)| f == family).and_then(|i| {
@@ -38,6 +105,7 @@ pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
     };
     let vk = backend::get()?;
     if let Some((cmd, pool)) = pending {
+        tape::cancel(cmd);
         if vk.reset_command_pool(pool) {
             return Some(cmd);
         }
@@ -48,6 +116,7 @@ pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
         vk.destroy_command_pool(pool);
         return None;
     };
+    let cmd = if vk.keeps_buffer_scopes() { cmd } else { tape::over(cmd) };
     stock().pools.insert(cmd, pool);
     Some(cmd)
 }
@@ -62,8 +131,11 @@ pub(in crate::d3d12x) fn give(family: u32, cmds: Vec<VkCommandBuffer>) {
             return;
         }
         if s.used.len() + cmds.len() <= MAX_PENDING {
-            let wake = s.used.is_empty();
+            let before = s.used.len();
             s.used.extend(cmds.into_iter().map(|cmd| (family, cmd)));
+            let wake = (before < RESET_TOGETHER && s.used.len() >= RESET_TOGETHER)
+                || s.free.get(&family).map_or(0, VecDeque::len) < SPARE;
+            s.quiet = !wake;
             drop(s);
             if wake {
                 USED.notify_one();
@@ -119,6 +191,7 @@ fn resetting() {
                 return;
             }
             let s = &mut *guard;
+            s.quiet = false;
             batch.extend(s.used.drain(..).filter_map(|(family, cmd)| s.pools.get(&cmd).map(|&pool| (family, cmd, pool))));
         }
         reset(&mut batch);
@@ -131,6 +204,7 @@ fn reset(batch: &mut Vec<(u32, VkCommandBuffer, VkCommandPool)>) {
         return;
     };
     batch.retain(|&(_, cmd, pool)| {
+        tape::cancel(cmd);
         if vk.reset_command_pool(pool) {
             return true;
         }
@@ -147,7 +221,10 @@ fn reset(batch: &mut Vec<(u32, VkCommandBuffer, VkCommandPool)>) {
         }
         for free in s.free.values_mut() {
             while let Some((cmd, _)) = free.pop_front_if(|&mut (_, since)| now.saturating_duration_since(since) >= IDLE) {
-                idle.extend(s.pools.remove(&cmd));
+                if let Some(pool) = s.pools.remove(&cmd) {
+                    tape::give_back(cmd);
+                    idle.push(pool);
+                }
             }
         }
     }
@@ -159,7 +236,13 @@ fn reset(batch: &mut Vec<(u32, VkCommandBuffer, VkCommandPool)>) {
 pub(super) fn destroy(cmds: &[VkCommandBuffer]) {
     let pools: Vec<VkCommandPool> = {
         let mut s = stock();
-        cmds.iter().filter_map(|cmd| s.pools.remove(cmd)).collect()
+        cmds.iter()
+            .filter_map(|&cmd| {
+                let pool = s.pools.remove(&cmd)?;
+                tape::give_back(cmd);
+                Some(pool)
+            })
+            .collect()
     };
     if let Some(vk) = backend::get() {
         for pool in pools {

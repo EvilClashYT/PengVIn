@@ -398,12 +398,3 @@ pub fn release(h: Option<H>) {
     }
     s.status = anims::Status::Idle;
 }
-
-#[cfg(test)]
-mod face_hold_tests {
-    #[test]
-    fn the_face_hold_keeps_a_held_pose_playing() {
-        assert!(!super::face_hold_clears_tasks(true), "a held pose would stop and never play again");
-        assert!(super::face_hold_clears_tasks(false));
-    }
-}

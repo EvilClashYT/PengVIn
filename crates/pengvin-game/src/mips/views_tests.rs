@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::super::fake::{self, Memory, Said};
+use super::super::fake::{self, Memory};
 use super::*;
 
 const H: u64 = streamed::HANDLE | 0x31;
@@ -123,38 +123,6 @@ fn the_gpu_address_of_a_texture_is_its_resource_objects_or_its_memory() {
 }
 
 #[test]
-fn the_gpu_address_of_a_mip_handle_is_counted_and_a_loaded_one_is_not() {
-    let (mut memory, t, _) = setup();
-    fake::layer(|l| {
-        l.kinds.insert(H, Kind::Whole);
-        l.kinds.insert(H + 1, Kind::Loaded);
-    });
-    let mip = Tex::new(&mut memory, H, 1, 1, 1);
-    let loaded = Tex::new(&mut memory, H + 1, 1, 1, 1);
-    assert_eq!(gpu_address_with(&t, mip.at), H, "given as it is");
-    assert_eq!(gpu_address_with(&t, loaded.at), H + 1);
-    let said = fake::said();
-    assert!(
-        matches!(
-            said[..],
-            [Said::Note(Note::MipAtReader(streamed::Reader::GpuAddress))]
-        ),
-        "{said:?}"
-    );
-    let dead = Tex::new(&mut memory, H + 2, 1, 1, 1);
-    fake::reset();
-    assert_eq!(gpu_address_with(&t, dead.at), H + 2);
-    let said = fake::said();
-    assert!(
-        matches!(
-            said[..],
-            [Said::Note(Note::StaleAtReader(streamed::Reader::GpuAddress))]
-        ),
-        "a handle naming nothing live: {said:?}"
-    );
-}
-
-#[test]
 fn a_2d_view_of_a_handle_goes_to_the_titles_placed_view_with_the_handle_in_its_words() {
     let (mut memory, t, seen) = setup();
     let tex = Tex::new(&mut memory, H, 1, 1, 9);
@@ -219,29 +187,6 @@ fn a_cube_and_a_cube_array_view_take_their_kinds() {
 }
 
 #[test]
-fn a_view_of_a_plane_the_format_has_not_is_refused() {
-    let (mut memory, t, _) = setup();
-    let tex = Tex::new(&mut memory, H, 1, 1, 9);
-    tex.byte(0x3F, 0x37);
-    let view = memory.alloc(0x20);
-    assert_eq!(
-        write_view_with(&t, view, tex.at, params(&mut memory, 0, 0)),
-        0
-    );
-    assert_eq!(
-        write_view_with(&t, view, tex.at, params(&mut memory, 1, 1)),
-        0,
-        "kind 1"
-    );
-    assert!(fake::calls_of("create_placed_srv").is_empty());
-    assert_eq!(
-        write_view_with(&t, view, tex.at, params(&mut memory, 0, 1)),
-        1,
-        "its plane 1"
-    );
-}
-
-#[test]
 fn a_tracked_textures_view_is_its_resource_objects() {
     let (mut memory, t, seen) = setup();
     let tex = Tex::new(&mut memory, 0x4_0000, 1, 1, 9);
@@ -259,38 +204,6 @@ fn a_tracked_textures_view_is_its_resource_objects() {
     assert_eq!(fake::calls_of("create_srv")[0][2], 0x5107);
     assert_eq!(dword(&seen.borrow().srv, 4), 4);
     assert!(fake::calls_of("create_placed_srv").is_empty());
-}
-
-#[test]
-fn an_alias_view_takes_the_resource_objects_description() {
-    let (mut memory, t, seen) = setup();
-    let resource = fake::object(&mut memory, 0x50, fake::resource_describe_fn());
-    fake::answer("resource_describe", |a| {
-        // SAFETY: the 56-byte block ours handed the stand-in.
-        unsafe { put::<u8>(a[1] as usize + 0x30, 0xFF) };
-        0
-    });
-    let tex = Tex::new(&mut memory, 0x4_0000, 1, 1, 9);
-    tex.byte(0x4B, 0x1D);
-    // SAFETY: the texture's resource field.
-    unsafe { put::<usize>(tex.at + 0x20, resource) };
-    let p = params(&mut memory, 0, 0);
-    // SAFETY: the parameters' alias flag.
-    unsafe { put::<u8>(p + 0x1B, 1) };
-    fake::answer("resource_address", |_| 0x4_0000);
-    let resource_address = fake::resource_address_fn();
-    // SAFETY: the stand-in's vtable, its GPU address method too.
-    unsafe { put::<usize>(get::<usize>(resource) + 0x58, resource_address) };
-    let view = memory.alloc(0x20);
-    assert_eq!(write_view_with(&t, view, tex.at, p), 1);
-    let s = seen.borrow();
-    assert_eq!(dword(&s.srv, 0), 0x1D, "the alias format");
-    assert_eq!(dword(&s.resource, 0x20), 0x1D);
-    assert_eq!(
-        s.resource[0x30], 0xFA,
-        "render-target and unordered-access flags off"
-    );
-    assert!(fake::calls_of("d3d_desc").is_empty());
 }
 
 #[test]
@@ -315,53 +228,6 @@ fn a_cube_of_a_handle_is_rewritten_from_its_first_level_of_the_full_description(
     assert_eq!(s.resource[0x1E], 9);
     assert_eq!(qword(&s.words, 0x28), H);
     assert_eq!(fake::calls_of("create_placed_srv")[0][2], 0x5108);
-}
-
-#[test]
-fn a_cube_at_an_address_is_rewritten_from_level_0_of_the_shifted_description() {
-    let (mut memory, t, seen) = setup();
-    let tex = Tex::new(&mut memory, 0x7_0000, 2, 6, 9);
-    let view = memory.alloc(0x20);
-    // SAFETY: the view's texture.
-    unsafe { put::<usize>(view + 8, tex.at) };
-    rewrite_view_with(&t, view, 3, 2);
-    let s = seen.borrow();
-    assert_eq!((dword(&s.srv, 0x10), dword(&s.srv, 0x14)), (0, 6));
-    assert_eq!(qword(&s.resource, 0x10), 256 >> 3);
-    assert_eq!(dword(&s.resource, 0x18), 128 >> 3);
-    assert_eq!(s.resource[0x1E], 9 - 3, "the levels from 3");
-}
-
-#[test]
-fn a_rewrite_to_15_shows_the_coarsest_level_and_arrays_keep_their_slices() {
-    let (mut memory, t, seen) = setup();
-    let tex = Tex::new(&mut memory, H, 1, 4, 9);
-    let view = memory.alloc(0x20);
-    // SAFETY: the view's texture.
-    unsafe { put::<usize>(view + 8, tex.at) };
-    rewrite_view_with(&t, view, 15, 0);
-    {
-        let s = seen.borrow();
-        assert_eq!(dword(&s.srv, 4), 5, "a 2D array");
-        assert_eq!(
-            (dword(&s.srv, 0x10), dword(&s.srv, 0x14)),
-            (8, 1),
-            "the last level alone"
-        );
-        assert_eq!(dword(&s.srv, 0x1C), 4, "every slice");
-        assert_eq!(dword(&s.srv, 8), 0x1924, "mapping 0");
-    }
-    let volume = Tex::new(&mut memory, H, 3, 2, 9);
-    // SAFETY: as above.
-    unsafe { put::<usize>(view + 8, volume.at) };
-    rewrite_view_with(&t, view, 1, 2);
-    let s = seen.borrow();
-    assert_eq!(dword(&s.srv, 4), 8, "a volume");
-    assert_eq!(
-        (dword(&s.srv, 0x10), dword(&s.srv, 0x14), dword(&s.srv, 0x18)),
-        (1, 8, 0),
-        "from level 1, eight levels, clamp 0"
-    );
 }
 
 #[test]

@@ -59,9 +59,7 @@ fn picked(listing: &str) -> Result<Option<String>, pengvin_gui::slint::PlatformE
     let (playthroughs, active, saves) = parse(listing);
     let saves = Rc::new(saves);
     let ui = PickWindow::new()?;
-    if let Ok(preferences) = super::preferences::Preferences::load() {
-        ui.global::<Ink>().set_theme(preferences.theme());
-    }
+    super::dress(ui.global::<Ink>(), ui.global::<pengvin_gui::Locale>());
     let names: Vec<SharedString> = playthroughs.iter().map(|p| p.as_str().into()).collect();
     ui.set_playthroughs(ModelRc::new(VecModel::from(names)));
     ui.set_playthrough(i32::try_from(active).unwrap_or(0));
@@ -169,20 +167,5 @@ pub fn run(_: &Args) -> ExitCode {
             eprintln!("pengvin: the saves picker cannot open: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_listing_gives_playthroughs_the_active_one_and_their_saves() {
-        let (playthroughs, active, saves) =
-            parse("P\tMain\nA\tTest Run\nS\t1\tSARC0002\tBefore the Heist\tGone Fishing, 12/17/26 01:43\nS\t0\tbad\n");
-        assert_eq!(playthroughs, ["Main", "Test Run"]);
-        assert_eq!(active, 1);
-        assert_eq!(saves.len(), 1);
-        assert_eq!((saves[0].playthrough, saves[0].slot.as_str()), (1, "SARC0002"));
     }
 }

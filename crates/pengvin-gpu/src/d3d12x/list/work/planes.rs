@@ -290,11 +290,10 @@ pub fn recompose(capture: &Path, output: Option<&Path>) -> Result<usize, Box<dyn
         .iter()
         .zip(&header.layers)
         .map(|(image, l)| Plane {
-            image,
-            space: if l.pq { Space::Pq } else { Space::Srgb },
             source: l.source,
             placement: l.placement,
             key: l.key,
+            ..Plane::new(image, if l.pq { Space::Pq } else { Space::Srgb })
         })
         .collect::<Vec<_>>();
     let actual = compose(ctx, &planes, &layout, &[], false, header.grade)?;

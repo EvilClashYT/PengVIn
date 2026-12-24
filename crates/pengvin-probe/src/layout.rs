@@ -66,6 +66,8 @@ pub struct Control {
     pub unclaimed: AtomicU32,
     pub bare: AtomicU32,
     pub bare_every: AtomicU32,
+    pub heavy: AtomicU32,
+    pub quiet: AtomicU32,
 }
 
 #[repr(C)]

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
-use pengvin_core::diagnostics::{Envelope, TEXT_LIMIT};
+use pengvin_core::diagnostics::{Envelope, Outcome, Payload, Stability, TEXT_LIMIT};
 use pengvin_link::Access;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,17 @@ impl Preferences {
     }
 
     pub fn changed(&self) -> bool {
-        self.consent != self.effective()
+        let effective = self.effective();
+        self.consent != effective || effective.stability && self.unasked("mods")
+    }
+
+    fn unasked(&self, permission: &str) -> bool {
+        self.manifest.as_ref().is_some_and(|accepted| {
+            manifest()
+                .fields
+                .difference(&accepted.fields)
+                .any(|(kind, _)| kind == permission)
+        })
     }
 
     pub fn effective(&self) -> Consent {
@@ -84,6 +94,7 @@ impl Preferences {
             match kind.as_str() {
                 "performance" => valid.performance = false,
                 "stability" => valid.stability = false,
+                "mods" => valid.mods = false,
                 "dumps" => valid.dumps = false,
                 _ => (),
             }
@@ -174,6 +185,7 @@ pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
     let mut db = open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut p = prefs(&tx)?;
+    let named = p.effective().mods;
     p.dismissed = true;
     if let Some((consent, epoch)) = choice {
         p.reviewed(epoch)?;
@@ -184,8 +196,9 @@ pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
     p.manifest = Some(manifest().clone());
     p.accepted = CHANNEL.to_owned();
     p.save(&tx)?;
+    let unnamed = named && !p.effective().mods;
     for kind in ["performance", "stability"] {
-        if !p.allows(kind) {
+        if !p.allows(kind) || unnamed && kind == "stability" {
             tx.execute("DELETE FROM reports WHERE kind=?1 AND attempted=0 AND status IN ('recording','queued','failed')", [kind])?;
             tx.execute(
                 "UPDATE reports SET status='unconfirmed',failure='' WHERE kind=?1 AND status IN ('queued','failed')",
@@ -328,6 +341,33 @@ pub(super) fn checkpoint(id: &str, body: &Envelope, finish: bool) -> Result<()> 
     }
     let bytes = encode(body)?;
     open()?.execute("UPDATE reports SET body=?2, status=CASE WHEN ?3 THEN 'queued' ELSE 'recording' END WHERE id=?1 AND status='recording' AND target=?4", params![id,bytes,finish,CHANNEL])?;
+    Ok(())
+}
+
+pub(super) fn settle(id: &str, explain: impl FnOnce(u64, &mut Stability) -> Result<()>) -> Result<()> {
+    let db = open()?;
+    let found = db
+        .query_row(
+            "SELECT created,body FROM reports WHERE id=?1 AND kind='stability' AND status='recording' AND target=?2",
+            [id, CHANNEL],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((created, body)) = found else {
+        return Ok(());
+    };
+    let mut body = decode(&body)?;
+    if let Payload::Stability(report) = &mut body.payload
+        && report.outcome == Outcome::Incomplete
+        && report.exit_code.is_none()
+        && report.signal.is_none()
+    {
+        explain(created, report)?;
+        db.execute(
+            "UPDATE reports SET body=?2 WHERE id=?1 AND status='recording'",
+            params![id, encode(&body)?],
+        )?;
+    }
     Ok(())
 }
 

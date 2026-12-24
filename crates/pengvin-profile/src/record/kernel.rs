@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::Duration;
 
 use pengvin_probe::facts::{self, Place};
@@ -103,9 +102,9 @@ fn symbols(fd: OwnedFd) -> Vec<(u64, String)> {
     out
 }
 
-pub fn open(pid: i32, asks: &[u8]) -> Result<Opened, String> {
+pub fn open(pid: i32, asks: &[u8], named: bool) -> Result<Opened, String> {
     use std::os::unix::process::CommandExt;
-    let helper = helper().ok_or("no kernel helper: `pengvin profiling install` puts one in with sudo")?;
+    let helper = helper().ok_or("no kernel helper: `cargo profiling profiling install` puts one in with sudo")?;
     let mut pair = [0i32; 2];
     // SAFETY: `socketpair` writes the two ints of `pair`.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
@@ -155,7 +154,10 @@ pub fn open(pid: i32, asks: &[u8]) -> Result<Opened, String> {
         .ok_or_else(|| format!("the kernel helper said: {text}"))?;
     let word = |key: &str| text.split_whitespace().find_map(|word| word.strip_prefix(key)).map(str::to_owned);
     let symbols = match word("symbols=").and_then(|at| at.parse::<usize>().ok()) {
-        Some(at) if at < fds.len() => symbols(fds.remove(at)),
+        Some(at) if at < fds.len() => {
+            let listed = fds.remove(at);
+            if named { symbols(listed) } else { Vec::new() }
+        }
         _ => Vec::new(),
     };
     let ring = fds.remove(0);
@@ -173,8 +175,18 @@ struct Ring {
     size: usize,
 }
 
-// SAFETY: the two mappings are this `Ring`'s alone, never unmapped, and valid from any thread.
+// SAFETY: the two mappings are this `Ring`'s alone, unmapped only on drop, and valid from any thread.
 unsafe impl Send for Ring {}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // SAFETY: `map` made these two mappings, of these sizes.
+        unsafe {
+            libc::munmap(self.consumer.cast(), PAGE);
+            libc::munmap(self.producer.cast_mut().cast(), PAGE + 2 * self.size);
+        }
+    }
+}
 
 impl Ring {
     fn map(opened: &Opened) -> Result<Self, String> {
@@ -251,7 +263,14 @@ pub struct Kept {
     pub records: AtomicU64,
 }
 
-pub fn run(shared: &Arc<Shared>, opened: Opened, pid: i32, kept: &Kept) {
+#[derive(Default)]
+pub struct Heard {
+    known: HashMap<u32, u32>,
+    rings: HashMap<String, u64>,
+    foreign: std::collections::HashSet<u32>,
+}
+
+pub fn run(shared: &Shared, opened: Opened, pid: i32, kept: &Kept, heard: &mut Heard, stop: &AtomicBool) {
     let mut ring = match Ring::map(&opened) {
         Ok(ring) => ring,
         Err(why) => {
@@ -261,14 +280,12 @@ pub fn run(shared: &Arc<Shared>, opened: Opened, pid: i32, kept: &Kept) {
     };
     let _links = opened.links;
     let start = shared.start.load(Relaxed);
-    let mut known: HashMap<u32, u32> = HashMap::new();
-    let mut rings: HashMap<String, u64> = HashMap::new();
-    let mut foreign: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let Heard { known, rings, foreign } = heard;
     let mut names = Rows::new(&schema::NAMES);
     let mut totals: HashMap<(u32, u64, u64), (u64, u64)> = HashMap::new();
     let mut window = 0u64;
     loop {
-        let stopping = shared.stop.load(Acquire);
+        let stopping = stop.load(Acquire);
         let offset = pengvin_probe::raw_ns() as i64 - monotonic() as i64;
         let at = |mono: u64| ((mono as i64 + offset) as u64).saturating_sub(start);
         let mut stream = |tid: u32| -> u32 {
@@ -354,7 +371,7 @@ pub fn run(shared: &Arc<Shared>, opened: Opened, pid: i32, kept: &Kept) {
     }
 }
 
-fn tracing_note(shared: &Arc<Shared>, why: &str) {
+fn tracing_note(shared: &Shared, why: &str) {
     let mut rows = Rows::new(&schema::SUMMARY);
     rows.row(&[], &["kernel", &format!("off: {why}")]);
     shared.write(&rows, 0, 0, 0);

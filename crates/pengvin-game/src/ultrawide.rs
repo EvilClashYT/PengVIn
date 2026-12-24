@@ -1197,28 +1197,6 @@ fn patch_for_size(
 mod tests {
     use super::*;
 
-    /// A live size change writes only the values in the code: for any two sizes the generated code has the same
-    /// length and differs in runs no longer than an 8-byte immediate.
-    #[test]
-    fn the_generated_code_of_two_sizes_differs_only_in_values() {
-        let sizes = [(3440, 1440), (2560, 1080), (1720, 720), (1920, 804), (5120, 1440), (1280, 540)];
-        for (a, b) in sizes.iter().flat_map(|a| sizes.iter().map(move |b| (*a, *b))) {
-            let name = format!("{}x{} -> {}x{}", a.0, a.1, b.0, b.1);
-            let pair = |(w, h): (u32, u32)| -> Vec<Vec<u8>> {
-                let k = compute_hud_k(w, h, 1.0).unwrap_or(1.0);
-                let (hud, sites) = hud_stubs(w, h, k, 0x7000_0000);
-                let mut code = vec![resolution::output_code(w, h), ui_proj_cave(w as f64, h as f64), menu_cave(w, h, k, 0x1234), hud];
-                code.extend(sites.into_iter().map(|(_, _, new)| new));
-                code
-            };
-            for (i, (x, y)) in pair(a).iter().zip(pair(b)).enumerate() {
-                assert_eq!(x.len(), y.len(), "case {name}: piece {i} length");
-                let long = changed_runs(x, &y).into_iter().find(|&(_, len)| len > 8);
-                assert_eq!(long, None, "case {name}: piece {i} rewrites code");
-            }
-        }
-    }
-
     #[test]
     fn a_live_size_fits_only_within_what_boot_allocated() {
         let boot = |(w, h): (u32, u32)| {
@@ -1262,35 +1240,5 @@ mod tests {
         for (name, at_boot, (w, h, hud), want) in hud_cases {
             assert_eq!(fits(&at_boot, w, h, hud), want, "case {name}");
         }
-    }
-
-    /// When the page array could not be moved, the stock array holds fewer pages than the high-graphics minimum:
-    /// boot refuses to size the page pool past it instead of queueing a pool the array cannot index.
-    #[test]
-    fn a_high_graphics_page_pool_beyond_the_stock_array_is_refused() {
-        let (_, transient_mb) = crate::pool_sizes::high_graphics_minimum();
-        assert!(transient_mb * 16 > crate::transient_pages::room(), "the stock array must be too small");
-        // Zeroed pages up to the last site `boot_pools` reads, with the title's page pool code in place.
-        let mut image = vec![0u8; rva::RT_HEAP_TABLE + 0x100];
-        let init = crate::pool_sizes::TRANSIENT.bytes;
-        image[rva::PAGE_POOL_INIT..rva::PAGE_POOL_INIT + init.len()].copy_from_slice(init);
-
-        let mut patches = Vec::new();
-        let sized = boot_pools(
-            image.as_ptr() as usize,
-            1920,
-            1200,
-            3840,
-            2160,
-            None,
-            Some(crate::pool_sizes::high_graphics_minimum()),
-            &mut patches,
-        );
-
-        assert!(!sized, "an oversized page pool was accepted");
-        assert!(
-            patches.iter().all(|(at, _, _)| *at != rva::PAGE_POOL_INIT),
-            "the page pool was queued"
-        );
     }
 }

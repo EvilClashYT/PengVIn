@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 fn small(size: u32) -> bool {
     size as u16 != 0
@@ -157,7 +158,13 @@ unsafe fn each_entry(job: usize, mut f: impl FnMut(Entry) -> Done<()>) -> Done<(
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x122CE0.
 pub(super) extern "win64" fn residency_update(job: u64) -> u64 {
-    stop(update(at(), job as usize))
+    let t = at();
+    let changes = pace::changes(job as usize);
+    let began = Instant::now();
+    let seq = stop(update(t, job as usize));
+    t.state.pace.spent(t.tick(), began.elapsed(), changes);
+    pace::hold_next(t);
+    seq
 }
 
 fn update(t: &At, job: usize) -> Done<u64> {
@@ -470,7 +477,11 @@ fn free_texture_va(t: &At, texture: u64, releases: &mut Vec<u64>) {
 
 /// In place of `tex_mip_release_levels_q(texinfo, entry)` 0x121C70.
 pub(super) extern "win64" fn release_levels(texinfo: u64, entry: u64) -> u64 {
-    release_levels_with(at(), texinfo as usize, Entry(entry as usize))
+    let t = at();
+    let began = Instant::now();
+    let released = release_levels_with(t, texinfo as usize, Entry(entry as usize));
+    t.state.pace.spent(t.tick(), began.elapsed(), 0);
+    released
 }
 
 fn release_levels_with(t: &At, texinfo: usize, entry: Entry) -> u64 {
@@ -577,7 +588,10 @@ fn drop_ready_with(t: &At, texinfo: usize, levels: u64) -> u64 {
 
 /// In place of `tex_mip_swap_in_levels(texinfo, entry)` 0x43C4BF0.
 pub(super) extern "win64" fn swap_in(texinfo: u64, entry: u64) -> u64 {
-    swap_levels(at(), texinfo as usize, Entry(entry as usize));
+    let t = at();
+    let began = Instant::now();
+    swap_levels(t, texinfo as usize, Entry(entry as usize));
+    t.state.pace.spent(t.tick(), began.elapsed(), 0);
     0
 }
 
@@ -590,7 +604,12 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
-    if cur != 0 && (n >= cur || n >= w) {
+    let moves = cur != 0 && (n >= cur || n >= w);
+    let next = if moves { entry.memory() } else { memory(texture) };
+    if streamed::is_handle(next) {
+        t.layer.make_now(next);
+    }
+    if moves {
         let old = memory(texture);
         let pitch = if n >= cur {
             // 0x43C4C78

@@ -15,7 +15,12 @@ pub struct Options {
 }
 
 static REGION: OnceLock<Region> = OnceLock::new();
-static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+#[repr(align(128))]
+struct Alone(AtomicBool);
+
+static WIRED: Alone = Alone(AtomicBool::new(false));
+static LOUD: Alone = Alone(AtomicBool::new(false));
 
 struct Held(Cell<bool>);
 
@@ -49,7 +54,18 @@ pub(crate) fn region() -> Option<&'static Region> {
 
 #[inline(always)]
 pub fn attached() -> bool {
-    ATTACHED.load(Relaxed)
+    LOUD.0.load(Relaxed)
+}
+
+#[inline(always)]
+pub fn wired() -> bool {
+    WIRED.0.load(Relaxed)
+}
+
+pub fn heavy(on: bool) {
+    if let Some(region) = REGION.get() {
+        region.control().heavy.store(u32::from(on), Release);
+    }
 }
 
 #[inline]
@@ -75,8 +91,9 @@ pub fn attach(fd: i32, options: Options) -> Result<(), String> {
     }
     let _ = REGION.set(region);
     boundary::start(options.expand)?;
+    LOUD.0.store(true, Release);
     calibrate();
-    ATTACHED.store(true, Release);
+    WIRED.0.store(true, Release);
     let control = REGION.get().expect("set above").control();
     control.attached.store(1, Release);
     Ok(())
@@ -144,7 +161,7 @@ pub(crate) fn claim() -> bool {
     let Some(region) = REGION.get() else {
         return false;
     };
-    if !attached() || block() != dummy() || REFUSED.try_with(Cell::get).unwrap_or(true) {
+    if !wired() || block() != dummy() || REFUSED.try_with(Cell::get).unwrap_or(true) {
         return block() != dummy();
     }
     if HELD.try_with(|_| ()).is_err() {
@@ -182,7 +199,7 @@ fn release() {
 }
 
 pub fn enter(name: &str) {
-    if !attached() || !claim() {
+    if !wired() || !claim() {
         return;
     }
     let header = block().cast::<Header>();
@@ -203,14 +220,16 @@ pub fn leave() {
 pub(crate) fn frame(number: u64) {
     if let Some(region) = REGION.get() {
         let control = region.control();
+        let quiet = control.quiet.load(Acquire) != 0;
+        if LOUD.0.swap(!quiet, Relaxed) == quiet {
+            boundary::count(!quiet);
+        }
         control.frame.store(number, Release);
         region.wake_frame();
         let every = u64::from(control.bare_every.load(Relaxed));
-        if let Some(stretch) = number.checked_div(every) {
-            let bare = stretch % 2 == 1;
-            if control.bare.swap(u32::from(bare), Relaxed) != u32::from(bare) {
-                crate::facts::Bare { frame: number, bare }.emit();
-            }
+        let bare = quiet || number.checked_div(every).is_some_and(|stretch| stretch % 2 == 1);
+        if control.bare.swap(u32::from(bare), Relaxed) != u32::from(bare) {
+            crate::facts::Bare { frame: number, bare }.emit();
         }
     }
 }

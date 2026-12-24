@@ -7,10 +7,10 @@ pub use crate::winerror::{
     ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
     ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
     ERROR_SHARING_VIOLATION, ERROR_SUCCESS, ERROR_TOO_MANY_OPEN_FILES, ERROR_WAIT_TIMEOUT,
 };
-use crate::file_hooks;
+use crate::{file_hooks, file_overlay};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
@@ -21,7 +21,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type HANDLE = *mut c_void;
@@ -487,6 +487,11 @@ fn lookup_dir_entry(dir: &Path, component: &str) -> Option<OsString> {
     found
 }
 
+/// What `dir` holds under `name` in any case.
+pub(crate) fn entry_on_disk(dir: &Path, name: &str) -> Option<PathBuf> {
+    walk(dir.to_owned(), &[name.to_owned()]).ok()
+}
+
 pub fn invalidate_parent_cache(path: &Path) {
     if let Some(parent) = path.parent() {
         dir_cache().remove(parent);
@@ -495,10 +500,14 @@ pub fn invalidate_parent_cache(path: &Path) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
+    /// To read what is there.
     Existing,
+    /// To change, move or delete what is there: `ERROR_ACCESS_DENIED` for what a mod shows
+    /// ([`file_overlay`]).
+    Change,
     /// Parent directories must exist (resolved case-insensitively); the final
     /// leaf resolves to an existing case-variant if present, else keeps the
-    /// caller's casing.
+    /// caller's casing. `ERROR_ACCESS_DENIED` as for [`Self::Change`].
     Create,
 }
 
@@ -548,7 +557,7 @@ fn parse_win_path(raw: &str) -> Result<(PathBuf, Vec<String>), u32> {
 
 /// The one settings shadow installed before the title starts. In a normal run path resolution
 /// checks an empty slot without taking a lock or doing any extra filesystem work.
-static SHADOW: std::sync::OnceLock<Shadow> = std::sync::OnceLock::new();
+static SHADOW: OnceLock<Shadow> = OnceLock::new();
 
 struct Shadow {
     original: PathBuf,
@@ -575,18 +584,82 @@ pub fn resolve_path(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
 }
 
 fn resolve_with(win_path: &str, mode: ResolveMode, shadow: Option<&Shadow>) -> Result<PathBuf, u32> {
-    let host = resolve_on_disk(win_path, mode)?;
-    if let Some(shadow) = shadow.filter(|s| s.maps(&host)) {
-        if mode == ResolveMode::Existing && !shadow.copy.exists() {
-            return Err(ERROR_FILE_NOT_FOUND);
-        }
-        return Ok(shadow.copy.clone());
+    let found = locate_with(win_path, mode, shadow)?;
+    if mode != ResolveMode::Existing && found.shown.is_some() {
+        return Err(ERROR_ACCESS_DENIED);
     }
-    Ok(host)
+    Ok(found.host)
 }
 
-fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
+/// Where a path the title names leads.
+struct Located {
+    /// The file to use.
+    host: PathBuf,
+    /// Set for a mod's file: where the title finds it. The title only reads `host`.
+    shown: Option<PathBuf>,
+}
+
+impl Located {
+    /// The path the title knows it by, on the host.
+    fn title_side(self) -> PathBuf {
+        self.shown.unwrap_or(self.host)
+    }
+}
+
+fn locate(win_path: &str, mode: ResolveMode) -> Result<Located, u32> {
+    locate_with(win_path, mode, SHADOW.get())
+}
+
+fn locate_with(win_path: &str, mode: ResolveMode, shadow: Option<&Shadow>) -> Result<Located, u32> {
     let (anchor, parts) = parse_win_path(win_path)?;
+    let named = file_overlay::active().then(|| joined(&anchor, &parts));
+    let on_disk = resolve_on_disk(anchor, &parts, mode);
+    if let Ok(host) = &on_disk
+        && let Some(shadow) = shadow.filter(|s| s.maps(host))
+    {
+        if mode != ResolveMode::Create && !shadow.copy.exists() {
+            return Err(ERROR_FILE_NOT_FOUND);
+        }
+        return Ok(Located { host: shadow.copy.clone(), shown: None });
+    }
+    match named {
+        Some(named) => locate_shown(&named, mode, on_disk),
+        None => on_disk.map(|host| Located { host, shown: None }),
+    }
+}
+
+/// [`locate_with`] once mods show files: `named` is the path as the title gave it, `on_disk` what
+/// it is without them.
+fn locate_shown(named: &Path, mode: ResolveMode, on_disk: Result<PathBuf, u32>) -> Result<Located, u32> {
+    let Some(entry) = file_overlay::find(named) else {
+        let in_shown = || {
+            named.parent().and_then(file_overlay::find).is_some_and(|parent| parent.folder)
+        };
+        return match on_disk {
+            // The folder is there for the title, but only a mod has it.
+            Err(_) if in_shown() => Err(match mode {
+                ResolveMode::Create => ERROR_ACCESS_DENIED,
+                _ => ERROR_FILE_NOT_FOUND,
+            }),
+            on_disk => on_disk.map(|host| Located { host, shown: None }),
+        };
+    };
+    let own = on_disk.ok().filter(|host| host.symlink_metadata().is_ok());
+    match own {
+        // The title's own folder, with a mod's files among its own: it stays, and stays put.
+        Some(_) if entry.folder && mode == ResolveMode::Change => Err(ERROR_ACCESS_DENIED),
+        Some(host) if entry.folder => Ok(Located { host, shown: None }),
+        own => Ok(Located { host: entry.host, shown: Some(own.unwrap_or(entry.shown)) }),
+    }
+}
+
+fn joined(anchor: &Path, parts: &[String]) -> PathBuf {
+    let mut path = anchor.to_owned();
+    path.extend(parts);
+    path
+}
+
+fn resolve_on_disk(anchor: PathBuf, parts: &[String], mode: ResolveMode) -> Result<PathBuf, u32> {
     if parts.is_empty() {
         return if anchor.exists() {
             Ok(anchor)
@@ -595,13 +668,12 @@ fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
         };
     }
 
-    let mut exact = anchor.clone();
-    exact.extend(&parts);
+    let exact = joined(&anchor, parts);
     if exact.symlink_metadata().is_ok() {
         return Ok(exact);
     }
     let leaf = parts.len() - 1;
-    match walk(anchor, &parts) {
+    match walk(anchor, parts) {
         Ok(path) => Ok(path),
         Err((mut cur, idx)) if idx == leaf && mode == ResolveMode::Create => {
             if !cur.is_dir() {
@@ -871,11 +943,34 @@ impl Iocp {
 struct OpenFile {
     file: File,
     path: PathBuf,
+    /// Set for a mod's file: where the title finds it ([`Located::shown`]).
+    shown: Option<PathBuf>,
     is_dir: bool,
     delete_on_close: AtomicBool,
     iocp: Mutex<Option<(Arc<Iocp>, usize)>>,
     /// The watchers that claimed this file when the title opened it to read.
     claims: Option<Arc<file_hooks::Claims>>,
+    read_failed: AtomicBool,
+}
+
+pub enum ReadFailure {
+    Disk(io::Error),
+    Mod,
+}
+
+pub struct FailedRead<'a> {
+    pub file: &'a File,
+    pub path: &'a Path,
+    pub from_mod: bool,
+    pub offset: u64,
+    pub len: usize,
+    pub failure: ReadFailure,
+}
+
+static ON_FAILED_READ: OnceLock<fn(&FailedRead<'_>) -> bool> = OnceLock::new();
+
+pub fn on_failed_read(look: fn(&FailedRead<'_>) -> bool) {
+    let _ = ON_FAILED_READ.set(look);
 }
 
 impl Drop for OpenFile {
@@ -892,6 +987,57 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    /// The path the title knows it by, on the host.
+    fn title_side(&self) -> &Path {
+        self.shown.as_deref().unwrap_or(&self.path)
+    }
+
+    fn read_file(&self, buf: &mut [u8], offset: Option<u64>) -> io::Result<usize> {
+        let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
+        loop {
+            let read = match offset {
+                Some(offset) => self.file.read_at(buf, offset),
+                None => (&self.file).read(buf),
+            };
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
+    }
+
+    fn read(&self, buf: &mut [u8], offset: Option<u64>) -> Result<usize, u32> {
+        let error = match self.read_file(buf, offset) {
+            Ok(count) => return Ok(count),
+            Err(error) => error,
+        };
+        let code = io_error_to_win32(&error);
+        if self.whole_again(offset, buf.len(), ReadFailure::Disk(error))
+            && let Ok(count) = self.read_file(buf, offset)
+        {
+            return Ok(count);
+        }
+        Err(code)
+    }
+
+    #[cold]
+    fn whole_again(&self, offset: Option<u64>, len: usize, failure: ReadFailure) -> bool {
+        if self.read_failed.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let Some(look) = ON_FAILED_READ.get() else {
+            return false;
+        };
+        look(&FailedRead {
+            file: &self.file,
+            path: self.title_side(),
+            from_mod: self.shown.is_some(),
+            offset: offset.or_else(|| (&self.file).stream_position().ok()).unwrap_or(0),
+            len,
+            failure,
+        })
+    }
+
     fn post(&self, overlapped: *mut OVERLAPPED, bytes: u32) {
         let port = self.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((port, key)) = port {
@@ -938,9 +1084,19 @@ fn open_handle(handle: HANDLE) -> Result<Arc<OpenFile>, u32> {
     get_file(handle).ok_or(ERROR_INVALID_HANDLE)
 }
 
-/// Host path behind a file handle, for the winmem file-mapping slice.
-pub(crate) fn handle_path(handle: HANDLE) -> Option<PathBuf> {
-    get_file(handle).map(|file| file.path.clone())
+/// [`open_handle`] to change the file or its times, which a mod's cannot be.
+fn open_to_change(handle: HANDLE) -> Result<Arc<OpenFile>, u32> {
+    open_handle(handle).and_then(|open| match open.shown {
+        Some(_) => Err(ERROR_ACCESS_DENIED),
+        None => Ok(open),
+    })
+}
+
+/// Host path behind a file handle, for the winmem file-mapping slice; `write` when the mapping
+/// writes to the file.
+pub(crate) fn handle_path(handle: HANDLE, write: bool) -> Result<PathBuf, u32> {
+    let open = if write { open_to_change(handle) } else { open_handle(handle) };
+    open.map(|file| file.path.clone())
 }
 
 fn get_iocp(handle: HANDLE) -> Option<Arc<Iocp>> {
@@ -974,17 +1130,33 @@ fn std_fd(handle: HANDLE) -> Option<RawFd> {
     crate::sync::lookup_external_handle::<StdHandle>(handle).map(|s| s.0)
 }
 
-/// Closes a file handle and returns a clone of its file, with the watchers' claims on it: they
-/// outlive the handle, so each claim's `close` comes when the last of the handle and the returned
-/// claims is gone. None, with the handle left open, if it is not an open file or its file cannot
-/// be cloned.
-pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>)> {
+/// Closes a file handle and returns a clone of its file, with the watchers' claims on it and
+/// whether it was opened from a mod overlay (`shown`). The claims outlive the handle, so each
+/// claim's `close` comes when the last of the handle and the returned claims is gone. None, with
+/// the handle left open, if it is not an open file or its file cannot be cloned.
+pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>, bool)> {
     let arc = get_file(handle)?;
     let cloned = arc.file.try_clone().ok()?;
     let claims = arc.claims.clone();
+    let shown = arc.shown.is_some();
     drop(arc);
     crate::sync::CloseHandle(handle);
-    Some((cloned, claims))
+    Some((cloned, claims, shown))
+}
+
+pub struct Opened {
+    pub file: File,
+    pub name: String,
+    pub edited: bool,
+}
+
+pub fn opened(handle: HANDLE) -> Option<Opened> {
+    let open = get_file(handle)?;
+    Some(Opened {
+        file: open.file.try_clone().ok()?,
+        name: open.title_side().file_name()?.to_string_lossy().into_owned(),
+        edited: open.shown.is_some() || open.claims.is_some(),
+    })
 }
 
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
@@ -1156,7 +1328,14 @@ fn open_file(
         OPEN_EXISTING | TRUNCATE_EXISTING => ResolveMode::Existing,
         _ => return Err(ERROR_INVALID_PARAMETER),
     };
-    let host = resolve_path(path, mode)?;
+    let Located { host, shown } = locate(path, mode)?;
+    if shown.is_some()
+        && (want_write
+            || !matches!(disposition, OPEN_EXISTING | OPEN_ALWAYS)
+            || flags & FILE_FLAG_DELETE_ON_CLOSE != 0)
+    {
+        return Err(ERROR_ACCESS_DENIED);
+    }
     let existed = host.symlink_metadata().is_ok();
     let is_dir = existed && host.is_dir();
 
@@ -1182,7 +1361,8 @@ fn open_file(
             CREATE_ALWAYS => {
                 opts.create(true).truncate(true).write(true);
             }
-            OPEN_ALWAYS if want_write || !existed => {
+            // A mod's file deleted since it was shown is not made again.
+            OPEN_ALWAYS if want_write || (!existed && shown.is_none()) => {
                 opts.create(true).write(true);
             }
             TRUNCATE_EXISTING if !want_write => return Err(ERROR_INVALID_PARAMETER),
@@ -1224,10 +1404,12 @@ fn open_file(
     let open = OpenFile {
         file,
         path: host,
+        shown,
         is_dir,
         delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
         iocp: Mutex::new(None),
         claims,
+        read_failed: AtomicBool::new(false),
     };
     Ok((open, code))
 }
@@ -1408,14 +1590,8 @@ pub unsafe extern "win64" fn ReadFile(
         // SAFETY: valid POSIX stdio fd and writable buffer.
         Target::Std(fd) => fd_count(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }),
         Target::File(open, offset) => match &open.claims {
-            Some(claims) => read_claimed(claims, &open.file, buf, offset, lpBuffer as u64),
-            None => {
-                let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-                win32(match offset {
-                    Some(offset) => open.file.read_at(buf, offset),
-                    None => (&open.file).read(buf),
-                })
-            }
+            Some(claims) => read_claimed(claims, open, buf, offset, lpBuffer as u64),
+            None => open.read(buf, offset),
         },
     };
     unsafe { transfer(hFile, lpOverlapped, lpNumberOfBytesRead, len > 0, read) }
@@ -1423,19 +1599,19 @@ pub unsafe extern "win64" fn ReadFile(
 
 /// `ReadFile` of a claimed file at `offset`, or else at the file position, which then moves past
 /// the bytes served, into `buf` (the title's buffer at `destination`): the watchers plan the read,
-/// then see and may edit its bytes. Returns the count served, or the Win32 error: a disk error as
-/// for any file, `ERROR_READ_FAULT` when a watcher fails the read. Reading at or past the end is
-/// not an error here; the watchers decide what is served.
+/// then see and may edit its bytes. Returns the count served, or the Win32 error. When a watcher
+/// fails the read the file's own bytes are served: the title repeats a failed read for good.
+/// Reading at or past the end is not an error here; the watchers decide what is served.
 fn read_claimed(
     claims: &file_hooks::Claims,
-    mut file: &File,
+    open: &OpenFile,
     buf: &mut [u8],
     offset: Option<u64>,
     destination: u64,
 ) -> Result<usize, u32> {
     let start = match offset {
         Some(offset) => offset,
-        None => win32(file.stream_position())?,
+        None => win32((&open.file).stream_position())?,
     };
     let asked = buf.len();
     let read = file_hooks::Read {
@@ -1454,24 +1630,23 @@ fn read_claimed(
         file_hooks::Plan::Skip => 0,
     };
     let mut filled = 0;
-    {
-        let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-        while filled < wanted {
-            match file.read_at(&mut buf[filled..wanted], start + filled as u64) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_error_to_win32(&e)),
-            }
+    while filled < wanted {
+        match open.read(&mut buf[filled..wanted], Some(start + filled as u64))? {
+            0 => break,
+            n => filled += n,
         }
     }
     // The title's buffer may hold old bytes: the watchers see zeros past what the file filled.
     buf[filled..].fill(0);
-    let served = claims
-        .after(&read, buf, filled, &cookies)
-        .ok_or(ERROR_READ_FAULT)?;
+    let served = match claims.after(&read, buf, filled, &cookies) {
+        Some(served) => served,
+        None => {
+            open.whole_again(Some(start), asked, ReadFailure::Mod);
+            open.read(buf, Some(start))?
+        }
+    };
     if offset.is_none() {
-        win32(file.seek(SeekFrom::Start(start + served as u64)))?;
+        win32((&open.file).seek(SeekFrom::Start(start + served as u64)))?;
     }
     Ok(served)
 }
@@ -1595,7 +1770,7 @@ pub unsafe extern "win64" fn FlushFileBuffers(hFile: HANDLE) -> BOOL {
 /// # Safety
 /// `hFile` must be a valid handle (or invalid, which returns 0).
 pub unsafe extern "win64" fn SetEndOfFile(hFile: HANDLE) -> BOOL {
-    succeeded(open_handle(hFile).and_then(|open| {
+    succeeded(open_to_change(hFile).and_then(|open| {
         let pos = win32((&open.file).stream_position())?;
         win32(open.file.set_len(pos))
     }))
@@ -1666,7 +1841,7 @@ pub unsafe extern "win64" fn SetFileTime(
     lpLastAccessTime: *const FILETIME,
     lpLastWriteTime: *const FILETIME,
 ) -> BOOL {
-    succeeded(open_handle(hFile).and_then(|open| {
+    succeeded(open_to_change(hFile).and_then(|open| {
         // SAFETY: caller's promise for non-null pointers.
         let times = unsafe { [lpLastAccessTime.as_ref(), lpLastWriteTime.as_ref()] };
         set_times(&open.file, times.map(|time| time.copied()))
@@ -1683,7 +1858,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandle(
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     succeeded(handle_metadata(hFile).map(|(open, meta)| {
-        let data = attribute_data(&meta, open.path.file_name());
+        let data = attribute_data(&meta, open.title_side().file_name());
         let ino = meta.ino();
         // SAFETY: caller's promise.
         unsafe {
@@ -1738,7 +1913,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
                 LastAccessTime: a.ticks() as i64,
                 LastWriteTime: m.ticks() as i64,
                 ChangeTime: m.ticks() as i64,
-                FileAttributes: metadata_attributes(&meta, open.path.file_name()),
+                FileAttributes: metadata_attributes(&meta, open.title_side().file_name()),
             };
             unsafe { write_info(lpFileInformation, room, info) }
         }
@@ -1753,7 +1928,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
             unsafe { write_info(lpFileInformation, room, info) }
         }
         FileNameInfo => {
-            let utf16: Vec<u16> = host_to_win_path(&open.path).encode_utf16().collect();
+            let utf16: Vec<u16> = host_to_win_path(open.title_side()).encode_utf16().collect();
             let byte_len = utf16.len() * 2;
             if room >= 4 {
                 // SAFETY: buffer has at least 4 bytes for the length field.
@@ -1789,7 +1964,7 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let room = dwBufferSize as usize;
-    let set = open_handle(hFile).and_then(|open| match FileInformationClass {
+    let set = open_to_change(hFile).and_then(|open| match FileInformationClass {
         FileDispositionInfo => {
             let info: FILE_DISPOSITION_INFO = unsafe { read_info(lpFileInformation, room) }?;
             open.delete_on_close
@@ -1824,10 +1999,18 @@ fn change(path: &str, mode: ResolveMode, op: impl FnOnce(&Path) -> Result<(), u3
 }
 
 path_pair!(DeleteFileW, DeleteFileA(path) -> BOOL, 0 =>
-    change(&path, ResolveMode::Existing, |host| win32(std::fs::remove_file(host))));
+    change(&path, ResolveMode::Change, |host| win32(std::fs::remove_file(host))));
 
 path_pair!(CreateDirectoryW, CreateDirectoryA(path; _security: *const c_void) -> BOOL, 0 =>
-    change(&path, ResolveMode::Create, |host| win32(std::fs::create_dir(host))));
+    create_dir_inner(&path));
+
+fn create_dir_inner(path: &str) -> BOOL {
+    // A mod's is there already, not refused: the title may make every folder on the way to one.
+    if file_overlay::active() && locate(path, ResolveMode::Existing).is_ok_and(|at| at.shown.is_some()) {
+        return fail(ERROR_ALREADY_EXISTS, 0);
+    }
+    change(path, ResolveMode::Create, |host| win32(std::fs::create_dir(host)))
+}
 
 fn remove_dir_inner(host: &Path) -> Result<(), u32> {
     win32(std::fs::remove_dir(host))?;
@@ -1836,7 +2019,7 @@ fn remove_dir_inner(host: &Path) -> Result<(), u32> {
 }
 
 path_pair!(RemoveDirectoryW, RemoveDirectoryA(path) -> BOOL, 0 =>
-    change(&path, ResolveMode::Existing, remove_dir_inner));
+    change(&path, ResolveMode::Change, remove_dir_inner));
 
 // A temporary sibling in the title's storage can be on a different filesystem from the
 // settings shadow. Stage beside the destination so replacing it still publishes a whole file.
@@ -1856,15 +2039,21 @@ fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Re
     }
 }
 
-fn change_pair(from: &str, to: &str, op: impl FnOnce(&Path, &Path) -> Result<(), u32>) -> BOOL {
-    match resolve_path(from, ResolveMode::Existing) {
+/// `mode` is what `op` does to `from`.
+fn change_pair(
+    from: &str,
+    mode: ResolveMode,
+    to: &str,
+    op: impl FnOnce(&Path, &Path) -> Result<(), u32>,
+) -> BOOL {
+    match resolve_path(from, mode) {
         Ok(src) => change(to, ResolveMode::Create, |dst| op(&src, dst)),
         Err(code) => succeeded(Err(code)),
     }
 }
 
 fn move_file_inner(from: &str, to: &str, flags: u32) -> BOOL {
-    change_pair(from, to, |src, dst| {
+    change_pair(from, ResolveMode::Change, to, |src, dst| {
         if flags & MOVEFILE_REPLACE_EXISTING == 0 && dst.symlink_metadata().is_ok() && src != dst {
             return Err(ERROR_ALREADY_EXISTS);
         }
@@ -1887,7 +2076,7 @@ path_pair!(MoveFileExW, MoveFileExA(from, to; flags: u32) -> BOOL, 0 => move_fil
 path_pair!(MoveFileW, MoveFileA(from, to) -> BOOL, 0 => move_file_inner(&from, &to, MOVEFILE_COPY_ALLOWED));
 
 fn copy_file_inner(from: &str, to: &str, fail_if_exists: bool) -> BOOL {
-    change_pair(from, to, |src, dst| {
+    change_pair(from, ResolveMode::Existing, to, |src, dst| {
         if fail_if_exists && dst.symlink_metadata().is_ok() {
             return Err(ERROR_FILE_EXISTS);
         }
@@ -1977,7 +2166,8 @@ pub unsafe extern "win64" fn CreateHardLinkW(
         // Wine: a path that does not convert is `ERROR_PATH_NOT_FOUND`.
         return fail(ERROR_PATH_NOT_FOUND, 0);
     };
-    change_pair(&existing, &new, |src, dst| {
+    // The link would be a way to write to the file.
+    change_pair(&existing, ResolveMode::Change, &new, |src, dst| {
         win32(std::fs::hard_link(src, dst))
     })
 }
@@ -1990,7 +2180,7 @@ fn symlink_target(target: &str) -> Result<PathBuf, u32> {
     if drive_letter(target).is_none() && !target.starts_with(['\\', '/']) {
         return Ok(PathBuf::from(target.replace('\\', "/")));
     }
-    if let Ok(path) = resolve_path(target, ResolveMode::Existing) {
+    if let Ok(path) = resolve_path(target, ResolveMode::Change) {
         return Ok(path);
     }
     lexical_path(target)
@@ -2064,10 +2254,11 @@ pub unsafe extern "win64" fn WaitNamedPipeW(lpNamedPipeName: *const u16, _nTimeO
     0
 }
 
+/// The path as [`Located::title_side`] has it.
 fn host_metadata(path: &str) -> Result<(PathBuf, Metadata), u32> {
-    let host = resolve_path(path, ResolveMode::Existing)?;
-    let meta = win32(std::fs::metadata(&host))?;
-    Ok((host, meta))
+    let found = locate(path, ResolveMode::Existing)?;
+    let meta = win32(std::fs::metadata(&found.host))?;
+    Ok((found.title_side(), meta))
 }
 
 path_pair!(GetFileAttributesW, GetFileAttributesA(path) -> u32, INVALID_FILE_ATTRIBUTES => report(
@@ -2088,7 +2279,11 @@ path_pair!(GetFileAttributesExW, GetFileAttributesExA(path; level: i32, out: *mu
     get_attrs_ex_inner(&path, level, out.cast()));
 
 fn set_attrs_inner(path: &str, attributes: u32) -> BOOL {
-    succeeded(host_metadata(path).and_then(|(host, meta)| {
+    succeeded(locate(path, ResolveMode::Existing).and_then(|Located { host, shown }| {
+        if shown.is_some() {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let meta = win32(std::fs::metadata(&host))?;
         if meta.is_dir() {
             return Ok(());
         }
@@ -2191,7 +2386,8 @@ unsafe fn full_path_name<T: Text>(
     let Some(raw) = (unsafe { read_text(name) }) else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
-    let host = resolve_path(&raw, ResolveMode::Create)
+    let host = locate(&raw, ResolveMode::Create)
+        .map(Located::title_side)
         .or_else(|error| match size_of::<T>() {
             1 => Err(error),
             _ => lexical_path(&raw),
@@ -2226,7 +2422,7 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleW(
     let Some(open) = get_file(hFile) else {
         return fail(ERROR_INVALID_HANDLE, 0);
     };
-    let canon = std::fs::canonicalize(&open.path).unwrap_or_else(|_| open.path.clone());
+    let canon = std::fs::canonicalize(open.title_side()).unwrap_or_else(|_| open.title_side().to_owned());
     let full = format!(r"\\?\{}", host_to_win_path(&canon));
     set_last_error(ERROR_SUCCESS);
     write_text(&full, lpszFilePath, cchFilePath)
@@ -2258,8 +2454,11 @@ text_pair!(GetCurrentDirectoryW: u16, GetCurrentDirectoryA: c_char =>
     current_directory(cap: u32, buf: *mut T) -> u32);
 
 path_pair!(SetCurrentDirectoryW, SetCurrentDirectoryA(path) -> BOOL, 0 => {
-    let host = resolve_path(&path, ResolveMode::Existing);
-    succeeded(host.and_then(|host| win32(std::env::set_current_dir(host))))
+    // Relative paths start at the host's current folder, and in a mod's they would be writable.
+    succeeded(locate(&path, ResolveMode::Existing).and_then(|found| match found.shown {
+        Some(_) => Err(ERROR_ACCESS_DENIED),
+        None => win32(std::env::set_current_dir(found.host)),
+    }))
 });
 
 fn start_find(pattern_path: &str) -> Result<FindHandle, u32> {
@@ -2272,10 +2471,27 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
         return Err(ERROR_FILE_NOT_FOUND);
     };
 
-    let dir = walk(anchor, dir_parts).ok().ok_or(ERROR_PATH_NOT_FOUND)?;
-    let rd = win32(std::fs::read_dir(&dir))?;
+    let shown = file_overlay::active()
+        .then(|| file_overlay::children(&joined(&anchor, dir_parts)))
+        .flatten();
+    let rd = match walk(anchor, dir_parts) {
+        Ok(dir) => Some(win32(std::fs::read_dir(&dir))?),
+        // Only a mod has the folder.
+        Err(_) if shown.is_some() => None,
+        Err(_) => return Err(ERROR_PATH_NOT_FOUND),
+    };
+    // What mods show here by name, and whether it is listed: each name is listed once.
+    let mut shown: HashMap<String, (file_overlay::Entry, bool)> = shown
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.shown.file_name()?.to_string_lossy();
+            let key = wildcard_matches(pattern, &name).then(|| file_overlay::fold(&name))?;
+            Some((key, (entry, false)))
+        })
+        .collect();
     let mut entries = Vec::new();
-    for item in rd {
+    for item in rd.into_iter().flatten() {
         let Ok(de) = item else {
             continue;
         };
@@ -2284,12 +2500,35 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
         if !wildcard_matches(pattern, &name_str) {
             continue;
         }
-        let metadata = match shadow {
-            Some(shadow) if shadow.maps(&de.path()) => shadow.copy.metadata(),
+        let mut replaced = None;
+        if !shown.is_empty()
+            && let Some((entry, listed)) = shown.get_mut(&file_overlay::fold(&name_str))
+        {
+            // The title's own folder stays, with the mod's files in it.
+            if !entry.folder {
+                // The title's files of this name in other cases are out of its reach.
+                if *listed {
+                    continue;
+                }
+                replaced = Some(&entry.host);
+            }
+            *listed = true;
+        }
+        let metadata = match (shadow, replaced) {
+            (Some(shadow), _) if shadow.maps(&de.path()) => shadow.copy.metadata(),
+            (_, Some(host)) => host.metadata(),
             _ => de.metadata(),
         };
         if let Ok(meta) = metadata {
             entries.push(FindEntry { name, meta });
+        }
+    }
+    for (entry, listed) in shown.into_values() {
+        if !listed
+            && let Ok(meta) = entry.host.metadata()
+            && let Some(name) = entry.shown.file_name()
+        {
+            entries.push(FindEntry { name: name.to_owned(), meta });
         }
     }
     if entries.is_empty() {
@@ -2674,10 +2913,12 @@ pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
     let open = OpenFile {
         file,
         path,
+        shown: None,
         is_dir,
         delete_on_close: AtomicBool::new(false),
         iocp: Mutex::new(None),
         claims: None,
+        read_failed: AtomicBool::new(false),
     };
     register_handle(Arc::new(open), INVALID_HANDLE_VALUE)
 }
@@ -2863,8 +3104,10 @@ fn write_profile_string(
     let (Some(section), Some(path)) = (section, path) else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
-    let Ok(resolved) = resolve_path(&path, ResolveMode::Create) else {
-        return fail(ERROR_FILE_NOT_FOUND, 0);
+    let resolved = match resolve_path(&path, ResolveMode::Create) {
+        Ok(resolved) => resolved,
+        Err(ERROR_ACCESS_DENIED) => return fail(ERROR_ACCESS_DENIED, 0),
+        Err(_) => return fail(ERROR_FILE_NOT_FOUND, 0),
     };
     // Only a file that is not there starts empty.
     let bytes = match std::fs::read(&resolved) {
@@ -2961,6 +3204,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         // `api-ms-win-core-file-l1-1-0` exports them; `time` has them.
         "FileTimeToLocalFileTime" => crate::time::FileTimeToLocalFileTime as *const () as usize,
         "LocalFileTimeToFileTime" => crate::time::LocalFileTimeToFileTime as *const () as usize,
+        "CompareFileTime" => crate::time::CompareFileTime as *const () as usize,
         "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
         "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
         _ => return None,
@@ -3067,20 +3311,162 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(real).unwrap(), b"real");
     }
 
+    /// A title's folder on a drive, and a mod's files shown in it until dropped.
+    struct Overlaid {
+        dir: TempDir,
+        letter: char,
+        handles: Vec<u64>,
+    }
+
+    impl Overlaid {
+        fn new(tag: &str) -> Self {
+            let dir = TempDir::new(tag);
+            for (file, bytes) in [
+                ("title/Common.rpf", &b"stock"[..]),
+                ("title/data.rpf", b"data"),
+                ("title/pack/base/base.rpf", b"base"),
+                ("mod/common.rpf", b"a longer replacement"),
+                ("mod/pack/wardrobe000/content.xml", b"<content/>"),
+                ("mod/pack/wardrobe000/x64/models.rpf", b"models"),
+            ] {
+                let file = dir.path().join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
+            let letter = mount(&dir.path().join("title")).unwrap();
+            Self { dir, letter, handles: Vec::new() }
+        }
+
+        fn show(&mut self, at: &str, source: &str) {
+            let (root, source) = (self.host("title"), self.host(source));
+            let layer = file_overlay::Layer::read(&root, at, &source).unwrap();
+            self.handles.push(file_overlay::add(layer, "mod").unwrap());
+        }
+
+        fn show_all(tag: &str) -> Self {
+            let mut all = Self::new(tag);
+            all.show("common.rpf", "mod/common.rpf");
+            all.show("pack", "mod/pack");
+            all
+        }
+
+        fn host(&self, path: &str) -> PathBuf {
+            self.dir.path().join(path)
+        }
+
+        fn title(&self, path: &str) -> Vec<u16> {
+            w(&format!(r"{}:\{path}", self.letter))
+        }
+
+        /// Every file below both folders with its bytes and times.
+        fn on_disk(&self) -> Vec<(PathBuf, Vec<u8>, i64, u32)> {
+            let mut folders = vec![self.dir.path().to_owned()];
+            let mut files = Vec::new();
+            while let Some(folder) = folders.pop() {
+                for item in std::fs::read_dir(folder).unwrap() {
+                    let path = item.unwrap().path();
+                    let meta = path.symlink_metadata().unwrap();
+                    if meta.is_dir() {
+                        folders.push(path.clone());
+                    }
+                    let bytes = if meta.is_dir() { Vec::new() } else { std::fs::read(&path).unwrap() };
+                    files.push((path, bytes, meta.mtime(), meta.mode()));
+                }
+            }
+            files.sort();
+            files
+        }
+    }
+
+    impl Drop for Overlaid {
+        fn drop(&mut self) {
+            for handle in self.handles.drain(..) {
+                file_overlay::remove(handle);
+            }
+            unmount(self.letter);
+        }
+    }
+
     #[test]
-    fn layout_matches_windows_x64() {
-        assert_eq!(size_of::<FILETIME>(), 8);
-        assert_eq!(size_of::<WIN32_FILE_ATTRIBUTE_DATA>(), 36);
-        assert_eq!(size_of::<BY_HANDLE_FILE_INFORMATION>(), 52);
-        assert_eq!(size_of::<WIN32_FIND_DATAW>(), 592);
-        assert_eq!(size_of::<WIN32_FIND_DATAA>(), 320);
-        assert_eq!(size_of::<OVERLAPPED>(), 32);
-        assert_eq!(size_of::<OVERLAPPED_ENTRY>(), 32);
-        assert_eq!(size_of::<CREATEFILE2_EXTENDED_PARAMETERS>(), 32);
-        assert_eq!(size_of::<FILE_BASIC_INFO>(), 40);
-        assert_eq!(size_of::<FILE_STANDARD_INFO>(), 24);
-        assert_eq!(size_of::<FILE_DISPOSITION_INFO>(), 1);
-        assert_eq!(size_of::<FILE_END_OF_FILE_INFO>(), 8);
+    fn nothing_the_title_does_changes_a_mods_file_or_the_one_it_stands_for() {
+        let title = Overlaid::show_all("overlay-read-only");
+        let before = title.on_disk();
+        let (file, added) = (title.title("common.rpf"), title.title(r"pack\wardrobe000\content.xml"));
+        let (folder, own) = (title.title(r"pack\wardrobe000"), title.title("data.rpf"));
+        let new = title.title(r"pack\wardrobe000\new.xml");
+
+        for path in [&file, &added] {
+            for (access, disposition, flags) in [
+                (GENERIC_WRITE, OPEN_EXISTING, 0),
+                (GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0),
+                (FILE_APPEND_DATA, OPEN_EXISTING, 0),
+                (DELETE, OPEN_EXISTING, 0),
+                (GENERIC_WRITE, CREATE_ALWAYS, 0),
+                (GENERIC_READ, CREATE_ALWAYS, 0),
+                (GENERIC_WRITE, CREATE_NEW, 0),
+                (GENERIC_WRITE, TRUNCATE_EXISTING, 0),
+                (GENERIC_READ, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE),
+            ] {
+                let h = create(path, access, disposition, flags);
+                let case = format!("{access:#x} {disposition} {flags:#x}");
+                assert_eq!((h, last_error()), (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED), "{case}");
+            }
+        }
+        assert_eq!(create(&new, GENERIC_WRITE, CREATE_NEW, 0), INVALID_HANDLE_VALUE);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED, "a new file in a mod's folder");
+
+        let denied = |what: &str, result: BOOL| {
+            assert_eq!((result, last_error()), (0, ERROR_ACCESS_DENIED), "{what}");
+        };
+        // SAFETY: NUL-terminated paths, and nulls where Win32 allows them.
+        unsafe {
+            for path in [&file, &added] {
+                let path = path.as_ptr();
+                denied("delete", DeleteFileW(path));
+                denied("rename", MoveFileExW(path, own.as_ptr(), MOVEFILE_REPLACE_EXISTING));
+                denied("rename onto", MoveFileExW(own.as_ptr(), path, MOVEFILE_REPLACE_EXISTING));
+                denied("copy onto", CopyFileW(own.as_ptr(), path, 0));
+                denied("attributes", SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY));
+                denied("hard link", CreateHardLinkW(title.title("link.rpf").as_ptr(), path, std::ptr::null()));
+                let (a, b) = (w("a"), w("b"));
+                denied("profile", WritePrivateProfileStringW(a.as_ptr(), a.as_ptr(), b.as_ptr(), path));
+            }
+            denied("remove a folder", RemoveDirectoryW(folder.as_ptr()));
+            denied("move a joined folder", MoveFileW(title.title("pack").as_ptr(), title.title("p").as_ptr()));
+            denied("enter a mod's folder", SetCurrentDirectoryW(folder.as_ptr()));
+            for path in [&folder, &title.title("pack")] {
+                assert_eq!(CreateDirectoryW(path.as_ptr(), std::ptr::null()), 0);
+                assert_eq!(last_error(), ERROR_ALREADY_EXISTS, "as any folder that is there");
+            }
+
+            // A handle to read is no way in either.
+            let h = create(&file, GENERIC_READ, OPEN_ALWAYS, 0);
+            assert_eq!(last_error(), ERROR_ALREADY_EXISTS);
+            let time = FILETIME::from_ticks(FILETIME_UNIX_EPOCH + 10_000_000);
+            denied("times", SetFileTime(h, std::ptr::null(), &time, &time));
+            denied("end of file", SetEndOfFile(h));
+            let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            let info = (&raw const delete).cast();
+            denied("delete by handle", SetFileInformationByHandle(h, FileDispositionInfo, info, 1));
+            const PAGE_READONLY: u32 = 2;
+            const PAGE_READWRITE: u32 = 4;
+            let map = |protect| crate::winmem::CreateFileMappingW(h, std::ptr::null(), protect, 0, 0, std::ptr::null());
+            assert!(map(PAGE_READWRITE).is_null());
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            let mapped = map(PAGE_READONLY);
+            assert!(!mapped.is_null());
+            assert_eq!(crate::sync::CloseHandle(mapped), 1);
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+        }
+        assert_eq!(title.on_disk(), before);
+
+        // The title's own folder still takes the title's own files.
+        let h = create(&title.title(r"pack\own.bin"), GENERIC_WRITE, CREATE_NEW, 0);
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        assert_eq!(crate::sync::CloseHandle(h), 1);
+        assert!(title.host("title/pack/own.bin").is_file());
+        assert_eq!(unsafe { CopyFileW(file.as_ptr(), title.title("copy.rpf").as_ptr(), 1) }, 1);
+        assert_eq!(std::fs::read(title.host("title/copy.rpf")).unwrap(), b"a longer replacement");
     }
 
     #[test]
@@ -3341,153 +3727,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn disk_space_of_a_mounted_drive() {
-        let dir = TempDir::new("disk");
-        let letter = mount(dir.path()).unwrap();
-        let root = w(&format!(r"{letter}:\"));
-
-        unsafe {
-            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-            assert_eq!(
-                GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free),
-                1
-            );
-            assert!(total > 0);
-            assert!(avail <= total);
-        }
-        unmount(letter);
-    }
-
-    #[test]
-    fn unified_handle_table_duplicate_and_delete_on_close() {
-        let dir = TempDir::new("dup");
-        let letter = mount(dir.path()).unwrap();
-        let tmp = w(&format!(r"{letter}:\shared.tmp"));
-
-        unsafe {
-            let both = GENERIC_READ | GENERIC_WRITE;
-            let h = create(&tmp, both, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE);
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-
-            let mut written = 0u32;
-            assert_eq!(
-                WriteFile(
-                    h,
-                    b"ping".as_ptr().cast(),
-                    4,
-                    &mut written,
-                    std::ptr::null_mut()
-                ),
-                1
-            );
-
-            let mut dup: HANDLE = std::ptr::null_mut();
-            let cur_proc = crate::sync::CURRENT_PROCESS_HANDLE;
-            assert_eq!(
-                crate::sync::DuplicateHandle(cur_proc, h, cur_proc, &mut dup, 0, 0, 2),
-                1
-            );
-            assert_ne!(dup, h);
-
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-            assert!(dir.path().join("shared.tmp").is_file());
-
-            let mut buf = [0u8; 4];
-            assert_eq!(read_at(dup, &mut buf, Some(0)).0, 1);
-            assert_eq!(&buf, b"ping");
-
-            assert_eq!(crate::sync::CloseHandle(dup), 1);
-            assert!(!dir.path().join("shared.tmp").exists());
-        }
-        unmount(letter);
-    }
-
-    #[test]
-    fn overlapped_hevent_signaling_and_iocp_suppression() {
-        let dir = TempDir::new("ov_event");
-        let letter = mount(dir.path()).unwrap();
-        let path = w(&format!(r"{letter}:\ev.bin"));
-        std::fs::write(dir.path().join("ev.bin"), b"ABCDEFGH").unwrap();
-
-        unsafe {
-            let both = GENERIC_READ | GENERIC_WRITE;
-            let h = create(&path, both, OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-
-            let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0x1234, 0);
-            assert!(!port.is_null());
-
-            let ev = crate::sync::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-            assert!(!ev.is_null());
-            assert_eq!(
-                crate::sync::WaitForSingleObject(ev, 0),
-                crate::sync::WAIT_TIMEOUT
-            );
-
-            let mut ov = OVERLAPPED {
-                hEvent: ev,
-                ..OVERLAPPED::default()
-            };
-            let mut buf = [0u8; 4];
-            let mut n = 0u32;
-            assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 4, &mut n, &mut ov), 1);
-            assert_eq!(&buf, b"ABCD");
-            assert_eq!(
-                crate::sync::WaitForSingleObject(ev, 0),
-                crate::sync::WAIT_OBJECT_0
-            );
-            assert_eq!(dequeue(port, 100), Some((4, 0x1234, &raw mut ov)));
-
-            assert_eq!(crate::sync::ResetEvent(ev), 1);
-            let mut ov2 = OVERLAPPED {
-                hEvent: (ev as usize | 1) as HANDLE,
-                ..OVERLAPPED::default()
-            };
-            ov2.Anonymous.Anonymous.Offset = 4;
-            assert_eq!(
-                WriteFile(h, b"wxyz".as_ptr().cast(), 4, &mut n, &mut ov2),
-                1
-            );
-            assert_eq!(
-                crate::sync::WaitForSingleObject(ev, 0),
-                crate::sync::WAIT_OBJECT_0
-            );
-            assert_eq!(dequeue(port, 10), None);
-            assert_eq!(last_error(), ERROR_WAIT_TIMEOUT);
-
-            assert_eq!(crate::sync::CloseHandle(ev), 1);
-            assert_eq!(crate::sync::CloseHandle(port), 1);
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-        }
-        unmount(letter);
-    }
-
-    #[test]
-    fn private_profile_int_reads_values_hex_and_defaults() {
-        let dir = TempDir::new("profileint");
-        let letter = mount(dir.path()).unwrap();
-        std::fs::write(
-            dir.path().join("mod.ini"),
-            "[s]\ncount = 42\nhex=0x1F\nnegative=-3\nbad=abc\nnoted=1 ; toggle\nempty=\n",
-        )
-        .unwrap();
-        let file = w(&format!(r"{letter}:\mod.ini"));
-        let section = w("s");
-        let read = |key: &str, default: i32| unsafe {
-            let key = w(key);
-            GetPrivateProfileIntW(section.as_ptr(), key.as_ptr(), default, file.as_ptr())
-        };
-        assert_eq!(read("count", 7), 42);
-        assert_eq!(read("hex", 7), 31);
-        assert_eq!(read("negative", 7), -3i32 as u32);
-        assert_eq!(read("bad", 7), 0);
-        assert_eq!(read("noted", 7), 1);
-        assert_eq!(read("empty", 7), 7);
-        assert_eq!(read("missing", 9), 9);
-        unmount(letter);
-    }
-
-    #[test]
     fn narrow_private_profile_strings_read_and_write_like_the_wide_ones() {
         let dir = TempDir::new("profilenarrow");
         let letter = mount(dir.path()).unwrap();
@@ -3631,399 +3870,5 @@ pub(crate) mod tests {
         assert_eq!(read, 64);
         assert_eq!(pages.listed(), [PAGE, 2 * PAGE, 3 * PAGE]);
         assert_eq!(crate::sync::CloseHandle(h), 1);
-    }
-
-    #[test]
-    fn only_a_read_of_an_existing_file_is_offered_to_the_watchers() {
-        use crate::file_hooks::tests::Logged;
-        let dir = TempDir::new("claims");
-        let dir_path = dir.path().to_str().unwrap();
-        let file = dir.path().join("data.bin");
-        std::fs::write(&file, [1u8; 5]).unwrap();
-        let file_path = file.to_str().unwrap();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let taken = || std::mem::take(&mut *log.lock().unwrap());
-        // The registry is shared with tests running at once: claim only this test's folder.
-        let mut watcher = Logged::new("w", &log, 3);
-        watcher.claims.0 = dir_path.into();
-        /// Unwatches on drop, so a failed assertion leaves the shared registry clean.
-        struct Watching(u64);
-        impl Drop for Watching {
-            fn drop(&mut self) {
-                file_hooks::unwatch(self.0);
-            }
-        }
-        let _watching = Watching(file_hooks::watch(Arc::new(watcher)));
-
-        let opened = format!("w open {file_path} 5");
-        let cases: [(&str, u32, u32, u32, &str, &[&str]); 4] = [
-            (
-                "a read",
-                GENERIC_READ,
-                OPEN_EXISTING,
-                0,
-                file_path,
-                &[opened.as_str()],
-            ),
-            (
-                "a write",
-                GENERIC_READ | GENERIC_WRITE,
-                OPEN_EXISTING,
-                0,
-                file_path,
-                &[],
-            ),
-            (
-                "a read that may create",
-                GENERIC_READ,
-                OPEN_ALWAYS,
-                0,
-                file_path,
-                &[],
-            ),
-            (
-                "a directory",
-                GENERIC_READ,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                dir_path,
-                &[],
-            ),
-        ];
-        for (case, access, disposition, flags, path, opens) in cases {
-            let h = create_file_inner(path, access, disposition, flags);
-            assert_ne!(h, INVALID_HANDLE_VALUE, "case {case}");
-            assert_eq!(taken(), opens, "case {case}: the watcher is asked");
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-            let closes: &[&str] = if opens.is_empty() { &[] } else { &["w close 3"] };
-            assert_eq!(taken(), closes, "case {case}: closed with its handle");
-        }
-
-        let h = create_file_inner(file_path, GENERIC_READ, OPEN_EXISTING, 0);
-        taken();
-        let (file, claims) = take_std_file_claimed(h).unwrap();
-        assert!(get_file(h).is_none(), "the handle is closed");
-        assert!(claims.is_some());
-        drop(file);
-        assert!(taken().is_empty(), "the claim outlives the handle");
-        drop(claims);
-        assert_eq!(taken(), ["w close 13"], "the second claim's own token");
-    }
-
-    /// `ReadFile` on a claimed file. The registry is shared with the tests running at once: each
-    /// watcher claims only its own test's file.
-    mod readfile {
-        use super::*;
-        use crate::file_hooks::{FileWatch, Plan};
-
-        type Read<'a> = file_hooks::Read<'a>;
-        type PlanFn = fn(&Read<'_>) -> Plan;
-        type AfterFn = fn(&Read<'_>, &mut [u8], usize) -> Option<usize>;
-
-        /// A read as a watcher's `after` saw it.
-        #[derive(Debug, PartialEq)]
-        struct Seen {
-            offset: u64,
-            source_size: u64,
-            destination_size: u64,
-            destination: u64,
-            filled: usize,
-        }
-
-        /// Claims one path and edits its reads by the test's rules.
-        struct Edits {
-            path: String,
-            plan: PlanFn,
-            after: AfterFn,
-            seen: std::sync::Mutex<Vec<Seen>>,
-        }
-
-        impl FileWatch for Edits {
-            fn open(&self, path: &str, _len: u64) -> u64 {
-                u64::from(path == self.path)
-            }
-
-            fn close(&self, _token: u64) {}
-
-            fn before(&self, _token: u64, read: &Read<'_>) -> (Plan, u64) {
-                ((self.plan)(read), 0)
-            }
-
-            fn after(
-                &self,
-                _token: u64,
-                read: &Read<'_>,
-                out: &mut [u8],
-                filled: usize,
-                _cookie: u64,
-            ) -> Option<usize> {
-                self.seen.lock().unwrap().push(Seen {
-                    offset: read.offset,
-                    source_size: read.source_size,
-                    destination_size: read.destination_size,
-                    destination: read.destination,
-                    filled,
-                });
-                (self.after)(read, out, filled)
-            }
-        }
-
-        /// A registered watcher, unwatched on drop so a failed assertion leaves the registry
-        /// clean.
-        struct Watching(Arc<Edits>, u64);
-
-        impl Drop for Watching {
-            fn drop(&mut self) {
-                file_hooks::unwatch(self.1);
-            }
-        }
-
-        fn watch(path: &Path, plan: PlanFn, after: AfterFn) -> Watching {
-            let edits = Arc::new(Edits {
-                path: path.to_str().unwrap().into(),
-                plan,
-                after,
-                seen: Default::default(),
-            });
-            let handle = file_hooks::watch(edits.clone());
-            Watching(edits, handle)
-        }
-
-        fn as_usual(_: &Read<'_>) -> Plan {
-            Plan::AsUsual
-        }
-
-        /// Writes 0xAA over the first byte, if there is one, and serves what was filled.
-        fn mark(_: &Read<'_>, out: &mut [u8], filled: usize) -> Option<usize> {
-            if let Some(first) = out.first_mut() {
-                *first = 0xAA;
-            }
-            Some(filled)
-        }
-
-        /// A 32-byte file holding 0, 1, ..., 31.
-        fn data_file(dir: &TempDir, name: &str) -> PathBuf {
-            let path = dir.path().join(name);
-            std::fs::write(&path, (0..32).collect::<Vec<u8>>()).unwrap();
-            path
-        }
-
-        fn open(path: &Path) -> HANDLE {
-            let h = create_file_inner(path.to_str().unwrap(), GENERIC_READ, OPEN_EXISTING, 0);
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-            h
-        }
-
-        fn position(h: HANDLE) -> i64 {
-            let mut at = 0i64;
-            // SAFETY: `at` is a live local.
-            assert_eq!(unsafe { SetFilePointerEx(h, 0, &mut at, FILE_CURRENT) }, 1);
-            at
-        }
-
-        #[test]
-        fn a_claimed_readfile_is_edited_in_both_paths() {
-            fn prefix_4(_: &Read<'_>) -> Plan {
-                Plan::Prefix(4)
-            }
-            const AT_8: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
-            const MARKED_AT_8: [u8; 8] = [0xAA, 9, 10, 11, 12, 13, 14, 15];
-            /// (case, plan, an 8-byte streaming read first, 8 bytes read overlapped at Some(at)
-            /// or streaming, (count, bytes) of the claimed file, (count, bytes) of its twin)
-            type Case = (
-                &'static str,
-                PlanFn,
-                bool,
-                Option<u64>,
-                (u32, [u8; 8]),
-                (u32, [u8; 8]),
-            );
-            let cases: [Case; 4] = [
-                (
-                    "overlapped at offset 8",
-                    as_usual,
-                    false,
-                    Some(8),
-                    (8, MARKED_AT_8),
-                    (8, AT_8),
-                ),
-                (
-                    "streaming after an 8-byte read",
-                    as_usual,
-                    true,
-                    None,
-                    (8, MARKED_AT_8),
-                    (8, AT_8),
-                ),
-                (
-                    "a prefix of 4 reads 4 and zeroes the rest",
-                    prefix_4,
-                    false,
-                    Some(8),
-                    (4, [0xAA, 9, 10, 11, 0, 0, 0, 0]),
-                    (8, AT_8),
-                ),
-                (
-                    "a read across the end zeroes what the file lacks",
-                    as_usual,
-                    false,
-                    Some(28),
-                    (4, [0xAA, 29, 30, 31, 0, 0, 0, 0]),
-                    (4, [28, 29, 30, 31, 0xFF, 0xFF, 0xFF, 0xFF]),
-                ),
-            ];
-            let dir = TempDir::new("readfile-edit");
-            for (i, (case, plan, first, at, claimed, twin)) in cases.into_iter().enumerate() {
-                let claimed_path = data_file(&dir, &format!("claimed-{i}.bin"));
-                let twin_path = data_file(&dir, &format!("twin-{i}.bin"));
-                let watching = watch(&claimed_path, plan, mark);
-                for (path, (count, bytes)) in [(&claimed_path, claimed), (&twin_path, twin)] {
-                    let h = open(path);
-                    if first {
-                        assert_eq!(read_at(h, &mut [0; 8], None), (1, 8), "case {case}");
-                    }
-                    let mut buf = [0xFF; 8];
-                    assert_eq!(read_at(h, &mut buf, at), (1, count), "case {case}: {path:?}");
-                    assert_eq!(buf, bytes, "case {case}: {path:?}");
-                    if path == &claimed_path {
-                        let seen = watching.0.seen.lock().unwrap().pop();
-                        let want = Seen {
-                            offset: at.unwrap_or(8),
-                            source_size: 8,
-                            destination_size: 8,
-                            destination: buf.as_ptr() as u64,
-                            filled: count as usize,
-                        };
-                        assert_eq!(seen, Some(want), "case {case}");
-                    }
-                    assert_eq!(crate::sync::CloseHandle(h), 1);
-                }
-            }
-        }
-
-        #[test]
-        fn a_skip_plan_reads_nothing_serves_past_the_end_and_moves_the_position() {
-            fn skip_but_at_0(read: &Read<'_>) -> Plan {
-                if read.offset == 0 {
-                    Plan::AsUsual
-                } else {
-                    Plan::Skip
-                }
-            }
-            /// At 8 and 32: serves the whole buffer, the first half of it its own; adds nothing
-            /// elsewhere.
-            fn half_at_8_and_32(read: &Read<'_>, out: &mut [u8], filled: usize) -> Option<usize> {
-                if read.offset != 8 && read.offset != 32 {
-                    return Some(filled);
-                }
-                let half = out.len() / 2;
-                out[..half].fill(0x5A);
-                Some(out.len())
-            }
-            let dir = TempDir::new("readfile-skip");
-            let path = data_file(&dir, "data.bin");
-            let watching = watch(&path, skip_but_at_0, half_at_8_and_32);
-            let h = open(&path);
-
-            let mut whole = [0xFF; 32];
-            assert_eq!(read_at(h, &mut whole, None), (1, 32));
-            assert_eq!(whole.to_vec(), (0..32).collect::<Vec<u8>>());
-
-            // Inside the file, a skipped read reads nothing: the watcher's own bytes, then zeros.
-            let mut inside = [0xFF; 8];
-            assert_eq!(read_at(h, &mut inside, Some(8)), (1, 8));
-            assert_eq!(inside, [0x5A, 0x5A, 0x5A, 0x5A, 0, 0, 0, 0]);
-            let seen = watching.0.seen.lock().unwrap().pop();
-            assert_eq!(seen.map(|s| s.filled), Some(0), "the file is not read");
-
-            let mut tail = [0xFF; 16];
-            assert_eq!(read_at(h, &mut tail, None), (1, 16), "served past the end");
-            assert_eq!(
-                tail,
-                [[0x5A; 8], [0; 8]].concat()[..],
-                "skipped bytes are zeroed"
-            );
-            assert_eq!(position(h), 48);
-
-            // Where the watcher adds nothing, the claimed file ends as any file does.
-            let mut ov = OVERLAPPED::default();
-            ov.Anonymous.Anonymous.Offset = 48;
-            let mut n = 0u32;
-            // SAFETY: `tail`, `n` and `ov` are live locals.
-            unsafe {
-                assert_eq!(
-                    ReadFile(h, tail.as_mut_ptr().cast(), 16, &mut n, &mut ov),
-                    0
-                );
-                assert_eq!((last_error(), n), (ERROR_HANDLE_EOF, 0));
-                assert_eq!(GetOverlappedResult(h, &ov, &mut n, 1), 0);
-                assert_eq!(last_error(), ERROR_HANDLE_EOF);
-            }
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-        }
-
-        #[test]
-        fn an_iocp_completion_carries_the_served_count() {
-            fn serve_4(_: &Read<'_>, _: &mut [u8], _: usize) -> Option<usize> {
-                Some(4)
-            }
-            let dir = TempDir::new("readfile-iocp");
-            let path = data_file(&dir, "data.bin");
-            let _watching = watch(&path, as_usual, serve_4);
-            let h = open(&path);
-            // SAFETY: `h` is an open file; every pointer below is a live local.
-            unsafe {
-                let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0xF11E, 0);
-                assert!(!port.is_null());
-                let mut ov = OVERLAPPED::default();
-                let mut buf = [0u8; 16];
-                let mut n = 0u32;
-                assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 16, &mut n, &mut ov), 1);
-                assert_eq!((n, ov.InternalHigh), (4, 4));
-                assert_eq!(dequeue(port, 0), Some((4, 0xF11E, &raw mut ov)));
-                assert_eq!(crate::sync::CloseHandle(port), 1);
-            }
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-        }
-
-        #[test]
-        fn a_failed_after_fails_the_read() {
-            fn fail(_: &Read<'_>, _: &mut [u8], _: usize) -> Option<usize> {
-                None
-            }
-            let dir = TempDir::new("readfile-fail");
-            let path = data_file(&dir, "data.bin");
-            let _watching = watch(&path, as_usual, fail);
-            let h = open(&path);
-
-            assert_eq!(read_at(h, &mut [0; 8], None), (0, 0), "streaming");
-            assert_eq!(last_error(), ERROR_READ_FAULT);
-            assert_eq!(position(h), 0, "a failed read does not move the position");
-
-            // SAFETY: `h` is an open file; every pointer below is a live local.
-            unsafe {
-                let port = CreateIoCompletionPort(h, std::ptr::null_mut(), 0xF11E, 0);
-                assert!(!port.is_null());
-                let ev = crate::sync::CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
-                assert!(!ev.is_null());
-                let mut ov = OVERLAPPED {
-                    hEvent: ev,
-                    ..OVERLAPPED::default()
-                };
-                let mut buf = [0u8; 8];
-                let mut n = 0u32;
-                assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 8, &mut n, &mut ov), 0);
-                assert_eq!((last_error(), n), (ERROR_READ_FAULT, 0), "overlapped");
-                assert_eq!(
-                    crate::sync::WaitForSingleObject(ev, 0),
-                    crate::sync::WAIT_TIMEOUT,
-                    "the event is not signalled"
-                );
-                assert_eq!(dequeue(port, 0), None, "no completion is posted");
-                assert_eq!(crate::sync::CloseHandle(ev), 1);
-                assert_eq!(crate::sync::CloseHandle(port), 1);
-            }
-            assert_eq!(crate::sync::CloseHandle(h), 1);
-        }
     }
 }

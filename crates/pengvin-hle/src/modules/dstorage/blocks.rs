@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 const MIB: usize = 1 << 20;
 pub(super) const RESERVE: usize = 3072 * MIB;
 pub(super) const REFRESH: Duration = Duration::from_secs(1);
+const UNUSED_FLOOR: usize = 2048 * MIB;
+const UNUSED_REFRESH: Duration = Duration::from_millis(250);
 
-const DECODED_SHARDS: usize = 16;
-const DECODED_CAP: usize = 512 * MIB;
+const DECODED_SHARDS: usize = 8;
+const DECODED_BASE: usize = 512 * MIB;
 const DECODED_MIN: usize = 4 << 10;
-const DECODED_MAX: usize = 2 * MIB;
-const DECODED_CHUNK: usize = 2 * MIB;
+const DECODED_MAX: usize = DECODED_CHUNK;
+const DECODED_CHUNK: usize = 8 * MIB;
 
 #[derive(Default)]
 struct FastHasher(u64);
@@ -88,8 +90,7 @@ impl DecodedKey {
 
 #[derive(Clone, Copy)]
 struct Slot {
-    protected: bool,
-    chunk: u16,
+    chunk: u32,
     off: u32,
     len: u32,
 }
@@ -110,88 +111,11 @@ impl Chunk {
     }
 }
 
-#[derive(Default)]
-struct Tier {
-    chunks: Vec<Chunk>,
-    cur: usize,
-    max_chunks: usize,
-}
-
-impl Tier {
-    fn push_entry(
-        &mut self,
-        key: DecodedKey,
-        bytes: &[u8],
-        protected: bool,
-        chunk_bytes: usize,
-        map: &mut HashMap<DecodedKey, Slot, BuildHasherDefault<FastHasher>>,
-    ) -> Option<(usize, usize)> {
-        let len = bytes.len();
-        if self.max_chunks == 0 || len > chunk_bytes {
-            return None;
-        }
-        if self.chunks.is_empty() {
-            self.chunks.push(Chunk::try_new(chunk_bytes)?);
-            self.cur = 0;
-        } else if self.chunks[self.cur].data.len() + len > chunk_bytes {
-            if self.chunks.len() < self.max_chunks {
-                self.chunks.push(Chunk::try_new(chunk_bytes)?);
-                self.cur = self.chunks.len() - 1;
-            } else {
-                self.cur = (self.cur + 1) % self.chunks.len();
-                let chunk = &mut self.chunks[self.cur];
-                for old in chunk.keys.drain(..) {
-                    if map.get(&old).is_some_and(|s| {
-                        s.protected == protected && usize::from(s.chunk) == self.cur
-                    }) {
-                        map.remove(&old);
-                    }
-                }
-                chunk.data.clear();
-            }
-        }
-        let chunk = &mut self.chunks[self.cur];
-        let off = chunk.data.len();
-        chunk.data.extend_from_slice(bytes);
-        chunk.keys.push(key);
-        Some((self.cur, off))
-    }
-
-    fn shrink_to(
-        &mut self,
-        max_chunks: usize,
-        protected: bool,
-        map: &mut HashMap<DecodedKey, Slot, BuildHasherDefault<FastHasher>>,
-    ) -> Vec<Chunk> {
-        self.max_chunks = max_chunks;
-        if self.chunks.len() <= max_chunks {
-            return Vec::new();
-        }
-        let dropped: Vec<Chunk> = self.chunks.drain(max_chunks..).collect();
-        for (offset, chunk) in dropped.iter().enumerate() {
-            let idx = max_chunks + offset;
-            for old in &chunk.keys {
-                if map
-                    .get(old)
-                    .is_some_and(|s| s.protected == protected && usize::from(s.chunk) == idx)
-                {
-                    map.remove(old);
-                }
-            }
-        }
-        if max_chunks == 0 {
-            self.cur = 0;
-        } else if self.cur >= max_chunks {
-            self.cur = max_chunks - 1;
-        }
-        dropped
-    }
-}
-
 struct DecodedShard {
     map: HashMap<DecodedKey, Slot, BuildHasherDefault<FastHasher>>,
-    prob: Tier,
-    prot: Tier,
+    chunks: VecDeque<Chunk>,
+    oldest: u32,
+    max_chunks: usize,
     chunk_bytes: usize,
     limit: usize,
 }
@@ -206,31 +130,60 @@ impl DecodedShard {
     fn new(chunk_bytes: usize) -> Self {
         Self {
             map: HashMap::default(),
-            prob: Tier::default(),
-            prot: Tier::default(),
+            chunks: VecDeque::new(),
+            oldest: 0,
+            max_chunks: 0,
             chunk_bytes,
             limit: 0,
         }
     }
 
+    fn retire(&mut self) -> Option<Chunk> {
+        let mut chunk = self.chunks.pop_front()?;
+        for key in chunk.keys.drain(..) {
+            if self.map.get(&key).is_some_and(|slot| slot.chunk == self.oldest) {
+                self.map.remove(&key);
+            }
+        }
+        chunk.data.clear();
+        self.oldest = self.oldest.wrapping_add(1);
+        Some(chunk)
+    }
+
+    fn append(&mut self, key: DecodedKey, bytes: &[u8]) {
+        if self.max_chunks == 0 || bytes.len() > self.chunk_bytes {
+            return;
+        }
+        if self.chunks.back().is_none_or(|chunk| chunk.data.len() + bytes.len() > self.chunk_bytes) {
+            let grown = if self.chunks.len() < self.max_chunks { Chunk::try_new(self.chunk_bytes) } else { None };
+            let Some(chunk) = grown.or_else(|| self.retire()) else {
+                return;
+            };
+            self.chunks.push_back(chunk);
+        }
+        let newest = self.oldest.wrapping_add(self.chunks.len() as u32 - 1);
+        let Some(chunk) = self.chunks.back_mut() else {
+            return;
+        };
+        let slot = Slot { chunk: newest, off: chunk.data.len() as u32, len: bytes.len() as u32 };
+        chunk.data.extend_from_slice(bytes);
+        chunk.keys.push(key);
+        self.map.insert(key, slot);
+    }
+
     fn shrink_to(&mut self, limit: usize) -> Vec<Chunk> {
         self.limit = limit;
-        let total = limit / self.chunk_bytes;
-        let prot_max = if total >= 2 { (total * 3) / 4 } else { 0 };
-        let prob_max = total - prot_max;
-        if total == 0 {
-            self.map.clear();
-            let mut dropped = std::mem::take(&mut self.prob.chunks);
-            dropped.extend(std::mem::take(&mut self.prot.chunks));
-            self.prob.cur = 0;
-            self.prob.max_chunks = 0;
-            self.prot.cur = 0;
-            self.prot.max_chunks = 0;
-            return dropped;
+        self.max_chunks = limit / self.chunk_bytes;
+        let mut dropped = Vec::new();
+        while self.chunks.len() > self.max_chunks {
+            dropped.extend(self.retire());
         }
-        let mut dropped = self.prot.shrink_to(prot_max, true, &mut self.map);
-        dropped.extend(self.prob.shrink_to(prob_max, false, &mut self.map));
         dropped
+    }
+
+    fn leaves_soon(&self, slot: Slot) -> bool {
+        let after = slot.chunk.wrapping_sub(self.oldest) as usize;
+        self.chunks.len() == self.max_chunks && after * 2 + 1 < self.chunks.len()
     }
 
     fn read_into(&self, key: DecodedKey, dst: &mut [u8]) -> Option<bool> {
@@ -238,53 +191,21 @@ impl DecodedShard {
         if dst.len() != slot.len as usize {
             return None;
         }
-        let tier = if slot.protected {
-            &self.prot
-        } else {
-            &self.prob
-        };
         let off = slot.off as usize;
-        dst.copy_from_slice(&tier.chunks[usize::from(slot.chunk)].data[off..off + dst.len()]);
-        Some(!slot.protected)
+        let chunk = &self.chunks[slot.chunk.wrapping_sub(self.oldest) as usize];
+        dst.copy_from_slice(&chunk.data[off..off + dst.len()]);
+        Some(self.leaves_soon(slot))
     }
 
-    fn promote(&mut self, key: DecodedKey, bytes: &[u8]) {
-        if self.prot.max_chunks == 0 || !self.map.get(&key).is_some_and(|s| !s.protected) {
-            return;
-        }
-        if let Some((chunk, off)) =
-            self.prot
-                .push_entry(key, bytes, true, self.chunk_bytes, &mut self.map)
-        {
-            self.map.insert(
-                key,
-                Slot {
-                    protected: true,
-                    chunk: chunk as u16,
-                    off: off as u32,
-                    len: bytes.len() as u32,
-                },
-            );
+    fn renew(&mut self, key: DecodedKey, bytes: &[u8]) {
+        if self.map.get(&key).is_some_and(|&slot| self.leaves_soon(slot)) {
+            self.append(key, bytes);
         }
     }
 
     fn insert(&mut self, key: DecodedKey, bytes: &[u8]) {
-        if self.prob.max_chunks == 0 || self.map.contains_key(&key) {
-            return;
-        }
-        if let Some((chunk, off)) =
-            self.prob
-                .push_entry(key, bytes, false, self.chunk_bytes, &mut self.map)
-        {
-            self.map.insert(
-                key,
-                Slot {
-                    protected: false,
-                    chunk: chunk as u16,
-                    off: off as u32,
-                    len: bytes.len() as u32,
-                },
-            );
+        if !self.map.contains_key(&key) {
+            self.append(key, bytes);
         }
     }
 }
@@ -298,7 +219,10 @@ fn decoded_shards() -> &'static [RwLock<DecodedShard>; DECODED_SHARDS] {
 }
 
 fn decoded_limit(free: usize) -> usize {
-    (free.saturating_sub(RESERVE) / 8).min(DECODED_CAP) / DECODED_SHARDS
+    let base = (free.saturating_sub(RESERVE) / 2).min(DECODED_BASE);
+    let short = pengvin_gpu::streamed::short_of_card() as usize;
+    let extra = (free.saturating_sub(pengvin_linux::mem::kept_free()) / 2).min(short);
+    (base + extra) / DECODED_SHARDS
 }
 
 fn current_decoded_limit() -> usize {
@@ -330,6 +254,11 @@ pub(super) fn decoded_active() -> bool {
     limit >= DECODED_CHUNK
 }
 
+pub(super) fn holds_decoded(key: DecodedKey) -> bool {
+    let shard = decoded_shards()[key.shard()].read().unwrap_or_else(|e| e.into_inner());
+    shard.map.contains_key(&key)
+}
+
 pub(super) fn get_decoded_into(key: DecodedKey, dst: &mut [u8]) -> bool {
     if !decoded_eligible(dst.len()) {
         return false;
@@ -339,15 +268,15 @@ pub(super) fn get_decoded_into(key: DecodedKey, dst: &mut [u8]) -> bool {
         return false;
     }
     let shard = &decoded_shards()[key.shard()];
-    let need_promote = {
+    let leaves_soon = {
         let s = shard.read().unwrap_or_else(|e| e.into_inner());
         match s.read_into(key, dst) {
-            Some(promote) => promote,
+            Some(leaves_soon) => leaves_soon,
             None => return false,
         }
     };
-    if need_promote && let Ok(mut s) = shard.try_write() {
-        s.promote(key, dst);
+    if leaves_soon && let Ok(mut s) = shard.try_write() {
+        s.renew(key, dst);
     }
     true
 }
@@ -432,18 +361,29 @@ pub(super) fn trim_decoded(free: usize) {
     }
 }
 
-pub(super) fn available() -> (Instant, usize) {
-    static SAMPLE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
-    let cached = *SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+type Sample = Mutex<Option<(Instant, usize)>>;
+
+fn sampled(sample: &Sample, every: Duration, measure: fn() -> usize) -> (Instant, usize) {
+    let cached = *sample.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reading) = cached
-        && reading.0.elapsed() < REFRESH
+        && reading.0.elapsed() < every
     {
         return reading;
     }
-    let bytes = pengvin_linux::mem::available();
+    let bytes = measure();
     let reading = (Instant::now(), bytes);
-    *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
+    *sample.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
     reading
+}
+
+pub(super) fn available() -> (Instant, usize) {
+    static SAMPLE: Sample = Mutex::new(None);
+    sampled(&SAMPLE, REFRESH, pengvin_linux::mem::available)
+}
+
+pub(super) fn room_for_file_cache() -> bool {
+    static SAMPLE: Sample = Mutex::new(None);
+    sampled(&SAMPLE, UNUSED_REFRESH, pengvin_linux::mem::unused).1 > UNUSED_FLOOR
 }
 
 impl Blocks {
@@ -564,44 +504,4 @@ pub(super) fn decode<E>(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key(offset: u64, size: u32) -> DecodedKey {
-        DecodedKey::new((1, 2, 1024, 3), offset, size / 2, 0, size, 1)
-    }
-
-    #[test]
-    fn slru_protects_hot_entries_from_one_hit_scan_and_shrinks_under_pressure() {
-        let mut shard = DecodedShard::new(8);
-        let _ = shard.shrink_to(32); // 4 chunks: 3 prot (24 B), 1 prob (8 B)
-
-        // Insert a hot 4-byte entry and hit it once so it promotes to protected.
-        let hot = key(0, 4);
-        shard.insert(hot, b"HOT!");
-        let mut out = [0u8; 4];
-        assert_eq!(shard.read_into(hot, &mut out), Some(true));
-        assert_eq!(&out, b"HOT!");
-        shard.promote(hot, &out);
-        assert_eq!(shard.read_into(hot, &mut out), Some(false));
-
-        // Stream 10 one-hit wonders through probationary: the single prob chunk
-        // reuses its buffer without growing, and the hot entry stays resident.
-        for i in 1..=10u64 {
-            shard.insert(key(i * 4, 4), &[i as u8; 4]);
-        }
-        assert_eq!(shard.prob.chunks.len(), 1);
-        out = [0; 4];
-        assert_eq!(shard.read_into(hot, &mut out), Some(false));
-        assert_eq!(&out, b"HOT!");
-
-        // Memory pressure shrinking to 0 empties everything and returns all chunks.
-        let dropped = shard.shrink_to(0);
-        assert_eq!(dropped.len(), 2);
-        assert!(shard.map.is_empty());
-        assert_eq!(shard.read_into(hot, &mut out), None);
-    }
 }

@@ -1,5 +1,5 @@
 use super::super::{
-    Descriptors, ShaderOptions, ShaderStage, SpirvError, Target, Wave64, builder::SpirvBuilder,
+    Descriptors, ShaderOptions, ShaderStage, SpirvError, Target, Wave64, builder::Builder,
     ops::*,
 };
 use super::{Trace, incompatible, op, operands, rows};
@@ -32,7 +32,7 @@ impl PixelDerivatives {
 
     pub(in crate::spirv) fn enable(
         self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         opts: &ShaderOptions,
     ) -> Result<(), SpirvError> {
         if !self.allows(opts) {

@@ -45,7 +45,7 @@ fn has_pressure_washer(n: &Natives<'_>, ped: &[u64]) -> bool {
     })
 }
 
-/// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane, fitted with nitrous).
+/// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane, a car or boat fitted with nitrous).
 fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool, bool) {
     if ped[0] == 0 {
         return (false, false, false, false);
@@ -65,7 +65,10 @@ fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool, bool) {
     let aircraft = yes(Native::IsThisModelAHeli) || yes(Native::IsThisModelAPlane);
     // Distinct entities can share the first cell of the handle.
     let driving = driver[..2] == ped[..2];
-    let nitrous = driving && !aircraft && call(n, Native::HasNitrous, &vehicle[..2], 1)[0] as u32 != 0;
+    let nitrous = driving
+        && !aircraft
+        && !yes(Native::IsThisModelABike)
+        && call(n, Native::HasNitrous, &vehicle[..2], 1)[0] as u32 != 0;
     (true, driving, aircraft, nitrous)
 }
 

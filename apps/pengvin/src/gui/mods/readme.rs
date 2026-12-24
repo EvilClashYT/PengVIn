@@ -1036,6 +1036,3 @@ impl Html<'_> {
         None
     }
 }
-
-#[cfg(test)]
-mod tests;

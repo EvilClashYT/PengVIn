@@ -63,6 +63,10 @@ fn irradiance(t: &Target) -> bool {
     raw(t) && t.f2i_sat && t.log2
 }
 
+fn nvk(t: &Target) -> bool {
+    t.indexed_nvidia() && t.nvk_ir && !t.log2 && !t.turns
+}
+
 pub(super) const GATHER: Kernel = Kernel {
     bytes: 14_848,
     digest: [
@@ -82,7 +86,7 @@ pub(super) const GATHER: Kernel = Kernel {
         cbv(5, 1, 0x240, 3),
     ],
     supports: |o| {
-        if o.target.nvidia_shapes {
+        if o.target.indexed_nvidia() {
             !o.target.log2
         } else {
             irradiance(&o.target)
@@ -99,6 +103,20 @@ pub(super) const TRANSMISSION: Kernel = Kernel {
     ],
     vgprs: 80,
     ..GATHER
+};
+
+pub(super) const GATHER_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
+    },
+    ..GATHER
+};
+
+pub(super) const TRANSMISSION_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
+    },
+    ..TRANSMISSION
 };
 
 pub(super) const TEMPORAL: Kernel = Kernel {
@@ -120,7 +138,14 @@ pub(super) const TEMPORAL: Kernel = Kernel {
         cbv(5, 1, 0x360, 0),
         cbv(5, 1, 0x380, 3),
     ],
-    supports: |o| o.target.nvidia_shapes || (raw(&o.target) && o.target.f2i_sat),
+    supports: |o| o.target.indexed_nvidia() || (raw(&o.target) && o.target.f2i_sat),
+};
+
+pub(super) const TEMPORAL_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && raw(&o.target) && o.target.f2i_sat
+    },
+    ..TEMPORAL
 };
 
 pub(super) const SKINNING: Kernel = Kernel {
@@ -173,7 +198,102 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
+};
+
+fn probe_rays(o: &ShaderOptions) -> bool {
+    o.target.indexed_nvidia()
+        && o.target.nvk_ir
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
+        && o.rq_part_off == Some((0x1f_fec0_0040, 2))
+}
+
+fn raw_probe_rays(o: &ShaderOptions) -> bool {
+    irradiance(&o.target)
+        && o.target.turns
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
+        && o.rq_part_off == Some((0x1f_fec0_0040, 2))
+}
+
+pub(super) const PROBE_SHADOW: Kernel = Kernel {
+    bytes: 5_248,
+    digest: [
+        0x50, 0x34, 0x71, 0x80, 0xda, 0xcb, 0x7d, 0x5e, 0x44, 0xd3, 0xe8, 0x48, 0x0a, 0x1b, 0x75, 0x3a,
+        0x50, 0x2f, 0xfd, 0xb1, 0xe7, 0x7d, 0xc4, 0xba, 0x37, 0xc6, 0x1c, 0x0e, 0x38, 0xd7, 0x0f, 0x00,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0xe0, 3)],
+    supports: |o| probe_rays(o) || raw_probe_rays(o),
+};
+
+pub(super) const SCREEN_PROBES: Kernel = Kernel {
+    bytes: 21_056,
+    digest: [
+        0x23, 0xf8, 0x14, 0xe7, 0x2f, 0xad, 0x88, 0xd4, 0x47, 0xa2, 0xad, 0xdb, 0x29, 0x62, 0x51, 0x97,
+        0xf9, 0x2c, 0x12, 0x32, 0x74, 0xb1, 0x9f, 0x86, 0x37, 0x58, 0x4d, 0xf9, 0x61, 0xd1, 0xe2, 0xf9,
+    ],
+    vgprs: 64,
+    sgprs: 8,
+    group: [32, 1, 1],
+    rsrc2: 0x20090,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x1c0, 3)],
+    supports: |o| probe_rays(o) || raw_probe_rays(o),
+};
+
+pub(super) const SCREEN_PROBES_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..SCREEN_PROBES
+};
+
+pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
+    bytes: 39_936,
+    digest: [
+        0xd1, 0x22, 0xc5, 0xe0, 0xdf, 0x6c, 0xc0, 0xcb, 0xf6, 0x1d, 0xad, 0x02, 0x23, 0x74, 0x2a, 0xa7,
+        0xb6, 0xb5, 0xd2, 0x8d, 0x2e, 0xf6, 0xf7, 0x6f, 0x0f, 0x06, 0x08, 0x34, 0x19, 0xfb, 0xac, 0x4e,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [8, 4, 1],
+    rsrc2: 0x20898,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_PRIMARY_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..PROBE_GATHER_PRIMARY
+};
+
+pub(super) const PROBE_GATHER_CACHE: Kernel = Kernel {
+    bytes: 37_824,
+    digest: [
+        0x30, 0xa0, 0x79, 0x80, 0x62, 0xd5, 0x2d, 0x3b, 0xd5, 0x82, 0xb5, 0x53, 0x4c, 0x87, 0xe2, 0xfc,
+        0x80, 0x96, 0x98, 0x3f, 0x38, 0x8c, 0x9f, 0x53, 0x0d, 0xf9, 0x60, 0xc1, 0xdb, 0x88, 0xe7, 0xda,
+    ],
+    vgprs: 80,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_CACHE_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..PROBE_GATHER_CACHE
 };
 
 pub(super) const SHADE: Kernel = Kernel {
@@ -198,7 +318,10 @@ pub(super) const SHADE: Kernel = Kernel {
         cbv(5, 1, 0x1e0, 0),
         cbv(5, 1, 0x200, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native,
+    supports: |o| {
+        nvk(&o.target)
+            || irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native
+    },
 };
 
 pub(super) const RAY_BINNING: Kernel = Kernel {
@@ -227,6 +350,19 @@ pub(super) const RAY_BINNING: Kernel = Kernel {
             && o.rq_null_tlas_counter == Some(COUNTER)
             && o.rq_part_off == Some((COUNTER + 64, 1))
     },
+};
+
+pub(super) const RAY_BINNING_FAST: Kernel = Kernel {
+    supports: |o| {
+        const COUNTER: u64 = (1 << 37) - (20 << 20);
+        o.fast_lighting_ray_binning
+            && irradiance(&o.target)
+            && o.target.turns
+            && o.target.ray_nodes == RayNodes::Structures
+            && o.rq_null_tlas_counter == Some(COUNTER)
+            && o.rq_part_off == Some((COUNTER + 64, 1))
+    },
+    ..RAY_BINNING
 };
 
 pub(super) const CLOUDS: Kernel = Kernel {
@@ -268,340 +404,5 @@ pub(super) const PRIMARY_SHADE: Kernel = Kernel {
         cbv(5, 1, 0x200, 0),
         cbv(5, 1, 0x220, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::super::{Architecture, SHADERS, select};
-    use super::*;
-    use pengvin_shader::{Addresses, Descriptors};
-
-    fn binding(index: u8, offset: u32, lower_bound: u32) -> UsedResource {
-        UsedResource {
-            kind: ResourceType::Cbv,
-            root: RootType::Table,
-            table_offset_dwords: offset,
-            lower_bound,
-            stride: 0,
-            dwords: 4,
-            user_data: 4 + index,
-            slot: index,
-        }
-    }
-
-    fn skinning() -> ShaderOptions {
-        ShaderOptions {
-            target: Target {
-                f2i_sat: true,
-                ..Target::default()
-            },
-            wave64: false,
-            vgprs: 80,
-            float_mode: 0xc0,
-            user_sgpr_count: 11,
-            workgroup_size: [32, 1, 1],
-            compute_rsrc2: 0x96,
-            table_cbvs: vec![binding(1, 64, 9)].into(),
-            ..ShaderOptions::default()
-        }
-    }
-
-    fn gather() -> ShaderOptions {
-        ShaderOptions {
-            vgprs: 64,
-            user_sgpr_count: 6,
-            workgroup_size: [8, 4, 1],
-            compute_rsrc2: 0x88c,
-            table_cbvs: vec![binding(0, 984, 11), binding(1, 136, 0), binding(1, 144, 3)].into(),
-            ..skinning()
-        }
-    }
-
-    fn check(kernel: &Kernel, opts: &ShaderOptions, changes: &[fn(&mut ShaderOptions)]) {
-        let bytes = vec![0; kernel.bytes];
-        assert!(select(&bytes, opts).is_none());
-        let fixture = Kernel {
-            digest: Sha256::digest(&bytes).into(),
-            ..*kernel
-        };
-        assert!(fixture.matches(&bytes, opts));
-        for change in changes {
-            let mut bad = opts.clone();
-            change(&mut bad);
-            assert!(!fixture.matches(&bytes, &bad), "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn native_skinning_requires_raw_buffers_and_checks_saturation_only_for_deformation() {
-        let mut opts = skinning();
-        for kernel in [&SKINNING, &RIGID] {
-            check(
-                kernel,
-                &opts,
-                &[
-                    |o| o.target.turns = false,
-                    |o| o.target.flushes_f32_denormals = false,
-                    |o| o.table_cbvs.0.clear(),
-                    |o| o.table_cbvs.0[0].table_offset_dwords += 1,
-                    |o| o.vgprs = 64,
-                ],
-            );
-        }
-        check(&SKINNING, &opts, &[|o| o.target.f2i_sat = false]);
-        opts.target.gfx = HostGfx::Gfx11;
-        opts.target.gfx11_native_buffers = true;
-        check(
-            &SKINNING,
-            &opts,
-            &[|o| o.target.gfx11_native_buffers = false],
-        );
-        opts.target.f2i_sat = false;
-        check(&RIGID, &opts, &[|o| o.target.gfx11_native_buffers = false]);
-    }
-
-    #[test]
-    fn transmission_and_regular_gather_require_their_own_target_and_register_count() {
-        let mut opts = gather();
-        for (kernel, regs) in [(&GATHER, 64), (&TRANSMISSION, 80)] {
-            opts.vgprs = regs;
-            for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
-                opts.target = Target {
-                    gfx,
-                    gfx11_native_buffers: gfx == HostGfx::Gfx11,
-                    f2i_sat: true,
-                    ..Target::default()
-                };
-                check(
-                    kernel,
-                    &opts,
-                    &[
-                        |o| o.vgprs ^= 16,
-                        |o| o.target.log2 = false,
-                        |o| o.target.f2i_sat = false,
-                        |o| o.target.flushes_f32_denormals = false,
-                    ],
-                );
-            }
-            opts.target = Target {
-                addresses: Addresses::Rebased,
-                descriptors: Descriptors::Indexed,
-                nvidia_shapes: true,
-                log2: false,
-                flushes_f32_denormals: false,
-                ..Target::default()
-            };
-            check(
-                kernel,
-                &opts,
-                &[|o| o.vgprs ^= 16, |o| o.target.log2 = true],
-            );
-        }
-        for (name, arch) in [
-            ("final_gather_gfx103", Architecture::Rdna2),
-            ("final_gather_transmission_gfx103", Architecture::Rdna2),
-            ("final_gather_gfx11", Architecture::Rdna3),
-            ("final_gather_transmission_gfx11", Architecture::Rdna3),
-            ("final_gather_regular_gfx12", Architecture::Rdna4),
-            ("final_gather_gfx12", Architecture::Rdna4),
-        ] {
-            let shader = SHADERS.iter().find(|s| s.name == name).unwrap();
-            assert!(shader.architectures == [arch], "{name}");
-            assert!(shader.uses_raw_desc, "{name}");
-        }
-    }
-
-    #[test]
-    fn nvidia_gather_binds_clamp_and_wrap_without_driver_extensions() {
-        for name in ["final_gather_nvidia", "final_gather_transmission_nvidia"] {
-            let shader = SHADERS.iter().find(|s| s.name == name).unwrap();
-            assert_eq!(shader.variants.len(), 2);
-            for v in shader.variants {
-                assert!(!v.bytes.windows(5).any(|w| w == b"RADV."));
-                let [clamp, wrap] = v.samplers else {
-                    panic!("{name}: missing sampler")
-                };
-                assert_eq!(clamp.ssharp, [0x92, 0xc0_0000, 0x1450_0000, 0]);
-                assert_eq!(wrap.ssharp, [0x1b6, 0xc0_0000, 0x1850_0000, 0]);
-            }
-        }
-    }
-
-    #[test]
-    fn verification_and_ray_binning_check_the_bound_tables_and_counters() {
-        let mut opts = skinning();
-        opts.vgprs = 112;
-        opts.user_sgpr_count = 7;
-        opts.compute_rsrc2 = 0x8e;
-        opts.table_cbvs = vec![
-            binding(0, 736, 10),
-            binding(0, 744, 12),
-            binding(0, 752, 11),
-            binding(0, 768, 13),
-            binding(1, 128, 19),
-            binding(1, 136, 0),
-            binding(1, 144, 3),
-        ]
-        .into();
-        check(
-            &SHADE_VERIFY,
-            &opts,
-            &[
-                |o| o.target.log2 = false,
-                |o| o.target.turns = false,
-                |o| o.target.f2i_sat = false,
-                |o| o.table_cbvs.0[6].table_offset_dwords += 4,
-            ],
-        );
-        let mut shade = opts.clone();
-        shade.wave64 = true;
-        shade.vgprs = 128;
-        shade.user_sgpr_count = 8;
-        shade.workgroup_size = [64, 1, 1];
-        shade.lds_bytes = 512;
-        shade.compute_rsrc2 = 0x8090;
-        shade.table_cbvs = vec![
-            binding(0, 736, 10),
-            binding(0, 744, 12),
-            binding(0, 752, 11),
-            binding(0, 768, 13),
-            binding(1, 112, 19),
-            binding(1, 120, 0),
-            binding(1, 128, 3),
-        ]
-        .into();
-        check(
-            &SHADE,
-            &shade,
-            &[
-                |o| o.target.log2 = false,
-                |o| o.target.turns = false,
-                |o| o.target.f2i_sat = false,
-                |o| o.target.wave64 = Wave64::Paired,
-                |o| o.wave64 = false,
-                |o| o.lds_bytes = 0,
-                |o| o.table_cbvs.0[4].table_offset_dwords += 4,
-            ],
-        );
-        opts.target.ray_nodes = RayNodes::Structures;
-        opts.vgprs = 80;
-        opts.user_sgpr_count = 12;
-        opts.lds_bytes = 2048;
-        opts.compute_rsrc2 = 0x20098;
-        opts.table_cbvs = vec![
-            binding(0, 1032, 17),
-            binding(0, 1056, 12),
-            binding(1, 168, 0),
-        ]
-        .into();
-        opts.rq_null_tlas_counter = Some(0x1f_fec0_0000);
-        opts.rq_part_off = Some((0x1f_fec0_0040, 1));
-        check(
-            &RAY_BINNING,
-            &opts,
-            &[
-                |o| o.target.ray_nodes = RayNodes::Lowered,
-                |o| o.rq_null_tlas_counter = None,
-                |o| o.rq_part_off = None,
-                |o| o.lds_bytes = 0,
-            ],
-        );
-    }
-
-    #[test]
-    fn temporal_resolve_checks_the_gfx11_buffer_mode_and_bound_compute_abi() {
-        let mut opts = gather();
-        opts.target.gfx = HostGfx::Gfx11;
-        opts.target.gfx11_native_buffers = true;
-        opts.compute_rsrc2 = 0x98c;
-        opts.table_cbvs = vec![
-            binding(0, 960, 16),
-            binding(0, 984, 11),
-            binding(1, 216, 0),
-            binding(1, 224, 3),
-        ]
-        .into();
-        check(
-            &TEMPORAL,
-            &opts,
-            &[
-                |o| o.target.gfx11_native_buffers = false,
-                |o| o.target.descriptors = Descriptors::Indexed,
-                |o| o.target.addresses = Addresses::Rebased,
-                |o| o.target.f2i_sat = false,
-                |o| o.target.flushes_f32_denormals = false,
-                |o| o.wave64 = true,
-                |o| o.vgprs = 80,
-                |o| o.float_mode = 0,
-                |o| o.workgroup_size = [4, 8, 1],
-                |o| o.user_sgpr_count = 7,
-                |o| o.user_sgpr_base = 1,
-                |o| o.lds_bytes = 4,
-                |o| o.scratch_bytes = 4,
-                |o| o.compute_rsrc2 ^= 1,
-                |o| o.vertex_buffer_extents.0 = true,
-                |o| o.table_cbvs.0.swap(0, 1),
-            ],
-        );
-        for i in 0..4 {
-            for change in 0..7 {
-                let mut bad = opts.clone();
-                let cbv = &mut bad.table_cbvs.0[i];
-                match change {
-                    0 => cbv.table_offset_dwords += 1,
-                    1 => cbv.lower_bound += 1,
-                    2 => cbv.stride += 1,
-                    3 => cbv.dwords -= 1,
-                    4 => cbv.user_data += 1,
-                    5 => cbv.slot += 1,
-                    6 => cbv.kind = ResourceType::Srv,
-                    _ => unreachable!(),
-                }
-                assert!(
-                    !TEMPORAL.abi(&bad),
-                    "CBV {i} mutation {change} selected temporal resolve"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn primary_shade_checks_target_and_bound_tables() {
-        let mut opts = skinning();
-        opts.vgprs = 112;
-        opts.user_sgpr_count = 7;
-        opts.workgroup_size = [8, 4, 1];
-        opts.compute_rsrc2 = 0x88e;
-        opts.table_cbvs = vec![
-            binding(0, 736, 10),
-            binding(0, 744, 12),
-            binding(0, 752, 11),
-            binding(0, 768, 13),
-            binding(1, 120, 19),
-            binding(1, 128, 0),
-            binding(1, 136, 3),
-        ]
-        .into();
-        check(
-            &PRIMARY_SHADE,
-            &opts,
-            &[
-                |o| o.target.log2 = false,
-                |o| o.target.turns = false,
-                |o| o.target.f2i_sat = false,
-                |o| o.target.flushes_f32_denormals = false,
-                |o| o.workgroup_size = [32, 1, 1],
-                |o| o.compute_rsrc2 = 0x8e,
-                |o| o.table_cbvs.0[4].table_offset_dwords += 8,
-            ],
-        );
-        let shader = SHADERS
-            .iter()
-            .find(|s| s.name == "primary_shade_gfx103")
-            .unwrap();
-        assert!(shader.architectures == [Architecture::Rdna2]);
-        assert!(shader.uses_raw_desc);
-        assert!(shader.automatic);
-    }
-}

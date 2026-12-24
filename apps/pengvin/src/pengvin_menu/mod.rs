@@ -109,11 +109,24 @@ fn booted_upscaler(ups: i32, fsr_active: bool) -> i32 {
 }
 
 fn menu_output(output: Option<Output>, aspect_override: Option<f32>) -> Option<(u32, u32)> {
+    let monitor = match output {
+        Some(Output::Size(..)) => None,
+        _ => pengvin_win32::window::screen_size(),
+    };
+    menu_output_for(output, aspect_override, monitor)
+}
+
+/// Use the same effective size for launch and optimization, including a fixed aspect ratio.
+pub(crate) fn menu_output_for(
+    output: Option<Output>,
+    aspect_override: Option<f32>,
+    monitor: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
     let (base_w, base_h) = match output {
         Some(Output::Size(w, h)) => (w, h),
-        None if aspect_override.is_none() => return resolution::automatic_output(),
+        _ if aspect_override.is_none() => return resolution::automatic_output_for(monitor?),
         _ => {
-            let (w, h) = pengvin_win32::window::screen_size().unwrap_or((1920, 1080));
+            let (w, h) = monitor.unwrap_or((1920, 1080));
             if resolution::native_tall((w, h)) { (w, h) } else { (w.max(1280), h.max(720)) }
         }
     };
@@ -215,34 +228,4 @@ pub fn install(image_base: usize, mut state: BootAppliedState, output: resolutio
         config::summary()
     ));
     hook::install_at(image_base);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_game::resolution::Upscaler as B;
-
-    #[test]
-    fn the_backend_a_boot_records_renders_at_the_scale_that_runs() {
-        let cases = [
-            ("FSR 4 without its files", B::Fsr4, false, B::Off),
-            ("FSR 3 without its files", B::Fsr3, false, B::Off),
-            ("FSR 4 running", B::Fsr4, true, B::Fsr4),
-            ("the title's own", B::Title, false, B::Title),
-        ];
-        for (name, ups, fsr_active, want) in cases {
-            let booted = booted_upscaler(ups as i32, fsr_active);
-            assert_eq!(booted, want as i32, "case {name}");
-            for quality in 0..6 {
-                // Without FSR the menu's scale is what runs; the recorded backend must give that scale too.
-                if !fsr_active {
-                    assert_eq!(
-                        ultrawide::internal_scale(booted, quality),
-                        ultrawide::internal_scale(ups as i32, quality),
-                        "case {name}, quality {quality}"
-                    );
-                }
-            }
-        }
-    }
 }

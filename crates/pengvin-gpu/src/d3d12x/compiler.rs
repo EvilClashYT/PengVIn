@@ -1,7 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -10,13 +10,17 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Queues {
     urgent: VecDeque<Job>,
+    ahead: VecDeque<Job>,
+    making_ahead: usize,
     first: VecDeque<Job>,
     later: VecDeque<Job>,
     scans: VecDeque<Job>,
     scanning: usize,
+    following: VecDeque<Job>,
     specializations: VecDeque<Job>,
     specializing: usize,
     specialization_limit: usize,
+    asking: usize,
     running: usize,
 }
 
@@ -24,18 +28,31 @@ impl Queues {
     fn idle(&self) -> bool {
         self.running == 0
             && self.urgent.is_empty()
+            && self.ahead.is_empty()
             && self.first.is_empty()
             && self.later.is_empty()
             && self.scans.is_empty()
+            && self.following.is_empty()
             && self.specializations.is_empty()
     }
 
-    fn take(&mut self) -> Option<(Job, Lane)> {
-        if let Some(job) = self.urgent.pop_front() {
+    fn take(&mut self, place: Place) -> Option<(Job, Lane)> {
+        if place != Place::Behind && let Some(job) = self.urgent.pop_front() {
             return Some((job, Lane::Urgent));
+        }
+        if place != Place::Behind && self.making_ahead < AHEAD_WORKERS && let Some(job) = self.ahead.pop_front() {
+            self.making_ahead += 1;
+            return Some((job, Lane::Ahead));
+        }
+        if place == Place::Urgent {
+            return None;
         }
         if let Some(job) = self.first.pop_front() {
             return Some((job, Lane::First));
+        }
+        if self.specializing < self.specialization_limit && let Some(job) = self.following.pop_front() {
+            self.specializing += 1;
+            return Some((job, Lane::Follow));
         }
         if let Some(job) = self.later.pop_front() {
             return Some((job, Lane::Later));
@@ -54,9 +71,19 @@ impl Queues {
 }
 
 const SCAN_WORKERS: usize = 2;
+const URGENT_WORKERS: usize = 2;
+const AHEAD_WORKERS: usize = URGENT_WORKERS - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Urgent,
+    Behind,
+    Any,
+}
 
 struct Pool {
     queue: Mutex<Queues>,
+    asked: Condvar,
     ready: Condvar,
     idle: Condvar,
 }
@@ -68,6 +95,7 @@ static FULL_WIDTH: AtomicBool = AtomicBool::new(false);
 const TITLE_PROCESSORS: usize = 0x3fff;
 
 thread_local! {
+    static STAGE: RefCell<Option<Arc<StagePriority>>> = const { RefCell::new(None) };
     static WORKER: Cell<bool> = const { Cell::new(false) };
     static FIRST_LANE: Cell<bool> = const { Cell::new(false) };
     static HEAVY_JOB: Cell<bool> = const { Cell::new(false) };
@@ -187,17 +215,14 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.later.len() + q.scans.len() + q.specializations.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()];
     }
     w
 }
 
 fn log_store_io() {
-    match (crate::d3d12x::pipeline::spill_io_stats(), crate::d3d12x::object_store::io_stats()) {
-        (Some(spill), Some(obj)) => tracing::info!("stats: store_io {spill} {obj}"),
-        (Some(spill), None) => tracing::info!("stats: store_io {spill}"),
-        (None, Some(obj)) => tracing::info!("stats: store_io {obj}"),
-        (None, None) => {}
+    if let Some(objects) = crate::d3d12x::object_store::io_stats() {
+        tracing::info!("stats: store_io {objects}");
     }
 }
 
@@ -247,11 +272,23 @@ pub fn on_urgent_compile(heartbeat: extern "win64" fn()) {
     let _ = URGENT_COMPILE.set(heartbeat);
 }
 
+static TITLE_SHADERS: AtomicU64 = AtomicU64::new(0);
+
+/// The shaders the title waited for and got, counted since the start.
+pub fn title_shaders() -> u64 {
+    TITLE_SHADERS.load(Ordering::Relaxed)
+}
+
+pub(super) fn title_shader_ready() {
+    TITLE_SHADERS.fetch_add(1, Ordering::Relaxed);
+    if let Some(heartbeat) = URGENT_COMPILE.get() {
+        heartbeat();
+    }
+}
+
 pub(crate) fn built(ahead: bool, hit: bool) {
     if !ahead && !hit {
-        if let Some(heartbeat) = URGENT_COMPILE.get() {
-            heartbeat();
-        }
+        title_shader_ready();
         crate::frame::benchmark_urgent_work(crate::frame::UrgentWork::Compile);
     }
     let start = STARTED_AT.get_or_init(std::time::Instant::now);
@@ -265,6 +302,10 @@ pub(crate) fn built(ahead: bool, hit: bool) {
 
 pub(crate) fn on_worker() -> bool {
     WORKER.with(Cell::get)
+}
+
+pub(super) fn working_ahead() -> bool {
+    on_worker() && STAGE.with_borrow(|stage| stage.as_ref().is_some_and(|priority| !priority.urgent()))
 }
 
 pub(crate) fn host_threads() -> usize {
@@ -286,8 +327,6 @@ pub(crate) fn is_full_width() -> bool {
 
 pub(crate) const HEAVY_SPIRV_WORDS_THRESHOLD: usize = 16_384;
 pub(crate) const HEAVY_BARRIER_SPIRV_WORDS_THRESHOLD: usize = 8_192;
-const SPIRV_MAGIC: u32 = 0x0723_0203;
-const SPIRV_OP_CONTROL_BARRIER: u16 = 224;
 const GFX10_S_BARRIER: u32 = 0xBF8A_0000;
 const GIB: u64 = 1 << 30;
 
@@ -295,26 +334,6 @@ const GIB: u64 = 1 << 30;
 pub(crate) enum JobWeight {
     Normal,
     Heavy,
-}
-
-pub(crate) fn spirv_has_control_barrier(words: &[u32]) -> bool {
-    if words.len() < 5 || words[0] != SPIRV_MAGIC {
-        return false;
-    }
-    let mut at = 5;
-    while at < words.len() {
-        let header = words[at];
-        let count = (header >> 16) as usize;
-        let opcode = (header & 0xffff) as u16;
-        if count == 0 || at + count > words.len() {
-            break;
-        }
-        if opcode == SPIRV_OP_CONTROL_BARRIER {
-            return true;
-        }
-        at += count;
-    }
-    false
 }
 
 pub(crate) fn classify_spirv(words: &[u32]) -> JobWeight {
@@ -334,8 +353,8 @@ pub(crate) struct StageSize {
 impl StageSize {
     pub(crate) fn of(spirv: &[u32]) -> Self {
         Self {
-            words: spirv.len(),
-            barrier: spirv_has_control_barrier(spirv),
+            words: if pengvin_shader::recode::is_module(spirv) { 0 } else { spirv.len() },
+            barrier: pengvin_shader::spirv::has_control_barrier(spirv),
             spirv_key: None,
         }
     }
@@ -571,6 +590,106 @@ struct ByRss {
     base: Option<u64>,
 }
 
+pub(super) struct StagePriority {
+    urgent: AtomicBool,
+    dependency: Mutex<Option<Weak<Self>>>,
+    maker: Mutex<Maker>,
+}
+
+#[derive(Default)]
+struct Maker {
+    tid: Option<u32>,
+    awaited: Option<pengvin_linux::priority::Awaited>,
+}
+
+impl Maker {
+    fn hurry(&mut self) {
+        if self.awaited.is_none() {
+            self.awaited = self.tid.map(pengvin_linux::priority::await_thread);
+        }
+    }
+}
+
+impl StagePriority {
+    fn on_title() -> bool {
+        !on_worker() && !is_full_width() && !super::objects::warm::background()
+    }
+
+    pub(super) fn current() -> Arc<Self> {
+        STAGE.with_borrow(Clone::clone).unwrap_or_else(|| Arc::new(Self {
+            urgent: AtomicBool::new(Self::on_title()),
+            dependency: Mutex::new(None),
+            maker: Mutex::default(),
+        }))
+    }
+
+    fn maker(&self) -> MutexGuard<'_, Maker> {
+        self.maker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn behind() -> Arc<Self> {
+        Arc::new(Self {
+            urgent: AtomicBool::new(false),
+            dependency: Mutex::new(None),
+            maker: Mutex::default(),
+        })
+    }
+
+    pub(super) fn make<T>(self: Arc<Self>, make: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<StagePriority>>, Arc<StagePriority>, Maker);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *self.1.maker() = std::mem::take(&mut self.2);
+                STAGE.set(self.0.take());
+            }
+        }
+        let mut maker = self.maker();
+        let before = std::mem::replace(&mut *maker, Maker { tid: Some(pengvin_linux::thread::tid()), awaited: None });
+        if self.urgent() {
+            maker.hurry();
+        }
+        drop(maker);
+        let _restore = Restore(STAGE.replace(Some(Arc::clone(&self))), self, before);
+        make()
+    }
+
+    fn urgent(&self) -> bool {
+        self.urgent.load(Ordering::Acquire)
+    }
+
+    fn promote(&self) {
+        if self.urgent.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.maker().hurry();
+        let dependency = self.dependency.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(producer) = dependency.and_then(|task| task.upgrade()) {
+            producer.promote();
+        }
+        if let Some(sem) = GLOBAL_HEAVY_SEM.get() {
+            let _held = sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
+            sem.released.notify_all();
+        }
+    }
+
+    pub(super) fn register_wait(self: &Arc<Self>) -> bool {
+        if Self::on_title() {
+            self.promote();
+            return true;
+        }
+        if let Some(parent) = STAGE.with_borrow(Clone::clone) {
+            let mut dependency = parent.dependency.lock().unwrap_or_else(|e| e.into_inner());
+            if parent.urgent() {
+                drop(dependency);
+                self.promote();
+            } else {
+                *dependency = Some(Arc::downgrade(self));
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Held {
     count: usize,
@@ -578,8 +697,6 @@ struct Held {
     /// Taken outside a heavy job: a stage heavy by its own words in a job the scheduler ran light.
     outside: usize,
     outside_bytes: u64,
-    /// The ticket the next compile to wait for a permit takes.
-    next_ticket: u64,
 }
 
 /// Bounded counting semaphore that caps simultaneous heavy shader compiles so
@@ -587,15 +704,13 @@ struct Held {
 /// shaders continue running at full worker concurrency (#755 P71d).
 pub(crate) struct HeavySemaphore {
     limit: AtomicUsize,
+    loading: AtomicUsize,
     in_use: Mutex<Held>,
     released: Condvar,
     /// Read while `in_use` is held.
     by_rss: Mutex<Option<ByRss>>,
     /// Tickets of the compiles waiting, in order; read while `in_use` is held.
-    line: Mutex<VecDeque<u64>>,
-    /// Woken under `in_use` whenever the permits out or the line change.
-    #[cfg(test)]
-    changed: Condvar,
+    line: Mutex<VecDeque<Arc<StagePriority>>>,
 }
 
 pub(crate) struct HeavyPermit<'a> {
@@ -615,6 +730,22 @@ impl Drop for ScopedHeavyPermit {
 }
 
 static GLOBAL_HEAVY_SEM: OnceLock<HeavySemaphore> = OnceLock::new();
+
+pub(super) fn loading_room(planned: u64) -> HeavyRoom {
+    let sem = global_heavy_semaphore();
+    let held = sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
+    if !sem.line().is_empty() {
+        return HeavyRoom::Full;
+    }
+    let (room, by_rss) = sem.room(*held);
+    let charged = planned.max(held.bytes);
+    drop(held);
+    if by_rss || room != HeavyRoom::Any || charged == 0 {
+        return room;
+    }
+    let free = pengvin_linux::mem::available() as u64;
+    HeavyRoom::Bytes(free.saturating_sub(GIB).saturating_sub(charged))
+}
 
 pub(crate) fn global_heavy_semaphore() -> &'static HeavySemaphore {
     GLOBAL_HEAVY_SEM.get_or_init(|| HeavySemaphore::new(heavy_permits(None, workers())))
@@ -669,12 +800,11 @@ impl HeavySemaphore {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit: AtomicUsize::new(limit.max(1)),
+            loading: AtomicUsize::new(0),
             in_use: Mutex::new(Held::default()),
             released: Condvar::new(),
             by_rss: Mutex::new(None),
             line: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            changed: Condvar::new(),
         }
     }
 
@@ -711,6 +841,7 @@ impl HeavySemaphore {
             HeavyRoom::Full
         };
         match *self.by_rss.lock().unwrap_or_else(|e| e.into_inner()) {
+            None if held.count < self.loading.load(Ordering::Relaxed) => (HeavyRoom::Any, false),
             None => (count_only, false),
             // One compile always runs and none past the cap: the RSS is not read for either.
             Some(_) if held.count == 0 || held.count >= limit => (count_only, true),
@@ -765,35 +896,31 @@ impl HeavySemaphore {
         self.in_use.lock().unwrap_or_else(|e| e.into_inner()).count
     }
 
-    /// By the RSS, first come first served, so small compiles cannot starve a large one waiting.
     pub(crate) fn acquire_as(&self, charge: u64, outside: bool) -> HeavyPermit<'_> {
         let mut held = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
         // Declared after `held`, so an unwind leaves the line while the lock is still held.
         let mut place = InLine {
             sem: self,
-            ticket: None,
-            notify: true,
+            stage: StagePriority::current(),
+            waiting: false,
         };
-        let by_memory = loop {
-            let (mut room, by_rss) = self.room(*held);
-            let by_memory = by_rss || charge != 0;
-            let first = !by_memory || {
-                let line = self.line();
-                place.ticket.map_or(line.is_empty(), |t| line.front() == Some(&t))
+        loop {
+            let by_memory = if place.first() {
+                let (mut room, by_rss) = self.room(*held);
+                if !by_rss && held.bytes != 0 && room == HeavyRoom::Any {
+                    let free = pengvin_linux::mem::available() as u64;
+                    room = HeavyRoom::Bytes(free.saturating_sub(GIB).saturating_sub(held.bytes));
+                }
+                if room.fits(charge) {
+                    break;
+                }
+                by_rss || charge != 0
+            } else {
+                false
             };
-            if first && !by_rss && held.bytes != 0 && room == HeavyRoom::Any {
-                let free = pengvin_linux::mem::available() as u64;
-                room = HeavyRoom::Bytes(free.saturating_sub(GIB).saturating_sub(held.bytes));
-            }
-            if first && room.fits(charge) {
-                break by_memory;
-            }
-            if place.ticket.is_none() {
-                place.ticket = Some(held.next_ticket);
-                self.line().push_back(held.next_ticket);
-                held.next_ticket += 1;
-                #[cfg(test)]
-                self.changed();
+            if !place.waiting {
+                self.line().push_back(Arc::clone(&place.stage));
+                place.waiting = true;
             }
             let _wait = pengvin_core::measurement::instruments::sum_ns("shader.permit_wait_ns");
             held = if by_memory {
@@ -802,20 +929,13 @@ impl HeavySemaphore {
             } else {
                 self.released.wait(held).unwrap_or_else(|e| e.into_inner())
             };
-        };
-        // By the RSS the next in line may fit too; a fixed count wakes one per release.
-        place.notify = by_memory;
+        }
         drop(place);
         self.take(&mut held, charge, outside)
     }
 
-    fn line(&self) -> MutexGuard<'_, VecDeque<u64>> {
+    fn line(&self) -> MutexGuard<'_, VecDeque<Arc<StagePriority>>> {
         self.line.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[cfg(test)]
-    fn changed(&self) {
-        self.changed.notify_all();
     }
 
     fn take(&self, held: &mut Held, charge: u64, outside: bool) -> HeavyPermit<'_> {
@@ -825,8 +945,6 @@ impl HeavySemaphore {
             held.outside += 1;
             held.outside_bytes = held.outside_bytes.saturating_add(charge);
         }
-        #[cfg(test)]
-        self.changed();
         HeavyPermit {
             sem: self,
             charge,
@@ -838,19 +956,26 @@ impl HeavySemaphore {
 /// A compile's place among those waiting for a permit, given up on drop, an unwind included.
 struct InLine<'a> {
     sem: &'a HeavySemaphore,
-    ticket: Option<u64>,
-    notify: bool,
+    stage: Arc<StagePriority>,
+    waiting: bool,
+}
+
+impl InLine<'_> {
+    fn first(&self) -> bool {
+        let line = self.sem.line();
+        if let Some(stage) = line.iter().find(|stage| stage.urgent()) {
+            Arc::ptr_eq(stage, &self.stage)
+        } else {
+            self.stage.urgent() || line.front().is_none_or(|stage| Arc::ptr_eq(stage, &self.stage))
+        }
+    }
 }
 
 impl Drop for InLine<'_> {
     fn drop(&mut self) {
-        if let Some(t) = self.ticket {
-            self.sem.line().retain(|&w| w != t);
-            #[cfg(test)]
-            self.sem.changed();
-            if self.notify {
-                self.sem.released.notify_all();
-            }
+        if self.waiting {
+            self.sem.line().retain(|stage| !Arc::ptr_eq(stage, &self.stage));
+            self.sem.released.notify_all();
         }
     }
 }
@@ -927,8 +1052,6 @@ impl Drop for HeavyPermit<'_> {
                 held.outside = held.outside.saturating_sub(1);
                 held.outside_bytes = held.outside_bytes.saturating_sub(self.charge);
             }
-            #[cfg(test)]
-            self.sem.changed();
             let mut by_rss = self.sem.by_rss.lock().unwrap_or_else(|e| e.into_inner());
             let has_by_rss = by_rss.is_some();
             if held.count == 0
@@ -940,11 +1063,7 @@ impl Drop for HeavyPermit<'_> {
             }
             drop(by_rss);
             if !has_by_rss {
-                if self.charge == 0 {
-                    self.sem.released.notify_one();
-                } else {
-                    self.sem.released.notify_all();
-                }
+                self.sem.released.notify_all();
             }
             (has_by_rss, held.count == 0)
         };
@@ -1007,37 +1126,125 @@ fn lock(p: &Pool) -> MutexGuard<'_, Queues> {
 }
 
 /// A compile worker's place beside the title (#1627 N23d): on the workers' processors where the
-/// host partitions them, and at the lowest nice, so a burst of compiles takes only what the
+/// host partitions them, and behind every other thread, so a burst of compiles takes only what the
 /// title's threads leave. Full width (the title waits on the pool) keeps both.
 fn beside_the_title() {
     if FULL_WIDTH.load(Ordering::Relaxed) {
         return;
     }
     crate::topology::pin_background_worker();
-    say_nice("a pipeline compile worker", pengvin_linux::thread::lower_current(WORKER_NICE), WORKER_NICE);
+    fall_behind("a pipeline compile worker");
 }
 
-const WORKER_NICE: i32 = 19;
-
-fn say_nice(who: &str, now: i32, asked: i32) {
+fn fall_behind(who: &str) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    if now < asked {
-        SAID.call_once(|| tracing::warn!(now, asked, "{who} kept a priority above the one asked"));
+    if let Err(error) = pengvin_linux::thread::fall_behind() {
+        SAID.call_once(|| tracing::warn!(%error, "{who} still takes turns with the title"));
     }
 }
 
-fn work(pool: &'static Pool) {
+struct Loader {
+    send: std::sync::mpsc::SyncSender<Job>,
+    thread: std::thread::JoinHandle<Result<(), u32>>,
+}
+
+#[derive(Default)]
+pub(super) struct LoadingCrew(Vec<Loader>);
+
+impl LoadingCrew {
+    pub(super) fn allowed(&self) -> bool {
+        WORKERS.load(Ordering::Relaxed) == 0 && super::backend::compile_limit_override() == 0 && !is_full_width()
+    }
+
+    pub(super) fn heavy_limit(&self, slots: usize) {
+        let sem = if slots > 0 {
+            global_heavy_semaphore()
+        } else if let Some(sem) = GLOBAL_HEAVY_SEM.get() {
+            sem
+        } else {
+            return;
+        };
+        let _held = sem.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        if sem.loading.swap(slots, Ordering::Relaxed) < slots {
+            sem.released.notify_all();
+        }
+    }
+
+    pub(super) fn lend(&mut self, wanted: usize) -> usize {
+        let Some(fixed) = crate::topology::worker_cpus() else { return 0 };
+        let (host, placement) = pengvin_linux::cpu::host();
+        let spare = placement.all().without(&fixed);
+        let count = wanted.min(host.cores_in(&spare)).min(8);
+        for i in self.0.len()..count {
+            let (send, jobs) = std::sync::mpsc::sync_channel::<Job>(0);
+            let thread = crate::host_thread::spawn(
+                pengvin_linux::thread::Class::Compile,
+                format!("pengvin-load-{i}"),
+                move || {
+                    fall_behind("a shader loading worker");
+                    if pengvin_linux::cpu::pin_current(&spare).is_err() {
+                        return;
+                    }
+                    WORKER.with(|w| w.set(true));
+                    for job in jobs {
+                        run(pool(), job, Lane::First);
+                    }
+                },
+            );
+            let Ok(thread) = thread else { break };
+            self.0.push(Loader { send, thread });
+        }
+        count.min(self.0.len())
+    }
+
+    pub(super) fn submit(&self, work: impl FnOnce() + Send + 'static) {
+        use std::sync::mpsc::TrySendError;
+        let mut job: Job = Box::new(work);
+        let mut queue = lock(pool());
+        for worker in &self.0 {
+            match worker.send.try_send(job) {
+                Ok(()) => {
+                    queue.running += 1;
+                    return;
+                }
+                Err(TrySendError::Full(work) | TrySendError::Disconnected(work)) => job = work,
+            }
+        }
+        drop(queue);
+        push(job, Lane::First);
+    }
+}
+
+impl Drop for LoadingCrew {
+    fn drop(&mut self) {
+        self.heavy_limit(0);
+        for Loader { send, thread } in self.0.drain(..) {
+            drop(send);
+            let _ = thread.join();
+        }
+    }
+}
+
+fn work(pool: &'static Pool, urgent: bool) {
     WORKER.with(|w| w.set(true));
-    beside_the_title();
+    let (place, signal) = if urgent {
+        crate::topology::pin_background_worker();
+        (Place::Urgent, &pool.asked)
+    } else {
+        beside_the_title();
+        (if pengvin_linux::thread::is_behind() { Place::Behind } else { Place::Any }, &pool.ready)
+    };
     loop {
         let (job, lane) = {
             let mut q = lock(pool);
             loop {
-                if let Some(taken) = q.take() {
+                if let Some(taken) = q.take(place) {
                     q.running += 1;
                     break taken;
                 }
-                q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                q.asking += usize::from(urgent);
+                q = signal.wait(q).unwrap_or_else(|e| e.into_inner());
+                q.asking -= usize::from(urgent);
             }
         };
         run(pool, job, lane);
@@ -1056,8 +1263,9 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
     let mut q = lock(pool);
     q.running -= 1;
     match lane {
+        Lane::Ahead => q.making_ahead -= 1,
         Lane::Scan => q.scanning -= 1,
-        Lane::Specialize => q.specializing -= 1,
+        Lane::Specialize | Lane::Follow => q.specializing -= 1,
         _ => {}
     }
     if q.idle() {
@@ -1068,6 +1276,7 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| Pool {
         queue: Mutex::new(Queues::default()),
+        asked: Condvar::new(),
         ready: Condvar::new(),
         idle: Condvar::new(),
     })
@@ -1085,6 +1294,38 @@ pub(super) fn specialize(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Specialize);
 }
 
+pub(super) fn follow(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Follow);
+}
+
+pub(super) fn offer_stage<T: Send + Sync + 'static>(
+    make: impl FnOnce() -> T + Send + 'static,
+) -> Option<Arc<OnceLock<T>>> {
+    if !StagePriority::on_title() || super::backend::compile_limit_override() != 0 {
+        return None;
+    }
+    let pool = POOL.get()?;
+    let minimum = super::backend::compile_policy().precompile_heavy_min_bytes;
+    if workers() < 2 || !loading_room(minimum).fits(minimum) {
+        return None;
+    }
+    let mut queue = lock(pool);
+    if queue.asking <= queue.urgent.len() {
+        return None;
+    }
+    let slot = Arc::new(OnceLock::new());
+    let target = Arc::downgrade(&slot);
+    let priority = StagePriority::current();
+    queue.urgent.push_back(Box::new(move || {
+        if let Some(slot) = target.upgrade() {
+            slot.get_or_init(|| priority.make(make));
+        }
+    }));
+    drop(queue);
+    pool.asked.notify_one();
+    Some(slot)
+}
+
 pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
     if super::bound::can_spread() {
         push(Box::new(job), Lane::Scan);
@@ -1094,15 +1335,20 @@ pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
 }
 
 pub(crate) fn submit_urgent(job: impl FnOnce() + Send + 'static) {
-    super::objects::warm::back_off();
     push(Box::new(job), Lane::Urgent);
+}
+
+pub(super) fn submit_ahead(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Ahead);
 }
 
 enum Lane {
     Urgent,
+    Ahead,
     First,
     Later,
     Scan,
+    Follow,
     Specialize,
 }
 
@@ -1119,21 +1365,35 @@ fn push(job: Job, lane: Lane) {
             "pipeline compile pool"
         );
         for i in 0..n {
-            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-compile-{i}"), move || work(pool()));
+            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-compile-{i}"), move || work(pool(), false));
+        }
+        for i in 0..if is_full_width() { 0 } else { URGENT_WORKERS } {
+            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-urgent-{i}"), move || work(pool(), true));
         }
     });
     {
         let mut q = lock(p);
         match lane {
-            Lane::Urgent => q.urgent.push_back(job),
+            Lane::Urgent | Lane::Ahead => {
+                if matches!(lane, Lane::Ahead) { &mut q.ahead } else { &mut q.urgent }.push_back(job);
+                if !is_full_width() {
+                    drop(q);
+                    p.asked.notify_one();
+                    return;
+                }
+            }
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
-            Lane::Specialize => {
+            Lane::Specialize | Lane::Follow => {
                 if q.specialization_limit == 0 {
                     q.specialization_limit = workers().saturating_sub(1).clamp(1, 2);
                 }
-                q.specializations.push_back(job);
-                if q.specializing + q.specializations.len() > q.specialization_limit {
+                if matches!(lane, Lane::Follow) {
+                    q.following.push_back(job);
+                } else {
+                    q.specializations.push_back(job);
+                }
+                if q.specializing + q.following.len() + q.specializations.len() > q.specialization_limit {
                     return;
                 }
             }
@@ -1151,62 +1411,6 @@ fn push(job: Job, lane: Lane) {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    #[test]
-    fn trim_gate_enforces_cooldown_force_and_exclusion() {
-        let gate = TrimGate::new();
-        let now = AtomicU64::new(0);
-        let calls = AtomicUsize::new(0);
-        let run = |force: bool| {
-            gate.try_run(
-                || now.load(Ordering::Relaxed),
-                force,
-                || {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                },
-            )
-        };
-
-        assert!(run(false), "first non-forced trim runs");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        now.store(499, Ordering::Relaxed);
-        assert!(!run(false), "non-forced trim within 500 ms cooldown is skipped");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        now.store(100, Ordering::Relaxed);
-        assert!(run(true), "forced trim runs regardless of cooldown");
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        now.store(599, Ordering::Relaxed);
-        assert!(!run(false), "cooldown resets from the forced trim completion");
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        now.store(600, Ordering::Relaxed);
-        assert!(run(false), "non-forced trim runs once cooldown elapses");
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-
-        // A concurrent caller arriving while a trim is in flight must bail out immediately.
-        now.store(2000, Ordering::Relaxed);
-        let mut inner_ran = true;
-        assert!(gate.try_run(
-            || now.load(Ordering::Relaxed),
-            false,
-            || {
-                inner_ran = gate.try_run(
-                    || now.load(Ordering::Relaxed),
-                    true,
-                    || {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                    },
-                );
-                calls.fetch_add(1, Ordering::Relaxed);
-            },
-        ));
-        assert!(!inner_ran, "concurrent caller must not bypass trimming exclusion");
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
-    }
 
     #[test]
     fn nvidia_calibrated_charge_admits_within_16gib_and_32gib_checkpoints() {

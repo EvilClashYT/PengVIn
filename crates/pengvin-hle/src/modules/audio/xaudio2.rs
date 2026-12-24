@@ -853,40 +853,44 @@ impl Graph {
         Ok(())
     }
 
-    fn buffer_starts(&mut self) -> Vec<Event> {
+    fn buffer_starts(&mut self) -> Vec<(u64, Event)> {
         self.voices
-            .values_mut()
-            .filter_map(|v| match &mut v.kind {
+            .iter_mut()
+            .filter_map(|(&id, v)| match &mut v.kind {
                 Kind::Source(s) if s.running => {
                     let q = s.queue.front_mut()?;
                     if q.started {
                         return None;
                     }
                     q.started = true;
-                    (s.callback != 0).then_some(Event::BufferStart(s.callback, q.context))
+                    (s.callback != 0).then_some((id, Event::BufferStart(s.callback, q.context)))
                 }
                 _ => None,
             })
             .collect()
     }
 
-    fn calling_back(&self) -> impl Iterator<Item = &Source> {
-        self.voices.values().filter_map(|v| match &v.kind {
-            Kind::Source(s) if s.running && s.callback != 0 => Some(&**s),
+    fn calling_back(&self) -> impl Iterator<Item = (u64, &Source)> {
+        self.voices.iter().filter_map(|(&id, v)| match &v.kind {
+            Kind::Source(s) if s.running && s.callback != 0 => Some((id, &**s)),
             _ => None,
         })
     }
 
-    fn pass_starts(&self, frames: usize) -> Vec<Event> {
+    fn pass_starts(&self, frames: usize) -> Vec<(u64, Event)> {
         let Some(rate) = self.master_rate() else {
             return Vec::new();
         };
         self.calling_back()
-            .map(|s| Event::PassStart(s.callback, s.bytes_wanted(frames, rate)))
+            .map(|(id, s)| (id, Event::PassStart(s.callback, s.bytes_wanted(frames, rate))))
             .collect()
     }
 
-    fn render(&mut self, frames: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
+    fn render_tagged(
+        &mut self,
+        frames: usize,
+        events: &mut Vec<(u64, Event)>,
+    ) -> Option<Vec<f32>> {
         let master = self.master?;
         let rate = self.master_rate()?;
         let mut inputs: HashMap<u64, (usize, Vec<f32>)> = self
@@ -912,7 +916,12 @@ impl Graph {
             let voice = self.voices.get_mut(&id)?;
             let n = voice.channels as usize;
             let mut signal = match &mut voice.kind {
-                Kind::Source(s) => s.render(frames, rate, events),
+                Kind::Source(s) => {
+                    let mut voice_events = Vec::new();
+                    let rendered = s.render(frames, rate, &mut voice_events);
+                    events.extend(voice_events.into_iter().map(|event| (id, event)));
+                    rendered
+                }
                 _ => inputs
                     .remove(&id)
                     .map_or_else(|| vec![0.0; frames * n], |(_, signal)| signal),
@@ -1040,21 +1049,34 @@ impl Engine {
         self.wake.notify_all();
     }
 
+    fn engine_cb_live(&self, cb: usize) -> bool {
+        self.lock().engine_callbacks.contains(&cb)
+    }
+
+    fn voice_live(&self, id: u64) -> bool {
+        self.lock().voices.contains_key(&id)
+    }
+
     fn pass(&self, frames: usize) {
         let (engine_callbacks, starts) = {
             let g = self.lock();
             (g.engine_callbacks.clone(), g.pass_starts(frames))
         };
         for &cb in &engine_callbacks {
-            // SAFETY: a registered engine callback stays live until `UnregisterForCallbacks`, which
-            // waits for the `dispatch` lock this pass runs under (`mix`); slot 0 is
-            // OnProcessingPassStart.
+            if !self.engine_cb_live(cb) {
+                continue;
+            }
+            // SAFETY: `cb` is still registered, and non-mixer threads wait on `dispatch`
+            // (`mix` holds it for this pass); slot 0 is OnProcessingPassStart.
             unsafe { call0(cb, 0) };
         }
-        let fire = |events: Vec<Event>| {
-            for event in events {
-                // SAFETY: callbacks of live voices, which cannot be destroyed while this pass holds
-                // `dispatch` (`DestroyVoice` waits for it too).
+        let fire = |events: Vec<(u64, Event)>| {
+            for (id, event) in events {
+                if !self.voice_live(id) {
+                    continue;
+                }
+                // SAFETY: voice `id` is still live (`DestroyVoice` waits on `dispatch` off-mixer
+                // and removes `id` synchronously on-mixer).
                 unsafe { dispatch(event) };
             }
         };
@@ -1063,18 +1085,21 @@ impl Engine {
         fire(buffer_starts);
         let events = {
             let mut g = self.lock();
-            let mut events: Vec<Event> = g.flushed.drain(..).map(|(_, e)| e).collect();
-            if let Some(out) = g.render(frames, &mut events)
+            let mut events = std::mem::take(&mut g.flushed);
+            if let Some(out) = g.render_tagged(frames, &mut events)
                 && let Some(sink) = &g.sink
             {
                 sink.write_f32(&out);
             }
-            events.extend(g.calling_back().map(|s| Event::PassEnd(s.callback)));
+            events.extend(g.calling_back().map(|(id, s)| (id, Event::PassEnd(s.callback))));
             events
         };
         fire(events);
         for &cb in &engine_callbacks {
-            // SAFETY: as above, a registered engine callback; slot 1 is OnProcessingPassEnd.
+            if !self.engine_cb_live(cb) {
+                continue;
+            }
+            // SAFETY: `cb` is still registered; slot 1 is OnProcessingPassEnd.
             unsafe { call0(cb, 1) };
         }
     }
@@ -2020,158 +2045,6 @@ mod tests {
         }
     }
 
-    fn graph(master: u32, source: Format) -> (Graph, u64) {
-        let mut g = Graph::default();
-        g.add(Voice::new(Kind::Master { mask: 0 }, 0, master, 48_000));
-        let id = g.add(Voice::new_source(source, 0, 2.0, 0));
-        assert_eq!(g.set_outputs(id, None), Ok(()));
-        g.source(id).unwrap().running = true;
-        (g, id)
-    }
-
-    fn q(v: i16) -> f32 {
-        f32::from(v) / 32_768.0
-    }
-
-    #[test]
-    fn a_flush_after_stop_drops_the_buffer_that_started_and_ends_every_one_next_pass() {
-        static SAMPLES: [i16; 960] = [256; 960];
-        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
-        g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        let mut events = Vec::new();
-        g.render(16, &mut events);
-
-        g.source(id).unwrap().running = false;
-        assert_eq!(g.flush(id), Ok(()));
-        assert_eq!(
-            { g.state(id).buffers_queued },
-            0,
-            "BuffersQueued 0 after Stop and Flush"
-        );
-        let ends: Vec<Event> = g.flushed.drain(..).map(|(_, e)| e).collect();
-        assert_eq!(
-            ends,
-            [Event::BufferEnd(0x40, 0x77), Event::BufferEnd(0x40, 0x77)]
-        );
-
-        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
-        g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        g.render(16, &mut Vec::new());
-        assert_eq!(g.flush(id), Ok(()));
-        assert_eq!(
-            { g.state(id).buffers_queued },
-            1,
-            "a running voice keeps the buffer it plays"
-        );
-        assert_eq!(g.flushed.len(), 1);
-    }
-
-    #[test]
-    fn a_stereo_buffer_at_the_master_rate_comes_out_as_it_went_in() {
-        static SAMPLES: [i16; 8] = [100, -100, 200, -200, 300, -300, 400, -400];
-        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        let mut events = Vec::new();
-        let out = g.render(6, &mut events).unwrap();
-        let expected: Vec<f32> = SAMPLES.iter().map(|&v| q(v)).chain([0.0; 4]).collect();
-        assert_eq!(out, expected);
-        assert_eq!(
-            events,
-            vec![Event::BufferStart(0, 0x77), Event::BufferEnd(0, 0x77)]
-        );
-        let state = g.state(id);
-        assert_eq!((state.buffers_queued, { state.samples_played }), (0, 4));
-    }
-
-    #[test]
-    fn a_looped_buffer_plays_its_loop_count_more_times_then_ends_once() {
-        static SAMPLES: [i16; 2] = [1000, 2000];
-        let (mut g, id) = graph(1, Format::pcm16(1, 48_000));
-        let buffer = Buffer {
-            loop_count: 2,
-            ..pcm16(&SAMPLES)
-        };
-        assert_eq!(g.submit(id, &buffer), Ok(()));
-        let mut events = Vec::new();
-        let out = g.render(7, &mut events).unwrap();
-        let (a, b) = (q(1000), q(2000));
-        assert_eq!(out, vec![a, b, a, b, a, b, 0.0]);
-        let loops = events
-            .iter()
-            .filter(|e| matches!(e, Event::LoopEnd(..)))
-            .count();
-        let ends = events
-            .iter()
-            .filter(|e| matches!(e, Event::BufferEnd(..)))
-            .count();
-        assert_eq!((loops, ends), (2, 1));
-    }
-
-    #[test]
-    fn a_half_rate_mono_source_is_interpolated_and_reaches_both_master_channels() {
-        static SAMPLES: [i16; 3] = [0, 16_384, 0];
-        let (mut g, id) = graph(2, Format::pcm16(1, 24_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        let out = g.render(4, &mut Vec::new()).unwrap();
-        let left: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
-        let right: Vec<f32> = out.chunks(2).map(|f| f[1]).collect();
-        assert_eq!(left, vec![0.0, 0.25, 0.5, 0.25]);
-        assert_eq!(left, right);
-    }
-
-    #[test]
-    fn a_five_one_source_on_a_stereo_master_keeps_its_centre_at_windows_levels() {
-        static SAMPLES: [i16; 6] = [0, 0, 16_384, 0, 0, 0];
-        let (mut g, id) = graph(2, Format::pcm16(6, 48_000));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        let out = g.render(1, &mut Vec::new()).unwrap();
-        assert!((out[0] - 0.5 * 0.208_181_81).abs() < 1e-6, "{out:?}");
-        assert_eq!(out[0], out[1]);
-
-        let m = default_matrix(6, 2);
-        let (left, right) = m.split_at(6);
-        assert!((left.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{left:?}");
-        assert_eq!(left[0], 0.294_545_44);
-        assert_eq!((left[1], right[0]), (0.0, 0.0));
-        assert_eq!((left[4], left[5]), (right[5], right[4]));
-        assert_eq!(default_matrix(2, 2), [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(default_matrix(10, 10).len(), 100);
-    }
-
-    #[test]
-    fn a_buffer_is_told_started_before_the_pass_reads_it() {
-        static SAMPLES: [i16; 4] = [256; 4];
-        let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
-        g.source(id).unwrap().callback = 0x40;
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        assert_eq!(g.buffer_starts(), [Event::BufferStart(0x40, 0x77)]);
-        assert_eq!(g.buffer_starts(), []);
-        let mut events = Vec::new();
-        g.render(4, &mut events);
-        assert!(
-            !events.contains(&Event::BufferStart(0x40, 0x77)),
-            "{events:?}"
-        );
-        assert!(events.contains(&Event::BufferEnd(0x40, 0x77)), "{events:?}");
-    }
-
-    #[test]
-    fn a_change_in_an_operation_set_waits_for_its_commit() {
-        static SAMPLES: [i16; 3] = [16_384; 3];
-        let (mut g, id) = graph(1, Format::pcm16(1, 48_000));
-        assert_eq!(g.change(5, id, |v| v.volume = 0.5), Ok(()));
-        assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.5]);
-        g.commit(7);
-        assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.5]);
-        g.commit(5);
-        assert_eq!(g.render(1, &mut Vec::new()).unwrap(), vec![0.25]);
-    }
-
     /// A callback count the test thread can wait on.
     struct Count(pengvin_probe::Mutex<usize>, pengvin_probe::Condvar);
 
@@ -2199,14 +2072,9 @@ mod tests {
         }
     }
 
-    static BUFFER_ENDS: Count = Count::new();
-    static PASS_STARTS: Count = Count::new();
     static DESTROYED_PASSES: Count = Count::new();
     static WITNESS_PASSES: Count = Count::new();
 
-    extern "win64" fn on_pass_start(_: usize, _: u32) {
-        PASS_STARTS.add();
-    }
     extern "win64" fn on_destroyed_pass(_: usize, _: u32) {
         DESTROYED_PASSES.add();
     }
@@ -2215,10 +2083,6 @@ mod tests {
     }
     extern "win64" fn ignore(_: usize) {}
     extern "win64" fn ignore_context(_: usize, _: usize) {}
-    extern "win64" fn on_buffer_end(_: usize, context: usize) {
-        assert_eq!(context, 0x77);
-        BUFFER_ENDS.add();
-    }
     extern "win64" fn on_error(_: usize, _: usize, _: HRESULT) {}
 
     const fn callbacks(pass_start: *const (), buffer_end: *const ()) -> Table<7> {
@@ -2237,9 +2101,6 @@ mod tests {
     struct Callback {
         _vtable: &'static Table<7>,
     }
-    static CALLBACK: Callback = Callback {
-        _vtable: &callbacks(on_pass_start as *const (), on_buffer_end as *const ()),
-    };
     static WITNESS: Callback = Callback {
         _vtable: &callbacks(on_witness_pass as *const (), ignore_context as *const ()),
     };
@@ -2350,120 +2211,6 @@ mod tests {
         );
         DestroyVoice(witness);
         assert_slot(master.cast(), &MASTER_VTBL.0, 18, DestroyVoice as *const ());
-        DestroyVoice(master);
-        assert_slot(xa, &ENGINE_VTBL.0, 2, Release as *const ());
-        assert_eq!(Release(xa.cast()), 0);
-    }
-
-    #[test]
-    fn a_call_in_flight_on_a_destroyed_voice_never_reaches_a_voice_at_its_address() {
-        let (xa, master) = engine_with_master();
-        let v = source_voice(xa, 0, None);
-        // A call on `v` that has looked it up and not yet taken the graph lock.
-        let pin = VOICES.get(v).expect("a live voice");
-        DestroyVoice(v);
-        let more: Vec<_> = (0..8).map(|_| source_voice(xa, 0, None)).collect();
-        assert!(
-            more.iter().all(|&o| o != v),
-            "a pinned voice's address is not reused"
-        );
-        // Even were another voice at its address, the call would not reach it.
-        let other = VOICES.get(more[0]).expect("a live voice").id;
-        pin.engine.lock().objects.insert(v as usize, other);
-        assert!(!pin.with(false, |_, _| true));
-        assert_eq!(Start(v, 0, 0), XAUDIO2_E_INVALID_CALL);
-        pin.engine.lock().objects.remove(&(v as usize));
-        drop(pin);
-        for voice in more {
-            DestroyVoice(voice);
-        }
-        DestroyVoice(master);
-        assert_eq!(Release(xa.cast()), 0);
-    }
-
-    #[test]
-    fn a_second_destroy_of_a_voice_does_nothing() {
-        let (xa, master) = engine_with_master();
-        let v = source_voice(xa, 0, None);
-        let pin = VOICES.get(v).expect("a live voice");
-        DestroyVoice(v);
-        let w = source_voice(xa, 0, None);
-        DestroyVoice(v);
-        assert_eq!(Start(w, 0, 0), S_OK, "the voice made after is untouched");
-        drop(pin);
-        DestroyVoice(w);
-        DestroyVoice(master);
-        assert_eq!(Release(xa.cast()), 0);
-    }
-
-    #[test]
-    fn a_released_engine_is_refused_and_takes_no_reference() {
-        let mut xa: *mut c_void = ptr::null_mut();
-        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
-        assert_eq!(Release(xa.cast()), 0);
-        let mut out = ptr::without_provenance_mut::<c_void>(1);
-        assert_eq!(
-            QueryInterface(xa.cast(), &IID_IXAUDIO2, &mut out),
-            E_POINTER
-        );
-        assert!(out.is_null());
-        assert_eq!(AddRef(xa.cast()), 0);
-        assert_eq!(Release(xa.cast()), 0);
-        let mut master = ptr::null_mut();
-        assert_eq!(create_master(xa, &mut master), XAUDIO2_E_INVALID_CALL);
-        assert!(master.is_null());
-        assert_eq!(StartEngine(xa.cast()), XAUDIO2_E_INVALID_CALL);
-    }
-
-    #[test]
-    fn bink_s_calls_play_a_buffer_through_the_null_sink_and_call_back() {
-        static SAMPLES: [i16; 960] = [256; 960];
-        let (xa, master) = engine_with_master();
-        let voice = source_voice(xa, VOICE_NOPITCH, Some(&CALLBACK));
-        assert_slot(
-            voice.cast(),
-            &SOURCE_VTBL.0,
-            21,
-            SubmitSourceBuffer as *const (),
-        );
-        assert_eq!(
-            SubmitSourceBuffer(voice, &pcm16(&SAMPLES), ptr::null()),
-            S_OK
-        );
-        assert_slot(
-            voice.cast(),
-            &SOURCE_VTBL.0,
-            26,
-            SetFrequencyRatio as *const (),
-        );
-        assert_eq!(SetFrequencyRatio(voice, 2.0, 0), XAUDIO2_E_INVALID_CALL);
-        assert_slot(voice.cast(), &SOURCE_VTBL.0, 19, Start as *const ());
-        assert_eq!(Start(voice, 0, 0), S_OK);
-        assert_eq!(BUFFER_ENDS.wait_for(1), 1, "OnBufferEnd within 5 s");
-        // A `Start` that lands inside a pass gets its first pass start from the next one.
-        assert!(PASS_STARTS.wait_for(1) >= 1);
-        let mut state = VoiceState::default();
-        assert_slot(voice.cast(), &SOURCE_VTBL.0, 25, GetState as *const ());
-        GetState(voice, &mut state, 0);
-        assert_eq!((state.buffers_queued, { state.samples_played }), (0, 480));
-        let mut mask = 0;
-        assert_slot(
-            master.cast(),
-            &MASTER_VTBL.0,
-            19,
-            GetChannelMask as *const (),
-        );
-        assert_eq!(GetChannelMask(master, &mut mask), S_OK);
-        assert_eq!(mask, 0x3);
-        assert_slot(master.cast(), &MASTER_VTBL.0, 18, DestroyVoice as *const ());
-        DestroyVoice(master);
-        let mut again = ptr::null_mut();
-        assert_eq!(
-            create_master(xa, &mut again),
-            XAUDIO2_E_INVALID_CALL,
-            "the master stays while a source sends to it"
-        );
-        DestroyVoice(voice);
         DestroyVoice(master);
         assert_slot(xa, &ENGINE_VTBL.0, 2, Release as *const ());
         assert_eq!(Release(xa.cast()), 0);

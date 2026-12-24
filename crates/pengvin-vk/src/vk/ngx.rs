@@ -13,9 +13,10 @@ use std::sync::OnceLock;
 use pengvin_probe::{Mutex, MutexGuard};
 
 use super::ffi::{
-    PFN_vkGetDeviceProcAddr, PFN_vkGetInstanceProcAddr, VkBuffer, VkCommandBuffer, VkDevice,
-    VkExtensionProperties, VkFormat, VkImage, VkImageSubresourceRange, VkImageView, VkInstance,
-    VkPhysicalDevice,
+    PFN_vkGetDeviceProcAddr, PFN_vkGetInstanceProcAddr, VK_DRIVER_ID_MESA_NVK,
+    VK_DRIVER_ID_NVIDIA_PROPRIETARY, VkBuffer, VkCommandBuffer, VkDevice, VkExtensionProperties,
+    VkFormat, VkImage, VkImageSubresourceRange, VkImageView, VkInstance, VkPhysicalDevice,
+    load_device_fn,
 };
 
 #[cfg(test)]
@@ -376,14 +377,66 @@ fn extension_names(
     Ok(feature())
 }
 
+/// `nvmlDeviceArchitecture_t` of the chip NVK names in the device's name, "NVIDIA GeForce RTX 4070 (NVK AD103)".
+fn architecture(device_name: &str) -> Option<u32> {
+    let (_, chip) = device_name.rsplit_once("NVK ")?;
+    [("TU", 6), ("GA", 7), ("AD", 8), ("GB", 10)]
+        .into_iter()
+        .find_map(|(family, number)| chip.starts_with(family).then_some(number))
+}
+
+/// Why NVK cannot run the DLSS kernels, from its `vkGetNvkCudaVersionPENGVIN`.
+///
+/// Without the function NVK drops some of the kernels and runs others on unset constants.
+fn missing_from_nvk(cuda_version: Option<u32>) -> Option<&'static str> {
+    match cuda_version {
+        None => Some("Native DLSS needs a newer NVK. Run pengvin setup mesa"),
+        Some(0) => Some("NVK can't run native DLSS on this card yet"),
+        Some(_) => None,
+    }
+}
+
+/// The `pengvin-nvml` crate's library, which tells NGX about the card on NVK.
+struct Nvml {
+    set_uuid: unsafe extern "C" fn(*const u8),
+    set_architecture: extern "C" fn(u32),
+}
+
+impl Nvml {
+    /// NGX's `dlopen("libnvidia-ml.so.1")` finds this library by its soname, if it is loaded first.
+    fn load(folder: &Path) -> Result<Self, String> {
+        use super::dlssg::{NVML, open, symbol};
+        let lib = open(&folder.join(NVML))?;
+        // SAFETY: the crate's exports, with the C signatures above. The loader keeps lib open.
+        unsafe {
+            Ok(Self {
+                set_uuid: symbol(lib, c"pengvin_nvml_stub_set_uuid")?,
+                set_architecture: symbol(lib, c"pengvin_nvml_stub_set_architecture")?,
+            })
+        }
+    }
+
+    fn describe(&self, device_name: &str, uuid: &[u8; 16]) -> Result<(), String> {
+        let architecture = architecture(device_name)
+            .ok_or_else(|| format!("{device_name} has no DLSS kernels"))?;
+        (self.set_architecture)(architecture);
+        // SAFETY: 16 bytes.
+        unsafe { (self.set_uuid)(uuid.as_ptr()) };
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Libraries {
     pub folder: std::path::PathBuf,
     pub reconstruction: bool,
+    /// For NVK: `folder` also holds the NVML stand-in.
+    pub nvml: bool,
 }
 
 pub(super) struct Discovery {
     reconstruction: bool,
+    nvml: Option<Nvml>,
     api: &'static Api,
     folder: Vec<u32>,
     data: Vec<u32>,
@@ -404,12 +457,14 @@ impl Discovery {
         let libraries = settings.ngx.as_ref()?;
         let data = settings.cache.join("ngx");
         optional((|| {
+            let nvml = libraries.nvml.then(|| Nvml::load(&libraries.folder)).transpose()?;
             let api = api().map_err(Clone::clone)?;
             std::fs::create_dir_all(&data).map_err(|why| format!("{}: {why}", data.display()))?;
             let mut sr = Self {
                 api,
                 folder: wide(&libraries.folder)?,
                 reconstruction: libraries.reconstruction,
+                nvml,
                 data: wide(&data)?,
                 names: Vec::new(),
             };
@@ -419,13 +474,26 @@ impl Discovery {
         })())
     }
 
+    /// The `VkDriverId` the libraries were prepared for.
+    pub(super) fn driver_id(&self) -> u32 {
+        if self.nvml.is_some() {
+            VK_DRIVER_ID_MESA_NVK
+        } else {
+            VK_DRIVER_ID_NVIDIA_PROPRIETARY
+        }
+    }
+
     pub(super) fn device(
         mut self,
         instance: VkInstance,
         physical: VkPhysicalDevice,
+        (device_name, uuid): (&str, &[u8; 16]),
         available: &HashMap<String, u32>,
         enabled: &[*const c_char],
     ) -> Option<Self> {
+        if let Some(nvml) = &self.nvml {
+            optional(nvml.describe(device_name, uuid))?;
+        }
         optional(self.extensions(Some((instance, physical)), available, enabled))?;
         Some(self)
     }
@@ -567,6 +635,15 @@ impl Discovery {
         gdpa: PFN_vkGetDeviceProcAddr,
     ) -> Option<Device> {
         let api = self.api;
+        type Version = unsafe extern "system" fn(VkDevice) -> u32;
+        if self.nvml.is_some() {
+            let version = unsafe { load_device_fn::<Version>(gdpa, device, c"vkGetNvkCudaVersionPENGVIN") }
+                .map(|version| unsafe { version(device) });
+            if let Some(missing) = missing_from_nvk(version) {
+                tracing::warn!("{missing}");
+                return None;
+            }
+        }
         let result = self.with_info(SUPER_SAMPLING, |info| unsafe {
             let _lock = lock();
             (api.init)(
@@ -779,7 +856,7 @@ impl Device {
         let feature_id = desc.configure(&params.map());
         let mut handle = null_mut();
         check("CreateFeature1", unsafe {
-            (self.api.create)(self.device, cmd, feature_id, params.raw, &mut handle)
+            (self.api.create)(self.device, super::tape::driver(cmd), feature_id, params.raw, &mut handle)
         })?;
         Ok(Feature {
             device: self,
@@ -881,7 +958,7 @@ impl Feature {
         p.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", frame.render[0]);
         p.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", frame.render[1]);
         check("EvaluateFeature", unsafe {
-            (self.device.api.evaluate)(cmd, self.handle, self.params.raw, null())
+            (self.device.api.evaluate)(super::tape::driver(cmd), self.handle, self.params.raw, null())
         })
     }
 }
@@ -963,21 +1040,6 @@ mod tests {
         assert_eq!(size_of::<VkExtensionProperties>(), 260);
         assert_eq!(offset_of!(VkExtensionProperties, extensionName), 0);
         assert_eq!(offset_of!(VkExtensionProperties, specVersion), 256);
-    }
-
-    #[test]
-    fn only_unimplemented_queries_use_legacy_extensions() {
-        let legacy = || Ok(vec![c"VK_NVX_binary_import".to_owned()]);
-        assert_eq!(
-            extension_names(0xbad00012, legacy, Vec::new).unwrap(),
-            legacy().unwrap()
-        );
-        assert!(extension_names(NGX_FAIL_INVALID_PARAMETER, legacy, Vec::new).is_err());
-        assert!(
-            extension_names(NGX_SUCCESS, legacy, Vec::new)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]

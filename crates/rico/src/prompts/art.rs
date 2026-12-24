@@ -46,9 +46,8 @@ pub(crate) fn find(name: &str) -> Option<&'static Art> {
 
 // Two rows in the original icon cell. Draw the arrows as shapes so
 // they do not depend on the title font containing arrow glyphs.
-static LIFT: Art = Art {
-    name: "Lift",
-    layers: &[
+const fn vertical_keys(up: &'static str, down: &'static str) -> [Layer; 7] {
+    [
         Layer::Fill(BLACK, &[(0, 100), (100, 0), (1180, 0), (1280, 100),
             (1280, 1180), (1180, 1280), (100, 1280), (0, 1180)]),
         Layer::Fill(WHITE, &[(48, 120), (120, 48), (1160, 48), (1232, 120),
@@ -60,20 +59,24 @@ static LIFT: Art = Art {
         Layer::Fill(BLACK, &[(90, 938), (242, 1138), (394, 938), (300, 938),
             (300, 770), (184, 770), (184, 938)]),
         Layer::Text {
-            colour: BLACK, text: "Ctrl", face: Face::Condensed,
+            colour: BLACK, text: up, face: Face::Condensed,
             cap: 340, centre: (803, 330), width_permille: 850,
         },
         Layer::Text {
-            colour: BLACK, text: "Shift", face: Face::Condensed,
+            colour: BLACK, text: down, face: Face::Condensed,
             cap: 340, centre: (803, 950), width_permille: 850,
         },
-    ],
-};
+    ]
+}
+
+static LIFT: Art = Art { name: "Lift", layers: &vertical_keys("Ctrl", "Shift") };
+static SCROLL: Art = Art { name: "Scroll", layers: &vertical_keys("Num8", "Num5") };
 
 pub(crate) fn for_token(token: &str) -> Option<(&'static Art, Option<&str>)> {
     let named = |name: &str| find(name).map(|art| (art, None));
     match token {
         "<LIFT>" => Some((&LIFT, None)),
+        "<SCROLL>" => Some((&SCROLL, None)),
         "<SPACE>" => named("Space"),
         "<ENTER>" => named("Enter"),
         "<BKSP>" => named("Backspace"),

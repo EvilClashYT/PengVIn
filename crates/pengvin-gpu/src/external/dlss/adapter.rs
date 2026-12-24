@@ -10,7 +10,14 @@ struct Input {
     material: [RawImage; 3],
 }
 
+#[repr(C)]
+struct InputV2 {
+    v1: Input,
+    specular_hit_distance: RawImage,
+}
+
 const _: () = assert!(size_of::<Input>() == 464);
+const _: () = assert!(size_of::<InputV2>() == 504);
 
 type Create = unsafe extern "C" fn(
     usize,
@@ -25,10 +32,13 @@ type Create = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> Error;
 type Record = unsafe extern "C" fn(*mut c_void, usize, *const Input) -> Error;
+type RecordV2 = unsafe extern "C" fn(*mut c_void, usize, *const InputV2) -> Error;
 #[derive(Clone, Copy)]
 struct Api {
     create: Create,
     record: Record,
+    /// Missing from an adapter built before it.
+    record_v2: Option<RecordV2>,
     destroy: UpscalerDestroy,
 }
 
@@ -50,6 +60,7 @@ fn open_adapter(path: &Path) -> Result<Api, String> {
         Api {
             create: std::mem::transmute::<*mut c_void, Create>(get(c"pengvin_dlss_create_v1")?),
             record: std::mem::transmute::<*mut c_void, Record>(get(c"pengvin_dlss_record_v1")?),
+            record_v2: get(c"pengvin_dlss_record_v2").ok().map(|f| std::mem::transmute::<*mut c_void, RecordV2>(f)),
             destroy: std::mem::transmute::<*mut c_void, UpscalerDestroy>(get(c"pengvin_dlss_destroy_v1")?),
         }
     })
@@ -67,6 +78,14 @@ unsafe impl Sync for Instance {}
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe { (self.api.destroy)(self.raw) }
+    }
+}
+
+fn arithmetic(fp8: bool, matrix: bool, dot2: bool) -> Option<Arithmetic> {
+    match (matrix, fp8) {
+        (true, true) => Some(Arithmetic::Fp8),
+        (true, false) => Some(Arithmetic::Half),
+        (false, _) => dot2.then_some(Arithmetic::Dot2),
     }
 }
 
@@ -93,12 +112,20 @@ impl Slot {
             return Err("model needs unjittered motion".into());
         }
         let wave64 = ctx.subgroups.required(compute, 64).is_some();
-        if active.ray()
-            && (flags & FFX_HDR == 0 || !ext.dlss_matrix || !wave64 || !ext.push_descriptor)
-        {
-            return Err(
-                "Ray Reconstruction needs linear colour, cooperative matrices, push descriptors and wave64".into(),
-            );
+        let mut name = active.folder().to_owned();
+        if active.ray() {
+            if flags & FFX_HDR == 0 || !wave64 || !ext.push_descriptor {
+                return Err(
+                    "Ray Reconstruction needs linear colour, push descriptors and wave64".into(),
+                );
+            }
+            name = arithmetic(ext.fp8_cooperative_matrix, ext.dlss_matrix, ext.dlss_dot2)
+                .filter(|&card| active.runs_on(card))
+                .map(|card| active.variant(card))
+                .ok_or_else(|| match active {
+                    Active::RayF => format!("{} needs cooperative matrices or dot2", active.name()),
+                    _ => format!("{} needs cooperative matrices", active.name()),
+                })?;
         }
         let mut matrix = ext.dlss_matrix && wave64;
         if active.pwin() {
@@ -115,10 +142,6 @@ impl Slot {
                     active.name()
                 ));
             }
-        }
-        let mut name = active.folder().to_owned();
-        if active.ray() && !active.legacy_ray() && !ext.fp8_cooperative_matrix {
-            name.push_str("-gfx11");
         }
         if active.pwin() && flags & FFX_HDR == 0 {
             name.push_str("-ldr");
@@ -199,16 +222,21 @@ impl Slot {
             input.base.reset = 1;
         }
         let instance = self.instance.as_ref().ok_or("missing DLSS instance")?;
+        let mut specular_hit_distance = RawImage::default();
         if let Some(guides) = guides {
             input.view = guides.view;
             input.projection = guides.projection;
             input.material = guides.images;
-            let resources = instance.borrowed.bind(guides, &mut input.base);
+            let resources = instance.borrowed.bind(guides, &mut input.base, &mut specular_hit_distance);
             sync::hold(cmd, (Arc::clone(instance), resources));
         } else {
             sync::hold(cmd, Arc::clone(instance));
         }
-        if let Some(why) = error(unsafe { (self.api.record)(instance.raw, cmd, &input) }) {
+        let recorded = match self.api.record_v2 {
+            Some(record) => unsafe { record(instance.raw, crate::vk::tape::driver(cmd), &InputV2 { v1: input, specular_hit_distance }) },
+            None => unsafe { (self.api.record)(instance.raw, crate::vk::tape::driver(cmd), &input) },
+        };
+        if let Some(why) = error(recorded) {
             return Err(why);
         }
         Ok(())

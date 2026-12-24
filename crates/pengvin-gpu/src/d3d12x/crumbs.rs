@@ -10,6 +10,12 @@ pub(super) enum Shaders {
     Graphics(super::pipeline::GraphicsPrograms),
 }
 
+pub(super) type Source = u16;
+
+pub(super) fn loaded(user: u8, dword: u32) -> Option<Source> {
+    (dword < 0xff).then(|| u16::from(user) | (dword as u16 + 1) << 8)
+}
+
 pub(super) struct Offsets {
     pub id: u64,
     pub words: Box<[u32]>,
@@ -18,26 +24,41 @@ pub(super) struct Offsets {
 #[derive(Default)]
 pub(super) struct Tables {
     queued: AtomicBool,
-    slots: OnceLock<Box<[(u8, Offsets)]>>,
+    slots: OnceLock<Box<[(Source, Offsets)]>>,
+    plan: OnceLock<&'static crate::vk::tape::warm::Plan>,
 }
 
 impl Tables {
-    pub(super) fn get(self: &Arc<Self>, user: u8, shaders: impl FnOnce() -> Shaders) -> Option<&Offsets> {
+    pub(super) fn get(self: &Arc<Self>, source: Source, shaders: impl FnOnce() -> Shaders) -> Option<&Offsets> {
         if let Some(slots) = self.slots.get() {
-            return slots.iter().find_map(|(sgpr, offsets)| (*sgpr == user).then_some(offsets));
+            return slots.iter().find_map(|(from, offsets)| (*from == source).then_some(offsets));
         }
+        self.queue(shaders);
+        None
+    }
+
+    #[inline]
+    pub(super) fn plan(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) -> Option<&'static crate::vk::tape::warm::Plan> {
+        if let Some(&plan) = self.plan.get() {
+            return Some(plan);
+        }
+        self.queue(shaders);
+        None
+    }
+
+    fn queue(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) {
         if !self.queued.load(Ordering::Relaxed) && !self.queued.swap(true, Ordering::Relaxed) {
             let tables = Arc::clone(self);
             let shaders = shaders();
             crate::d3d12x::compiler::scan_tables(move || {
-                let _ = tables.slots.set(fixed(&shaders));
+                let slots = tables.slots.get_or_init(|| fixed(&shaders));
+                let _ = tables.plan.set(super::warm_plans::plan(&shaders, slots));
             });
         }
-        None
     }
 }
 
-fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
+fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(Source, u32)) {
     use pengvin_shader::gfx10::{Fields, NULL, Operand, decode};
     let Ok(insts) = decode(code) else {
         return;
@@ -45,13 +66,14 @@ fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
     let Some(last) = insts.iter().rposition(|i| i.name().is_some_and(|n| n.starts_with("s_load_dword"))) else {
         return;
     };
-    let mut origin: [Option<u8>; 128] = std::array::from_fn(|r| Some(r as u8));
+    let mut origin: [Option<Source>; 128] = std::array::from_fn(|r| Some(r as Source));
     for inst in &insts[..=last] {
         if !inst.may_write_scalar() {
             continue;
         }
         let name = inst.name().unwrap_or("");
         let fields = inst.fields(wave64);
+        let mut from = None;
         if let Fields::Smem {
             base: Operand::Scalar { code: base, .. },
             data: Some(Operand::Scalar { dwords, .. }),
@@ -61,12 +83,13 @@ fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
         } = fields
             && name.starts_with("s_load_dword")
             && (0..0x1_0000).contains(&offset)
-            && let Some(user) = origin.get(base as usize).copied().flatten()
+            && let Some(source) = origin.get(base as usize).copied().flatten()
         {
             let offset = offset as u32;
             for slot in ((offset & !31)..offset + 4 * u32::from(dwords)).step_by(32) {
-                load(user, slot);
+                load(source, slot);
             }
+            from = u8::try_from(source).ok().map(|user| (user, offset / 4));
         }
         let (dst, carry) = match fields {
             Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } if name == "s_mov_b32" => {
@@ -88,7 +111,7 @@ fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
             if let Some(Operand::Scalar { code, dwords }) = op {
                 for r in code..code.saturating_add(dwords) {
                     if let Some(o) = origin.get_mut(r as usize) {
-                        *o = None;
+                        *o = from.and_then(|(user, first)| loaded(user, first + u32::from(r - code)));
                     }
                 }
             }
@@ -96,19 +119,19 @@ fn scan(code: &[u8], wave64: bool, mut load: impl FnMut(u8, u32)) {
     }
 }
 
-pub(super) fn stage_loads(code: &[u8], wave64: bool) -> Box<[(u8, u32)]> {
+pub(super) fn stage_loads(code: &[u8], wave64: bool) -> Box<[(Source, u32)]> {
     let mut slots = Vec::new();
-    scan(code, wave64, |user, offset| slots.push((user, offset)));
+    scan(code, wave64, |source, offset| slots.push((source, offset)));
     slots.into_boxed_slice()
 }
 
-fn fixed(shaders: &Shaders) -> Box<[(u8, Offsets)]> {
+fn fixed(shaders: &Shaders) -> Box<[(Source, Offsets)]> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut by = HashMap::<u8, Vec<u32>>::new();
+    let mut by = HashMap::<Source, Vec<u32>>::new();
     let mut add = |code: &CodeBlob, wave64: bool, first: u8| {
-        for &(user, offset) in code.table_loads(wave64) {
-            if let Some(user) = user.checked_sub(first) {
-                by.entry(user).or_default().push(offset);
+        for &(source, offset) in code.table_loads(wave64) {
+            if let Some(user) = (source as u8).checked_sub(first) {
+                by.entry(source & 0xff00 | u16::from(user)).or_default().push(offset);
             }
         }
     };
@@ -125,10 +148,10 @@ fn fixed(shaders: &Shaders) -> Box<[(u8, Offsets)]> {
         }
     }
     by.into_iter()
-        .map(|(user, mut words)| {
+        .map(|(source, mut words)| {
             words.sort_unstable();
             words.dedup();
-            (user, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into_boxed_slice() })
+            (source, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into_boxed_slice() })
         })
         .collect()
 }

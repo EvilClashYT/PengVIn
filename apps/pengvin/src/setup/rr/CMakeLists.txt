@@ -4,10 +4,10 @@ set(DXIL_SPIRV_CLI OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(dxil-spirv EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
-foreach(shader prepare compose diffuse shadow visibility)
+foreach(shader pick halved panes enlarge whole unveil rays water glass mark dull wavy spread list reflection diffuse relight shadow visibility block shrink grow matrix tiles encode blend soften blur last)
     add_custom_command(OUTPUT ${shader}.h
         COMMAND glslangValidator -V --target-env vulkan1.2 --vn ${shader}_spv -o ${shader}.h ${CMAKE_CURRENT_SOURCE_DIR}/${shader}.comp
-        DEPENDS ${shader}.comp light.glsl surface.glsl VERBATIM)
+        DEPENDS ${shader}.comp halved.glsl enlarge.glsl pane.glsl light.glsl glare.glsl traced.glsl geometry.glsl travel.glsl surface.glsl mask.glsl mark.glsl layer.glsl reflectance.glsl coat.glsl network.glsl squares.glsl packable.glsl step.glsl blur.glsl VERBATIM)
     list(APPEND shaders ${shader}.h)
 endforeach()
 add_library(pengvin_rr SHARED denoiser.cpp ${shaders})

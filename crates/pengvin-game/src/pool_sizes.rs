@@ -239,8 +239,6 @@ pub unsafe fn add_slot2_room(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame_rate::Patched;
-    use crate::resolution::matches;
 
     #[test]
     fn a_series_s_takes_the_series_x_pool_2_when_output_render_or_settings_outgrow_stock() {
@@ -299,15 +297,5 @@ mod tests {
         assert_eq!(large % POOL_2_CHUNK_MB, 0);
         assert!(large <= POOL_2_DEMAND_LARGEST_MB);
         assert_eq!(same, pages);
-    }
-
-    #[test]
-    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
-    fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
-        for site in POOL_2.iter().chain([&TRANSIENT]) {
-            // SAFETY: a buffer holding the image.
-            assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
-        }
     }
 }

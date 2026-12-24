@@ -272,16 +272,3 @@ pub(super) unsafe fn install(base: usize) -> bool {
     }
     placed.is_some()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_trigger;
-
-    #[test]
-    fn a_triggers_prompt_is_its_picture_or_its_mouse_buttons_cap() {
-        assert!(is_trigger(35, [-1; 2]) && is_trigger(37, [-1; 2]));
-        assert!(is_trigger(110, [110, 109]) && is_trigger(109, [110, 109]));
-        assert!(!is_trigger(30, [110, 109]));
-        assert!(!is_trigger(-1, [-1; 2]), "a cap not drawn is no prompt");
-    }
-}

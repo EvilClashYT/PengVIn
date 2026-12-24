@@ -1,6 +1,6 @@
 [package]
 name = "pengvin-nvml"
-description = "A stand-in libnvidia-ml.so.1 for NVIDIA's DLSS frame generation library on a non-NVIDIA GPU: one Blackwell GPU with the UUID of PengVIn's Vulkan device."
+description = "A stand-in libnvidia-ml.so.1 for NVIDIA's DLSS libraries on a driver without NVML: one GPU with the UUID of PengVIn's Vulkan device."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

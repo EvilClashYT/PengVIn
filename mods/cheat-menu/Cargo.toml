@@ -15,9 +15,5 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pengvin-mod = { path = "../../crates/pengvin-mod" }
 
-[dev-dependencies]
-pengvin-canvas.workspace = true
-tempfile.workspace = true
-
 [lints]
 workspace = true

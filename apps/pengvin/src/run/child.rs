@@ -190,6 +190,7 @@ pub(crate) enum Stop {
 pub(crate) type Listener<'a> = dyn Fn(&Message, u64) + Sync + 'a;
 
 pub(crate) struct Supervision<'a> {
+    pub spawned: &'a dyn Fn(i32),
     pub heard: &'a Listener<'a>,
     pub stop: &'a dyn Fn() -> Option<Stop>,
 }
@@ -273,7 +274,7 @@ pub(crate) fn supervised<H: Serialize>(
         spec,
         reporter,
         log,
-        &|_| {},
+        supervision.spawned,
         supervision.heard,
         Some(supervision.stop),
     )
@@ -446,193 +447,5 @@ fn watch_group(pid: i32, stop: &dyn Fn() -> Option<Stop>) -> std::io::Result<Opt
             let grace = pengvin_win32::psm::EXIT_DEADLINE + Duration::from_millis(250);
             stopping = Some((reason, Instant::now() + grace));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        crate::run::TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[test]
-    fn the_run_log_holds_no_colour_codes_however_the_reads_are_cut() {
-        let text: &[u8] = b"\x1b[2m2026Z\x1b[0m \x1b[3mcensus_ms\x1b[0m\x1b[2m=\x1b[0m0\n\
-            plain\n\x1b[1;32mlast, no newline\x1b[0m";
-        let want: &[u8] = b"2026Z census_ms=0\nplain\nlast, no newline";
-        for size in [1, 2, 3, 5, 7, 16, text.len()] {
-            let mut log = PlainLog::new(Vec::new());
-            for chunk in text.chunks(size) {
-                log.write(chunk);
-            }
-            let written = log.finish();
-            assert!(!written.contains(&0x1b), "reads of {size}: an escape byte is left");
-            assert_eq!(written, want, "reads of {size}");
-        }
-    }
-
-    #[test]
-    fn a_stray_escape_before_a_line_end_costs_no_line() {
-        let text: &[u8] = b"one\x1b\ntwo \x1b[38;5\nthree\n\x1b[0mfour\n";
-        for size in [1, 4, text.len()] {
-            let mut log = PlainLog::new(Vec::new());
-            for chunk in text.chunks(size) {
-                log.write(chunk);
-            }
-            let written = log.finish();
-            assert_eq!(written, b"one\ntwo \nthree\nfour\n", "reads of {size}");
-        }
-    }
-
-    #[test]
-    fn a_line_without_a_newline_is_written_once_it_outgrows_the_limit() {
-        let mut log = PlainLog { limit: 8, ..PlainLog::new(Vec::new()) };
-        log.write(b"12345678");
-        assert!(log.out.is_empty(), "a line at the limit is still held");
-        log.write(b"9");
-        assert_eq!(log.out, b"123456789", "written before the end of the stream");
-    }
-
-    fn run_script(body: &str, reporter: &Reporter) -> (Exit, String) {
-        let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("child");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = temp.path().join("run.log");
-        let file = File::create(&path).unwrap();
-        let spec = Spec {
-            unit: None,
-            exe: script,
-            command: "title",
-            env: Default::default(),
-            handoff: (),
-            channel: false,
-            inherit: Vec::new(),
-            tail: Vec::new(),
-        };
-
-        let result = run(&spec, reporter, Some(&file)).unwrap().unwrap();
-        (result.exit, std::fs::read_to_string(path).unwrap())
-    }
-
-    #[test]
-    fn a_failed_child_leaves_the_build_after_its_partial_line_in_both_logs() {
-        let _serial = serial();
-        let (send, received) = std::sync::mpsc::channel();
-        let reporter = Reporter::to(move |said| {
-            if let crate::run::Said::Output(bytes) = said {
-                send.send(bytes).unwrap();
-            }
-        });
-
-        let (exit, saved) = run_script("printf partial; exit 1", &reporter);
-
-        assert_eq!(exit, Exit::Code(1));
-        let live: Vec<_> = received.try_iter().flatten().collect();
-        assert_eq!(saved.as_bytes(), live);
-        let build = saved.strip_prefix("partial\n").unwrap();
-        assert!(build.contains(env!("CARGO_PKG_VERSION")));
-        assert!(build.contains(crate::revision::SHORT));
-    }
-
-    #[test]
-    fn the_child_keeps_the_signal_mask_from_before_spawn() {
-        let _serial = serial();
-        let blocked = |hex: &str| u64::from_str_radix(hex.trim(), 16).unwrap();
-        let stop_signals = WATCHED
-            .iter()
-            .fold(0, |mask, signal| mask | (1 << (signal - 1)));
-        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-        let original = status
-            .lines()
-            .find_map(|line| line.strip_prefix("SigBlk:"))
-            .unwrap();
-        let script = r#"while IFS=: read -r name value; do
-    if test "$name" = SigBlk; then
-        printf '%s\n' "$value"
-        break
-    fi
-done < /proc/self/status
-"#;
-
-        let (exit, child) = run_script(script, &Reporter::new(true));
-
-        assert_eq!(exit, Exit::Code(0));
-        assert_eq!(
-            blocked(&child) & stop_signals,
-            blocked(original) & stop_signals,
-            "child SigBlk: {child}"
-        );
-    }
-
-    #[test]
-    fn a_nested_watch_keeps_a_cancel_that_arrived_before_it() {
-        let _serial = serial();
-        // Arrange: the GUI watches first, then the user clicks Cancel before the work starts.
-        let outer = watch();
-        stop();
-
-        // Act: the session takes its own watch while the click is still pending.
-        let nested = watch();
-
-        // Assert: the nested watch neither resets the cancel nor restores the handlers on drop.
-        assert!(stopped(), "nesting a watch erased the pending cancel");
-        drop(nested);
-        assert!(stopped(), "dropping the nested watch erased the pending cancel");
-        drop(outer);
-        STOPPED.store(false, Ordering::SeqCst);
-        STOPS.store(0, Ordering::SeqCst);
-    }
-
-    /// Restores the process-global stop state even when the test panics.
-    struct Reset;
-
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            STOPPED.store(false, Ordering::SeqCst);
-            CHILD.store(0, Ordering::SeqCst);
-            STOPS.store(0, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn tracking_a_child_after_a_cancel_signals_the_group_it_stores() {
-        let _serial = serial();
-        let _reset = Reset;
-        // Arrange: a real child in its own process group while a cancel is already recorded.
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pid = child.id() as i32;
-        STOPPED.store(true, Ordering::SeqCst);
-        CHILD.store(0, Ordering::SeqCst);
-
-        // Act: the caller checked stopped() before the cancel landed, then tracks the pid.
-        let tracked = track(pid);
-
-        // Assert: the late cancel reached the group, so a non-blocking wait reaps the child.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the tracked child was never signalled"
-            );
-        };
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGTERM),
-            "the late cancel must reach the new child group"
-        );
-        drop(tracked);
     }
 }

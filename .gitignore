@@ -8,6 +8,7 @@
 /tests/fixtures/*/target/
 /mods/*/target/
 /mods/example-mod/Cargo.lock
+/mods/phone-app/Cargo.lock
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

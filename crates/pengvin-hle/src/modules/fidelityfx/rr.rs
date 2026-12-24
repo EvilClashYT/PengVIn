@@ -106,5 +106,6 @@ pub fn attach(dir: &Path) -> Result<(), String> {
         export("ffxCreateContext")?,
         export("ffxDestroyContext")?,
         export("ffxDispatch")?,
+        export("ffxConfigure")?,
     ])
 }

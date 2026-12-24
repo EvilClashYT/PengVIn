@@ -46,9 +46,9 @@ pub struct GpuCaps {
 static CAPS: OnceLock<GpuCaps> = OnceLock::new();
 
 pub(super) fn neural_gpu() -> bool {
-    use pengvin_gpu::vk::{VkContext, ffi::VK_DRIVER_ID_MESA_RADV};
+    use pengvin_gpu::vk::{VkContext, host::driver_runs_neural_reconstruction};
     VkContext::global().is_ok_and(|ctx| {
-        ctx.driver_id == VK_DRIVER_ID_MESA_RADV && ctx.host().menu.rdna == Rdna::Rdna4
+        driver_runs_neural_reconstruction(ctx.driver_id) && ctx.host().menu.rdna == Rdna::Rdna4
     })
 }
 

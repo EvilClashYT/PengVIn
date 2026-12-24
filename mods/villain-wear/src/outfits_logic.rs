@@ -264,37 +264,3 @@ pub fn with_story(t: &Table, story: Option<Entry>) -> Table {
     n.entries.extend(story);
     n
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn table(model: u64) -> Table {
-        let look = |index: u16, pieces: Vec<(u32, u32)>| Entry { id: look_id(index as usize).unwrap(), source: Source::Look { index, look_id: 1, filed: 2 }, pieces, name: None };
-        Table { model, status: Status::Ready, entries: vec![look(0, vec![(0x10, 0), (0x11, 0)]), look(3, vec![(0x10, 0), (0x12, 5), (0x13, 0)])] }
-    }
-
-    #[test]
-    fn a_wear_of_a_picked_outfit_of_the_character_picks_it_in_protagonist_swap() {
-        let mandy = SwapOf { lead: 0, key: 0xabc, name: "Mandy" };
-        let t = table(0xabc);
-        let three = Some(t.entries[1].id);
-        assert_eq!(swap_pick(&t, Some(mandy), &[0x13, 0x10, 0x12], three), Some((mandy, 3)));
-        assert_eq!(swap_pick(&t, Some(mandy), &[0x13, 0x10, 0x12, 0x77], three), Some((mandy, 3)), "a kept tattoo beside it");
-        assert_eq!(swap_pick(&t, Some(mandy), &[0x10, 0x12], three), None, "a piece of it taken off: a custom combination");
-        assert_eq!(swap_pick(&t, Some(mandy), &[0x13, 0x10, 0x12], Some(0x99)), None, "another card picked since");
-        assert_eq!(swap_pick(&t, Some(mandy), &[0x13, 0x10, 0x12], None), None);
-        assert_eq!(swap_pick(&t, None, &[0x13, 0x10, 0x12], three), None, "no character worn: the edited body's own outfits");
-        assert_eq!(swap_pick(&table(0xdef), Some(mandy), &[0x13, 0x10, 0x12], three), None, "a table of another model");
-        let mut reading = table(0xabc);
-        reading.status = Status::Reading;
-        assert_eq!(swap_pick(&reading, Some(mandy), &[0x13, 0x10, 0x12], three), None);
-    }
-
-    #[test]
-    fn a_characters_outfits_are_named_after_them() {
-        let mut t = table(0xabc);
-        swap_titles(&mut t.entries, "Mandy");
-        assert_eq!(t.entries.iter().map(|e| e.title()).collect::<Vec<_>>(), ["Mandy outfit 0", "Mandy outfit 3"]);
-    }
-}

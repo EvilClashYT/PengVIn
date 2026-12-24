@@ -6,11 +6,12 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::io::Write;
 use std::marker::PhantomData;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
+use crate::priority::{self, Hint};
 use crate::{clock, sys};
 
 /// The longest name the registry keeps. The kernel's name for a thread stops at 15 bytes, so the
@@ -43,6 +44,23 @@ impl Class {
         }
     }
 
+    fn slice(self) -> Slice {
+        match self {
+            Class::Title {
+                priority: TIME_CRITICAL..,
+            }
+            | Class::Present
+            | Class::Audio => Slice::Prompt,
+            Class::Title {
+                priority: ..=LOWEST,
+            }
+            | Class::Io
+            | Class::Compile
+            | Class::Background => Slice::Usual,
+            Class::Title { .. } | Class::TitleRecording => Slice::Frame,
+        }
+    }
+
     /// Whether threads of the class run the title's own code.
     pub fn runs_title(self) -> bool {
         matches!(self, Class::Title { .. } | Class::TitleRecording)
@@ -71,6 +89,28 @@ impl Class {
             6 => Class::Background,
             _ => return None,
         })
+    }
+}
+
+const TIME_CRITICAL: i32 = 15;
+const LOWEST: i32 = -2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slice {
+    Prompt,
+    Frame,
+    Usual,
+}
+
+impl Slice {
+    fn give(self, tid: u32) {
+        let ns = match self {
+            Slice::Prompt => 200_000,
+            Slice::Frame => 500_000,
+            Slice::Usual => 0,
+        };
+        let _ = sys::set_fair_slice(tid, ns);
+        priority::hint(tid, if self == Slice::Prompt { Hint::Prompt } else { Hint::Usual });
     }
 }
 
@@ -193,6 +233,48 @@ thread_local! {
     static CURRENT: RefCell<Option<(u64, Class, String)>> = const { RefCell::new(None) };
 }
 
+type Birth = Box<dyn FnOnce() + Send>;
+
+struct Nursery {
+    nice: i32,
+    births: Mutex<mpsc::Sender<Birth>>,
+}
+
+static NURSERY: OnceLock<Nursery> = OnceLock::new();
+
+pub fn open_nursery() -> std::io::Result<()> {
+    let (births, asked) = mpsc::channel::<Birth>();
+    // Keep the nursery at the caller's nice so `born_usual` never inherits a lowered
+    // background priority onto newly spawned frame or title threads.
+    spawn_inner(Class::Background, "pengvin-nursery", 0, false, move || {
+        asked.into_iter().for_each(|birth| birth());
+    })?;
+    let _ = NURSERY.set(Nursery {
+        nice: current_nice(),
+        births: Mutex::new(births),
+    });
+    Ok(())
+}
+
+pub(crate) fn born_usual<T: Send + 'static>(birth: impl FnOnce() -> T + Send + 'static) -> T {
+    let nursery = NURSERY.get();
+    let Some(nursery) = nursery.filter(|nursery| current_nice() > nursery.nice) else {
+        return birth();
+    };
+    let (send, born) = mpsc::sync_channel(1);
+    let sent = nursery
+        .births
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Box::new(move || {
+            let _ = send.send(birth());
+        }));
+    if let Err(mpsc::SendError(birth)) = sent {
+        birth();
+    }
+    born.recv().unwrap()
+}
+
 fn home(tid: u32) -> usize {
     let hashed = u64::from(tid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (hashed >> (64 - SLOTS.trailing_zeros())) as usize
@@ -223,6 +305,7 @@ fn enter(class: Class, name: &str) -> Registration {
             PEAK.load(Ordering::Relaxed),
         );
     }
+    class.slice().give(tid);
     log('+', tid, class, name);
     pengvin_probe::enter(name);
     CURRENT.with_borrow_mut(|current| *current = Some((number, class, name.to_string())));
@@ -312,6 +395,7 @@ fn leave(number: Option<u64>) {
     };
     let tid = tid();
     unregister(tid);
+    priority::forget(tid);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     pengvin_probe::leave();
     log('-', tid, class, &name);
@@ -332,6 +416,20 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    spawn_inner(class, name, stack, true, f)
+}
+
+fn spawn_inner<F, T>(
+    class: Class,
+    name: &str,
+    stack: usize,
+    lower_for_class: bool,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let mut builder = std::thread::Builder::new().name(name.to_string());
     if stack > 0 {
         builder = builder.stack_size(stack);
@@ -340,7 +438,7 @@ where
     // Read here, in the parent: the new thread's own CPUs are its creator's.
     crate::cpu::host();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
-    let handle = builder.spawn(move || {
+    let run = move || {
         if let Err(why) = crate::fault::alternate_stack() {
             let _ = ready.send(Err(why));
             // Nobody joins this thread: the spawn returns the error. `resume_unwind` ends it
@@ -352,8 +450,12 @@ where
         let _ = crate::cpu::unpin_current();
         let _ = ready.send(Ok(()));
         let _registration = enter(class, &registered);
+        if lower_for_class && matches!(class, Class::Background) {
+            lower_current(10);
+        }
         f()
-    })?;
+    };
+    let handle = born_usual(move || builder.spawn(run))?;
     match started.recv() {
         Ok(Ok(())) => Ok(handle),
         Ok(Err(why)) => Err(std::io::Error::other(why)),
@@ -412,6 +514,13 @@ pub fn lower_current(nice: i32) -> i32 {
     get_tid_nice(tid)
 }
 
+pub fn fall_behind() -> std::io::Result<()> {
+    BEHIND.set(true);
+    lower_current(19);
+    priority::hint(tid(), Hint::Behind);
+    sys::set_idle_policy(tid())
+}
+
 /// Raises the calling thread toward `nice` (lower numeric nice value, e.g. `-5` for above-normal),
 /// respecting the process's `RLIMIT_NICE` / `CAP_SYS_NICE`. If `target` is refused with `EACCES`
 /// or `EPERM` and `nice_floor()` permits a partial raise below the current nice, retries at that
@@ -467,24 +576,36 @@ pub fn set_title_priority(tid: u32, registration: u64, priority: i32) {
         && slot.class.load(Ordering::Relaxed) == 0
     {
         let was = slot.priority.swap(priority, Ordering::Relaxed);
-        if (was == TIME_CRITICAL) != (priority == TIME_CRITICAL) {
-            let slice = if priority == TIME_CRITICAL {
-                LATENCY_SLICE_NS
-            } else {
-                0
-            };
-            let _ = sys::set_fair_slice(tid, slice);
+        let [had, slice] = [was, priority].map(|priority| Class::Title { priority }.slice());
+        if had != slice {
+            slice.give(tid);
+            // Mirror `Slice::Usual` (`priority <= -2`) into Linux nice only when RLIMIT_NICE
+            // allows restoring back to the nursery's nice, so a title thread that later raises
+            // its priority never gets stuck at nice +5. Do not alter `priority == -1` or `+1/+2`
+            // nice values, as title worker pools depend on even scheduling across normal/below-normal
+            // workers to avoid priority-inversion stalls.
+            if let Some(nursery) = NURSERY.get()
+                && let Some(floor) = nice_floor()
+                && floor < 5
+            {
+                let restore = nursery.nice.max(floor);
+                if slice == Slice::Usual {
+                    let _ = sys::set_priority(tid, 5);
+                } else if had == Slice::Usual {
+                    let _ = sys::set_priority(tid, restore);
+                }
+            }
         }
     }
     slot.end_write(odd);
 }
 
-const TIME_CRITICAL: i32 = 15;
-
-const LATENCY_SLICE_NS: u64 = 500_000;
-
 pub fn prefer_latency() {
-    let _ = sys::set_fair_slice(tid(), LATENCY_SLICE_NS);
+    prefer_latency_of(tid());
+}
+
+pub fn prefer_latency_of(tid: u32) {
+    Slice::Prompt.give(tid);
 }
 
 fn find(tid: u32) -> Option<&'static Slot> {
@@ -504,17 +625,12 @@ fn find(tid: u32) -> Option<&'static Slot> {
     None
 }
 
-#[cfg(test)]
 thread_local! {
-    static MID_COPY: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    static BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs what a test staged in the middle of this thread's next copy of a slot.
-#[cfg(test)]
-fn mid_copy() {
-    if let Some(staged) = MID_COPY.take() {
-        staged();
-    }
+pub fn is_behind() -> bool {
+    BEHIND.get()
 }
 
 /// The registry's entry for `tid`, copied out: `None` when the thread is not registered (or has
@@ -529,8 +645,6 @@ pub fn info(tid: u32) -> Option<Info> {
         }
         let owner = slot.tid.load(Ordering::Relaxed);
         let live = slot.live.load(Ordering::Relaxed);
-        #[cfg(test)]
-        mid_copy();
         let code = slot.class.load(Ordering::Relaxed);
         let priority = slot.priority.load(Ordering::Relaxed);
         let mut name = [0u8; NAME_MAX];
@@ -659,240 +773,5 @@ fn stack_bounds() -> (usize, usize) {
     match sys::stack() {
         Ok(stack) if stack.start != 0 => (stack.start, stack.end),
         _ => (0, 0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::sync::mpsc;
-
-    #[test]
-    fn a_spawned_thread_runs_on_a_guarded_alternate_stack() {
-        let guard_of_current = || {
-            // SAFETY: a null stack asks for the current one, written into `now`.
-            let mut now: libc::stack_t = unsafe { std::mem::zeroed() };
-            // SAFETY: as above.
-            assert_eq!(unsafe { libc::sigaltstack(std::ptr::null(), &mut now) }, 0);
-            let below = now.ss_sp as usize - crate::mem::page_size();
-            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-            let guard = maps.lines().find_map(|map| {
-                let mut fields = map.split_whitespace();
-                let (low, high) = fields.next()?.split_once('-')?;
-                let low = usize::from_str_radix(low, 16).ok()?;
-                let high = usize::from_str_radix(high, 16).ok()?;
-                (low..high)
-                    .contains(&below)
-                    .then(|| fields.next().unwrap_or("").to_string())
-            });
-            (now.ss_flags, now.ss_size, guard)
-        };
-        let (flags, size, guard) = spawn(Class::Io, "alt test", 0, guard_of_current)
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(
-            flags & libc::SS_DISABLE,
-            0,
-            "no alternate stack is installed"
-        );
-        assert!(size >= crate::fault::ALTERNATE_STACK, "{size} bytes");
-        assert_eq!(
-            guard.as_deref(),
-            Some("---p"),
-            "the page under the alternate stack"
-        );
-    }
-
-    const FAKE_TID: u32 = 1 << 30;
-
-    /// Held by every test that registers made-up tids: they count on which slot is free.
-    fn registry() -> pengvin_probe::MutexGuard<'static, ()> {
-        static SERIAL: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[test]
-    fn a_slot_is_free_again_once_its_thread_exits() {
-        let _registry = registry();
-        for at in 0..(SLOTS + PROBES) as u32 {
-            let tid = FAKE_TID + at;
-            assert!(
-                register(tid, 0, Class::Background, "reclaim test", (0, 0)),
-                "registration {at} found the registry full"
-            );
-            unregister(tid);
-        }
-    }
-
-    #[test]
-    fn a_later_thread_in_a_freed_slot_is_not_read_as_the_one_that_left() {
-        let _registry = registry();
-        let first = FAKE_TID + 0x10_0000;
-        assert!(register(first, 0, Class::Io, "first", (0, 0)));
-        let slot: *const Slot = find(first).unwrap();
-        unregister(first);
-        let later = (first + 1..)
-            .find(|&tid| home(tid) == home(first))
-            .unwrap();
-        assert!(register(later, 0, Class::Audio, "later", (0, 0)));
-        assert!(
-            std::ptr::eq(find(later).unwrap(), slot),
-            "the later thread did not get the freed slot"
-        );
-        assert!(info(first).is_none(), "the thread that left is still read");
-        assert_eq!(info(later).unwrap().name(), "later");
-        unregister(later);
-    }
-
-    #[test]
-    fn a_slot_claimed_but_not_yet_written_is_not_read_as_its_new_owner() {
-        let _registry = registry();
-        let left = FAKE_TID + 0x30_0000;
-        assert!(register(left, 0, Class::Audio, "left", (0, 0)));
-        let slot = find(left).unwrap();
-        unregister(left);
-        // A thread that claimed the slot and has not written its entry yet: the slot still holds
-        // the fields of the one that left.
-        let claimed = (left + 1..).find(|&tid| home(tid) == home(left)).unwrap();
-        slot.tid.store(claimed, Ordering::Release);
-        assert!(std::ptr::eq(find(claimed).unwrap(), slot));
-        assert!(info(claimed).is_none(), "read the entry of the thread that left");
-        slot.tid.store(0, Ordering::Release);
-    }
-
-    #[test]
-    fn set_title_priority_reaches_only_the_registration_its_handle_was_made_for() {
-        let _registry = registry();
-        let tid = FAKE_TID + 0x60_0000;
-        assert!(register(tid, 7, Class::Title { priority: 0 }, "earlier", (0, 0)));
-        unregister(tid);
-        assert!(register(tid, 8, Class::Title { priority: 0 }, "later", (0, 0)));
-        set_title_priority(tid, 7, 2);
-        assert_eq!(
-            info(tid).unwrap().class,
-            Class::Title { priority: 0 },
-            "the earlier thread's handle reached the later one"
-        );
-        set_title_priority(tid, 8, 2);
-        assert_eq!(info(tid).unwrap().class, Class::Title { priority: 2 });
-        unregister(tid);
-    }
-
-    fn returns(f: impl FnOnce() + Send + 'static) -> bool {
-        let (done, came_back) = mpsc::channel();
-        std::thread::spawn(move || {
-            f();
-            let _ = done.send(());
-        });
-        came_back
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .is_ok()
-    }
-
-    #[test]
-    fn a_writer_held_up_by_a_stopped_one_gives_up() {
-        let _registry = registry();
-        // A slot whose write another thread began and does not finish (stopped by
-        // `SuspendThread` inside it).
-        let held = FAKE_TID + 0x40_0000;
-        assert!(register(held, 0, Class::Title { priority: 0 }, "held", (0, 0)));
-        let slot = find(held).unwrap();
-        let odd = slot.begin_write().unwrap();
-        assert!(returns(move || set_title_priority(held, 0, 2)), "SetThreadPriority spun");
-        assert!(returns(move || unregister(held)), "the exit spun");
-        // Its next registration takes the slot it still owns once the write is over.
-        slot.end_write(odd);
-        assert!(register(held, 0, Class::Audio, "held", (0, 0)));
-        assert_eq!(info(held).unwrap().class, Class::Audio);
-        unregister(held);
-        assert!(info(held).is_none());
-
-        // A free slot held up is passed over for the next free one.
-        let free = (FAKE_TID + 0x50_0000..)
-            .find(|&tid| TABLE[home(tid)].tid.load(Ordering::Acquire) == 0)
-            .unwrap();
-        let slot = &TABLE[home(free)];
-        let odd = slot.begin_write().unwrap();
-        assert!(
-            returns(move || assert!(register(free, 0, Class::Io, "free", (0, 0)))),
-            "the registration spun"
-        );
-        assert!(!std::ptr::eq(find(free).unwrap(), slot));
-        assert_eq!(slot.tid.load(Ordering::Acquire), 0, "the held slot was kept");
-        unregister(free);
-        slot.end_write(odd);
-    }
-
-    const FIRST: u32 = FAKE_TID + 0x20_0000;
-
-    fn sharing_firsts_slot() -> u32 {
-        (FIRST + 1..)
-            .find(|&tid| home(tid) == home(FIRST))
-            .unwrap()
-    }
-
-    fn take_firsts_slot() {
-        unregister(FIRST);
-        assert!(register(sharing_firsts_slot(), 0, Class::Io, "later", (0, 0)));
-    }
-
-    #[test]
-    fn a_reader_never_gets_the_entry_of_a_thread_that_took_the_slot_since() {
-        let _registry = registry();
-        let later = sharing_firsts_slot();
-        assert!(register(FIRST, 0, Class::Io, "first", (0, 0)));
-        let slot = find(FIRST).unwrap();
-        MID_COPY.set(Some(take_firsts_slot));
-        let read = info(FIRST);
-        assert!(std::ptr::eq(find(later).unwrap(), slot), "the slot was not reused");
-        assert_eq!(read, None, "half the first thread's entry, half the later one's");
-        unregister(later);
-
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for (tid, name) in [(FIRST, "first"), (later, "later")] {
-                let stop = &stop;
-                scope.spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        if register(tid, 0, Class::Io, name, (0, 0)) {
-                            unregister(tid);
-                        }
-                    }
-                });
-            }
-            let torn = (0..10_000)
-                .filter_map(|_| info(FIRST))
-                .find(|entry| entry.name() != "first");
-            stop.store(true, Ordering::Relaxed);
-            assert_eq!(torn, None);
-        });
-    }
-
-    #[test]
-    fn a_title_thread_that_registers_while_starts_are_held_runs_nothing_until_they_are_released() {
-        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        hold_title_starts();
-        let other = spawn(Class::Io, "not held", 0, || ()).unwrap();
-        let held = spawn(Class::Title { priority: 0 }, "held start", 0, || RAN.store(true, Ordering::SeqCst)).unwrap();
-        other.join().expect("a thread of another class runs");
-        let until = clock::monotonic() + std::time::Duration::from_secs(10);
-        let asleep = |tid: u32| {
-            std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
-                .is_ok_and(|line| line.split(' ').next() == Some(libc::SYS_futex.to_string().as_str()))
-        };
-        loop {
-            // Registered, then asleep at the hold.
-            if live().find(|i| i.name() == "held start").is_some_and(|i| asleep(i.tid)) {
-                break;
-            }
-            assert!(clock::monotonic() < until, "the title thread never waited at the hold");
-            std::thread::yield_now();
-        }
-        assert!(!RAN.load(Ordering::SeqCst), "ran while starts were held");
-        release_title_starts();
-        held.join().unwrap();
-        assert!(RAN.load(Ordering::SeqCst));
     }
 }

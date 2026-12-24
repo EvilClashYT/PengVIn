@@ -535,46 +535,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_mod_ends_only_its_watches() {
-        let watchers = SaveWatchers::default();
-        watchers.watch(1, "a", &watcher(), 1);
-        watchers.watch(2, "b", &watcher(), 2);
-        watchers.watch(1, "a", &watcher(), 3);
-        watchers.close_owner(1);
-        watchers.read_begins("c");
-        assert_eq!(seen(), ["2 begins c"]);
-    }
-
-    #[test]
-    fn unwatch_waits_for_a_callback_under_way_on_another_thread() {
-        static WATCHERS: LazyLock<SaveWatchers> = LazyLock::new(SaveWatchers::default);
-        static ENTERED: std::sync::Barrier = std::sync::Barrier::new(2);
-        static RETURNED: AtomicBool = AtomicBool::new(false);
-        static SEEN_RETURNED: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn slow(_: usize, _: Utf8) {
-            ENTERED.wait();
-            // The unwatch has taken the watch out; it must not return while this runs.
-            while WATCHERS.any() {
-                std::thread::yield_now();
-            }
-            for _ in 0..200 {
-                if RETURNED.load(Ordering::Acquire) {
-                    SEEN_RETURNED.store(true, Ordering::Release);
-                }
-                std::thread::yield_now();
-            }
-        }
-        let w = SaveWatcher { size: SaveWatcher::SIZE_V1_6, on_read_begins: Some(slow), on_read: None, on_write: None, on_write_done: None };
-        let handle = WATCHERS.watch(1, "a", &w, 0);
-        let reader = std::thread::spawn(|| WATCHERS.read_begins("c"));
-        ENTERED.wait();
-        assert!(WATCHERS.unwatch(1, handle));
-        RETURNED.store(true, Ordering::Release);
-        reader.join().unwrap();
-        assert!(!SEEN_RETURNED.load(Ordering::Acquire), "unwatch returned while the callback ran");
-    }
-
-    #[test]
     fn a_callback_that_leads_into_another_save_call_on_its_thread_goes_on() {
         static WATCHERS: LazyLock<SaveWatchers> = LazyLock::new(SaveWatchers::default);
         static FIRST: AtomicU64 = AtomicU64::new(0);

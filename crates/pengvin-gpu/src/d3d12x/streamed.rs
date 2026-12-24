@@ -2,7 +2,7 @@
 //! A blocking `level` read must hold no `Recorded`, lane submit lock or `clocks.prologue`.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -51,6 +51,14 @@ pub fn start() -> Result<&'static dyn MipStream, String> {
         front.keep(kept_cap(), share_shown, card_room);
         Box::new(front)
     });
+    let hosts = service.hosts.clone();
+    let ahead = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "texture staging", 0, move || {
+        crate::topology::pin_background_worker();
+        hosts.stage_ahead();
+    });
+    if let Err(why) = ahead {
+        tracing::warn!(%why, "streamed: no thread makes staging blocks ahead; each is made when it is first needed");
+    }
     Ok(service.as_ref())
 }
 
@@ -80,18 +88,36 @@ pub(crate) fn restage_overrides() -> bool {
 
 type Unmade = (u64, u64, Arc<HostTexture>);
 
+enum Task {
+    Make(Unmade),
+    Release(Box<[u64]>),
+}
+
 enum Maker {
     Here,
-    Worker(std::sync::mpsc::Sender<Unmade>),
+    Worker(std::sync::mpsc::Sender<Task>),
 }
 
 fn maker() -> Maker {
-    let (send, taken) = std::sync::mpsc::channel::<Unmade>();
+    let (send, taken) = std::sync::mpsc::channel::<Task>();
     let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "streamed textures", 0, move || {
         crate::topology::pin_background_worker();
-        for (handle, change, texture) in taken {
-            if let Some(front) = front() {
-                front.made(handle, change, &texture);
+        let mut unmade = std::collections::VecDeque::new();
+        loop {
+            let task = if unmade.is_empty() { taken.recv().ok() } else { taken.try_recv().ok() };
+            match task {
+                Some(Task::Make(one)) => unmade.push_back(one),
+                Some(Task::Release(handles)) => {
+                    if let Some(front) = front() {
+                        front.let_go(&handles);
+                    }
+                }
+                None => {
+                    let Some((handle, change, texture)) = unmade.pop_front() else { break };
+                    if let Some(front) = front() {
+                        front.made(handle, change, &texture);
+                    }
+                }
             }
         }
     });
@@ -105,7 +131,37 @@ fn maker() -> Maker {
 }
 
 fn kept_cap() -> u64 {
-    crate::d3d12x::streamed_textures::kept::cap_of(crate::settings::settings().kept_mb.get())
+    crate::settings::settings()
+        .kept_mb
+        .map_or(u64::MAX, |mb| crate::d3d12x::streamed_textures::kept::cap_of(mb.get()))
+}
+
+static SHORT: AtomicU64 = AtomicU64::new(0);
+
+pub fn short_of_card() -> u64 {
+    SHORT.load(Relaxed)
+}
+
+struct Ram {
+    spare: u64,
+    short: u64,
+}
+
+fn ram() -> Ram {
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+    const SLACK: usize = 1 << 30;
+    static SAMPLE: Mutex<Option<(std::time::Instant, usize)>> = Mutex::new(None);
+    let mut sample = locked(&SAMPLE);
+    let free = match *sample {
+        Some((at, free)) if at.elapsed() < EVERY => free,
+        _ => {
+            let free = pengvin_linux::mem::available();
+            *sample = Some((std::time::Instant::now(), free));
+            free
+        }
+    };
+    let keep = pengvin_linux::mem::kept_free();
+    Ram { spare: free.saturating_sub(keep) as u64, short: (keep - SLACK).saturating_sub(free) as u64 }
 }
 
 fn kept_bytes_of(
@@ -149,15 +205,15 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     let blocks = hosts.heap().stats();
     let unused = blocks.block_bytes.saturating_sub(blocks.used_bytes);
     let spilled = blocks.spilled_block_bytes.saturating_sub(blocks.spilled_used_bytes);
-    let growth = room.optional(physical);
+    let growth = room.lendable(physical);
+    let roomy = growth >= crate::vk::texture_heap::BLOCK;
+    let ram = ram();
     Some(Room {
         growth,
         card: room.reclaim(physical).saturating_sub(unused),
-        spilled: if growth >= crate::vk::texture_heap::BLOCK {
-            u64::MAX
-        } else {
-            physical.gtt_deficit().saturating_sub(spilled)
-        },
+        spilled: if roomy { u64::MAX } else { physical.gtt_deficit().max(ram.short).saturating_sub(spilled) },
+        spill_growth: if roomy { 0 } else { (ram.spare / 2).min(physical.gtt_ease()) },
+        ease: room.reserve / 2,
     })
 }
 
@@ -305,12 +361,10 @@ pub(crate) fn submitted(recorded: Recorded<'_>) -> (Sent, Shows) {
         .submitted(recorded)
 }
 
-/// The shows of handles that show no texture yet (their views read the placeholder), then the
-/// rest.
-pub(crate) fn first_shows(shows: Shows) -> (Shows, Shows) {
+pub(crate) fn make_first_shows(recorded: &mut Recorded<'_>, pending: bool) {
     front()
-        .expect("streamed::first_shows before streamed::start")
-        .first_shows(shows)
+        .expect("streamed::make_first_shows before streamed::start")
+        .make_first_shows(recorded, pending)
 }
 
 pub(crate) fn make_shows(shows: Shows, pending: bool) {
@@ -520,6 +574,10 @@ impl Stats {
                 put("kept_spilled", &k.kept_spilled);
                 put("kept_spilled_mb", &(k.kept_spilled_bytes >> 20));
                 put("kept_limit_mb", &(k.limit >> 20));
+                match k.worth {
+                    u64::MAX => put("kept_worth_mb", &"learning"),
+                    worth => put("kept_worth_mb", &(worth >> 20)),
+                }
                 put("kept_from_kept", &k.from_kept);
                 put("kept_from_kept_spilled", &k.from_kept_spilled);
                 put("kept_from_shown", &k.from_shown);
@@ -702,6 +760,7 @@ pub(crate) struct Front {
     #[cfg(test)]
     submit: Option<fn(&Self)>,
     maker: Maker,
+    crowding: AtomicU32,
     kept: OnceLock<fn(&HostTextures) -> Option<Room>>,
     overrides: crate::d3d12x::texture_override::Tracker,
 }
@@ -717,6 +776,7 @@ impl Front {
             #[cfg(test)]
             submit: None,
             maker,
+            crowding: AtomicU32::new(1f32.to_bits()),
             kept: OnceLock::new(),
             overrides: Default::default(),
         }
@@ -732,7 +792,8 @@ impl Front {
             return;
         }
         self.model.keep_textures(cap, kept_bytes, kept_given, share_shown);
-        tracing::info!(mb = cap >> 20, share_shown, "streamed: kept textures on");
+        let most_mb = (cap != u64::MAX).then_some(cap >> 20);
+        tracing::info!(?most_mb, share_shown, "streamed: kept textures on");
     }
 
     fn texture(&self, range: &Range, first: u32) -> (Option<Arc<HostTexture>>, Option<Shaped>) {
@@ -1204,15 +1265,15 @@ impl MipStream for Front {
         let Some((change, texture)) = self.model.issued_unless(handle, |t| !t.placed()) else {
             return;
         };
-        let unmade = match &self.maker {
-            Maker::Worker(send) => match send.send((handle, change, texture)) {
-                Ok(()) => return,
-                Err(unsent) => unsent.0,
-            },
-            Maker::Here => (handle, change, texture),
-        };
-        let (handle, change, texture) = unmade;
-        self.made(handle, change, &texture);
+        if let Some(Task::Make((handle, change, texture))) = self.unsent(Task::Make((handle, change, texture))) {
+            self.made(handle, change, &texture);
+        }
+    }
+
+    fn make_now(&self, handle: u64) {
+        if let Some((change, texture)) = self.model.making(handle) {
+            self.made(handle, change, &texture);
+        }
     }
 
     fn reads_pending(&self, handle: u64) -> bool {
@@ -1228,42 +1289,17 @@ impl MipStream for Front {
     }
 
     fn release(&self, handles: &[u64]) {
-        if handles.is_empty() {
-            return;
+        if !handles.is_empty() && self.unsent(Task::Release(handles.into())).is_some() {
+            self.let_go(handles);
         }
-        let c = &self.counts;
-        let mut released = 0;
-        for &handle in handles {
-            if cfg!(feature = "diagnostics")
-                && self.views.unshown_with_views(handle)
-                && let Some((why, life)) = self.model.unshown_why(handle)
-            {
-                let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
-                add(&c.released_unshown_why[i]);
-                let secs = life.map_or(0, |life| life.as_secs());
-                add(&c.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
-            }
-            let Some(data) = self.model.release(handle) else { continue };
-            released += 1;
-            let Some(shaped) = data else { continue };
-            let kept = &shaped.kept;
-            if kept.tracked {
-                self.overrides.forget(handle);
-            }
-            if let Some(memory) = &kept.memory {
-                memory.uncount(c);
-            }
-            if let Some(prefix) = &kept.prefix {
-                c.prefix_bytes.fetch_sub(prefix.len() as u64, Relaxed);
-            }
-            if let Some(plain) = &kept.level0 {
-                c.level0_bytes.fetch_sub(plain.bytes.len() as u64, Relaxed);
-            }
-        }
-        self.views.release_batch(handles);
-        if released != 0 {
-            c.released.fetch_add(released, Relaxed);
-        }
+    }
+
+    fn crowding(&self) -> f32 {
+        f32::from_bits(self.crowding.load(Relaxed))
+    }
+
+    fn reads_in_flight(&self) -> u64 {
+        self.model.read_bytes()
     }
 
     fn level(&self, handle: u64, level: u32, slice: u32) -> Result<Plain, ReadError> {
@@ -1345,6 +1381,49 @@ impl MipStream for Front {
 }
 
 impl Front {
+    fn unsent(&self, task: Task) -> Option<Task> {
+        match &self.maker {
+            Maker::Worker(send) => send.send(task).err().map(|unsent| unsent.0),
+            Maker::Here => Some(task),
+        }
+    }
+
+    fn let_go(&self, handles: &[u64]) {
+        let c = &self.counts;
+        let mut released = 0;
+        for &handle in handles {
+            if cfg!(feature = "diagnostics")
+                && self.views.unshown_with_views(handle)
+                && let Some((why, life)) = self.model.unshown_why(handle)
+            {
+                let i = UnshownWhy::ALL.iter().position(|u| *u == why).unwrap_or(0);
+                add(&c.released_unshown_why[i]);
+                let secs = life.map_or(0, |life| life.as_secs());
+                add(&c.released_unshown_life[usize::from(secs >= 1) + usize::from(secs >= 10)]);
+            }
+            let Some(data) = self.model.release(handle) else { continue };
+            released += 1;
+            let Some(shaped) = data else { continue };
+            let kept = &shaped.kept;
+            if kept.tracked {
+                self.overrides.forget(handle);
+            }
+            if let Some(memory) = &kept.memory {
+                memory.uncount(c);
+            }
+            if let Some(prefix) = &kept.prefix {
+                c.prefix_bytes.fetch_sub(prefix.len() as u64, Relaxed);
+            }
+            if let Some(plain) = &kept.level0 {
+                c.level0_bytes.fetch_sub(plain.bytes.len() as u64, Relaxed);
+            }
+        }
+        self.views.release_batch(handles);
+        if released != 0 {
+            c.released.fetch_add(released, Relaxed);
+        }
+    }
+
     fn made(&self, handle: u64, change: u64, texture: &HostTexture) {
         let ok = texture.image().is_some();
         if ok {
@@ -1431,7 +1510,14 @@ impl Front {
 
     fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_> {
         if let Some(room) = self.kept.get() {
-            self.model.kept_look(room(&self.hosts));
+            let room = room(&self.hosts);
+            let (kept, short) = self.model.kept_look(room);
+            pengvin_vk::residency::lend(room.map_or(0, |room| kept.min(room.ease)));
+            SHORT.store(short, Relaxed);
+            let crowding = room.map_or(1.0, |room| {
+                1.0 - (kept.saturating_add(room.growth) as f32 / room.ease.max(1) as f32).min(1.0)
+            });
+            self.crowding.store(crowding.to_bits(), Relaxed);
         }
         self.hosts.heap().trim_spilled();
         let ops = {
@@ -1449,8 +1535,8 @@ impl Front {
         shows.made(&mut &self.views, pending)
     }
 
-    fn first_shows(&self, shows: Shows) -> (Shows, Shows) {
-        shows.split(|handle| !self.views.showing(handle))
+    fn make_first_shows(&self, recorded: &mut Recorded<'_>, pending: bool) {
+        recorded.make_now(&mut &self.views, |handle| !self.views.showing(handle), pending);
     }
 
     fn stats(&self) -> Stats {

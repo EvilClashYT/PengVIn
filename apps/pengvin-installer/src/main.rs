@@ -10,12 +10,18 @@ use std::time::{Duration, Instant};
 
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 
+// The launcher's languages; the installer does not keep a choice, so part of it goes unused here.
+#[allow(dead_code)]
+#[path = "../../../crates/pengvin-gui/src/locale.rs"]
+mod locale;
 #[path = "../../../crates/pengvin-gui/src/window.rs"]
 mod window;
 
 slint::include_modules!();
 
 const SETUP: &str = include_str!("../setup.sh");
+
+use locale::en;
 const INSTALL: &str = include_str!("../../../install.sh");
 const TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 
@@ -64,6 +70,7 @@ fn open() -> io::Result<()> {
 fn stage(ui: &Installer, step: i32, label: &str) {
     ui.set_step(step);
     ui.set_detail(label.into());
+    ui.set_detail_value("".into());
     ui.set_percent(-1);
     ui.set_transfer("".into());
     ui.set_speed("".into());
@@ -71,35 +78,46 @@ fn stage(ui: &Installer, step: i32, label: &str) {
 
 fn progress(ui: &Installer, event: &str) {
     let (key, value) = event.split_once(' ').unwrap_or((event, ""));
+    // A message's English text, and the value of its one placeholder.
+    let (text, filler) = value.split_once('\t').unwrap_or((value, ""));
     match key {
         "machine" => {
             let (os, graphics) = value.split_once('\t').unwrap_or((value, ""));
             ui.set_machine(os.into());
             ui.set_graphics(graphics.into());
-            stage(ui, 1, "Checking packages");
+            stage(ui, 1, en("Checking packages"));
         }
-        "warning" => ui.set_warning(value.into()),
+        "warning" => ui.set_warning(text.into()),
         "existing" => ui.set_existing(true),
+        "command" => ui.set_command(value.into()),
         "packages" => {
-            ui.set_packages(value.into());
-            ui.set_detail(value.into());
+            ui.set_packages(text.into());
+            ui.set_packages_value(filler.into());
+            ui.set_detail(text.into());
+            ui.set_detail_value(filler.into());
         }
         "rust" => {
-            stage(ui, 2, "Checking the toolchain");
+            stage(ui, 2, en("Checking the toolchain"));
             ui.set_can_stop(true);
         }
-        "rust-ready" => ui.set_rust(value.into()),
-        "radicle" => stage(ui, 3, "Checking the local node"),
-        "sync" => stage(ui, 4, "Fetching from Radicle"),
-        "https" => stage(ui, 4, "Fetching over HTTPS"),
-        "cached" => stage(ui, 4, "Checking the local copy"),
-        "verify" => stage(ui, 4, "Checking the signed source"),
-        "build" => stage(ui, 5, "Preparing the build"),
+        "rust-ready" => {
+            ui.set_rust(text.into());
+            ui.set_rust_value(filler.into());
+        }
+        "radicle" => stage(ui, 3, en("Checking the local node")),
+        "sync" => stage(ui, 4, en("Fetching from Radicle")),
+        "https" => stage(ui, 4, en("Fetching over HTTPS")),
+        "cached" => stage(ui, 4, en("Checking the local copy")),
+        "verify" => stage(ui, 4, en("Checking the signed source")),
+        "build" => stage(ui, 5, en("Preparing the build")),
         "install" | "confirm" => {
             ui.set_can_stop(false);
-            stage(ui, 5, "Installing the launcher");
+            stage(ui, 5, en("Installing the launcher"));
         }
-        "error" => ui.set_failure(value.into()),
+        "error" => {
+            ui.set_failure(text.into());
+            ui.set_failure_value(filler.into());
+        }
         _ => {}
     }
 }
@@ -113,21 +131,25 @@ fn log_line(ui: &Installer, raw: &[u8], log: &mut String) {
             return;
         }
     }
-    let text = line
-        .trim()
-        .strip_prefix("::pengvin::error ")
-        .unwrap_or(line.trim());
+    let text = line.trim();
+    // The log keeps English, as people share it: an error's value goes in its placeholder's place.
+    let error = text.strip_prefix("::pengvin::error ").map(|error| match error.split_once('\t') {
+        Some((text, value)) => locale::fill(text, "", value),
+        None => error.to_owned(),
+    });
+    let text = error.as_deref().unwrap_or(text);
     if text.is_empty() {
         return;
     }
     if ui.get_step() == 4 {
         for (prefix, detail) in [
-            ("Receiving objects:", "Fetching over HTTPS"),
-            ("Resolving deltas:", "Unpacking source"),
+            ("Receiving objects:", en("Fetching over HTTPS")),
+            ("Resolving deltas:", en("Unpacking source")),
         ] {
             if let Some((percent, rest)) = text.strip_prefix(prefix).and_then(|s| s.split_once('%'))
             {
                 ui.set_detail(detail.into());
+                ui.set_detail_value("".into());
                 ui.set_percent(percent.trim().parse::<i32>().unwrap_or(-1).clamp(-1, 100));
                 let transfer = rest
                     .trim_end_matches(", done.")
@@ -140,12 +162,14 @@ fn log_line(ui: &Installer, raw: &[u8], log: &mut String) {
         }
     } else if ui.get_step() == 5 && text.starts_with("Compiling ") {
         if let Some(name) = text.split_whitespace().nth(1) {
-            ui.set_detail(format!("Compiling {name}").into());
+            ui.set_detail(en("Compiling {name}").into());
+            ui.set_detail_value(name.into());
         }
     } else if ui.get_step() == 2
         && let Some(status) = text.strip_prefix("info: ")
     {
         ui.set_detail(status.into());
+        ui.set_detail_value("".into());
     }
     if !log.is_empty() {
         log.push('\n');
@@ -249,14 +273,16 @@ impl Run {
         if self.stopping.is_some() {
             ui.set_state(State::Stopped);
             ui.set_failure("".into());
+            ui.set_failure_value("".into());
         } else if !status.success() {
             if ui.get_failure().is_empty() {
                 let reason = self
                     .log
                     .lines()
                     .last()
-                    .unwrap_or("Check the installation log and try again.");
+                    .unwrap_or(en("Check the installation log and try again."));
                 ui.set_failure(reason.chars().take(180).collect::<String>().into());
+                ui.set_failure_value("".into());
             }
             ui.set_show_log(true);
             ui.set_state(State::Failed);
@@ -289,6 +315,7 @@ impl Controller {
             State::Running
         });
         ui.set_failure("".into());
+        ui.set_failure_value("".into());
         ui.set_warning("".into());
         ui.set_output("".into());
         ui.set_elapsed("0:00".into());
@@ -296,12 +323,16 @@ impl Controller {
         ui.set_can_stop(false);
         ui.set_existing(false);
         ui.set_rust("".into());
+        ui.set_rust_value("".into());
         ui.set_packages("".into());
-        stage(ui, 0, "Checking this computer");
+        ui.set_packages_value("".into());
+        ui.set_command("".into());
+        stage(ui, 0, en("Checking this computer"));
         match Run::start(check) {
             Ok(run) => self.run.replace(Some(run)),
             Err(error) => {
-                ui.set_failure(format!("Could not start the installer: {error}").into());
+                ui.set_failure(en("Could not start the installer: {error}").into());
+                ui.set_failure_value(error.to_string().into());
                 ui.set_state(State::Failed);
                 return;
             }
@@ -320,6 +351,7 @@ impl Controller {
                     Ok(true) => {}
                     Err(error) => {
                         ui.set_failure(error.to_string().into());
+                        ui.set_failure_value("".into());
                         ui.set_state(State::Failed);
                     }
                 }
@@ -340,12 +372,48 @@ impl Controller {
     }
 }
 
+// COMMIT: the commit the installer is built from, written by build.rs.
+include!(concat!(env!("OUT_DIR"), "/commit.rs"));
+
+/// The release and the commit the installer is built from, as `v0.3.1 · 2fcd3478`; the release alone without a commit.
+fn version() -> String {
+    match COMMIT {
+        "" => format!("v{}", env!("CARGO_PKG_VERSION")),
+        commit => format!("v{} · {commit}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// Shows the window in the desktop's language, and in another one picked from the title bar.
+fn languages(ui: &Installer) {
+    let languages = locale::languages();
+    let system = languages.iter().position(|language| std::ptr::eq(language, locale::system())).unwrap_or(0);
+    let names: Vec<slint::SharedString> = std::iter::once(en("System language").into())
+        .chain(languages.iter().map(|language| language.name.as_str().into()))
+        .collect();
+    ui.set_languages(slint::ModelRc::new(slint::VecModel::from(names)));
+    let words = ui.global::<Locale>();
+    words.on_lookup(|code, source| locale::lookup(&code, &source).into());
+    words.on_fill(|text: slint::SharedString, name: slint::SharedString, value: slint::SharedString| locale::fill(&text, &name, &value).into());
+    let weak = ui.as_weak();
+    let choose = move |choice: i32| {
+        let Some(ui) = weak.upgrade() else { return };
+        // The first choice follows the desktop; the others are the languages in order.
+        let picked = usize::try_from(choice - 1).ok().filter(|&index| index < languages.len());
+        let index = picked.unwrap_or(system);
+        ui.global::<Locale>().set_language(languages[index].code.into());
+        ui.set_language_index(if picked.is_some() { choice } else { 0 });
+        ui.set_language_short(languages[index].short().into());
+    };
+    choose(0);
+    ui.on_pick_language(choose);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         None | Some("install") => {}
         Some("--check") => std::process::exit(setup(true).status()?.code().unwrap_or(1)),
         Some("--version") => {
-            println!("PengVIn Installer {}", env!("CARGO_PKG_VERSION"));
+            println!("PengVIn Installer {}", version());
             return Ok(());
         }
         _ => {
@@ -354,6 +422,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let ui = Installer::new()?;
+    ui.set_version(version().into());
+    languages(&ui);
     ui.on_minimize_requested(window::minimize(ui.as_weak()));
     let controller = Rc::new(Controller::default());
     let weak = ui.as_weak();
@@ -364,6 +434,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 job.approved.set(true);
             }
             job.begin(&ui, !job.approved.get());
+        }
+    });
+    let weak = ui.as_weak();
+    let job = controller.clone();
+    ui.on_check(move || {
+        if let Some(ui) = weak.upgrade()
+            && matches!(ui.get_state(), State::Ready | State::Failed | State::Stopped)
+        {
+            job.approved.set(false);
+            job.begin(&ui, true);
         }
     });
     let weak = ui.as_weak();
@@ -380,7 +460,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(()) => {
                     let _ = ui.hide();
                 }
-                Err(error) => ui.set_failure(format!("Could not open PengVIn: {error}").into()),
+                Err(error) => {
+                    ui.set_failure(en("Could not open PengVIn: {error}").into());
+                    ui.set_failure_value(error.to_string().into());
+                }
             }
         }
     });

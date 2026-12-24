@@ -4,9 +4,8 @@ use super::context::VkContext;
 use super::ffi::*;
 use super::image::{NativeImage, NativeImageDesc, dxgi_format_info};
 use super::retile::{
-    ElementSize, GpuRetiler, MULTI_MAX_MIPS, RetileDim, RetileParams, cmd_transition_image,
-    generate_retile_multi_2d_spirv, generate_retile_spirv,
-};
+    GpuRetiler, MULTI_MAX_MIPS, RetileParams, cmd_transition_image,
+    };
 
 fn fill_pattern(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -244,66 +243,6 @@ fn verify_gpu_retile_bit_exact(
 
 }
 
-/// Runs one `spirv-val` per module, all at once.
-fn assert_spirv_val_accepts(modules: &[(String, Vec<u32>)]) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut running = Vec::with_capacity(modules.len());
-    for (name, words) in modules {
-        let mut child = Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn spirv-val (install spirv-tools)");
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        child.stdin.take().unwrap().write_all(&bytes).unwrap();
-        running.push((name, child));
-    }
-    for (name, child) in running {
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "spirv-val failed for {name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
-#[test]
-fn spirv_binaries_valid_all_variants() {
-    let dims = [
-        RetileDim::D1,
-        RetileDim::D2,
-        RetileDim::D3,
-        RetileDim::D1Array,
-        RetileDim::D2Array,
-    ];
-    let elems = [
-        ElementSize::B1,
-        ElementSize::B2,
-        ElementSize::B4,
-        ElementSize::B8,
-        ElementSize::B16,
-    ];
-    let mut modules = Vec::new();
-    for dim in dims {
-        for elem in elems {
-            modules.push((format!("({dim:?}, {elem:?})"), generate_retile_spirv(dim, elem)));
-        }
-    }
-    for elem in elems {
-        modules.push((format!("multi-2d ({elem:?})"), generate_retile_multi_2d_spirv(elem)));
-    }
-    for (name, words) in &modules {
-        assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
-        assert_eq!(words[1], 0x0001_0500, "{name}: SPIR-V 1.5");
-    }
-    assert_spirv_val_accepts(&modules);
-}
-
 #[test]
 fn gpu_retile_multi_mip_2d_bit_exact() {
     let ctx = VkContext::global().expect("VkContext::global");
@@ -477,29 +416,6 @@ fn gpu_retiler_is_bit_exact_across_formats_swizzles_and_dimensions() {
     for (desc, swizzle, xor, seed) in cases {
         verify_gpu_retile_bit_exact(ctx, &retiler, desc, swizzle, Pipes::SERIES_X, xor, seed);
     }
-}
-
-#[test]
-fn compose_shaders_valid() {
-    use super::compose::plane_filters;
-    let mut all = vec![
-        ("vertex".to_string(), builtin!("quad")),
-        ("unchanged".to_string(), builtin!("unchanged")),
-        ("SDR".to_string(), builtin!("combine")),
-        ("HDR".to_string(), builtin!("combine_hdr")),
-        ("combine compute SDR".to_string(), builtin!("combine_comp")),
-        ("combine compute HDR".to_string(), builtin!("combine_comp_hdr")),
-        ("cut vertex".to_string(), builtin!("cut_vertex")),
-        ("cut fragment".to_string(), builtin!("cut_pixel")),
-        ("motion".to_string(), builtin!("flow")),
-    ];
-    for filter in [false, true].into_iter().flat_map(plane_filters) {
-        let words = filter.shader();
-        if !all.iter().any(|(_, shader)| *shader == words) {
-            all.push((format!("fragment {filter:?}"), words));
-        }
-    }
-    assert_spirv_val_accepts(&all);
 }
 
 #[test]

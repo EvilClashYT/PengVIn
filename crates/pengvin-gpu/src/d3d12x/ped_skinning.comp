@@ -15,11 +15,12 @@
 #endif
 
 #ifdef PED_NATIVE_TYPED
-#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
 #endif
+#extension GL_GOOGLE_include_directive : require
+#include "buffer_format.glsl"
 
 #ifdef PED_NATIVE_TYPED
-#extension GL_KHR_shader_subgroup_basic : require
 spirv_instruction(set = "RADV.alu", id = 1) float sinTurns(float x);
 spirv_instruction(set = "RADV.alu", id = 2) float cosTurns(float x);
 spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
@@ -711,7 +712,7 @@ uint normDivide(float value, float maxV, float inv) {
 }
 
 uint formattedLoadX(uvec4 d, uint vindex) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
     uint sel = d.w & 7u;
 
     uint entry = gfx10FormatEntry(fmt);
@@ -825,7 +826,7 @@ void remapBoneIndices(
 ) {
     out0 = uvec4(0u);
     out1 = uvec4(0u);
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
     uint oob = bitfieldExtract(d.w, 28, 2);
     uint stride = bitfieldExtract(d.y, 16, 14);
     uint sel = d.w & 7u;
@@ -887,7 +888,7 @@ uint halfBitsTowardZero(float f) {
 }
 
 void formattedStore(uvec4 d, uint vindex, uvec4 rawVals, bool isD16) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
     uint oob = bitfieldExtract(d.w, 28, 2);
     uint stride = bitfieldExtract(d.y, 16, 14);
 

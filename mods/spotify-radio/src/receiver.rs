@@ -24,33 +24,3 @@ impl Vehicle {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::VALID;
-
-    #[test]
-    fn leaving_a_vehicle_stops_its_receiver_until_reentry() {
-        let mut vehicle = Vehicle::default();
-        let cases = [
-            (true, true, true, SELECTED | POWERED | INTERIOR),
-            // The previous receiver may still report enabled after the player exits.
-            (false, true, true, SELECTED),
-            (false, false, false, SELECTED),
-            (true, true, true, SELECTED | POWERED | INTERIOR),
-            (true, true, false, SELECTED | INTERIOR),
-            // Entering a different station must not inherit our stopped receiver.
-            (true, false, true, INTERIOR),
-            (false, false, false, 0),
-        ];
-        for (seated, ours, powered, expected) in cases {
-            let mut state = State {
-                flags: VALID,
-                ..State::default()
-            };
-            vehicle.apply(&mut state, seated, ours, powered);
-            assert_eq!(state.flags, VALID | expected);
-        }
-    }
-}

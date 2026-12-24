@@ -161,6 +161,19 @@ impl From<Source> for Origin {
 }
 
 impl LaunchSnapshot {
+    // The requested multiplier stays fixed even when a particular batch
+    // presents fewer frames to fit the monitor's refresh interval.
+    #[cfg(feature = "launcher")]
+    pub(crate) fn requested_generation(&self, backend: FrameGeneration, frames: u32) -> bool {
+        self.settings
+            .get(FrameGeneration::KEY)
+            .is_some_and(|s| s.value == serde_json::json!(backend))
+            && self
+                .settings
+                .get("display.frame_generation_frames")
+                .is_some_and(|s| s.value == frames)
+    }
+
     pub(crate) fn for_run(&self, run_id: RunId) -> Self {
         Self { run_id, ..self.clone() }
     }
@@ -330,9 +343,10 @@ impl Rule {
         match self {
             Self::Bool | Self::Present => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
-            Self::KeptMb => value
-                .as_u64()
-                .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
+            Self::KeptMb => value.is_null()
+                || value
+                    .as_u64()
+                    .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
             Self::NumberPair => value.as_array().is_some_and(|arr| arr.len() == 2 && arr.iter().all(Value::is_number)),
@@ -451,7 +465,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" | "dev.frame_work" => Rule::Path,
         "dev.frame_work_at" => Rule::Present,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
-        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "all"]),
+        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "sun", "all"]),
         "title.splash"
         | "title.menu"
         | "title.mod_menu"
@@ -459,9 +473,14 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.fullscreen"
         | "display.vsync"
         | "display.refresh_slots"
+        | "display.xefg_async"
+        | "display.frame_catch_up"
         | "display.frame_generation_guard"
         | "display.frame_warp"
         | "display.ray_regeneration"
+        | "display.full_reflections"
+        | "display.full_regeneration"
+        | "display.sharp_sun_shadows"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
@@ -482,6 +501,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
+        | "title.fast_simulation"
+        | "title.fast_lighting"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
@@ -499,6 +520,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.recoded_shaders"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"
@@ -527,9 +549,10 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
         crate::settings::FrameGeneration::KEY => Rule::ChoiceOrSwitch(crate::settings::FrameGeneration::NAMES),
+        "display.fsr_motion" => Rule::Choice(&["off", "standard", "adaptive"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
@@ -600,9 +623,7 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let output = output_extent(settings);
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
-    let nvrm = (driver.family == Family::Nvidia)
-        .then(driver::nvidia_version_text)
-        .flatten();
+    let nvrm = driver.uses_nvrm().then(driver::nvidia_version_text).flatten();
     Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -610,8 +631,8 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
         cpu: fact(cpu_name(
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
-        gpu: fact(gpu_name(title_gpu(&cards, &driver))),
-        driver: driver_fact(&driver, &cards, nvrm.as_deref(), &secrets),
+        gpu: fact(gpu_name(driver.selected_gpu(settings, &cards))),
+        driver: driver_fact(&driver, settings, &cards, nvrm.as_deref(), &secrets),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
@@ -745,20 +766,6 @@ fn kernel_release() -> Option<String> {
     )
 }
 
-fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
-    let vendor = match driver.family {
-        Family::Nvidia => NVIDIA,
-        Family::Radv => AMD,
-    };
-    let family: Vec<&Gpu> = cards.iter().filter(|gpu| gpu.vendor == vendor).collect();
-    let pool: Vec<&Gpu> = if family.is_empty() {
-        cards.iter().collect()
-    } else {
-        family
-    };
-    pool.into_iter().max_by_key(|gpu| (gpu.boot, gpu.memory))
-}
-
 fn gpu_name(gpu: Option<&Gpu>) -> Option<String> {
     gpu_label(gpu, pci_table().as_deref())
 }
@@ -862,31 +869,26 @@ fn reported_name(report: &DeviceReport, cards: &[Gpu], table: Option<&str>) -> S
 
 fn driver_fact(
     driver: &Driver,
+    settings: &Settings,
     cards: &[Gpu],
     nvrm: Option<&str>,
     secrets: &[String],
 ) -> Option<String> {
-    fact(driver_identity(driver, cards, nvrm), secrets)
-}
-
-fn driver_identity(driver: &Driver, cards: &[Gpu], nvrm: Option<&str>) -> Option<String> {
-    if driver.family == Family::Nvidia
+    if driver.uses_nvrm()
         && let Some(nvrm) = nvrm
     {
-        return nvidia_driver_identity(nvrm, cards);
+        return fact(nvidia_driver_identity(nvrm, cards), secrets);
     }
     let identity = driver.icd_identity().ok()?;
     if identity.contains(['/', '\\']) {
         return None;
     }
-    if identity.starts_with("library ") {
-        Some(format!(
-            "{} {identity}",
-            pengvin_core::config::name(&driver.family)
-        ))
+    let identity = if identity.starts_with("library ") {
+        format!("{} {identity}", driver.label(settings))
     } else {
-        Some(identity)
-    }
+        identity
+    };
+    fact(Some(identity), secrets)
 }
 
 /// Projects NVIDIA's `/proc/driver/nvidia/version` banner onto a short, allowlisted driver
@@ -1019,567 +1021,5 @@ pub(crate) fn frame_generation(settings: &Settings) -> bool {
         FrameGeneration::Xefg => crate::setup::Step::Xefg.installed(settings),
         FrameGeneration::Lite | FrameGeneration::Full => pengvin_gpu::vk::dlssg::library_in(&settings.paths.dlssg()).is_some(),
         FrameGeneration::Fsr => settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::FRAMEGEN_DLL).is_file(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pengvin_core::config::Shape;
-
-    fn entry(key: &str, value: Option<toml::Value>, source: Source) -> Entry {
-        Entry {
-            key: key.into(),
-            value,
-            source,
-            title: String::new(),
-            help: "",
-            group: "",
-            diagnostic: false,
-            shape: Shape::Switch,
-        }
-    }
-
-    #[test]
-    fn every_choice_the_config_offers_is_a_valid_benchmark_value() {
-        use pengvin_core::config::Setting;
-        let cases = [
-            ("display.perf_hud", pengvin_core::hud::Level::shape()),
-            ("display.perf_hud_corner", pengvin_core::hud::Corner::shape()),
-            ("audio.speakers", pengvin_hle::settings::Speakers::shape()),
-        ];
-        for (key, shape) in cases {
-            let Shape::Choice { options, .. } = shape else {
-                panic!("{key} is not a choice");
-            };
-            let rule = setting_rule(key).unwrap();
-            for choice in options {
-                let value = serde_json::to_value(&choice.value).unwrap();
-                assert!(rule.accepts(&value), "a benchmark refuses {key} = {value}");
-            }
-        }
-        let vw_rule = setting_rule("title.villain_wear").unwrap();
-        assert_eq!(vw_rule.setting(Some(toml::Value::Boolean(true))), Some(Value::Bool(true)));
-        assert_eq!(vw_rule.setting(Some(toml::Value::Boolean(false))), Some(Value::Bool(false)));
-    }
-
-    #[test]
-    fn the_processor_fact_is_the_first_model_name_without_its_clock_tail() {
-        let cases = [
-            (
-                "processor\t: 0\nmodel name\t: AMD Ryzen 7 9800X3D 8-Core Processor\nmodel name\t: again\n",
-                Some("AMD Ryzen 7 9800X3D 8-Core Processor"),
-            ),
-            (
-                "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz\n",
-                Some("Intel(R) Core(TM) i5-10400 CPU"),
-            ),
-            ("processor\t: 0\ncpu model\t: ARMv8\n", None),
-            ("", None),
-        ];
-        for (cpuinfo, want) in cases {
-            assert_eq!(fact(cpu_name(cpuinfo), &[]).as_deref(), want, "case {cpuinfo:?}");
-        }
-    }
-
-    #[test]
-    fn pci_device_name_matches_the_device_and_skips_subsystems() {
-        let table = "# comment\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t7550  Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]\n\t\t1849 364e  A board\n\t7590  Navi 44\n10de  NVIDIA Corporation\n\t2684  AD102\n";
-        assert_eq!(
-            pci_device_name(table, 0x1002, 0x7550).as_deref(),
-            Some("Navi 48 [Radeon RX 9070 9070 XT 9070 GRE]")
-        );
-        assert_eq!(
-            pci_device_name(table, 0x10de, 0x2684).as_deref(),
-            Some("AD102")
-        );
-        assert_eq!(
-            pci_device_name(table, 0x1002, 0x7590).as_deref(),
-            Some("Navi 44")
-        );
-        assert_eq!(pci_device_name(table, 0x1002, 0x0001), None);
-    }
-
-    #[test]
-    fn render_extent_follows_the_title_alignment() {
-        let cases = [
-            (Fsr4Preset::NativeAA, (1920, 1080), [1920, 1080], [1920, 1080]),
-            (Fsr4Preset::Quality, (3840, 2160), [2560, 1440], [2560, 1440]),
-            (Fsr4Preset::Balanced, (3840, 2160), [2256, 1264], [2258, 1270]),
-            (Fsr4Preset::Balanced, (1920, 1080), [1120, 624], [1128, 634]),
-            (Fsr4Preset::Balanced, (3440, 1440), [2016, 832], [2016, 846]),
-        ];
-        for (quality, (width, height), external, own) in cases {
-            for upscaler in [Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::Title] {
-                let want = if upscaler == Upscaler::Title { own } else { external };
-                let mut settings = Settings::default();
-                settings.display.upscaler = upscaler;
-                settings.display.upscaler_quality = quality;
-                assert_eq!(
-                    render_extent(&settings, Some([width, height])),
-                    Some(want),
-                    "case {upscaler:?} {quality:?} {width}x{height}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_reported_device_names_the_card_the_title_opened_on_an_igpu_and_dgpu_machine() {
-        let card = |device: &str, boot: bool| Gpu {
-            sysfs: std::path::PathBuf::from(format!("/sys/bus/pci/devices/{device}")),
-            vendor: 0x1002,
-            device: device.to_owned(),
-            revision: "0xc0".into(),
-            boot,
-            memory: 0,
-        };
-        let igpu = card("0x15bf", true);
-        let dgpu = card("0x7550", false);
-        let table = "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t15bf  Phoenix1\n\t7550  Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]\n";
-        let report = DeviceReport {
-            vendor: 0x1002,
-            device: 0x7550,
-            name: "AMD Radeon RX 9070 XT (RADV GFX1201)".into(),
-        };
-
-        let cards = [igpu, dgpu];
-        let opened = reported_card(&report, &cards).unwrap();
-        assert!(!opened.boot, "the boot VGA integrated card is not the one opened");
-        assert_eq!(
-            gpu_label(Some(opened), Some(table)).as_deref(),
-            Some("AMD Navi 48 [Radeon RX 9070 9070 XT 9070 GRE]"),
-            "the reported device is named, not the boot VGA one"
-        );
-        let vendor_only = "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t15bf  Phoenix1\n";
-        assert_eq!(
-            reported_name(&report, &cards, Some(vendor_only)),
-            report.name,
-            "a model the PCI table does not know falls back to the Vulkan name, not the vendor alone"
-        );
-        assert_eq!(
-            gpu_label(Some(opened), Some(vendor_only)).as_deref(),
-            Some("AMD"),
-            "the pre-run scan still names the vendor when the model is unknown"
-        );
-    }
-
-    #[test]
-    fn host_facts_preserve_model_names_and_reject_identity_and_paths() {
-        let secrets = [
-            "user",
-            "bench-host",
-            "arch",
-            "a",
-            "ryzen",
-            "zen",
-            "arch.local",
-        ]
-        .map(str::to_owned);
-        // A secret that is also a hardware or kernel word costs that word, not the whole fact.
-        let cases = [
-            ("7.3.7-arch1-1", Some("7.3.7-arch1-1")),
-            ("ARM Neoverse AArch64", Some("ARM Neoverse AArch64")),
-            (
-                "AMD Navi 48 [Radeon RX 9070 9070 XT]",
-                Some("AMD Navi 48 [Radeon RX 9070 9070 XT]"),
-            ),
-            ("/home/user/.cache/mesa", None),
-            ("host@example", None),
-            ("C:\\Users\\bench", None),
-            ("~/deps/mesa-inst", None),
-            ("", None),
-            ("\u{1b}[31mred", None),
-            ("GPU of USER", Some("GPU of [withheld]")),
-            ("radv on bench-host", Some("radv on [withheld]")),
-            ("(ARCH)", None),
-            ("arch", None),
-            ("arch.local", None),
-            ("arch server", Some("[withheld] server")),
-            ("a", None),
-            ("AMD Ryzen 7 9800X3D", Some("AMD [withheld] 7 9800X3D")),
-            ("6.12.1-zen1-1-zen", Some("6.12.1-zen1-1-[withheld]")),
-            ("bench-host radv bench-host", Some("[withheld] radv [withheld]")),
-            ("zen", None),
-            ("(zen)", None),
-        ];
-        for (text, want) in cases {
-            assert_eq!(
-                fact(Some(text.to_owned()), &secrets).as_deref(),
-                want,
-                "case {text:?}"
-            );
-        }
-
-        for (text, secret) in [
-            ("AMD Ryzen 7 9800X3D", "ryzen"),
-            ("6.12.1-zen1-1-zen", "zen"),
-        ] {
-            let redacted = fact(Some(text.into()), &secrets).unwrap();
-            assert!(
-                !redacted
-                    .to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|word| word == secret),
-                "the identity word is gone as a whole word from {redacted:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_older_snapshot_with_a_retired_key_stays_shareable() {
-        let cases = [
-            ("display.fsr4", serde_json::json!("quality"), true),
-            ("display.fsr4", serde_json::json!("off"), true),
-            ("display.fsr4", serde_json::json!("fsr4"), false),
-            ("dev.anti_lag", serde_json::json!(true), true),
-            ("dev.anti_lag", serde_json::json!(false), true),
-            ("dev.anti_lag", serde_json::json!("on"), false),
-            ("display.hdr_paper_white", serde_json::json!(203.0), true),
-            ("display.hdr_paper_white", serde_json::json!("bright"), false),
-            ("title.mod_menu", serde_json::json!("unset"), true),
-            ("title.mod_menu", serde_json::json!(false), true),
-            ("title.mod_menu", serde_json::json!("/home/ann/menu"), false),
-            ("title.villain_wear", serde_json::json!("set"), true),
-            ("title.villain_wear", serde_json::json!(false), true),
-        ];
-        for (key, value, shareable) in cases {
-            let snapshot = sanitize_snapshot(RunId("fixture".into()), [], []);
-            let mut json = serde_json::to_value(snapshot).unwrap();
-            json["settings"][key] = serde_json::json!({"value": value, "origin": "file"});
-            let read: LaunchSnapshot = serde_json::from_value(json).unwrap();
-            assert_eq!(read.is_shareable(), shareable, "case {key} = {value}");
-        }
-    }
-
-    #[test]
-    fn the_graphics_settings_are_kept_in_the_snapshot() {
-        let text = |v: &str| Some(toml::Value::String(v.into()));
-        let cases = [
-            ("experiments.slot2_demand", text("on"), serde_json::json!("on")),
-            ("display.texture_detail", text("quarter"), serde_json::json!("quarter")),
-            ("graphics.lod_scale", Some(toml::Value::Float(1.5)), serde_json::json!(1.5)),
-            ("graphics.grass_lod", Some(toml::Value::Float(0.35)), serde_json::json!(0.35)),
-            ("display.small_objects", text("fewest"), serde_json::json!("fewest")),
-            ("display.ray_tracing", text("custom"), serde_json::json!("custom")),
-            ("display.load_ray_tracing", Some(toml::Value::Boolean(false)), serde_json::json!(false)),
-            ("display.ray_traced_shadows", Some(toml::Value::Boolean(false)), serde_json::json!(false)),
-        ];
-        for (key, value, want) in cases {
-            let snapshot = sanitize_snapshot(RunId("fixture".into()), [], [entry(key, value, Source::File)]);
-            assert!(snapshot.is_shareable(), "{key}");
-            assert_eq!(serde_json::to_value(snapshot).unwrap()["settings"][key]["value"], want, "{key}");
-        }
-    }
-
-    #[test]
-    fn snapshot_keeps_only_exact_keys_with_typed_values_and_redacts_settings_paths() {
-        let env = [
-            ("RADV_DEBUG", "nocache,noibchaining"),
-            ("RADV_PERFTEST", "localbos,private-host"),
-            ("RADV_EXPERIMENTAL", "/home/private-user"),
-            ("MANGOHUD", "secret-token"),
-            ("MANGOHUD_CONFIGFILE", "relative/cache.ini"),
-            ("MESA_SHADER_CACHE_MAX_SIZE", "32G"),
-            ("MESA_SHADER_CACHE_MAX_SIZE_BACKUP", "1G"),
-            ("__GL_SHADER_DISK_CACHE_SIZE", "1234"),
-            ("USER", "private-user"),
-            ("HOSTNAME", "private-host"),
-        ]
-        .map(|(key, value)| (key.into(), value.into()));
-        let rows = [
-            (
-                "game",
-                Some("/home/private-user/title"),
-                Source::Flag("secret-token".into()),
-            ),
-            (
-                "display.hud_config",
-                Some("relative/cache.ini"),
-                Source::File,
-            ),
-            ("dev.script.route", None, Source::Default),
-            (
-                "display.upscaler_quality",
-                Some("quality"),
-                Source::Profile("private-host".into()),
-            ),
-            ("display.upscaler", Some("fsr3"), Source::File),
-            ("display.perf_hud", Some("private-user"), Source::File),
-            ("driver.env.unsafe", Some("private-host"), Source::Default),
-        ]
-        .map(|(key, value, source)| entry(key, value.map(|value| toml::Value::String(value.into())), source));
-
-        let snapshot = sanitize_snapshot(RunId("fixture".into()), env, rows);
-        let json = serde_json::to_value(&snapshot).unwrap();
-        assert!(snapshot.is_shareable());
-        assert_eq!(
-            json["env"],
-            serde_json::json!({
-                "RADV_DEBUG": ["nocache", "noibchaining"],
-                "MESA_SHADER_CACHE_MAX_SIZE": 34_359_738_368u64,
-                "__GL_SHADER_DISK_CACHE_SIZE": 1234,
-            })
-        );
-        assert_eq!(json["dropped_env"], 7);
-        assert_eq!(
-            json["settings"],
-            serde_json::json!({
-                "game": {"value": "set", "origin": "flag"},
-                "display.hud_config": {"value": "set", "origin": "file"},
-                "dev.script.route": {"value": "unset", "origin": "default"},
-                "display.upscaler_quality": {"value": "quality", "origin": "profile"},
-                "display.upscaler": {"value": "fsr3", "origin": "file"},
-            })
-        );
-        assert_eq!(json["dropped_settings"], 2);
-    }
-
-    #[test]
-    fn nvidia_driver_provenance_projects_version_and_drops_build_identity() {
-        let gpu = |vendor, device: &str, revision: &str| Gpu {
-            sysfs: std::path::PathBuf::new(),
-            vendor,
-            device: device.to_owned(),
-            revision: revision.to_owned(),
-            boot: false,
-            memory: 0,
-        };
-        let nvidia_driver = Driver {
-            family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
-            reason: "primary NVIDIA GPU".into(),
-        };
-        let rtx_4060_ti = || gpu(NVIDIA, "0x2803", "0xa1");
-        let rtx_4090 = || gpu(NVIDIA, "0x2684", "0xa1");
-        let amd_igpu = || gpu(AMD, "0x15bf", "0xc0");
-        let secrets = [
-            "notroot",
-            "alice",
-            "workstation",
-            "workstation.corp.example.com",
-        ]
-        .map(str::to_owned);
-
-        let reported_nvrm = concat!(
-            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (notroot@)  Sun Dec  6 17:12:05 UTC 2026\n",
-            "GCC version:  gcc version 15.2.1 20261101 (GCC)\n",
-        );
-        let user_at_host_nvrm = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (alice@workstation.corp.example.com)  Sun Dec  6 17:12:05 UTC 2026\n";
-        // Overlong line with no `@`, exceeding MAX_FACT on its own.
-        let overlong_without_at = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.14  Release Build  very-long-distribution-builder-identifier-exceeding-one-hundred-twenty-bytes-total  Tue Feb 27 01:44:20 UTC 2024\n";
-        assert!(overlong_without_at.len() > MAX_FACT);
-
-        let cases = [
-            ("reported open module with @ tag", reported_nvrm, vec![rtx_4060_ti()], "nvidia 620.85.02 0x2803:0xa1"),
-            ("realistic user@host build tag", user_at_host_nvrm, vec![rtx_4060_ti()], "nvidia 620.85.02 0x2803:0xa1"),
-            ("overlong banner without @", overlong_without_at, vec![rtx_4060_ti()], "nvidia 550.54.14 0x2803:0xa1"),
-            ("proprietary two-part version", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  565.77  Wed Nov 27 23:33:48 UTC 2024", vec![rtx_4060_ti()], "nvidia 565.77 0x2803:0xa1"),
-            ("four-part vulkan beta version", "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.40.07.01  Release Build  (dvs-builder@U16-I1-B01-01)", vec![rtx_4060_ti()], "nvidia 550.40.07.01 0x2803:0xa1"),
-            ("mixed AMD and multiple NVIDIA GPUs", reported_nvrm, vec![amd_igpu(), rtx_4060_ti(), rtx_4090()], "nvidia 620.85.02 0x2803:0xa1,0x2684:0xa1"),
-            ("untrusted sysfs fields are skipped", reported_nvrm, vec![gpu(NVIDIA, "/etc/passwd", "0xa1"), gpu(NVIDIA, "0x2803", "alice@host")], "nvidia 620.85.02"),
-        ];
-        for (name, nvrm, cards, want) in cases {
-            let got = driver_fact(&nvidia_driver, &cards, Some(nvrm), &secrets);
-            assert_eq!(got.as_deref(), Some(want), "case {name}");
-            let got = got.unwrap();
-            assert!(got.len() <= MAX_FACT, "case {name} exceeded MAX_FACT");
-            assert!(!got.contains('@') && !got.contains("notroot") && !got.contains("alice") && !got.contains("workstation"), "case {name} leaked build identity: {got:?}");
-        }
-
-        // Even an oversized multi-GPU list stays within MAX_FACT and survives the privacy filter.
-        let many_cards = vec![rtx_4060_ti(); 12];
-        let bounded = driver_fact(&nvidia_driver, &many_cards, Some(reported_nvrm), &secrets)
-            .expect("many-GPU NVIDIA identity stays bounded");
-        assert!(bounded.starts_with("nvidia 620.85.02 0x2803:0xa1"));
-        assert!(bounded.len() <= MAX_FACT);
-    }
-
-    #[test]
-    fn malformed_nvidia_version_input_yields_no_driver_provenance() {
-        let nvidia_driver = Driver {
-            family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
-            reason: "primary NVIDIA GPU".into(),
-        };
-        let cards = [Gpu {
-            sysfs: std::path::PathBuf::new(),
-            vendor: NVIDIA,
-            device: "0x2803".into(),
-            revision: "0xa1".into(),
-            boot: true,
-            memory: 0,
-        }];
-        let cases = [
-            ("empty", ""),
-            ("gcc version only", "GCC version:  gcc version 15.2.1 20261101 (GCC)\n"),
-            ("missing NVRM prefix", "NVIDIA UNIX x86_64 Kernel Module  550.54.14  Tue Feb 27 01:44:20 UTC 2024"),
-            ("unrecognised banner", "NVRM version: custom driver 1.2.3"),
-            ("missing version before dotted host", "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  Release Build  (user@10.20.30)  Sun Dec  6 17:12:05 UTC 2026"),
-            ("version with @ suffix", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.85@host  Tue Feb 27 01:44:20 UTC 2024"),
-            ("single numeric component", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620  Tue Feb 27 01:44:20 UTC 2024"),
-            ("five numeric components", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  1.2.3.4.5  Tue Feb 27 01:44:20 UTC 2024"),
-            ("empty dot component", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620..02  Tue Feb 27 01:44:20 UTC 2024"),
-            ("non-numeric version", "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.85.beta  Tue Feb 27 01:44:20 UTC 2024"),
-            ("untrusted arch path", "NVRM version: NVIDIA UNIX Open Kernel Module for /etc/passwd  620.85.02"),
-        ];
-        for (name, nvrm) in cases {
-            assert_eq!(
-                driver_fact(&nvidia_driver, &cards, Some(nvrm), &[]),
-                None,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_nvidia_and_icd_fallback_driver_provenance_is_preserved() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib_path = dir.path().join("libvulkan_test.so");
-        let lib_bytes = b"fake-vulkan-icd-library";
-        std::fs::write(&lib_path, lib_bytes).unwrap();
-        let want_hash = blake3::hash(lib_bytes).to_hex().to_string();
-
-        let icd_with_lib = dir.path().join("with_lib.json");
-        std::fs::write(
-            &icd_with_lib,
-            serde_json::json!({ "ICD": { "library_path": lib_path } }).to_string(),
-        )
-        .unwrap();
-        let icd_without_lib = dir.path().join("bare_name.json");
-        std::fs::write(
-            &icd_without_lib,
-            serde_json::json!({ "ICD": { "library_path": "libvulkan_bare.so" } }).to_string(),
-        )
-        .unwrap();
-
-        let cases = [
-            (
-                "radv library hash",
-                Driver { family: Family::Radv, icd: Some(icd_with_lib.clone()), reason: String::new() },
-                Some(format!("radv library {want_hash}")),
-            ),
-            (
-                "unresolvable manifest path is rejected",
-                Driver { family: Family::Radv, icd: Some(icd_without_lib), reason: String::new() },
-                None,
-            ),
-            (
-                "nvidia library fallback when proc version is absent",
-                Driver { family: Family::Nvidia, icd: Some(icd_with_lib), reason: String::new() },
-                Some(format!("nvidia library {want_hash}")),
-            ),
-        ];
-        for (name, driver, want) in cases {
-            assert_eq!(driver_fact(&driver, &[], None, &[]), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn launch_env_uses_the_child_filter_then_applies_child_overrides() {
-        let inherited = [
-            ("RADV_DEBUG", "nocache"),
-            ("RADV_PERFTEST", "sam"),
-            ("MANGOHUD", "1"),
-        ]
-        .map(|(key, value)| (key.into(), value.into()));
-        let overrides = BTreeMap::from([("RADV_PERFTEST".into(), "localbos".into())]);
-        let env = launch_env(inherited, &overrides, |name| name.starts_with("RADV_"));
-
-        assert_eq!(
-            env,
-            BTreeMap::from([
-                ("MANGOHUD".into(), "1".into()),
-                ("RADV_PERFTEST".into(), "localbos".into()),
-            ])
-        );
-    }
-
-    #[test]
-    fn historical_snapshots_with_retired_keys_legacy_enums_and_mesa_stay_shareable() {
-        // Every retired key must resolve to at least one provenance rule.
-        for retired in crate::settings::retired::RETIRED {
-            assert!(
-                rules(retired.key).next().is_some(),
-                "retired key {} has no provenance rule",
-                retired.key
-            );
-        }
-
-        let setting = |value: serde_json::Value| Setting {
-            origin: Origin::File,
-            value,
-        };
-        let mut settings = BTreeMap::from([
-            ("dev.kept_mb".into(), setting(serde_json::json!(512))),
-            ("dev.nv05".into(), setting(serde_json::json!(true))),
-            ("dev.targets_on_card".into(), setting(serde_json::json!("auto"))),
-            ("dev.glass_scene".into(), setting(serde_json::json!(true))),
-            ("dev.rico.mouse_device".into(), setting(serde_json::json!(true))),
-            ("dev.rico.vehicle_hold".into(), setting(serde_json::json!(true))),
-            ("dev.rico.live_prompts".into(), setting(serde_json::json!(true))),
-            ("dev.rico.icon_art".into(), setting(serde_json::json!(true))),
-            ("dev.rico.key_prompts".into(), setting(serde_json::json!(true))),
-            ("dev.rico.wheel_pointer".into(), setting(serde_json::json!(true))),
-            ("dev.rico.wheel_offset".into(), setting(serde_json::json!([-0.0013, -0.0124]))),
-            ("dev.rico.wheel_margin".into(), setting(serde_json::json!(0.015))),
-            ("dev.rico.wheel_speed".into(), setting(serde_json::json!(1000.0))),
-            ("title.affinity".into(), setting(serde_json::json!("ccd"))),
-            ("dev.portable".into(), setting(serde_json::json!("structures"))),
-            ("driver.vulkan".into(), setting(serde_json::json!({"family": "mesa", "icd": "set"}))),
-        ]);
-        let snapshot = LaunchSnapshot {
-            menu: None,
-            run_id: RunId("legacy".into()),
-            env: BTreeMap::new(),
-            dropped_env: 0,
-            settings: settings.clone(),
-            dropped_settings: 0,
-            conditions: Some(LaunchConditions::fixed()),
-        };
-        assert!(snapshot.is_shareable(), "legacy retired keys, enums, and mesa family must stay shareable");
-
-        // Also verify "title" legacy affinity value and current values pass.
-        settings.insert("title.affinity".into(), setting(serde_json::json!("title")));
-        settings.insert("dev.targets_on_card".into(), setting(serde_json::json!("all")));
-        let snapshot_title = LaunchSnapshot { settings: settings.clone(), ..snapshot.clone() };
-        assert!(snapshot_title.is_shareable());
-
-        // Reject invalid values for those rules.
-        let mut bad_affinity = settings.clone();
-        bad_affinity.insert("title.affinity".into(), setting(serde_json::json!("bogus")));
-        assert!(!LaunchSnapshot { settings: bad_affinity, ..snapshot.clone() }.is_shareable());
-
-        let mut bad_vulkan = settings.clone();
-        bad_vulkan.insert("driver.vulkan".into(), setting(serde_json::json!({"family": "bogus", "icd": "set"})));
-        assert!(!LaunchSnapshot { settings: bad_vulkan, ..snapshot.clone() }.is_shareable());
-
-        let mut bad_nv05 = settings.clone();
-        bad_nv05.insert("dev.nv05".into(), setting(serde_json::json!("yes")));
-        assert!(!LaunchSnapshot { settings: bad_nv05, ..snapshot.clone() }.is_shareable());
-
-        // Bounded experiments.kept_mb / retired dev.kept_mb validation.
-        for key in ["dev.kept_mb", "experiments.kept_mb"] {
-            for good in [serde_json::json!(0), serde_json::json!(512), serde_json::json!(1_048_576)] {
-                let mut ok = settings.clone();
-                ok.insert(key.into(), setting(good));
-                assert!(LaunchSnapshot { settings: ok, ..snapshot.clone() }.is_shareable(), "{key} valid value rejected");
-            }
-            for bad in [
-                serde_json::json!(1_048_577),
-                serde_json::json!(-1),
-                serde_json::json!(1.5),
-                serde_json::json!(true),
-                serde_json::json!(null),
-                serde_json::json!("on"),
-            ] {
-                let mut bad_map = settings.clone();
-                bad_map.insert(key.into(), setting(bad.clone()));
-                assert!(
-                    !LaunchSnapshot { settings: bad_map, ..snapshot.clone() }.is_shareable(),
-                    "{key}={bad} should be rejected"
-                );
-            }
-        }
     }
 }

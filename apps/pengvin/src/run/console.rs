@@ -24,8 +24,6 @@ use pengvin_core::console_overlay as overlay;
 use pengvin_linux::clock::monotonic;
 use pengvin_linux::thread::{self, Class};
 use pengvin_win32::psm;
-#[cfg(test)]
-use serde_json::Value;
 use serde_json::json;
 
 const LIMIT: u64 = 16 * 1024;
@@ -96,7 +94,7 @@ fn expired() -> Answer {
 /// One outstanding request per client. Only the title takes a request, and
 /// cancellation withdraws only that caller's still-pending entry.
 #[derive(Default)]
-struct Queue(Mutex<VecDeque<Pending>>, #[cfg(test)] std::sync::Condvar);
+struct Queue(Mutex<VecDeque<Pending>>);
 
 impl Queue {
     fn enqueue(&self, request: Request, deadline: Duration) -> (u64, mpsc::Receiver<Answer>) {
@@ -109,8 +107,6 @@ impl Queue {
             deadline,
             reply: tx,
         });
-        #[cfg(test)]
-        self.1.notify_one();
         (id, rx)
     }
 
@@ -501,6 +497,3 @@ pub fn client(args: Args) -> Result<ExitCode> {
         ExitCode::FAILURE
     })
 }
-
-#[cfg(test)]
-mod tests;

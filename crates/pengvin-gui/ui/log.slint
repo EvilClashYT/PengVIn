@@ -1,4 +1,4 @@
-import { Ink, Glyph, MonoText, Action, ActionKind, ScrollView } from "kit.slint";
+import { Ink, Locale, Glyph, MonoText, Action, ActionKind, ScrollView } from "kit.slint";
 
 export component LogPane inherits Rectangle {
     in property <string> name;
@@ -44,7 +44,7 @@ export component LogPane inherits Rectangle {
             }
             VerticalLayout { alignment: center;
                 Action {
-                    label: root.copied ? "Copied" : "Copy"; icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
+                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy"); icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
                     target-height: 32px; enabled: root.text != "";
                     activate => {
                         root.take(false);

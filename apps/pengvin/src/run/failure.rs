@@ -8,6 +8,21 @@ pub struct MissingPackages {
     pub note: Option<String>,
 }
 
+/// A picked file that can't be used, and why: `text` with `values` by name, both English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    message: String,
+    pub text: &'static str,
+    pub values: Vec<(&'static str, String)>,
+}
+
+impl Refusal {
+    pub fn new(text: &'static str, values: Vec<(&'static str, String)>) -> Self {
+        let message = values.iter().fold(text.to_owned(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value));
+        Self { message, text, values }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     Config(String),
@@ -17,6 +32,7 @@ pub enum Failure {
     Locked(String),
     Requirement(String),
     Packages(Box<MissingPackages>),
+    Refused(Box<Refusal>),
     Fetch(String),
     Source(String),
     Build(String),
@@ -30,7 +46,7 @@ impl Failure {
             Self::Driver(_) => 11,
             Self::Game(_) => 13,
             Self::Locked(_) => 14,
-            Self::Requirement(_) | Self::Packages(_) => 12,
+            Self::Requirement(_) | Self::Packages(_) | Self::Refused(_) => 12,
             Self::Fetch(_) => 20,
             Self::Source(_) => 30,
             Self::Build(_) => 40,
@@ -44,7 +60,7 @@ impl Failure {
             Self::Driver(_) => "driver",
             Self::Game(_) => "game",
             Self::Locked(_) => "locked",
-            Self::Requirement(_) | Self::Packages(_) => "requirement",
+            Self::Requirement(_) | Self::Packages(_) | Self::Refused(_) => "requirement",
             Self::Fetch(_) => "fetch",
             Self::Source(_) => "source",
             Self::Build(_) => "build",
@@ -63,6 +79,7 @@ impl Failure {
             | Self::Source(message)
             | Self::Build(message) => message,
             Self::Packages(missing) => &missing.message,
+            Self::Refused(refusal) => &refusal.message,
         }
     }
 }

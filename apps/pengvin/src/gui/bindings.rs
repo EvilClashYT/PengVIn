@@ -1,15 +1,43 @@
 use std::io::Write;
 use std::rc::Rc;
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::Model;
-use pengvin_gui::{BindingRow, Page};
+use pengvin_gui::{AppWindow, BindingRow, Page};
 use rico::keyboard_events::{DEFAULT_KEY_BINDS, MOVEMENT, PARTIAL_PRESS, bindings};
 use rico::settings::KeyBinds;
 
 use super::{
     App, settings,
     view::{model, s, strings},
+    worded,
 };
+
+/// Why a binding was refused: an English sentence with its values apart, so it is translated where it is shown.
+#[derive(Debug)]
+pub(super) struct Refusal {
+    text: String,
+    values: Vec<(&'static str, String)>,
+}
+
+impl Refusal {
+    fn new(text: &'static str, values: Vec<(&'static str, String)>) -> Self {
+        Self { text: text.to_owned(), values }
+    }
+
+    /// The refusal in the window's language.
+    fn worded(&self, ui: &AppWindow) -> String {
+        let values: Vec<(&str, &str)> = self.values.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        worded(ui, &self.text, &values)
+    }
+}
+
+/// A parser's words, shown as they are.
+impl From<String> for Refusal {
+    fn from(text: String) -> Self {
+        Self { text, values: Vec::new() }
+    }
+}
 
 pub(super) struct Editor {
     original: String,
@@ -145,9 +173,9 @@ fn with_single_keys(mut text: String) -> String {
     text
 }
 
-fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
+fn rebound(text: &str, index: usize, key: &str) -> Result<String, Refusal> {
     let rows = bindings(text)?;
-    let row = rows.get(index).ok_or("No such key binding.")?;
+    let row = rows.get(index).ok_or_else(|| Refusal::new(en("No such key binding."), Vec::new()))?;
     let single = |action: &str| {
         action == PARTIAL_PRESS.0 || MOVEMENT.iter().any(|(name, _)| *name == action)
     };
@@ -163,7 +191,7 @@ fn rebound(text: &str, index: usize, key: &str) -> Result<String, String> {
         .iter()
         .find(|b| single(b.action) && b.key.eq_ignore_ascii_case(key))
     {
-        return Err(format!("{key} is bound to {}.", readable(taken.action)));
+        return Err(Refusal::new(en("{key} is bound to {action}."), vec![("key", key.to_owned()), ("action", readable(taken.action))]));
     }
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     edits.dedup_by_key(|(range, _)| range.start);
@@ -214,12 +242,12 @@ fn keys_of(text: &str, action: &str, change: impl FnOnce(&mut Vec<String>)) -> S
 
 /// Gives `key` exactly the actions in `wanted`, among its actions without a condition. An action of one key only
 /// (moving, a pad button's home key) moves here, and the key it leaves takes what this one had.
-pub(super) fn bind_key(text: &str, key: &str, wanted: &[&str]) -> Result<String, String> {
+pub(super) fn bind_key(text: &str, key: &str, wanted: &[&str]) -> Result<String, Refusal> {
     let single = |action: &str| action == PARTIAL_PRESS.0 || action.starts_with("PAD_") || MOVEMENT.iter().any(|(name, _)| *name == action);
     let mut text = text.to_owned();
     for action in super::controls::on_key(&text, key).iter().filter(|action| !wanted.contains(&action.as_str())) {
         if single(action) {
-            return Err(format!("{} needs a key: give it another key first.", readable(action)));
+            return Err(Refusal::new(en("{action} needs a key: give it another key first."), vec![("action", readable(action))]));
         }
         text = keys_of(&text, action, |keys| keys.retain(|k| !k.eq_ignore_ascii_case(key)));
     }
@@ -273,7 +301,7 @@ impl App {
             .filter_map(|(i, b)| {
                 let action = readable(b.action);
                 let context = if b.qualifier == "!" {
-                    "Independent input".into()
+                    en("Independent input").into()
                 } else {
                     readable(b.qualifier)
                 };
@@ -302,7 +330,7 @@ impl App {
 
     fn save_bindings(&self) -> Result<(), String> {
         let editor = self.bindings.borrow();
-        let edit = editor.as_ref().ok_or("No bindings selected")?;
+        let edit = editor.as_ref().ok_or(en("No bindings selected"))?;
         self.write_bindings(&edit.text, edit.inline)
     }
 
@@ -312,7 +340,7 @@ impl App {
             .snapshot
             .as_ref()
             .filter(|s| s.profile == state.profile)
-            .ok_or("No active profile")?;
+            .ok_or(en("No active profile"))?;
         let rows = bindings(text)?;
         let file = snapshot.file();
         if inline {
@@ -333,7 +361,7 @@ impl App {
         }
         let folder = file
             .parent()
-            .ok_or("Missing configuration folder")?
+            .ok_or(en("Missing configuration folder"))?
             .join("bindings");
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let mut tmp = tempfile::Builder::new()
@@ -347,7 +375,7 @@ impl App {
         let value = toml::Value::String(
             tmp.path()
                 .to_str()
-                .ok_or("Invalid key bindings path")?
+                .ok_or(en("Invalid key bindings path"))?
                 .to_owned(),
         );
         let path = tmp.into_temp_path().keep().map_err(|e| e.to_string())?;
@@ -404,7 +432,7 @@ impl App {
                 me.app().invoke_rebind(index, choice as i32);
             } else {
                 me.app()
-                    .set_message(s("Choose this key from the list instead."));
+                    .set_message(s(en("Choose this key from the list instead.")));
             }
         });
         let me = self.clone();
@@ -417,7 +445,7 @@ impl App {
                         edit.text = text;
                         me.app().set_message(s(""));
                     }
-                    Err(why) => me.app().set_message(s(why)),
+                    Err(why) => me.app().set_message(s(why.worded(&me.ui))),
                 }
             }
             me.show_bindings();
@@ -443,7 +471,7 @@ impl App {
             // The actions past the ones the card shows stay on the key.
             let mut wanted: Vec<&str> = slots.iter().filter_map(|at| usize::try_from(at - 1).ok().and_then(|at| actions.get(at))).map(String::as_str).collect();
             wanted.extend(kept.iter().skip(super::controls::SLOTS).map(String::as_str));
-            match bind_key(&text, &key, &wanted).and_then(|text| me.write_bindings(&text, inline)) {
+            match bind_key(&text, &key, &wanted).map_err(|why| why.worded(&me.ui)).and_then(|text| me.write_bindings(&text, inline)) {
                 Ok(()) => me.wrote(Ok(())),
                 Err(error) => me.app().set_message(s(error)),
             }
@@ -452,7 +480,7 @@ impl App {
         ui.on_save_bindings(move || match me.save_bindings() {
             Ok(()) => {
                 me.app().invoke_discard_bindings();
-                me.success("Key bindings saved.".to_owned());
+                me.success(en("Key bindings saved.").to_owned());
                 me.refresh();
             }
             Err(error) => me.app().set_message(s(error)),

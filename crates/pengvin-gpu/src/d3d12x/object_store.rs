@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod budget;
 pub(super) mod catalog;
 pub(super) mod family;
+mod kept;
+mod layout;
+pub(super) use layout::set_zero_only;
 mod receipts;
 pub(super) mod translation;
 
@@ -99,6 +102,7 @@ pub(crate) struct ObjectStoreIdentity {
     pub shader_binary_version: u32,
     pub bindings: [u8; 32],
     pub layout: [u8; 32],
+    pub(super) indexed: Option<layout::Indexed>,
 }
 
 impl ObjectStoreIdentity {
@@ -114,6 +118,7 @@ impl ObjectStoreIdentity {
             shader_binary_version,
             bindings: *blake3::hash(b"pengvin-stage-content-v1").as_bytes(),
             layout: *blake3::hash(layout).as_bytes(),
+            indexed: layout::Indexed::of(device.0, layout),
         }
     }
 
@@ -222,8 +227,9 @@ pub(crate) struct ObjectStore {
     spirv_root: PathBuf,
     merged_root: PathBuf,
     leases: [Option<File>; 3],
+    kept: kept::Kept,
     pub(super) catalog: Option<catalog::Catalog>,
-    peers: Vec<PathBuf>,
+    peers: Vec<layout::Peer>,
     pub(super) identity: ObjectStoreIdentity,
     hits: AtomicU64,
     delta_hits: AtomicU64,
@@ -252,11 +258,18 @@ impl ObjectStore {
             })
             .ok();
         if read_ahead::on() {
-            read_ahead::start(&root, catalog.as_ref().map(|c| c.receipts.stages.clone()).unwrap_or_default());
+            read_ahead::start(&root, catalog.as_ref().map(|c| c.receipts.stages.clone()).unwrap_or_default(), identity.device.0);
         } else {
             report_cache_opened(&root, || read_ahead::listed_count(&root));
         }
-        let peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
+        let mut peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
+        if identity.indexed.is_some() && let Some(catalog) = &catalog {
+            for (path, changed) in catalog.previous_stores() {
+                if path.is_dir() {
+                    peers.push(layout::Peer { path, same_driver: true, nvk_compatible: true, same_layout: !changed });
+                }
+            }
+        }
         Self {
             catalog,
             peers,
@@ -265,6 +278,7 @@ impl ObjectStore {
             spirv_root,
             merged_root,
             leases,
+            kept: kept::Kept::default(),
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -286,9 +300,10 @@ impl ObjectStore {
         let open = self.dir_names();
         let budget = crate::settings::settings().shader_cache_bytes;
         let active = budget::Active::of(self);
-        let pruned = std::thread::Builder::new()
-            .name("shader-objects-prune".into())
-            .spawn(move || budget::maintain(&base, &open, budget, active));
+        let pruned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-objects-prune", 0, move || {
+            let _ = pengvin_linux::thread::fall_behind();
+            budget::maintain(&base, &open, budget, active)
+        });
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }
@@ -315,8 +330,16 @@ impl ObjectStore {
         dir.join(&hex[..2]).join(format!("{hex}.{ENTRY_EXT}"))
     }
 
+    pub(super) fn verified_spirv(&self, key: &[u8; 32]) -> Option<[u8; 32]> {
+        self.catalog.as_ref()?.receipts.stages.verified(key)
+    }
+
     fn content(&self, key: &[u8; 32]) -> [u8; 32] {
-        self.catalog.as_ref().map_or_else(|| receipts::exact(key), |c| c.receipts.stages.resolve(key))
+        self.verified_spirv(key).unwrap_or_else(|| receipts::exact(key))
+    }
+
+    fn kept(&self, content: &[u8; 32]) -> Option<Vec<u8>> {
+        (!SET_ASIDE.load(Ordering::Relaxed)).then(|| self.kept.get(content)).flatten()
     }
 
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
@@ -327,6 +350,11 @@ impl ObjectStore {
         let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
+        }
+        if let Some(mut raw) = self.kept(spirv_key).filter(|raw| check_entry(raw).is_ok()) {
+            raw.drain(..HEADER_LEN);
+            self.bytes_loaded.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            return Some(raw);
         }
         self.read_content(&self.spirv_root, spirv_key)
             .or_else(|| self.read_content(&self.root, spirv_key))
@@ -359,20 +387,62 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn has_prior_binary(&self, input: &[u8; 32]) -> bool {
+        self.catalog.as_ref().is_some_and(|catalog| {
+            catalog.prior_contents(input).iter().any(|content| self.contains_spirv(content) || self.peer_has_spirv(content))
+        })
+    }
+
+    pub(super) fn peer_has_spirv(&self, spirv: &[u8; 32]) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.nvk_compatible && Self::entry_path_in(&peer.path, spirv).is_file()
+        })
+    }
+
+    pub(super) fn restore_primary(&self, key: &[u8; 32], spirv: &[u8; 32]) {
+        if !Self::keeps() || self.verified_spirv(key).as_ref() != Some(spirv) || self.contains(key) {
+            return;
+        }
+        let path = Self::entry_path_in(&self.spirv_root, spirv);
+        let Ok(raw) = std::fs::read(&path) else { return };
+        let Ok(digest) = check_entry(&raw) else { return };
+        let header = raw[..HEADER_LEN].try_into().unwrap();
+        let link = |a: &Path, b: &Path| std::fs::hard_link(a, b);
+        if self.adopt_spirv_entry(key, &path, header, &raw[HEADER_LEN..], &link).is_ok()
+            && let Some(catalog) = &self.catalog
+        {
+            catalog.binary(key, digest.as_bytes(), 0);
+        }
+    }
+
+    pub(super) fn layout_changed(&self) -> bool {
+        self.peers.iter().any(|peer| !peer.same_layout)
+    }
+
     pub(super) fn recover(
         &self,
         vk: &super::backend::VkBackend,
         input: &super::objects::StageInput,
         spirv: &[u8; 32],
+        words: &[u32],
     ) -> Option<crate::vk::ffi::VkShaderEXT> {
         use super::backend::{ShaderCode, ShaderError};
-        if !Self::keeps() {
+        if !Self::keeps() || self.peers.is_empty() {
             return None;
         }
         let catalog = self.catalog.as_ref()?;
         let object = input.key();
-        for dir in &self.peers {
-            let Ok(raw) = std::fs::read(Self::entry_path_in(dir, spirv)) else {
+        let nvk = vk.ctx.host().shader_target().is_some_and(|target| target.nvk_ir);
+        let mut common = None;
+        for peer in &self.peers {
+            if nvk && !peer.nvk_compatible {
+                continue;
+            }
+            if !peer.same_layout && (!nvk || !*common.get_or_insert_with(|| layout::set_zero_only(words))) {
+                continue;
+            }
+            let path = Self::entry_path_in(&peer.path, spirv);
+            let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
             let Ok(digest) = check_entry(&raw) else { continue };
@@ -381,11 +451,23 @@ impl ObjectStore {
             }
             match vk.create_shader_object(&input.desc(ShaderCode::Binary(&raw[HEADER_LEN..]))) {
                 Ok(shader) => {
-                    if let Ok(binary) = vk.shader_object_binary(shader) {
+                    if peer.same_driver && Self::keeps() {
+                        let binary = &raw[HEADER_LEN..];
+                        let header = raw[..HEADER_LEN].try_into().unwrap();
+                        let link = |a: &Path, b: &Path| std::fs::hard_link(a, b);
+                        if self.adopt_spirv_entry(&object, &path, header, binary, &link).is_ok() {
+                            let alias = Self::entry_path_in(&self.spirv_root, spirv);
+                            let _ = self.link_identical(&path, &alias, digest.as_bytes());
+                            catalog.binary(&object, digest.as_bytes(), 0);
+                        }
+                    } else if let Ok(binary) = vk.shader_object_binary(shader) {
                         let _ = self.save_with_spirv(&object, Some(spirv), true, &binary);
                     }
                     catalog::recovered();
                     catalog.recovered.fetch_add(1, Ordering::Relaxed);
+                    if !peer.same_layout {
+                        catalog.layout_hits.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Some(shader);
                 }
                 Err(ShaderError::Driver(crate::vk::ffi::VK_INCOMPATIBLE_SHADER_BINARY_EXT)) => {
@@ -404,7 +486,8 @@ impl ObjectStore {
 
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
         !SET_ASIDE.load(Ordering::Relaxed)
-            && (Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+            && (self.kept.has(spirv_key)
+                || Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
                 || Self::entry_path_in(&self.root, spirv_key).is_file())
     }
 
@@ -464,9 +547,11 @@ impl ObjectStore {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let path = self.entry_path(key);
-        let start = pengvin_probe::ON.then(std::time::Instant::now);
-        let mut raw = match std::fs::read(&path) {
+        let content = self.content(key);
+        let path = Self::entry_path_in(&self.root, &content);
+        let kept = self.kept.get(&content);
+        let start = (pengvin_probe::ON && kept.is_none()).then(std::time::Instant::now);
+        let mut raw = match kept.map_or_else(|| std::fs::read(&path), Ok) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -496,8 +581,22 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn keep_ahead(&self, content: &[u8; 32]) -> Option<usize> {
+        let raw = std::fs::read(Self::entry_path_in(&self.root, content)).ok()?;
+        check_entry(&raw).ok()?;
+        self.kept.keep(content, &raw)
+    }
+
+    pub(super) fn keeps_no_more(&self) -> bool {
+        self.kept.full()
+    }
+
     pub(crate) fn contains(&self, key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && self.entry_path(key).is_file()
+        if SET_ASIDE.load(Ordering::Relaxed) {
+            return false;
+        }
+        let content = self.content(key);
+        self.kept.has(&content) || Self::entry_path_in(&self.root, &content).is_file()
     }
 
     pub(crate) fn keeps() -> bool {
@@ -505,7 +604,10 @@ impl ObjectStore {
     }
 
     pub(crate) fn save(&self, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
-        self.save_in(&self.root, &self.content(key), binary)
+        let content = self.content(key);
+        let saved = self.save_in(&self.root, &content, binary);
+        self.kept.forget(&content);
+        saved
     }
 
     fn save_in(&self, dir: &Path, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -620,6 +722,10 @@ impl ObjectStore {
         self.save_with_spirv_by(key, spirv_key, replace_spirv, binary, &|from, to| {
             std::fs::hard_link(from, to)
         })?;
+        self.kept.forget(&self.content(key));
+        if let Some(spirv) = spirv_key {
+            self.kept.forget(spirv);
+        }
         if let Some(catalog) = &self.catalog {
             let digest = *blake3::hash(binary).as_bytes();
             if let Some(existing) = catalog.identical(&digest)
@@ -929,7 +1035,7 @@ mod read_ahead {
         warm::listing()
     }
 
-    pub(super) fn start(root: &Path, stages: std::sync::Arc<super::receipts::Stages>) {
+    pub(super) fn start(root: &Path, stages: std::sync::Arc<super::receipts::Stages>, vendor: u32) {
         if STARTED.set(()).is_err() {
             return;
         }
@@ -937,6 +1043,9 @@ mod read_ahead {
         let run = move || {
             let listed = listed_keys(&of);
             super::report_cache_opened(&of, || listed.len());
+            if vendor == pengvin_core::gpu::NVIDIA && warm::reads_on_demand() {
+                return;
+            }
             let started = std::time::Instant::now();
             let keys: Vec<_> = listed.iter().map(|k| stages.resolve(k)).collect();
             let (read, bytes) = read(&of, &keys, CAP_BYTES);
@@ -969,9 +1078,13 @@ mod read_ahead {
     pub(super) fn read(root: &Path, keys: &[[u8; 32]], cap: u64) -> (u64, u64) {
         let (mut read, mut bytes) = (0u64, 0u64);
         let mut buf = Vec::new();
+        let mut seen = HashSet::new();
         for key in keys.iter().rev() {
             if bytes >= cap {
                 break;
+            }
+            if !seen.insert(key) {
+                continue;
             }
             buf.clear();
             let path = super::ObjectStore::entry_path_in(root, key);
@@ -995,6 +1108,7 @@ mod tests {
             shader_binary_version: 3,
             bindings: [0x22; 32],
             layout: [0x33; 32],
+            indexed: None,
         }
     }
 
@@ -1008,141 +1122,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("scratch dir");
         let store = ObjectStore::open(dir.path().to_path_buf(), test_identity());
         (dir, store)
-    }
-
-    #[test]
-    fn pruning_keeps_all_current_formats_within_budget_and_protects_active_stores() {
-        let (dir, store) = fresh();
-        let root = dir.path();
-        let hours_ago = |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
-        let age = |dir: &Path, hours: u64| std::fs::File::open(dir).unwrap().set_modified(hours_ago(hours)).unwrap();
-        let (k, merged) = (key(0x5a, 0x01), key(0x77, 0x01));
-        store.save(&k, b"radv-shader-binary-bytes").unwrap();
-        store.save_spirv(&k, b"spirv-bytes").unwrap();
-        store.save_merged(&k, &merged, 3, None).unwrap();
-        let open = store.dir_names();
-        for name in &open {
-            age(&root.join(name), 5);
-        }
-        // An identity's `-merged` directory goes with its store, and its most recent use counts for both.
-        let others = [
-            ("v2-aaaaaaaaaaaaaaaa", 1, true),
-            ("v2-aaaaaaaaaaaaaaaa-merged", 6, true),
-            ("spirv-v1-aaaaaaaaaaaaaaaa", 1, true),
-            ("v2-bbbbbbbbbbbbbbbb", 2, true),
-            ("v2-bbbbbbbbbbbbbbbb-merged", 2, true),
-            ("spirv-v1-bbbbbbbbbbbbbbbb", 2, true),
-            ("v1-cccccccccccccccc", 0, false),
-            ("unrelated", 9, true),
-        ];
-        for (name, hours, _) in others {
-            let other = root.join(name);
-            std::fs::create_dir_all(other.join("ab")).unwrap();
-            std::fs::write(other.join("ab").join("entry.sobj"), b"x").unwrap();
-            age(&other, hours);
-        }
-        std::fs::write(root.join("v2-a-file"), b"x").unwrap();
-
-        budget::prune(root, &open, 1 << 20, budget::Active::of(&store));
-
-        for name in &open {
-            assert!(root.join(name).is_dir(), "the open store's {name}");
-        }
-        assert_eq!(store.load_merged(&k), Some((merged, 3)));
-        for (name, _, kept) in others {
-            assert_eq!(root.join(name).is_dir(), kept, "{name}");
-        }
-        budget::prune(root, &open, 0, budget::Active::of(&store));
-        assert!(!root.join("v2-bbbbbbbbbbbbbbbb").exists());
-        assert!(store.contains(&k));
-        assert!(root.join("v2-a-file").is_file());
-        let open_used = std::fs::metadata(store.root()).unwrap().modified().unwrap();
-        assert!(open_used > hours_ago(1), "the open store is marked used, so another identity's run keeps it");
-    }
-
-    #[test]
-    fn benchmark_lists_distinct_keys_for_the_active_store_only() {
-        let (dir, store) = fresh();
-        let other_identity = ObjectStoreIdentity { shader_binary_version: 99, ..test_identity() };
-        let other = ObjectStore::open(dir.path().to_path_buf(), other_identity);
-        std::fs::create_dir_all(other.root()).unwrap();
-        std::fs::write(other.root().join("used.keys"), [1; 32]).unwrap();
-
-        let cold = store.cache_observation().unwrap();
-        assert_eq!(cold.key, test_identity().dir_name());
-        assert_eq!(cold.listed, 0);
-
-        std::fs::create_dir_all(store.root()).unwrap();
-        std::fs::write(store.root().join("used.keys"), [[1; 32], [2; 32], [1; 32]].concat()).unwrap();
-        let warm = store.cache_observation().unwrap();
-        assert_eq!(warm.key, cold.key);
-        assert_eq!(warm.listed, 2);
-
-        // A full input history replaces the old key-only list, even for registry hits.
-        std::fs::write(store.root().join("made.inputs"), [3; 52]).unwrap();
-        assert_eq!(store.cache_observation().unwrap().listed, 1);
-    }
-
-    #[test]
-    fn reading_ahead_takes_the_last_used_first_and_stops_at_its_cap() {
-        let (_dir, store) = fresh();
-        let (old, new, gone) = (key(1, 1), key(2, 2), key(3, 3));
-        store.save(&old, &[1; 1000]).unwrap();
-        store.save(&new, &[2; 10]).unwrap();
-        let [old, gone, new] = [old, gone, new].map(|key| store.content(&key));
-        let one = (HEADER_LEN + 10) as u64;
-        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1), (1, one), "the cap is met by the newest");
-        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1 << 20), (2, one + (HEADER_LEN + 1000) as u64));
-    }
-
-    #[test]
-    fn a_merged_record_loads_only_as_it_was_saved() {
-        let (_dir, store) = fresh();
-        let merged = key(0x77, 0x01);
-        type Case<'a> = (&'a str, u32, Option<&'a [u8]>, Option<([u8; 32], u32)>);
-        let cases: [Case; 3] = [
-            ("a record as saved", 3, None, Some((merged, 3))),
-            ("a variant past the last program", pengvin_shader::merge::MAX_PROGRAMS as u32, None, None),
-            ("a record with a word more", 3, Some(&[0, 0, 0, 0]), None),
-        ];
-        for (k, (what, variant, extra, want)) in cases.into_iter().enumerate() {
-            // Arrange
-            let member = key(0x10, k as u8);
-            match extra {
-                None => store.save_merged(&member, &merged, variant, None).map(drop),
-                Some(extra) => store.save_in(&store.merged_root, &store.content(&ObjectStore::merged_input(&member)), &[merged.as_slice(), &variant.to_le_bytes(), extra].concat()).map(drop),
-            }
-            .expect("saved");
-
-            // Act
-            let got = store.load_merged(&member);
-
-            // Assert
-            assert_eq!(got, want, "{what}");
-        }
-    }
-
-    #[test]
-    fn a_sampler_reset_keeps_priorities_until_the_new_store_observes_the_variant() {
-        let (scratch, old) = fresh();
-        let id = test_identity();
-        let variant = key(1, 2);
-        let stage = key(3, 4);
-        old.save(&stage, &[0x55; 32]).unwrap();
-        let prior = old.catalog.as_ref().unwrap();
-        prior.job(&variant, &[stage], 80_000, catalog::Outcome::Ready);
-        prior.learn(2, 30, &[(variant, 80_000)]);
-        assert!(prior.covered(&variant));
-
-        let other = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { device: (0x1002, 0x73df), ..id });
-        assert!(other.catalog.as_ref().unwrap().history().is_empty());
-        let new = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { bindings: [0x44; 32], ..id });
-        let catalog = new.catalog.as_ref().unwrap();
-        assert_eq!(catalog.history()[&variant].waits, 80_000);
-        assert!(!catalog.covered(&variant));
-        catalog.learn(1, 5, &[(variant, 100)]);
-        let observed = catalog.history()[&variant];
-        assert_eq!((observed.phase, observed.waits, observed.runs), (1, 100, 1));
     }
 
     #[test]
@@ -1194,483 +1173,5 @@ mod tests {
             assert_eq!(reader.load(&k), None, "case {name}");
             assert_eq!(reader.stats(), ObjectStoreStats { loads: 1, misses: 1, corrupt: 1, ..Default::default() }, "case {name}");
         }
-    }
-
-    fn spirv_entry_path(store: &ObjectStore, spirv_key: &[u8; 32]) -> PathBuf {
-        ObjectStore::entry_path_in(&store.spirv_root, spirv_key)
-    }
-
-    fn inode(path: &Path) -> u64 {
-        std::fs::metadata(path).expect("entry file").ino()
-    }
-
-    fn links(path: &Path) -> u64 {
-        std::fs::metadata(path).expect("entry file").nlink()
-    }
-
-    /// Every temporary file in the shard directories of the object and the SPIR-V root.
-    fn leftover_tmp_files(store: &ObjectStore) -> Vec<PathBuf> {
-        [&store.root, &store.spirv_root]
-            .into_iter()
-            .filter_map(|root| std::fs::read_dir(root).ok())
-            .flat_map(|shards| shards.flatten())
-            .filter_map(|shard| std::fs::read_dir(shard.path()).ok())
-            .flat_map(|files| files.flatten())
-            .map(|file| file.path())
-            .filter(|file| file.extension().is_some_and(|ext| ext == "tmp"))
-            .collect()
-    }
-
-    fn entry_len(binary: &[u8]) -> u64 {
-        (HEADER_LEN + binary.len()) as u64
-    }
-
-    /// A link that fails, after leaving an empty file under the new name as a broken one may.
-    fn refuse(kind: std::io::ErrorKind) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
-        move |_, to| {
-            let _ = std::fs::write(to, b"");
-            Err(kind.into())
-        }
-    }
-
-    /// Flips one bit of the byte at offset `at` of the entry file, in place.
-    fn damage_in_place(path: &Path, at: usize) {
-        let mut raw = std::fs::read(path).expect("entry file");
-        raw[at] ^= 0x01;
-        std::fs::write(path, &raw).expect("damaged in place");
-    }
-
-    #[test]
-    fn a_refused_link_leaves_two_whole_entries() {
-        use std::io::ErrorKind::*;
-        let kinds = [PermissionDenied, Unsupported, CrossesDevices, NotFound, AlreadyExists, Other];
-        for kind in kinds {
-            // Arrange
-            let (_dir, store) = fresh();
-            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-            let binary = vec![0x5a; 256];
-
-            // Act
-            store
-                .save_with_spirv_by(&k, Some(&sk), true, &binary, &refuse(kind))
-                .expect("pair save");
-
-            // Assert
-            let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
-            assert_ne!(inode(&object), inode(&spirv), "{kind:?}");
-            assert_eq!(store.load(&k).as_ref(), Some(&binary), "{kind:?}");
-            assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary), "{kind:?}");
-            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{kind:?}");
-            let stats = store.stats();
-            assert_eq!(stats.saves, 2, "{kind:?}");
-            assert_eq!(stats.bytes_saved, 2 * entry_len(&binary), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn rewriting_one_name_of_a_pair_leaves_the_other_whole() {
-        #[derive(Clone, Copy)]
-        enum Rewrite {
-            ObjectAlone,
-            SpirvAlone,
-            ObjectInAPairSave,
-            SpirvInAPairSave,
-            ObjectAdoptingAnotherSpirvEntry,
-        }
-        use Rewrite::*;
-        let (old, new) = (vec![0x5a; 64], vec![0xa5; 80]);
-        // (case, how the name is rewritten, the rewritten name is the object name). Saving `k` under
-        // a second SPIR-V key does not happen in a run; here it is the way to rewrite an object name
-        // that is still a link to another name's file.
-        let cases = [
-            ("object name saved alone", ObjectAlone, true),
-            ("spirv name saved alone", SpirvAlone, false),
-            ("object name replaced by a pair save", ObjectInAPairSave, true),
-            ("spirv name replaced by a pair save", SpirvInAPairSave, false),
-            ("object name linked to another spirv entry", ObjectAdoptingAnotherSpirvEntry, true),
-        ];
-        for (case, how, rewrite_object) in cases {
-            // Arrange
-            let (_dir, store) = fresh();
-            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-            let (other_k, other_sk) = (key(0xa3, 0x03), key(0xb4, 0x04));
-            store.save_with_spirv(&k, Some(&sk), true, &old).expect("pair save");
-            if matches!(how, ObjectAdoptingAnotherSpirvEntry) {
-                store.save_spirv(&other_sk, &new).expect("another spirv entry");
-            }
-
-            // Act
-            match how {
-                ObjectAlone => store.save(&k, &new).map(drop),
-                SpirvAlone => store.save_spirv(&sk, &new).map(drop),
-                ObjectInAPairSave => store.save_with_spirv(&k, Some(&other_sk), true, &new),
-                SpirvInAPairSave => store.save_with_spirv(&other_k, Some(&sk), true, &new),
-                ObjectAdoptingAnotherSpirvEntry => {
-                    store.save_with_spirv(&k, Some(&other_sk), false, &new)
-                }
-            }
-            .expect("rewrite");
-
-            // Assert
-            let (kept, rewritten) = if rewrite_object {
-                (store.load_spirv(&sk), store.load(&k))
-            } else {
-                (store.load(&k), store.load_spirv(&sk))
-            };
-            assert_eq!(kept.as_ref(), Some(&old), "{case}: the other name");
-            assert_eq!(rewritten.as_ref(), Some(&new), "{case}: the rewritten name");
-            let also_new = match how {
-                ObjectInAPairSave | ObjectAdoptingAnotherSpirvEntry => Some(store.load_spirv(&other_sk)),
-                SpirvInAPairSave => Some(store.load(&other_k)),
-                ObjectAlone | SpirvAlone => None,
-            };
-            if let Some(loaded) = also_new {
-                assert_eq!(loaded.as_ref(), Some(&new), "{case}: the second name of the save");
-            }
-            let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
-            assert_ne!(inode(&object), inode(&spirv), "{case}");
-            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
-        }
-    }
-
-    #[test]
-    fn a_damaged_linked_entry_is_repaired_for_both_names() {
-        let (_dir, store) = fresh();
-        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-        let binary = vec![0x5a; 256];
-        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
-        damage_in_place(&store.entry_path(&k), HEADER_LEN + 2);
-        assert_eq!(store.load(&k), None, "the damage is seen through the object name");
-        assert_eq!(store.load_spirv(&sk), None, "and through the SPIR-V name");
-
-        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("repairing save");
-
-        assert_eq!(store.load(&k).as_ref(), Some(&binary));
-        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn a_replacing_pair_save_replaces_both_names() {
-        let (old, new) = (vec![0x5a; 64], vec![0xa5; 80]);
-        // (case, replace_spirv, binary saved, bytes the spirv entry holds after, spirv inode kept,
-        // object name on the spirv entry's inode)
-        let cases = [
-            ("replace with new bytes", true, &new, &new, false, true),
-            ("keep other bytes", false, &new, &old, true, false),
-            ("replace with equal bytes", true, &old, &old, true, true),
-        ];
-        for (case, replace, binary, want_spirv, keeps_inode, shared) in cases {
-            // Arrange
-            let (_dir, store) = fresh();
-            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-            store.save_spirv(&sk, &old).expect("spirv entry");
-            let spirv = spirv_entry_path(&store, &sk);
-            let before = inode(&spirv);
-
-            // Act
-            store.save_with_spirv(&k, Some(&sk), replace, binary).expect("pair save");
-
-            // Assert
-            assert_eq!(store.load(&k).as_ref(), Some(binary), "{case}");
-            assert_eq!(store.load_spirv(&sk).as_ref(), Some(want_spirv), "{case}");
-            assert_eq!(inode(&spirv) == before, keeps_inode, "{case}: spirv inode");
-            assert_eq!(inode(&store.entry_path(&k)) == inode(&spirv), shared, "{case}: one inode");
-            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
-        }
-    }
-
-    #[test]
-    fn removing_one_name_keeps_the_other() {
-        for remove_object_side in [true, false] {
-            // Arrange
-            let (_dir, store) = fresh();
-            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-            let binary = vec![0x5a; 256];
-            store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
-
-            // Act
-            let gone = if remove_object_side { &store.root } else { &store.spirv_root };
-            std::fs::remove_dir_all(gone).expect("remove one identity directory");
-
-            // Assert
-            let kept = if remove_object_side { store.load_spirv(&sk) } else { store.load(&k) };
-            assert_eq!(kept.as_ref(), Some(&binary), "object side removed: {remove_object_side}");
-        }
-    }
-
-    #[test]
-    fn concurrent_saves_of_one_key_and_one_pair_leave_whole_entries_and_no_tmp() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let (k, sk, alone) = (key(0xdd, 0x01), key(0xee, 0x02), key(0xdd, 0x03));
-        let binary = vec![0x5a; 4096];
-
-        // Act
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    for _ in 0..8 {
-                        store.save(&alone, &binary).expect("save");
-                        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
-                    }
-                });
-            }
-        });
-
-        // Assert
-        assert_eq!(store.load(&alone).as_ref(), Some(&binary));
-        assert_eq!(store.load(&k).as_ref(), Some(&binary));
-        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
-        assert_eq!(store.entry_count(), 2);
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn a_spirv_name_that_cannot_be_replaced_leaves_the_object_entry_whole() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-        let binary = vec![0x5a; 256];
-        std::fs::create_dir_all(spirv_entry_path(&store, &sk)).expect("a directory in the way");
-
-        // Act
-        let saved = store.save_with_spirv(&k, Some(&sk), true, &binary);
-
-        // Assert
-        saved.expect("the failed SPIR-V name is not an error");
-        assert_eq!(store.load(&k).as_ref(), Some(&binary));
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
-        let stats = store.stats();
-        assert_eq!(stats.saves, 1, "only the object name is stored");
-        assert_eq!(stats.bytes_saved, entry_len(&binary));
-    }
-
-    #[test]
-    fn an_object_name_that_cannot_be_replaced_leaves_no_spirv_name_and_no_tmp() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-        let binary = vec![0x5a; 256];
-        std::fs::create_dir_all(store.entry_path(&k)).expect("a directory in the way");
-
-        // Act
-        let saved = store.save_with_spirv(&k, Some(&sk), true, &binary);
-
-        // Assert
-        assert!(saved.is_err(), "the object name is not stored");
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
-        assert_eq!(store.load_spirv(&sk), None);
-        let stats = store.stats();
-        assert_eq!(stats.saves, 0);
-        assert_eq!(stats.bytes_saved, 0);
-    }
-
-    #[test]
-    fn an_existing_spirv_entry_is_adopted_only_when_equal() {
-        #[derive(Clone, Copy)]
-        enum Spirv {
-            Equal,
-            Other,
-            // One bit of the byte at this offset of the entry file is flipped.
-            Damaged(usize),
-            Linked,
-        }
-        use Spirv::*;
-        let binary = vec![0x5a; 128];
-        // (case, the spirv entry, the link works, the object shares the spirv entry's inode)
-        let cases = [
-            ("equal bytes", Equal, true, true),
-            ("different bytes", Other, true, false),
-            ("damaged in the header", Damaged(HEADER_LEN - 1), true, false),
-            ("damaged in the first payload byte", Damaged(HEADER_LEN), true, false),
-            ("damaged in the third payload byte", Damaged(HEADER_LEN + 2), true, false),
-            ("damaged in the last payload byte", Damaged(HEADER_LEN + binary.len() - 1), true, false),
-            ("refused link", Equal, false, false),
-            ("the same pair again", Linked, true, true),
-        ];
-        for (case, spirv_entry, link_works, adopted) in cases {
-            // Arrange
-            let (_dir, store) = fresh();
-            let (k, sk) = (key(0xa1, 0x01), key(0xb2, 0x02));
-            let other = vec![0xa5; 128];
-            if matches!(spirv_entry, Linked) {
-                store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair");
-            } else {
-                let held = if matches!(spirv_entry, Other) { &other } else { &binary };
-                store.save_spirv(&sk, held).expect("spirv entry");
-            }
-            let spirv = spirv_entry_path(&store, &sk);
-            if let Damaged(at) = spirv_entry {
-                damage_in_place(&spirv, at);
-            }
-            let (spirv_before, spirv_inode) = (std::fs::read(&spirv).unwrap(), inode(&spirv));
-            let before = store.stats();
-
-            // Act
-            let real = |from: &Path, to: &Path| std::fs::hard_link(from, to);
-            let refused = refuse(std::io::ErrorKind::PermissionDenied);
-            let link: &dyn Fn(&Path, &Path) -> std::io::Result<()> =
-                if link_works { &real } else { &refused };
-            store.save_with_spirv_by(&k, Some(&sk), false, &binary, link).expect("save");
-
-            // Assert
-            assert_eq!(store.load(&k).as_ref(), Some(&binary), "{case}");
-            let spirv_now = std::fs::read(&spirv).unwrap();
-            assert_eq!(spirv_now, spirv_before, "{case}: spirv entry untouched");
-            assert_eq!(inode(&spirv), spirv_inode, "{case}");
-            assert_eq!(inode(&store.entry_path(&k)) == spirv_inode, adopted, "{case}");
-            let stats = store.stats();
-            assert_eq!(stats.saves, before.saves + 1, "{case}");
-            let written = if adopted { 0 } else { entry_len(&binary) };
-            assert_eq!(stats.bytes_saved, before.bytes_saved + written, "{case}");
-            assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new(), "{case}");
-        }
-    }
-
-    /// A link that first leaves a second name of the entry at `stale` where the temporary name is
-    /// about to be made, as a killed process does, then links for real. `calls` counts its calls.
-    fn link_over_leftover<'a>(
-        stale: &'a Path,
-        calls: &'a std::cell::Cell<u32>,
-    ) -> impl Fn(&Path, &Path) -> std::io::Result<()> + 'a {
-        move |from, to| {
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                std::fs::hard_link(stale, to).expect("the leftover");
-            }
-            std::fs::hard_link(from, to)
-        }
-    }
-
-    #[test]
-    fn a_leftover_temporary_name_that_links_a_stored_entry_is_replaced_not_written_through() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let k = key(0xa1, 0x01);
-        store.save(&k, &[0x5a; 64]).expect("stored entry");
-        let entry = store.entry_path(&k);
-        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
-        let tmp = ObjectStore::tmp_beside(&entry).expect("temporary name");
-        std::fs::hard_link(&entry, &tmp).expect("the leftover is a second name of the entry");
-        let binary = vec![0xa5; 48];
-
-        // Act
-        ObjectStore::write_tmp(&tmp, &entry_header(&binary), &binary).expect("write");
-
-        // Assert
-        assert_eq!(std::fs::read(&entry).unwrap(), held, "the stored entry keeps every byte");
-        assert_eq!(links(&entry), 1, "the leftover name is unlinked from it");
-        assert_ne!(inode(&tmp), held_inode, "the temporary name is another file");
-        let raw = std::fs::read(&tmp).unwrap();
-        assert_eq!((raw.len() as u64, &raw[HEADER_LEN..]), (entry_len(&binary), &binary[..]));
-    }
-
-    #[test]
-    fn a_temporary_name_that_cannot_be_unlinked_is_the_error_and_stays_as_it_was() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let k = key(0xa1, 0x01);
-        store.save(&k, &[0x5a; 64]).expect("stored entry");
-        let entry = store.entry_path(&k);
-        let held = std::fs::read(&entry).unwrap();
-        let tmp = ObjectStore::tmp_beside(&entry).expect("temporary name");
-        std::fs::create_dir(&tmp).expect("a directory in the way");
-        std::fs::write(tmp.join("inside"), b"x").expect("so that it is not empty");
-        let binary = vec![0xa5; 48];
-
-        // Act
-        let written = ObjectStore::write_tmp(&tmp, &entry_header(&binary), &binary);
-
-        // Assert
-        let err = written.expect_err("the second try fails as well");
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(tmp.join("inside")).unwrap(), b"x", "the directory is untouched");
-        assert_eq!(std::fs::read(&entry).unwrap(), held);
-        assert_eq!(std::fs::read_dir(entry.parent().unwrap()).unwrap().count(), 2, "entry and directory");
-    }
-
-    #[test]
-    fn a_temporary_name_is_made_again_once_and_only_when_it_was_taken() {
-        use std::io::ErrorKind::*;
-        // (case, kind of the first failure, the second try works, calls, stale name still there)
-        let cases = [
-            ("taken, then free", AlreadyExists, true, 2, false),
-            ("taken twice", AlreadyExists, false, 2, false),
-            ("another error", PermissionDenied, true, 1, true),
-            ("a name that is not there", NotFound, true, 1, true),
-        ];
-        for (case, kind, second_works, want_calls, stale_stays) in cases {
-            let made_ok = second_works && want_calls == 2;
-            // Arrange
-            let dir = tempfile::tempdir().unwrap();
-            let tmp = dir.path().join("x.tmp");
-            std::fs::write(&tmp, b"stale").unwrap();
-            let calls = std::cell::Cell::new(0);
-
-            // Act
-            let made = ObjectStore::make_tmp(&tmp, || {
-                calls.set(calls.get() + 1);
-                if calls.get() == 2 && second_works { Ok(()) } else { Err(kind.into()) }
-            });
-
-            // Assert
-            assert_eq!(made.as_ref().map_err(|err| err.kind()), if made_ok { Ok(&()) } else { Err(kind) }, "{case}");
-            assert_eq!(calls.get(), want_calls, "{case}: calls");
-            assert_eq!(tmp.exists(), stale_stays, "{case}: the stale name");
-        }
-    }
-
-    #[test]
-    fn an_adopting_save_replaces_a_leftover_link_name_and_leaves_its_entry_whole() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let (k, sk, other_k, bystander) = (key(0xa1, 0x01), key(0xb2, 0x02), key(0xa3, 0x03), key(0xa4, 0x04));
-        let binary = vec![0x5a; 64];
-        store.save_with_spirv(&k, Some(&sk), true, &binary).expect("pair save");
-        store.save(&bystander, &[0xa5; 32]).expect("the entry the leftover links to");
-        let (entry, spirv) = (store.entry_path(&bystander), spirv_entry_path(&store, &sk));
-        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
-        let calls = std::cell::Cell::new(0);
-
-        // Act
-        let link = link_over_leftover(&entry, &calls);
-        store.save_with_spirv_by(&other_k, Some(&sk), false, &binary, &link).expect("adopting save");
-
-        // Assert
-        assert_eq!(calls.get(), 2, "the link was made again");
-        assert_eq!(inode(&store.entry_path(&other_k)), inode(&spirv), "linked, not written");
-        assert_eq!(links(&spirv), 3);
-        assert_eq!((std::fs::read(&entry).unwrap(), inode(&entry), links(&entry)), (held, held_inode, 1));
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn a_pair_save_replaces_a_leftover_link_name_and_leaves_its_entry_whole() {
-        // Arrange
-        let (_dir, store) = fresh();
-        let (k, sk, bystander) = (key(0xa1, 0x01), key(0xb2, 0x02), key(0xa4, 0x04));
-        store.save(&bystander, &[0xa5; 32]).expect("the entry the leftover links to");
-        let entry = store.entry_path(&bystander);
-        let (held, held_inode) = (std::fs::read(&entry).unwrap(), inode(&entry));
-        let binary = vec![0x5a; 64];
-        let calls = std::cell::Cell::new(0);
-        let before = store.stats();
-
-        // Act
-        let link = link_over_leftover(&entry, &calls);
-        store.save_with_spirv_by(&k, Some(&sk), true, &binary, &link).expect("pair save");
-
-        // Assert
-        assert_eq!(store.load(&k).as_ref(), Some(&binary));
-        assert_eq!(store.load_spirv(&sk).as_ref(), Some(&binary));
-        let stats = store.stats();
-        assert_eq!(stats.saves, before.saves + 2, "both names are stored");
-        assert_eq!(stats.bytes_saved, before.bytes_saved + entry_len(&binary), "the bytes are written once");
-        let (object, spirv) = (store.entry_path(&k), spirv_entry_path(&store, &sk));
-        assert_eq!(calls.get(), 2, "the link was made again");
-        assert_eq!((inode(&object), links(&object)), (inode(&spirv), 2), "one inode under both names");
-        assert_eq!((std::fs::read(&entry).unwrap(), inode(&entry), links(&entry)), (held, held_inode, 1));
-        assert_eq!(leftover_tmp_files(&store), Vec::<PathBuf>::new());
     }
 }

@@ -189,15 +189,19 @@ fn param_of(c: u32, attr: usize) -> Option<u8> {
     (o & PS_INPUT_DEFAULT == 0).then_some(o as u8).or(u8::try_from(attr).ok())
 }
 
+pub(super) fn primitive_count(in_control: u32) -> u32 {
+    in_control >> 9 & 0x1f
+}
+
 pub(crate) fn wants_link(cntl: &[u32], in_control: u32, splits: &[(u8, u8)]) -> bool {
-    in_control >> 9 & 0x1f != 0
+    primitive_count(in_control) != 0
         || !splits.is_empty()
         || cntl.iter().any(|&c| c & PS_INPUT_FP16 != 0 && c & PS_INPUT_FLAT == 0 && c & PS_INPUT_OFFSET & PS_INPUT_DEFAULT == 0)
 }
 
 pub(crate) fn linked(cntl: &[u32], in_control: u32, wanted: &[(u8, u8)]) -> Linked {
     let interp = cntl.len() as u32;
-    let prims = in_control >> 9 & 0x1f;
+    let prims = primitive_count(in_control);
     let prim_at = cntl
         .iter()
         .enumerate()
@@ -249,6 +253,21 @@ pub(crate) fn linked(cntl: &[u32], in_control: u32, wanted: &[(u8, u8)]) -> Link
         splits,
         half_splits,
     }
+}
+
+pub fn unlinked_reads(reads: [u64; 4], cntl: &[u32], in_control: u32, splits: &[(u8, u8)]) -> [u64; 4] {
+    let linked = linked(cntl, in_control, splits);
+    let pairs = linked.halves.iter().map(|(&param, &at)| (param, at));
+    let split_pairs = linked.half_splits.iter().map(|(&(param, _), &at)| (param, at));
+    let moved: Vec<(u8, u64)> = pairs
+        .chain(split_pairs)
+        .map(|(param, at)| (param, 1 << at[0] | 1 << at[1]))
+        .chain(linked.splits.iter().map(|(&(param, _), &at)| (param, 1 << at)))
+        .collect();
+    let own = (1u64 << (linked.prim_at + linked.prims)) - 1;
+    reads.map(|mask| {
+        moved.iter().filter(|&&(_, places)| mask & places != 0).fold(mask & own, |all, &(param, _)| all | 1 << param)
+    })
 }
 
 const MAX_LOCATIONS: u32 = 32;
@@ -1433,10 +1452,14 @@ impl LoweringCtx<'_> {
     }
 
     fn ps_half(&mut self, attr: u8, chan: u8, high: bool, set: u8, primary: u8) -> Result<u32, SpirvError> {
-        self.b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
+        let narrow = self.opts.target.storage_input_output16;
+        if narrow {
+            self.b.add_capability(CAP_STORAGE_INPUT_OUTPUT_16);
+        }
         let f16_ty = self.b.ty_f16();
-        let vec4_ty = self.b.ty_vec(f16_ty, 4);
         let f32_ty = self.b.ty_f32();
+        let scalar = if narrow { f16_ty } else { f32_ty };
+        let vec4_ty = self.b.ty_vec(scalar, 4);
         let var = match self.ps_plan.halves.get(&(attr, high, set)) {
             Some(&v) => v,
             None => {
@@ -1455,7 +1478,8 @@ impl LoweringCtx<'_> {
             }
         };
         let v4 = self.b.load(vec4_ty, var);
-        let h = self.b.composite_extract(f16_ty, v4, u32::from(chan & 3));
+        let f = self.b.composite_extract(scalar, v4, u32::from(chan & 3));
+        let h = if narrow { f } else { self.b.emit_res(OP_F_CONVERT, f16_ty, &[f]) };
         Ok(self.b.emit_res(OP_F_CONVERT, f32_ty, &[h]))
     }
 

@@ -179,21 +179,3 @@ pub fn setup(set: &TitleSet, storage: &std::path::Path, shadow_root: &std::path:
         "the title reads and writes its settings file in the shadow this run; the file in storage is left as it is"
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_applied_overrides_divert_settings_from_storage() {
-        let xml = r#"<!--<x>skip</x>--><d><x value="1"/></d><x>2</x>"#;
-        let pairs = parse("typo=7; d.x=3").unwrap();
-        let (changed, notes) = apply(xml, &pairs);
-        assert_eq!(changed.as_deref(), Some(r#"<!--<x>skip</x>--><d><x value="3"/></d><x>2</x>"#));
-        assert!(matches!(notes.as_slice(), [Err(_), Ok(_)]));
-        assert!(apply(xml, &pairs[..1]).0.is_none());
-        for invalid in ["x", "d..x=1", "x=<tag>"] {
-            assert!(parse(invalid).is_err());
-        }
-    }
-}

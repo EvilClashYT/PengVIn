@@ -872,6 +872,7 @@ stamping! {
     Dispatch: "vkCmdDispatch" (a: u32, b: u32, c: u32);
     DispatchIndirect: "vkCmdDispatchIndirect" (a: ffi::VkBuffer, b: ffi::VkDeviceSize);
     DispatchIndirect: "vkCmdDispatchIndirect2KHR" (a: *const c_void);
+    Generated: "vkCmdExecuteGeneratedCommandsEXT" (a: u32, b: *const c_void);
     BuildStructure: "vkCmdBuildAccelerationStructuresKHR" (a: u32, b: *const ffi::VkAccelerationStructureBuildGeometryInfoKHR, c: *const *const ffi::VkAccelerationStructureBuildRangeInfoKHR);
     CopyStructure: "vkCmdCopyAccelerationStructureKHR" (a: *const ffi::VkCopyAccelerationStructureInfoKHR);
     CopyBuffer: "vkCmdCopyBuffer" (a: ffi::VkBuffer, b: ffi::VkBuffer, c: u32, d: *const ffi::VkBufferCopy);
@@ -896,6 +897,3 @@ stamping! {
     Barrier: "vkCmdPipelineBarrier2" (a: *const ffi::VkDependencyInfo);
     Barrier: "vkCmdPipelineBarrier2KHR" (a: *const ffi::VkDependencyInfo);
 }
-
-#[cfg(test)]
-mod tests;

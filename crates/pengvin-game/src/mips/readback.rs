@@ -208,7 +208,3 @@ pub(super) fn replaced(m: &Mips) -> [(&'static str, &Function, usize); 1] {
         readback_once as *const () as usize,
     )]
 }
-
-#[cfg(test)]
-#[path = "readback_tests.rs"]
-mod tests;

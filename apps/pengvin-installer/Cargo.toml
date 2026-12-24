@@ -11,7 +11,7 @@ libc.workspace = true
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "unstable-winit-030", "renderer-femtovg", "renderer-software"] }
 
 [build-dependencies]
-slint-build = "=1.19.1"
+slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 
 [lints]
 workspace = true

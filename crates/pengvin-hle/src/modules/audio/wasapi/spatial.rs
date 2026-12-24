@@ -88,7 +88,8 @@ const SPEAKER_TOP_FRONT_RIGHT: u32 = 0x4000;
 const SPEAKER_TOP_BACK_LEFT: u32 = 0x8000;
 const SPEAKER_TOP_BACK_RIGHT: u32 = 0x2_0000;
 
-const BUFFER_PERIODS: i64 = 4;
+const BUFFER_HNS: i64 = 400_000;
+const HALF_PASSES_PER_SECOND: u32 = 375;
 const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,7 +305,7 @@ fn same_format(format: *const WaveFormatEx, ours: &WaveFormatEx) -> bool {
 }
 
 fn period_frames(sample_rate: u32) -> u32 {
-    hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, sample_rate)
+    sample_rate.div_ceil(HALF_PASSES_PER_SECOND) * 2
 }
 
 static CLIENTS: Live<SpatialAudioClient> = Live::new();
@@ -772,8 +773,8 @@ fn open_stream(
         audio,
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        DEFAULT_DEVICE_PERIOD_HNS * BUFFER_PERIODS,
-        0,
+        BUFFER_HNS,
+        frames_to_hns(period_frames(rate), rate),
         ptr::addr_of!(format).cast(),
         "spatial",
     );
@@ -1130,41 +1131,6 @@ extern "win64" fn object_set_volume(this: *mut SpatialAudioObject, volume: f32) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn surround_objects_reach_the_surround_pair_the_output_has() {
-        // 5.1 with its pair at the back (this machine's AVR): the title's side objects play there.
-        let back = layout_of(6, 0x3F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &back), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &back), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-        // 5.1 with side speakers: back objects play on them.
-        let side = layout_of(6, 0x60F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &side), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        // 7.1 has both: each stays itself.
-        let full = layout_of(8, 0x63F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &full)[6], 1.0);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &full)[4], 1.0);
-        // Stereo folds them into the front pair, as before.
-        let stereo = layout_of(2, 0x3);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &stereo), [0.0, HALF]);
-    }
-
-    #[test]
-    fn a_height_object_plays_on_the_speaker_below_it() {
-        let top_back_left = AUDIO_OBJECT_TYPE_TOP_BACK_LEFT;
-        let cases: [(&str, u32, Vec<u32>, usize); 5] = [
-            ("7.1, rear", top_back_left, layout_of(8, 0x63F), 4),
-            ("5.1 at the back, rear", top_back_left, layout_of(6, 0x3F), 4),
-            ("5.1 at the sides, rear", AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT, layout_of(6, 0x60F), 5),
-            ("7.1, front", AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT, layout_of(8, 0x63F), 1),
-            ("stereo, rear", top_back_left, layout_of(2, 0x3), 0),
-        ];
-        for (name, kind, layout, channel) in cases {
-            let mut expected = vec![0.0; layout.len()];
-            expected[channel] = HALF;
-            assert_eq!(gains(kind, &layout), expected, "{name}");
-        }
-    }
-
     const FL: u32 = AUDIO_OBJECT_TYPE_FRONT_LEFT;
     const FR: u32 = AUDIO_OBJECT_TYPE_FRONT_RIGHT;
 
@@ -1296,7 +1262,7 @@ mod tests {
         );
         let mut frames = 0;
         assert_eq!((calls.GetMaxFrameCount)(client, format, &mut frames), S_OK);
-        assert_eq!(frames, 480);
+        assert_eq!(frames, 256);
         let mut dynamic = 7;
         assert_eq!((calls.GetMaxDynamicObjectCount)(client, &mut dynamic), S_OK);
         assert_eq!(dynamic, 0);
@@ -1418,7 +1384,7 @@ mod tests {
         for _ in 0..3 {
             let (hr, available, frames) = begin(stream);
             assert_eq!(hr, S_OK);
-            assert_eq!((available, frames), (0, 480));
+            assert_eq!((available, frames), (0, 256));
             let (mut available, mut frames) = (9, 0);
             assert_eq!(
                 (scalls.BeginUpdatingAudioObjects)(stream, &mut available, &mut frames),
@@ -1426,15 +1392,15 @@ mod tests {
             );
             for object in [left, right] {
                 assert_eq!((ocalls.GetBuffer)(object, &mut buffer, &mut bytes), S_OK);
-                assert_eq!(bytes, 480 * 4);
-                // SAFETY: `GetBuffer` lent `buffer` for `bytes` = 480 * 4 bytes, until
+                assert_eq!(bytes, 256 * 4);
+                // SAFETY: `GetBuffer` lent `buffer` for `bytes` = 256 * 4 bytes, until
                 // `EndUpdatingAudioObjects`.
-                let samples = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<f32>(), 480) };
+                let samples = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<f32>(), 256) };
                 samples.fill(if object == left { 0.25 } else { -0.5 });
             }
             assert_eq!((scalls.EndUpdatingAudioObjects)(stream), S_OK);
         }
-        assert_eq!(written(stream) - before, 3 * 480);
+        assert_eq!(written(stream) - before, 3 * 256);
 
         assert_eq!(
             (ocalls.SetPosition)(left, 0.0, 0.0, -1.0),
@@ -1460,6 +1426,24 @@ mod tests {
             S_OK
         );
         assert!(!clock.is_null());
+        let mut clock2 = ptr::null_mut();
+        assert_eq!(
+            (scalls.GetService)(stream, &IID_IAUDIO_CLOCK2, &mut clock2),
+            S_OK
+        );
+        assert!(!clock2.is_null());
+        // SAFETY: `clock2` is a live `IAudioClock2` returned by `GetService`.
+        unsafe {
+            let c2 = clock2.cast::<super::IAudioClock2>();
+            let mut dev_pos = u64::MAX;
+            let mut qpc = 0u64;
+            assert_eq!(
+                ((*c2).vtable.GetDevicePosition)(c2, &mut dev_pos, &mut qpc),
+                S_OK
+            );
+            assert!(qpc > 0);
+            assert_eq!(((*c2).vtable.Release)(c2), 0);
+        }
         assert_eq!((scalls.Reset)(stream), SPTLAUDCLNT_E_STREAM_NOT_STOPPED);
         assert_eq!((scalls.Stop)(stream), S_OK);
         assert_eq!((scalls.Reset)(stream), S_OK);

@@ -78,7 +78,8 @@ pub struct FileWatcher {
     pub on_close: Option<unsafe extern "C" fn(usize, u64)>,
     /// `(user, token, read) -> ReadPlan`: runs before a read of a claimed file.
     pub before_read: Option<unsafe extern "C" fn(usize, u64, *const ReadInfo) -> ReadPlan>,
-    /// `(user, token, read, out, out_len, filled, cookie) -> bytes served or -1 to fail`.
+    /// `(user, token, read, out, out_len, filled, cookie) -> bytes served or -1 to fail`. A failed
+    /// [`PATH_READFILE`] read gives the title the file's own bytes.
     pub after_read: Option<
         unsafe extern "C" fn(usize, u64, *const ReadInfo, *mut u8, usize, usize, u64) -> i64,
     >,

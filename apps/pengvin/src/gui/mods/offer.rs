@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pengvin_gui::ModEntry;
+use pengvin_gui::locale::en;
 
 use super::icon::{self, Icon};
 use super::s;
@@ -20,7 +21,7 @@ pub(super) fn find(row: &str) -> Option<&'static Spec> {
 }
 
 /// Its build is all that is left: nothing is wrong.
-const SWITCH_ON_TO_BUILD: &str = "Switching it on takes a few minutes the first time.";
+const SWITCH_ON_TO_BUILD: &str = en("Switching it on takes a few minutes the first time.");
 
 /// One mod the mods folder lacks.
 pub(super) struct Offer {
@@ -89,7 +90,8 @@ impl Offer {
         ModEntry {
             file: s(key(self.spec)),
             title: s(self.spec.name),
-            label: s("Built in"),
+            label: s(en("Built in")),
+
             byline: s(self.spec.author),
             caption: s(self.spec.author),
             description: s(self.spec.description),

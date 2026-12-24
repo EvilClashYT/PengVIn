@@ -27,8 +27,17 @@ use crate::object::{
 };
 use crate::resource::PAGEABLE_IIDS;
 
+mod demand;
+pub(super) mod depth;
 mod family;
+mod joined;
 mod pixel;
+pub(super) mod plan;
+mod revalidate;
+pub(super) mod rows;
+mod rules;
+mod update;
+pub(in crate::d3d12x) use revalidate::{precompile_object, revalidate_compute};
 pub(crate) use family::{build_family, family_candidate, family_key, family_objects, keep_mesh_family, keep_pixel_family};
 pub(crate) use pixel::{PixelLayout, mesh_layout_key, pixel_layout_key};
 
@@ -94,11 +103,19 @@ fn graphics_body(code: &[u8]) -> Option<&[u8]> {
 impl Recipe<'_> {
     fn translation(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        self.options.hash(&mut Blake3Feed(&mut hasher));
+        let key = rules::key_options(self);
+        key.as_ref().unwrap_or(&self.options).hash(&mut Blake3Feed(&mut hasher));
+        self.translation_for(hasher)
+    }
+
+    fn translation_for(&self, mut hasher: blake3::Hasher) -> [u8; 32] {
         if let Program::Native(module) = self.program {
             hasher.update(module.hash().as_bytes());
         }
         let code = self.source();
+        if matches!(self.program, Program::Title) && self.options.nvk_sfu_program(code) {
+            hasher.update(b"nvk-sfu-v1");
+        }
         hasher.update(&(code.len() as u64).to_le_bytes());
         if self.options.target.nvidia_shapes
             && matches!(self.stage, HwStage::Ms | HwStage::Ps | HwStage::Vs)
@@ -251,6 +268,8 @@ pub(crate) struct Targets {
     pub masked: bool,
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
+    #[cfg_attr(feature = "frame-work", serde(default))]
+    pub mesh_table: bool,
 }
 
 impl Targets {
@@ -273,11 +292,10 @@ const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
 enum CodeData {
     Raw(Box<[u8]>),
     Deflated(Box<[u8]>),
-    Spilled { offset: u64, len: u32 },
 }
 
 struct CodeBytes {
-    table_loads: [OnceLock<Box<[(u8, u32)]>>; 2],
+    table_loads: [OnceLock<Box<[(super::crumbs::Source, u32)]>>; 2],
     hash: [u8; 32],
     raw_len: usize,
     program_id: u32,
@@ -285,243 +303,6 @@ struct CodeBytes {
     data: CodeData,
 }
 
-const CODE_SPILL_BUF_CAP: usize = 256 << 10;
-const SPILL_SLOW_US: u64 = 2_000;
-
-struct SpillIoStats {
-    reads: AtomicU64,
-    lock_us: AtomicU64,
-    read_us: AtomicU64,
-    max_us: AtomicU64,
-    slow_2ms: AtomicU64,
-    title_reads: AtomicU64,
-    title_us: AtomicU64,
-    title_max_us: AtomicU64,
-    title_slow_2ms: AtomicU64,
-    appends: AtomicU64,
-    append_us: AtomicU64,
-}
-
-static SPILL_IO: SpillIoStats = SpillIoStats::new();
-
-impl SpillIoStats {
-    const fn new() -> Self {
-        Self {
-            reads: AtomicU64::new(0),
-            lock_us: AtomicU64::new(0),
-            read_us: AtomicU64::new(0),
-            max_us: AtomicU64::new(0),
-            slow_2ms: AtomicU64::new(0),
-            title_reads: AtomicU64::new(0),
-            title_us: AtomicU64::new(0),
-            title_max_us: AtomicU64::new(0),
-            title_slow_2ms: AtomicU64::new(0),
-            appends: AtomicU64::new(0),
-            append_us: AtomicU64::new(0),
-        }
-    }
-
-    fn note_read(&self, title: bool, lock_wait_us: u64, read_us: u64) {
-        let total = lock_wait_us.saturating_add(read_us);
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.lock_us.fetch_add(lock_wait_us, Ordering::Relaxed);
-        self.read_us.fetch_add(read_us, Ordering::Relaxed);
-        self.max_us.fetch_max(total, Ordering::Relaxed);
-        if total >= SPILL_SLOW_US {
-            self.slow_2ms.fetch_add(1, Ordering::Relaxed);
-        }
-        if title {
-            self.title_reads.fetch_add(1, Ordering::Relaxed);
-            self.title_us.fetch_add(total, Ordering::Relaxed);
-            self.title_max_us.fetch_max(total, Ordering::Relaxed);
-            if total >= SPILL_SLOW_US {
-                self.title_slow_2ms.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn note_append(&self, us: u64) {
-        self.appends.fetch_add(1, Ordering::Relaxed);
-        self.append_us.fetch_add(us, Ordering::Relaxed);
-    }
-
-    fn any(&self) -> bool {
-        self.reads.load(Ordering::Relaxed) > 0 || self.appends.load(Ordering::Relaxed) > 0
-    }
-
-    fn line(&self) -> String {
-        format!(
-            "spill_reads={} spill_lock_us={} spill_read_us={} spill_max_us={} spill_slow_2ms={} \
-             spill_title_reads={} spill_title_us={} spill_title_max_us={} spill_title_slow_2ms={} \
-             spill_appends={} spill_append_us={}",
-            self.reads.load(Ordering::Relaxed),
-            self.lock_us.load(Ordering::Relaxed),
-            self.read_us.load(Ordering::Relaxed),
-            self.max_us.load(Ordering::Relaxed),
-            self.slow_2ms.load(Ordering::Relaxed),
-            self.title_reads.load(Ordering::Relaxed),
-            self.title_us.load(Ordering::Relaxed),
-            self.title_max_us.load(Ordering::Relaxed),
-            self.title_slow_2ms.load(Ordering::Relaxed),
-            self.appends.load(Ordering::Relaxed),
-            self.append_us.load(Ordering::Relaxed),
-        )
-    }
-}
-
-pub(crate) fn spill_io_stats() -> Option<String> {
-    SPILL_IO.any().then(|| SPILL_IO.line())
-}
-
-struct CodeSpillWriter {
-    buf: Vec<u8>,
-    flushed: u64,
-    len: u64,
-    failed: bool,
-}
-
-struct CodeSpill {
-    file: std::fs::File,
-    /// Bytes `[0..flushed)` are already written to `file` via `pwrite` and never overwritten,
-    /// so readers below `flushed` (`Ordering::Acquire`) can `pread` without taking `writer`.
-    flushed: AtomicU64,
-    writer: Mutex<CodeSpillWriter>,
-}
-
-impl CodeSpill {
-    fn open_in(dir: &std::path::Path) -> Option<Self> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        std::fs::create_dir_all(dir).ok()?;
-        // Clean up any leftover spill files from processes that were SIGKILLed before close.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str()
-                    && name.starts_with("code-blobs-")
-                    && name.ends_with(".tmp")
-                {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        let pid = std::process::id();
-        for _ in 0..16 {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("code-blobs-{pid}-{seq}.tmp"));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
-            match opts.open(&path) {
-                Ok(file) => {
-                    let _ = std::fs::remove_file(&path);
-                    return Some(Self {
-                        file,
-                        flushed: AtomicU64::new(0),
-                        writer: Mutex::new(CodeSpillWriter {
-                            buf: Vec::with_capacity(CODE_SPILL_BUF_CAP),
-                            flushed: 0,
-                            len: 0,
-                            failed: false,
-                        }),
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return None,
-            }
-        }
-        None
-    }
-
-    fn flush_buf_locked(&self, w: &mut CodeSpillWriter) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        if w.buf.is_empty() {
-            return Ok(());
-        }
-        self.file.write_all_at(&w.buf, w.flushed)?;
-        w.flushed += w.buf.len() as u64;
-        w.buf.clear();
-        self.flushed.store(w.flushed, Ordering::Release);
-        Ok(())
-    }
-
-    fn append(&self, bytes: &[u8]) -> Option<(u64, u32)> {
-        use std::os::unix::fs::FileExt;
-        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if w.failed {
-            return None;
-        }
-        let len = u32::try_from(bytes.len()).ok()?;
-        let offset = w.len;
-        if w.buf.len() + bytes.len() > w.buf.capacity() {
-            if self.flush_buf_locked(&mut w).is_err() {
-                w.failed = true;
-                return None;
-            }
-            if bytes.len() >= w.buf.capacity() {
-                if self.file.write_all_at(bytes, w.flushed).is_err() {
-                    w.failed = true;
-                    return None;
-                }
-                w.flushed += bytes.len() as u64;
-                w.len += bytes.len() as u64;
-                self.flushed.store(w.flushed, Ordering::Release);
-                return Some((offset, len));
-            }
-        }
-        w.buf.extend_from_slice(bytes);
-        w.len += bytes.len() as u64;
-        Some((offset, len))
-    }
-
-    fn read_timed(&self, offset: u64, len: u32) -> std::io::Result<(Vec<u8>, u64)> {
-        use std::os::unix::fs::FileExt;
-        let end = offset + u64::from(len);
-        if end <= self.flushed.load(Ordering::Acquire) {
-            let mut out = vec![0u8; len as usize];
-            self.file.read_exact_at(&mut out, offset)?;
-            return Ok((out, 0));
-        }
-        let t_lock = pengvin_probe::ON.then(std::time::Instant::now);
-        let lock_wait_us;
-        {
-            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            lock_wait_us = t_lock.map_or(0, |t| t.elapsed().as_micros() as u64);
-            if offset >= w.flushed {
-                let lo = (offset - w.flushed) as usize;
-                let hi = (end - w.flushed) as usize;
-                return Ok((w.buf[lo..hi].to_vec(), lock_wait_us));
-            }
-            if end > w.flushed {
-                self.flush_buf_locked(&mut w)?;
-            }
-        }
-        let mut out = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut out, offset)?;
-        Ok((out, lock_wait_us))
-    }
-
-}
-
-static CODE_SPILL: OnceLock<Option<CodeSpill>> = OnceLock::new();
-
-fn code_spill() -> Option<&'static CodeSpill> {
-    CODE_SPILL
-        .get_or_init(|| {
-            CodeSpill::open_in(&super::object_store::shaders_dir())
-                .or_else(|| CodeSpill::open_in(&std::env::temp_dir()))
-        })
-        .as_ref()
-}
-
-fn spill_code(bytes: &[u8]) -> Option<CodeData> {
-    if bytes.len() <= 128 {
-        return None;
-    }
-    let start = pengvin_probe::ON.then(std::time::Instant::now);
-    let (offset, len) = code_spill()?.append(bytes)?;
-    if let Some(start) = start {
-        SPILL_IO.note_append(start.elapsed().as_micros() as u64);
-    }
-    Some(CodeData::Spilled { offset, len })
-}
 
 static CODE_STORE: OnceLock<Mutex<HashMap<[u8; 32], Weak<CodeBytes>>>> = OnceLock::new();
 
@@ -549,7 +330,7 @@ impl CodeBlob {
         if compact { Self::compact(code) } else { Self::raw(code) }
     }
 
-    pub(super) fn table_loads(&self, wave64: bool) -> &[(u8, u32)] {
+    pub(super) fn table_loads(&self, wave64: bool) -> &[(super::crumbs::Source, u32)] {
         self.0.table_loads[usize::from(wave64)].get_or_init(|| super::crumbs::stage_loads(&self.bytes(), wave64))
     }
 
@@ -578,7 +359,7 @@ impl CodeBlob {
         }
         let raw_len = code.len();
         let program_id = pengvin_shader::spirv::program_id(&code);
-        let data = spill_code(&code).unwrap_or_else(|| compress_code(code));
+        let data = compress_code(code);
         let mut map = code_store().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&hash).and_then(Weak::upgrade) {
             return Self(existing);
@@ -615,23 +396,6 @@ impl CodeBlob {
                 );
                 debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
                 debug_assert_eq!(inflated.len(), self.0.raw_len);
-                Cow::Owned(out)
-            }
-            CodeData::Spilled { offset, len } => {
-                let t0 = pengvin_probe::ON.then(std::time::Instant::now);
-                let (out, lock_wait_us) = code_spill()
-                    .expect("code spill file opened before Spilled CodeBlob was created")
-                    .read_timed(*offset, *len)
-                    .expect("reading spilled cold shader code");
-                if let Some(t0) = t0 {
-                    let total_us = t0.elapsed().as_micros() as u64;
-                    SPILL_IO.note_read(
-                        !super::compiler::on_worker(),
-                        lock_wait_us,
-                        total_us.saturating_sub(lock_wait_us),
-                    );
-                }
-                debug_assert_eq!(out.len(), self.0.raw_len);
                 Cow::Owned(out)
             }
         }
@@ -769,7 +533,8 @@ struct ComputeTemplate {
     program: Arc<CompactCompute>,
     plain: ObjectCell,
     counted: ObjectCell,
-    lighting: ObjectCell,
+    trace: Arc<TraceCell>,
+    joined: Arc<joined::JoinedCell>,
 }
 
 impl ComputeTemplate {
@@ -779,13 +544,20 @@ impl ComputeTemplate {
             tables: Arc::default(),
             plain: ObjectCell::empty(),
             counted: ObjectCell::empty(),
-            lighting: ObjectCell::empty(),
+            trace: Arc::default(),
+            joined: Arc::default(),
         }
     }
 
     fn cell(&self, counted: bool) -> &ObjectCell {
         if counted { &self.counted } else { &self.plain }
     }
+}
+
+#[derive(Default)]
+struct TraceCell {
+    asked: AtomicBool,
+    bound: OnceLock<Option<Arc<Binding>>>,
 }
 
 struct GraphicsTemplate {
@@ -834,6 +606,7 @@ impl GraphicsVariant {
 
 #[repr(align(64))]
 pub(super) struct Binding {
+    promotion: update::Promotion,
     specialized: OnceLock<Arc<Binding>>,
     pub(super) draw_variant: GraphicsVariant,
     pub(super) draw_state_id: u32,
@@ -847,23 +620,92 @@ enum PipelineKind {
     StateObject,
 }
 
+struct PromotingBinding {
+    settled: OnceLock<Arc<Binding>>,
+    slot: Mutex<Arc<Binding>>,
+}
+
+enum CachedBinding {
+    Stable(Arc<Binding>),
+    Promoting(Box<PromotingBinding>),
+}
+
+impl CachedBinding {
+    fn new(binding: Arc<Binding>) -> Self {
+        if binding.bound.pending_batch || binding.promotion.pending() {
+            Self::Promoting(Box::new(PromotingBinding {
+                settled: OnceLock::new(),
+                slot: Mutex::new(binding),
+            }))
+        } else {
+            Self::Stable(binding)
+        }
+    }
+
+    fn current(&self) -> Arc<Binding> {
+        match self {
+            Self::Stable(binding) => Arc::clone(binding.specialized.get().unwrap_or(binding)),
+            Self::Promoting(promoting) => {
+                if let Some(ready) = promoting.settled.get() {
+                    return Arc::clone(ready.specialized.get().unwrap_or(ready));
+                }
+                let mut binding = promoting.slot.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(ready) = binding.specialized.get() {
+                    *binding = Arc::clone(ready);
+                }
+                if !binding.bound.pending_batch && !binding.promotion.pending() {
+                    let _ = promoting.settled.set(Arc::clone(&binding));
+                }
+                Arc::clone(&binding)
+            }
+        }
+    }
+}
+
 struct ObjectCell {
-    bound: OnceLock<Option<Arc<Binding>>>,
+    bound: OnceLock<Option<CachedBinding>>,
     noted: AtomicBool,
+    asked: AtomicBool,
+    plan: OnceLock<Box<plan::Plan>>,
+    ahead: OnceLock<Box<Ahead>>,
+}
+
+struct Ahead {
+    priority: Arc<super::compiler::StagePriority>,
+    key: OnceLock<[u8; 32]>,
 }
 
 impl ObjectCell {
     const fn empty() -> Self {
-        Self { bound: OnceLock::new(), noted: AtomicBool::new(false) }
+        Self {
+            bound: OnceLock::new(),
+            noted: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            plan: OnceLock::new(),
+            ahead: OnceLock::new(),
+        }
     }
 
-    fn get_or_make(&self, make: impl FnOnce() -> Option<Arc<Binding>>) -> Option<Arc<Binding>> {
+    fn planned(&self, programs: impl FnOnce() -> [u32; 4]) -> Option<([u8; 32], Bound)> {
+        self.plan.get()?.bind(programs())
+    }
+
+    fn made(&self) -> bool {
+        self.bound.get().is_some()
+    }
+
+    fn get_or_make(
+        &self,
+        programs: impl FnOnce() -> [u32; 4],
+        make: impl FnOnce() -> Option<Arc<Binding>>,
+    ) -> Option<Arc<Binding>> {
+        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin(programs) };
         self.bound
             .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten()
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(CachedBinding::new)
             })
             .as_ref()
-            .map(|binding| Arc::clone(binding.specialized.get().unwrap_or(binding)))
+            .map(CachedBinding::current)
     }
 }
 
@@ -879,20 +721,31 @@ pub(super) fn release_epoch() -> u64 {
     PIPELINE_RELEASES.load(Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VrsMode {
+    #[default]
+    Auto,
+    FullRes,
+}
+
 #[repr(C)]
 pub(crate) struct PipelineState {
     object: Object,
     pub serial: usize,
     pub compute: bool,
     pub mesh: bool,
+    pub storage: bool,
     pub wave32: bool,
     pub depth_bounds: bool,
-    pub lighting_part: Option<crate::host_rt::parts::Part>,
+    pub vrs_mode: VrsMode,
+    pub regeneration: Option<crate::external::rr::Role>,
     derived_parts: Option<u8>,
     depth_flags: u8,
     mesh_batch_depth: bool,
     mesh_batch_depth_stencil: bool,
     mesh_batch_color_limit: u8,
+    depth: depth::Depth,
+    rows: rows::Rows,
     pub strip_cut: u32,
     pub cull: (u32, u32),
     pub draw_offsets: [u32; 2],
@@ -915,6 +768,10 @@ impl PipelineState {
             PipelineKind::Graphics(g) => Some(g),
             _ => None,
         }
+    }
+
+    pub(crate) fn compute_program_id(&self) -> Option<u32> {
+        self.compute_template().map(|c| c.program.code.program_id())
     }
 
     fn compute_template(&self) -> Option<&ComputeTemplate> {
@@ -982,11 +839,21 @@ impl PipelineState {
         self.graphics_template().map(|g| &g.programs)
     }
 
-    pub(super) fn table_offsets(&self, user: u8) -> Option<&super::crumbs::Offsets> {
+    pub(super) fn table_offsets(&self, source: super::crumbs::Source) -> Option<&super::crumbs::Offsets> {
         use super::crumbs::Shaders;
         match &self.kind {
-            PipelineKind::Compute(c) => c.tables.get(user, || Shaders::Compute(Arc::clone(&c.program))),
-            PipelineKind::Graphics(g) => g.tables.get(user, || Shaders::Graphics(Arc::clone(&g.programs))),
+            PipelineKind::Compute(c) => c.tables.get(source, || Shaders::Compute(Arc::clone(&c.program))),
+            PipelineKind::Graphics(g) => g.tables.get(source, || Shaders::Graphics(Arc::clone(&g.programs))),
+            PipelineKind::StateObject => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn first_reads(&self) -> Option<&'static crate::vk::tape::warm::Plan> {
+        use super::crumbs::Shaders;
+        match &self.kind {
+            PipelineKind::Compute(c) => c.tables.plan(|| Shaders::Compute(Arc::clone(&c.program))),
+            PipelineKind::Graphics(g) => g.tables.plan(|| Shaders::Graphics(Arc::clone(&g.programs))),
             PipelineKind::StateObject => None,
         }
     }
@@ -1004,13 +871,25 @@ impl PipelineState {
     pub(super) fn compute_bound(&self, counted: bool) -> Option<Arc<Binding>> {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
-        c.cell(counted).get_or_make(|| {
-            let binding = Binding::new_compute(use_compute(&c.program, counted)?);
-            if binding.bound.variant().is_some_and(objects::ComputeVariant::has_table) {
-                binding.specialize_compute(Arc::clone(&c.program));
+        let cell = c.cell(counted);
+        let programs = || [c.program.code.program_id(), 0, 0, 0];
+        let binding = cell.get_or_make(programs, || {
+            if let Some((_, bound)) = cell.planned(programs) {
+                return Some(Binding::new_compute(bound));
+            }
+            let (bound, temporary) = use_compute(&c.program, counted)?;
+            let binding = Binding::new_compute(bound);
+            if temporary {
+                binding.promotion.start();
+            } else if binding.may_specialize() {
+                binding.specialize_compute(Arc::clone(&c.program), counted);
             }
             Some(binding)
-        })
+        })?;
+        if binding.promotion.due() {
+            binding.specialize_compute(Arc::clone(&c.program), counted);
+        }
+        Some(binding)
     }
 
     #[cfg(feature = "frame-work")]
@@ -1026,25 +905,29 @@ impl PipelineState {
         (ids, self.source.as_ref().map(|o| o.id))
     }
 
-    pub(super) fn lighting_bound(&self) -> Option<Arc<Binding>> {
-        let c = self.compute_template()?;
-        c.lighting.get_or_make(|| {
-            let vk = backend::get()?;
-            let id = c.program.code.program_id();
-            let mut code = c.program.patched();
-            let distant = id == crate::external::rr::DISTANT_SHADOWS;
-            if distant {
-                crate::external::rr::trace_only(code.to_mut())?;
-            }
-            let mut recipe = Recipe::resolve(code, c.program.stage, compute_options(&c.program, false));
-            if !distant {
-                recipe.program = Program::Native(super::native::lighting_outputs(&recipe.code, &recipe.options)?);
-            }
-            let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
-            let stage = try_compute(&maker, &recipe, &mut |_| {}).ok()?;
-            let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
-            Some(Binding::new_compute(bound))
-        })
+    #[cfg(feature = "frame-work")]
+    pub(super) fn fixed_text(&self) -> String {
+        let Some(g) = self.graphics_template() else { return String::new() };
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let s = &g.state;
+        let colors = s.rtv_formats[..(s.rtv_count as usize).min(8)].iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        format!("{}\t{}\t{}\t{:x}\t{colors}\t{}\t{}", hex(&s.blend), hex(&s.rasterizer), hex(&s.depth), s.sample_mask, s.dsv_format, s.samples)
+    }
+
+    pub(super) fn trace_bound(&self) -> Result<Arc<Binding>, &'static str> {
+        let c = self.compute_template().ok_or("it is not a compute program")?;
+        if !c.trace.asked.swap(true, Ordering::Relaxed) {
+            let (program, trace) = (Arc::clone(&c.program), Arc::clone(&c.trace));
+            super::compiler::specialize(move || {
+                let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trace_binding(&program))).ok().flatten();
+                let _ = trace.bound.set(bound);
+            });
+        }
+        match c.trace.bound.get() {
+            Some(Some(bound)) => Ok(Arc::clone(bound)),
+            Some(None) => Err("its trace is not one that can leave the filtering out"),
+            None => Err("its trace is still compiling"),
+        }
     }
 
     fn first_compute(&self, c: &ComputeTemplate, counted: bool) {
@@ -1058,41 +941,163 @@ impl PipelineState {
         }
     }
 
+    fn first_graphics(&self, t: &GraphicsTemplate, targets: &Targets, key: [u8; 32]) {
+        if targets.mesh_rows || targets.mesh_table {
+            return;
+        }
+        super::first_use::note(super::first_use::Pending::Graphics(
+            Box::new(FirstGraphics {
+                key,
+                state: t.state.clone(),
+                targets: *targets,
+                derived_parts: self.derived_parts,
+            }),
+            self.source.clone(),
+        ));
+    }
+
+    pub(super) fn graphics_made(&self, targets: &Targets) -> bool {
+        self.graphics_template().is_some_and(|t| t.variant(*targets).cell.made())
+    }
+
+    pub(super) fn graphics_soon(&self, targets: &Targets, wait: std::time::Duration) -> Option<Arc<Binding>> {
+        let cell = &self.graphics_template()?.variant(*targets).cell;
+        if !cell.made() {
+            if cell.asked.swap(true, Ordering::AcqRel) {
+                return None;
+            }
+            let done = Done::default();
+            let asked = Asked { pso: Held::new(self), targets: *targets, done: Arc::clone(&done) };
+            let priority = super::compiler::StagePriority::current();
+            super::compiler::submit_urgent(move || {
+                let asked = asked;
+                priority.make(|| drop(asked.pso.graphics_bound(&asked.targets)));
+            });
+            if !wait.is_zero() {
+                let ready = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                drop(done.1.wait_timeout_while(ready, wait, |ready| !*ready));
+            }
+            if !cell.made() {
+                return None;
+            }
+        }
+        self.graphics_bound(targets)
+    }
+
     pub(super) fn graphics_bound(&self, targets: &Targets) -> Option<Arc<Binding>> {
         let t = self.graphics_template()?;
-        t.variant(*targets).cell.get_or_make(|| {
-            let staging = t.staging(targets);
-            let key = staging.key();
-            if !targets.mesh_rows {
-                super::first_use::note(super::first_use::Pending::Graphics(
-                    Box::new(FirstGraphics {
-                        key,
-                        state: t.state.clone(),
-                        targets: *targets,
-                        derived_parts: self.derived_parts,
-                    }),
-                    self.source.clone(),
-                ));
+        let cell = &t.variant(*targets).cell;
+        if let Some(ahead) = cell.ahead.get() && !cell.made() {
+            ahead.priority.register_wait();
+        }
+        let binding = cell.get_or_make(
+            || t.program_ids(),
+            || self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)),
+        );
+        if let Some(&key) = cell.ahead.get().and_then(|ahead| ahead.key.get())
+            && !cell.noted.load(Ordering::Relaxed)
+            && !cell.noted.swap(true, Ordering::Relaxed)
+        {
+            self.first_graphics(t, targets, key);
+        }
+        let binding = binding?;
+        if binding.promotion.due() {
+            binding.specialize_graphics(t, *targets);
+        }
+        Some(binding)
+    }
+
+    pub(super) fn graphics_ahead(&self, targets: &Targets) {
+        let Some(t) = self.graphics_template() else { return };
+        let cell = &t.variant(*targets).cell;
+        let Some(ahead) = cell.ahead.get().filter(|_| !cell.made()) else { return };
+        Arc::clone(&ahead.priority).make(|| {
+            drop(cell.get_or_make(
+                || t.program_ids(),
+                || {
+                    self.make_graphics(t, targets, |key| {
+                        let _ = ahead.key.set(key);
+                    })
+                },
+            ));
+        });
+    }
+
+    fn make_graphics(&self, t: &GraphicsTemplate, targets: &Targets, first: impl FnOnce([u8; 32])) -> Option<Arc<Binding>> {
+        let cell = &t.variant(*targets).cell;
+        if let Some((key, bound)) = cell.planned(|| t.program_ids()) {
+            first(key);
+            return Some(t.binding(targets, bound, GraphicsVariant::default()));
+        }
+        let staging = t.staging(targets);
+        if targets.mesh_table && !staging.takes_table() {
+            return None;
+        }
+        let key = staging.key();
+        first(key);
+        if declared_targets(&t.state, self.mesh) != Some(Targets { mesh_statistics: false, mesh_rows: false, mesh_table: false, ..*targets }) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    declared = ?declared_targets(&t.state, self.mesh),
+                    drawn = ?targets,
+                    "a draw's targets differ from its pipeline's declared formats: that variant is compiled at the draw"
+                );
+            });
+        }
+        let (bound, variant, temporary) = staging.bind(t, key)?;
+        let binding = t.binding(targets, bound, variant);
+        if temporary {
+            binding.promotion.start();
+        } else if !variant.is_empty() {
+            binding.specialize_graphics(t, *targets);
+        }
+        Some(binding)
+    }
+}
+
+type Done = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+struct Asked {
+    pso: Held,
+    targets: Targets,
+    done: Done,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(template) = self.pso.graphics_template() {
+            let cell = &template.variant(self.targets).cell;
+            if !cell.made() {
+                cell.asked.store(false, Ordering::Release);
             }
-            if declared_targets(&t.state, self.mesh) != Some(Targets { mesh_statistics: false, mesh_rows: false, ..*targets }) {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
-                    tracing::warn!(
-                        declared = ?declared_targets(&t.state, self.mesh),
-                        drawn = ?targets,
-                        "a draw's targets differ from its pipeline's declared formats: that variant is compiled at the draw"
-                    );
-                });
-            }
-            let (bound, variant) = staging.bind(key)?;
-            let state = t.state.draw(targets, written_slots(&t.programs));
-            let state_id = super::draw_state::intern(&state);
-            let binding = Binding::new_graphics(bound, state, state_id, variant);
-            if !variant.is_empty() {
-                binding.specialize_graphics(t, *targets, key);
-            }
-            Some(binding)
-        })
+        }
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.done.1.notify_all();
+    }
+}
+
+struct Held(std::ptr::NonNull<PipelineState>);
+
+unsafe impl Send for Held {}
+
+impl Held {
+    fn new(pso: &PipelineState) -> Self {
+        object::add_ref(std::ptr::from_ref(pso).cast());
+        Self(std::ptr::NonNull::from(pso))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = PipelineState;
+    fn deref(&self) -> &PipelineState {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        object::release_through_table(self.0.as_ptr().cast());
     }
 }
 
@@ -1109,6 +1114,16 @@ impl GraphicsTemplate {
 
     fn staging(&self, targets: &Targets) -> Staging<'_> {
         Staging::new(&self.programs, &self.state, targets)
+    }
+
+    fn program_ids(&self) -> [u32; 4] {
+        std::array::from_fn(|k| self.programs.get(k).map_or(0, |(_, code, _)| code.program_id()))
+    }
+
+    fn binding(&self, targets: &Targets, bound: Bound, variant: GraphicsVariant) -> Arc<Binding> {
+        let state = self.state.draw(targets, written_slots(&self.programs));
+        let state_id = super::draw_state::intern(&state);
+        Binding::new_graphics(bound, state, state_id, variant)
     }
 
     fn variant(&self, targets: Targets) -> &Variant {
@@ -1172,16 +1187,20 @@ impl PipelineState {
             draw_offsets: [0; 2],
             strip_cut: 0,
             root_flags: None,
-            lighting_part: None,
+            regeneration: None,
             compute: false,
             mesh: false,
+            storage: true,
             wave32: false,
             depth_bounds: false,
+            vrs_mode: VrsMode::Auto,
             derived_parts: None,
             depth_flags: DEPTH_FLAGS_ALL,
             mesh_batch_depth: false,
             mesh_batch_depth_stencil: false,
             mesh_batch_color_limit: 0,
+            depth: depth::Depth::default(),
+            rows: rows::Rows::default(),
         }
     }
 
@@ -1222,6 +1241,7 @@ impl PipelineState {
         } else {
             0
         };
+        let vrs_mode = classify_vrs_mode(&template.programs);
         Self {
             users,
             depth_bias,
@@ -1231,11 +1251,14 @@ impl PipelineState {
             mesh,
             wave32,
             depth_bounds,
+            vrs_mode,
             derived_parts,
             depth_flags,
             mesh_batch_depth,
             mesh_batch_depth_stencil,
             mesh_batch_color_limit,
+            depth: depth::Depth::new(&template.programs, &template.state),
+            rows: rows::Rows::new(&template.programs),
             ..Self::new(&PIPELINE_FUNCTIONS, PipelineKind::Graphics(template))
         }
     }
@@ -1246,9 +1269,20 @@ impl PipelineState {
         PipelineState {
             source: self.source.clone(),
             root_flags: self.root_flags,
+            storage: self.storage,
             ..PipelineState::graphics(derived, self.users, self.mesh, self.wave32, (parts != 0).then_some(parts))
         }
     }
+}
+
+fn hand_out(pso: PipelineState, iid: *const Iid, out: *mut This) -> HRESULT {
+    let result = object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out);
+    if result >= 0
+        && let Some(&this) = unsafe { out.as_ref() }
+    {
+        plan::created(this);
+    }
+    result
 }
 
 pub(crate) fn inspect<'a>(this: This) -> Option<&'a PipelineState> {
@@ -1463,6 +1497,10 @@ fn blend_enabled(enable: u32, format: u32) -> bool {
 }
 
 impl FixedState {
+    fn alpha_to_coverage(&self) -> bool {
+        u32_at(&self.blend, 0) != 0
+    }
+
     fn dual_source(&self, targets: &Targets) -> bool {
         let f = |i: usize| u32_at(&self.blend, 8 + 4 * i);
         targets.count != 0 && blend_enabled(f(0), targets.colors[0])
@@ -1729,7 +1767,7 @@ impl FixedState {
     }
 
     fn draw(&self, targets: &Targets, written: u8) -> DrawState {
-        let alpha_to_coverage = u32_at(&self.blend, 0) != 0;
+        let alpha_to_coverage = self.alpha_to_coverage();
         let independent = u32_at(&self.blend, 4) != 0;
         let mut logic_op_enable = false;
         let mut logic_op = 3u32;
@@ -1870,6 +1908,11 @@ fn hw_stage_to_vk(stage: HwStage) -> u32 {
 fn compute_options<C>(cs: &NativeProgram<C>, counted: bool) -> StageInputs {
     StageInputs {
         dispatch_threads: counted,
+        table_views: if backend::shader_target().nvk_ir {
+            pengvin_shader::spirv::table_views(&cs.used)
+        } else {
+            Vec::new()
+        },
         ..StageInputs::for_pipeline(cs)
     }
 }
@@ -1955,13 +1998,14 @@ impl CreationTimes {
 }
 
 pub(crate) fn object_stats() -> String {
-    format!("objects={} {}", objects::Registry::global().len(), CREATION.line())
+    let (transitions, promoted) = update::stats();
+    format!("objects={} {} prior_bindings={transitions} promoted={promoted}", objects::Registry::global().len(), CREATION.line())
 }
 
 fn probe_stages(stages: &[MadeStage]) {
     use pengvin_probe::facts::Cache;
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return;
     }
     for stage in stages {
@@ -1975,7 +2019,9 @@ fn probe_stages(stages: &[MadeStage]) {
         pengvin_probe::emit!(Compile { shader, cache, took });
         let fresh = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(stage.object.shader());
         if fresh {
-            pengvin_probe::emit!(Variant { shader, driver: stage.object.shader(), bytes: 0 });
+            for driver in super::twins::plain(stage.object.shader()).into_iter().chain([stage.object.shader()]) {
+                pengvin_probe::emit!(Variant { shader, driver, bytes: 0 });
+            }
         }
     }
 }
@@ -1983,7 +2029,7 @@ fn probe_stages(stages: &[MadeStage]) {
 pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
     use pengvin_probe::facts::Stage;
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return;
     }
     let note = |id: u32, stage: HwStage, bytes: usize| {
@@ -2014,26 +2060,27 @@ pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
     }
 }
 
-fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl FnOnce() -> [u8; 32]) {
+fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, temporary: bool, variant: impl FnOnce() -> [u8; 32]) {
     probe_stages(stages);
     let key = variant();
-    keep_after_title(stages, key);
+    keep_after_title(stages, key, temporary);
     let mut variant = Some(|| key);
     let mut journal: Option<(String, &'static str)> = None;
+    let ahead = super::compiler::working_ahead();
     for stage in stages {
         CREATION.note(stage.made, stage.took);
         if stage.made == Made::Registry {
             continue;
         }
         let from_binary = matches!(stage.made, Made::Binary | Made::DeltaBinary);
-        crate::d3d12x::compiler::built(false, from_binary || stage.made == Made::Shared);
-        if from_binary {
+        crate::d3d12x::compiler::built(ahead, from_binary || stage.made == Made::Shared);
+        if from_binary || ahead {
             continue;
         }
         let made_here = if stage.made == Made::Shared {
             "given the driver object of a stage with the same SPIR-V"
         } else {
-            "compiled on the title's thread"
+            "compiled on demand"
         };
         let (variant, before) = journal.get_or_insert_with(|| {
             let key = variant.take().map_or([0; 32], |key| key());
@@ -2053,7 +2100,7 @@ fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl
 /// A stage the title's thread had to make (`Compiled`, or `DeltaBinary` or `Shared` under a new key) is
 /// written to the object store on a compiler worker, so the next start finds it as `Binary`.
 /// The precompile cannot rebuild these: they come from programs it has no source for (#1576).
-fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
+fn keep_after_title(stages: &[MadeStage], variant: [u8; 32], temporary: bool) {
     let Some((phase, position)) = super::objects::warm::observe(variant) else {
         return;
     };
@@ -2075,7 +2122,9 @@ fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
         if let Err(why) = store_objects(vk, &keep) {
             tracing::warn!(%why, "a stage the title's thread made was not stored: the next start makes it again");
         } else if let Some(catalog) = &vk.object_store.catalog {
-            catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
+            if !temporary {
+                catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
+            }
             catalog.learn(phase, position, &waits);
         }
     });
@@ -2127,16 +2176,60 @@ impl objects::Maker for ComputeMaker<'_> {
     }
 }
 
+fn dispatch_grid(recipe: &Recipe<'_>) -> bool {
+    let o = &recipe.options;
+    if !o.target.compute_ssa
+        || !matches!(recipe.program, Program::Title)
+        || o.user_sgpr_base != 0
+        || o.variants.is_some()
+        || o.probe.is_some()
+        || o.harness.is_some()
+        || o.scratch_bytes != 0
+        || o.card_check.is_some()
+        || o.card_range.is_some()
+        || o.rq_part_off.is_some()
+    {
+        return false;
+    }
+    let user = o.user_sgpr_count;
+    let registers = o.compute_rsrc2 & 0x3ff;
+    let x = 0x80 | u32::from(user) << 1;
+    match (o.wave64, user, o.workgroup_size) {
+        (false, 8 | 10 | 11, [32, 1, 1]) | (true, 6 | 7 | 8 | 10, [64, 1, 1]) => registers == x,
+        (true, 5, [_, _, 1]) => registers == x || registers == (x | 0x100),
+        _ => false,
+    }
+}
+
 impl<'a> Recipe<'a> {
     fn compute<C>(cs: &'a NativeProgram<C>, counted: bool) -> Self
     where
         &'a C: Into<Cow<'a, [u8]>>,
     {
-        Self::resolve(cs.patched(), cs.stage, compute_options(cs, counted))
+        let mut recipe = Self::resolve(cs.patched(), cs.stage, compute_options(cs, counted));
+        recipe.options.dispatch_grid = dispatch_grid(&recipe);
+        recipe
     }
 
     fn key(&self) -> [u8; 32] {
         compute_key_from_hash(&self.translation(), self.options.dispatch_threads)
+    }
+
+    fn bind(&self, stage: Arc<objects::StageObject>, programs: [u32; 4]) -> Option<Bound> {
+        let mut bound = Bound::compute(stage)
+            .inspect_err(|why| tracing::error!(%why, "a compute stage's object cannot be bound: its dispatches are skipped"))
+            .ok()?;
+        bound.native_compute = matches!(self.program, Program::Native(_));
+        bound.dispatch_grid = self.options.dispatch_grid;
+        Some(bound.of_programs(programs))
+    }
+
+    fn material(&self, vk: &backend::VkBackend) -> bool {
+        vk.ctx.extensions.generated_compute
+            && !self.options.dispatch_threads
+            && (self.options.dispatch_grid && self.options.workgroup_size == [64, 1, 1]
+                || self.options.workgroup_size == [32, 1, 1]
+                    && !self.options.wave64 && pengvin_shader::spirv::family::resolve_prefix(&self.code).is_some())
     }
 
     fn input(&self, vk: &backend::VkBackend) -> StageInput {
@@ -2161,7 +2254,11 @@ impl<'a> Recipe<'a> {
         } else {
             fixed
         };
-        StageInput { translation, stage: VK_SHADER_STAGE_COMPUTE_BIT, link: objects::Link::default(), subgroups }
+        let mut link = objects::Link::default();
+        if self.material(vk) {
+            link.flags |= crate::vk::generated::INDIRECT_BINDABLE;
+        }
+        StageInput { translation, stage: VK_SHADER_STAGE_COMPUTE_BIT, link, subgroups }
     }
 
     fn name(&self) -> String {
@@ -2184,7 +2281,13 @@ impl<'a> Recipe<'a> {
             tracing::warn!(?module, "driver refused native compute code, translating the title's program instead");
             self.options.target.fast_shaders = false;
             self.options.target.automatic_shaders = false;
+            self.options.target.recode = false;
             self.use_title();
+            return try_compute(&maker, self, seen);
+        }
+        if maker.refused_code.get() && self.options.target.recodes() {
+            tracing::warn!(program = format_args!("{:08x}", self.id), "driver refused a recoded program, translating it instead");
+            self.options.target.recode = false;
             return try_compute(&maker, self, seen);
         }
         result
@@ -2275,7 +2378,7 @@ fn use_merged(
     };
     let note = |object, made, kind| {
         let stage = MadeStage { object, made, took: started.elapsed(), program };
-        used_in_title(&[stage], &format!("{program:08x}"), kind, || compute_key_from_hash(&original, counted));
+        used_in_title(&[stage], &format!("{program:08x}"), kind, false, || compute_key_from_hash(&original, counted));
     };
     if family.is_some_and(|f| {
         f.standalone || objects::Registry::global().has_stage(&input.key()) || vk.object_is_stored(&input.key())
@@ -2306,28 +2409,67 @@ fn use_merged(
     Some(bound)
 }
 
-fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
+fn trace_binding(cs: &CompactCompute) -> Option<Arc<Binding>> {
+    let vk = backend::get()?;
+    let id = cs.code.program_id();
+    let mut code = cs.patched();
+    crate::external::rr::trace_only(code.to_mut())?;
+    let stage = Recipe::resolve(code, cs.stage, compute_options(cs, false)).make(vk, &mut |_| {}).ok()?;
+    if let Err(why) = store_objects(vk, std::slice::from_ref(&stage)) {
+        tracing::warn!(%why, "the unfiltered distant shadow trace could not be saved");
+    }
+    Some(Binding::new_compute(Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0])))
+}
+
+fn cached_stage(vk: &backend::VkBackend, input: &StageInput) -> bool {
+    let key = input.key();
+    objects::Registry::global().has_stage(&key) || vk.object_is_stored(&key)
+}
+
+fn use_compute(cs: &CompactCompute, counted: bool) -> Option<(Bound, bool)> {
     let vk = backend::get()?;
     let mut recipe = Recipe::compute(cs, counted);
-    if recipe.options.target.nvidia_shapes
-        && let Some(bound) = use_merged(vk, &recipe.input(vk), cs.code.program_id(), counted, || family::eligible(&recipe))
+    let programs = [cs.code.program_id(), 0, 0, 0];
+    if recipe.options.target.nvk_ir
+        && !recipe.options.dispatch_grid
+        && let Program::Native(module) = &recipe.program
+        && let Some(stage) = objects::assembled_stage(vk, &recipe.input(vk), module)
     {
-        return Some(bound.of_programs([cs.code.program_id(), 0, 0, 0]));
+        return recipe.bind(stage, programs).map(|bound| (bound, false));
     }
-    let stage = recipe.make(vk, &mut |_| {}).ok()?;
+    if recipe.options.target.nvidia_shapes || recipe.material(vk) {
+        let input = recipe.input(vk);
+        if recipe.options.target.nvidia_shapes
+            && let Some(bound) = use_merged(vk, &input, programs[0], counted, || family::eligible(&recipe))
+        {
+            return Some((bound.of_programs(programs), false));
+        }
+        if let Some(direct) = input.direct()
+            && !cached_stage(vk, &input)
+            && objects::warm::listing()
+            && let Some((object, _)) = objects::family_stage(vk, &direct, || vk.stored_object(&direct.key()))
+        {
+            objects::warm::asked(&direct, &object);
+            if let Some(mut bound) = recipe.bind(object, programs) {
+                bound.pending_batch = true;
+                return Some((bound, false));
+            }
+        }
+    }
+    let prior = recipe.options.target.nvk_vectors.then(|| update::select(vk, &recipe, &recipe.input(vk))).flatten();
+    let temporary = prior.is_some();
+    let stage = match prior {
+        Some(stage) => stage,
+        None => recipe.make(vk, &mut |_| {}).ok()?,
+    };
     used_in_title(
         std::slice::from_ref(&stage),
         &format!("{:08x}", cs.code.program_id()),
         if counted { "compute, counted dispatch" } else { "compute" },
+        temporary,
         || recipe.key(),
     );
-    Bound::compute(stage.object)
-        .inspect_err(|why| tracing::error!(%why, "a compute stage's object cannot be bound: its dispatches are skipped"))
-        .ok()
-        .map(|mut bound| {
-            bound.native_compute = matches!(recipe.program, Program::Native(_));
-            bound.of_programs([cs.code.program_id(), 0, 0, 0])
-        })
+    recipe.bind(stage.object, programs).map(|bound| (bound, temporary))
 }
 
 /// `in_store` is false for a key whose stored entry made no object and was not rewritten since
@@ -2402,6 +2544,10 @@ pub(crate) struct FirstGraphics {
 }
 
 impl FirstGraphics {
+    pub(super) fn direct_targets(&self) -> Option<Targets> {
+        self.derived_parts.is_none().then_some(self.targets)
+    }
+
     pub(crate) fn targets(&self) -> Targets {
         self.targets
     }
@@ -2552,6 +2698,13 @@ impl PipelineState {
         }
     }
 
+    fn record_source(&mut self, source: Arc<super::first_use::Origin>) {
+        if let Some(compute) = self.compute_template() {
+            super::first_use::created(source.id, &compute.program);
+        }
+        self.source = Some(source);
+    }
+
     pub(crate) fn compute_program(&self) -> Option<NativeProgram> {
         let program = self.compute_template()?.program.as_ref();
         Some(program.clone().map_code(|blob| blob.bytes().into_owned()))
@@ -2682,26 +2835,82 @@ pub(crate) fn translate_shipped_compute(cs: &NativeProgram, counted: bool) -> Re
     Recipe::compute(cs, counted).words(false)
 }
 
+fn anticipate_material(program: &Arc<CompactCompute>) {
+    let weak = Arc::downgrade(program);
+    objects::warm::anticipate(move || {
+        let vk = backend::initialized()?;
+        let program = weak.upgrade()?;
+        let mut recipe = Recipe::compute(&program, false);
+        let input = recipe.input(vk);
+        let direct = input.direct()?;
+        if !super::first_use::used_before(&recipe.key())
+            || cached_stage(vk, &input)
+            || cached_stage(vk, &direct)
+            || vk.stored_merged(&input.key()).is_some()
+            || vk.compute_family_member(|| input).is_some()
+        {
+            return None;
+        }
+        let stage = recipe.make(vk, &mut |_| {}).ok()?;
+        if stage.made != Made::Registry {
+            super::compiler::built(true, stage.made != Made::Compiled);
+            if let Err(why) = store_objects(vk, std::slice::from_ref(&stage)) {
+                tracing::warn!(%why, "a material shader could not be saved");
+            }
+        }
+        Some(stage.object)
+    });
+}
+
+/// Vertex shaders driving the full-screen deferred PBR material resolve (`TL_PS_PBR_MATERIAL_*`).
+fn is_tiled_deferred_lighting_vs(program_id: u32) -> bool {
+    matches!(
+        program_id,
+        0x6eba_578d // VS_TiledLighting_6ab2dd90
+            | 0x4a20_5358 // VS_TiledLighting_9f8dbb34
+            | 0x70ea_1d36 // VS_TiledLighting_FullScreen_bd146321
+            | 0x701f_8036 // VS_TiledLighting_fbbe4c3c
+            | 0xb343_b9d5 // VS_TiledLighting_fdbb4ddc
+    )
+}
+
+fn classify_vrs_mode(programs: &GraphicsPrograms) -> VrsMode {
+    let resolves = programs.iter().any(|(s, c, _)| *s == HwStage::Vs && is_tiled_deferred_lighting_vs(c.program_id()));
+    if resolves { VrsMode::FullRes } else { VrsMode::Auto }
+}
+
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     super::pro_shadows::apply(&mut cs);
+    super::sun_rays::apply(&mut cs);
     super::c2::classify(&mut cs.code);
     let (threads, sgprs) = match &cs.io {
         StageIo::Cs(io) | StageIo::As(native::AmplificationIo { cs: io, .. }) => (io.threads, io.user_sgprs()),
         _ => ([1; 3], 30),
     };
     let wave32 = !cs.wave64;
+    let material = compact && wave32 && threads == [32, 1, 1]
+        && backend::initialized().is_some_and(|vk| vk.ctx.extensions.generated_compute)
+        && pengvin_shader::spirv::family::resolve_prefix(&cs.code).is_some();
     let program = Arc::new(cs.map_code(|code| CodeBlob::new(code, compact)));
-    let lighting_part = crate::external::rr::lighting_part_for_program(program.code.program_id());
-    PipelineState {
+    if material {
+        anticipate_material(&program);
+    }
+    let shipped = super::pro_shadows::shipped_id(program.code.program_id());
+    let regeneration = crate::external::rr::Role::of(shipped);
+    let state = PipelineState {
         dispatch: Some(DispatchArgs {
             threads,
             user: StageUser { kind: StageKind::Compute, sgprs },
         }),
-        lighting_part,
+        regeneration,
         compute: true,
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))
+    };
+    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::installed() {
+        let _ = state.trace_bound();
     }
+    state
 }
 
 fn output_kinds(targets: &Targets, written: u8) -> [u8; 8] {
@@ -2721,14 +2930,23 @@ fn written_slots<C>(programs: &[(HwStage, C, StageInputs)]) -> u8 {
         .fold(0u8, |m, s| m | (1 << s))
 }
 
+struct Unlinked {
+    cntl: Vec<u32>,
+    splits: Vec<(u8, u8)>,
+    config: u32,
+    reads: Option<[u64; 4]>,
+    program: Program,
+}
+
 struct Linked<'a> {
     recipe: Recipe<'a>,
     key: [u8; 32],
+    link: Option<Unlinked>,
 }
 
 impl<'a> Linked<'a> {
     fn new(recipe: Recipe<'a>) -> Self {
-        Self { key: recipe.translation(), recipe }
+        Self { key: recipe.translation(), recipe, link: None }
     }
 
     fn link_outputs(&mut self, reads: [u64; 4], writes: [u64; 4], select: impl FnOnce(&mut Recipe<'a>)) {
@@ -2750,6 +2968,72 @@ impl<'a> Linked<'a> {
             }
             self.key = recipe.translation();
         }
+    }
+
+    fn translate(&mut self) {
+        if self.recipe.options.target.recode {
+            self.recipe.options.target.recode = false;
+            self.key = self.recipe.translation();
+        }
+    }
+
+    /// Every parameter at the location of its own number, for a recoded pixel program. It reads the
+    /// title's parameters, so neither the translator's layout, nor its idea of what the pixel program
+    /// reads, nor a program written for either may stay.
+    fn unlink(&mut self) {
+        let recipe = &mut self.recipe;
+        let opts = &mut recipe.options;
+        let (cntl, splits) = (std::mem::take(&mut opts.ps_input_cntl), std::mem::take(&mut opts.ps_input_splits));
+        let reads = opts.pixel_reads.0;
+        opts.pixel_reads.0 = reads.map(|reads| pengvin_shader::spirv::unlinked_reads(reads, &cntl, opts.ps_in_control, &splits));
+        let config = std::mem::take(&mut opts.vs_out_config);
+        let program = std::mem::replace(&mut recipe.program, Program::Title);
+        recipe.select();
+        self.link = Some(Unlinked { cntl, splits, config, reads, program });
+        self.key = self.recipe.translation();
+    }
+
+    fn relink(&mut self) {
+        if let Some(link) = self.link.take() {
+            let opts = &mut self.recipe.options;
+            opts.ps_input_cntl = link.cntl;
+            opts.ps_input_splits = link.splits;
+            opts.vs_out_config = link.config;
+            opts.pixel_reads.0 = link.reads;
+            self.recipe.program = link.program;
+        }
+    }
+
+    /// Takes our own program off a pixel stage whose title program is recoded. Kept, it would have its producer
+    /// translated, whose positions differ in their last bits from those the depth pass has of the recoded one,
+    /// and a draw that tests for equal depth then loses pixels.
+    fn drop_native(&mut self) -> bool {
+        if !matches!(self.recipe.program, Program::Native(_)) {
+            return false;
+        }
+        let (native, key) = (std::mem::replace(&mut self.recipe.program, Program::Title), self.key);
+        self.key = self.recipe.translation();
+        let recodes = self.recodes();
+        if !recodes {
+            (self.recipe.program, self.key) = (native, key);
+        }
+        recodes
+    }
+
+    fn recodes(&self) -> bool {
+        if !self.recipe.options.target.recodes() || matches!(self.recipe.program, Program::Native(_)) {
+            return false;
+        }
+        if let Some(&known) = RECODES.lock().unwrap_or_else(|e| e.into_inner()).get(&self.key) {
+            return known;
+        }
+        let module = cached(&self.recipe, self.key);
+        let takes = module.words.as_ref().is_ok_and(|words| pengvin_shader::recode::is_module(words));
+        RECODES.lock().unwrap_or_else(|e| e.into_inner()).insert(self.key, takes);
+        if module.words.is_ok() && let [proof] = module.proofs[..] {
+            note_recodes(&self.key, &proof, takes);
+        }
+        takes
     }
 
     fn pair(&mut self, module: super::native::Module) {
@@ -2862,6 +3146,57 @@ struct Staging<'a> {
     staged: Vec<Linked<'a>>,
 }
 
+fn color_fits(kind: u32, format: u32) -> bool {
+    const UNORM: [u32; 20] = [2, 3, 4, 5, 6, 7, 8, 9, 16, 23, 30, 37, 44, 51, 58, 64, 70, 77, 84, 91];
+    const SNORM: [u32; 13] = [10, 17, 24, 31, 38, 45, 52, 59, 65, 71, 78, 85, 92];
+    let whole = backend::vk_format_class(format) != 0;
+    match kind {
+        4 => !whole,
+        5 => UNORM.contains(&format),
+        6 => SNORM.contains(&format),
+        7 | 8 => whole,
+        _ => true,
+    }
+}
+
+fn pixel_recodes(opts: &pengvin_shader::ShaderOptions, state: &FixedState, targets: &Targets) -> bool {
+    let slots = pengvin_shader::native::export_slots(opts.ps_col_format, opts.ps_shader_mask);
+    let fits = opts.ps_dual_source || slots.iter().enumerate().all(|(k, slot)| {
+        slot.is_none_or(|target| {
+            let format = targets.colors[usize::from(target)];
+            format == 0 || color_fits(opts.ps_col_format >> (4 * k) & 15, format)
+        })
+    });
+    fits && !(state.alpha_to_coverage() && opts.ps_z_format != 0)
+}
+
+fn pair_recodes(stages: &mut [Linked<'_>], state: &FixedState, targets: &Targets) {
+    if !stages.iter().any(|s| s.recipe.options.target.recodes()) {
+        return;
+    }
+    if targets.rect || targets.masked && stages.iter().any(|s| s.recipe.options.target.quad_mask_word) {
+        return stages.iter_mut().for_each(Linked::translate);
+    }
+    // Recoded VS+PS passes corrupt pause-menu/submenu transitions with a checkerboard on RDNA 2;
+    // translate VS pipelines there while keeping CS and 3D MS+PS recoded.
+    if stages.iter().any(|s| s.recipe.stage == HwStage::Vs)
+        && stages.iter().any(|s| s.recipe.options.target.gfx == pengvin_shader::HostGfx::Gfx10_3)
+    {
+        return stages.iter_mut().for_each(Linked::translate);
+    }
+    let pixel = stages.iter().position(|s| s.recipe.stage == HwStage::Ps);
+    if let Some(pixel) = pixel && !pixel_recodes(&stages[pixel].recipe.options, state, targets) {
+        stages[pixel].translate();
+    }
+    let linked = |s: &Linked<'_>| matches!(s.recipe.stage, HwStage::Vs | HwStage::Ms) && !s.recipe.options.ps_input_cntl.is_empty();
+    let Some(producer) = stages.iter().position(linked) else { return };
+    if pixel.is_some_and(|at| stages[at].recodes() || stages[at].drop_native()) {
+        stages[producer].unlink();
+    } else {
+        stages[producer].translate();
+    }
+}
+
 impl<'a> Staging<'a> {
     fn new(
         programs: &'a [(HwStage, CodeBlob, StageInputs)],
@@ -2869,11 +3204,13 @@ impl<'a> Staging<'a> {
         targets: &Targets,
     ) -> Self {
         let kinds = output_kinds(targets, written_slots(programs));
+        let row_param = rows::parameter(programs, targets);
         let mut staged: Vec<_> = programs
             .iter()
             .map(|(stage, code, opts)| {
                 let mut opts = opts.clone();
                 opts.mesh_draws = targets.mesh_rows && targets.count == 6 && !targets.mesh_statistics;
+                opts.row_param = row_param;
                 if *stage == HwStage::Ps {
                     opts.ps_output_kinds = kinds;
                     opts.ps_dual_source = state.dual_source(targets);
@@ -2883,12 +3220,26 @@ impl<'a> Staging<'a> {
                 } else if *stage == HwStage::Ms {
                     opts.mesh_statistics = targets.mesh_statistics;
                     opts.mesh_rows &= targets.mesh_rows && !targets.mesh_statistics && targets.compact_mesh_rows();
+                    opts.mesh_table = targets.mesh_table;
                 }
                 (*stage, code.bytes(), opts)
             })
             .collect();
         reuse_composite_noise(&mut staged, targets);
-        Self { programs, state, targets: *targets, staged: link(staged) }
+        let mut staged = link(staged);
+        pair_recodes(&mut staged, state, targets);
+        Self { programs, state, targets: *targets, staged }
+    }
+
+    fn translated(&self) -> Option<Self> {
+        if !self.staged.iter().any(|s| s.recipe.options.target.recodes()) {
+            return None;
+        }
+        tracing::warn!(programs = programs_name(self.programs), "driver refused a recoded pipeline, translating it instead");
+        let mut again = Self::new(self.programs, self.state, &self.targets);
+        again.staged.iter_mut().for_each(Linked::relink);
+        again.staged.iter_mut().for_each(Linked::translate);
+        Some(again)
     }
 
     fn key(&self) -> [u8; 32] {
@@ -2958,6 +3309,9 @@ impl<'a> Staging<'a> {
                     && rect_or_pixel & link.next_stage != 0
                 {
                     link.next_stage = rect_or_pixel;
+                }
+                if stage == VK_SHADER_STAGE_COMPUTE_BIT && vk.ctx.extensions.generated_compute && vk.mesh_via_compute() {
+                    link.flags |= crate::vk::generated::INDIRECT_BINDABLE;
                 }
                 Planned { input: StageInput { translation, stage, link, subgroups: vk.shader_object_subgroups(stage, wave64) }, source }
             })
@@ -3054,34 +3408,41 @@ impl<'a> Staging<'a> {
                     return Err(Refusal { programs: name(), why: Why::Driver(why) });
                 }
             };
-            let program = match planned.source {
-                Source::Title(at) | Source::MeshVertex(at) | Source::Rect { vertex: Some(at), .. } => programs[at].1.program_id(),
-                Source::Rect { vertex: None, .. } => 0,
-            };
+            let program = planned.program(programs);
             Ok(MadeStage { object, made: how, took, program })
         };
         Ok(stages(&plan, &mut make))
     }
 
-    fn bind(&self, key: [u8; 32]) -> Option<(Bound, GraphicsVariant)> {
+    fn timed_pixel(&self) -> Option<u32> {
+        let pixel = self.staged.iter().find(|s| s.recipe.stage == HwStage::Ps)?;
+        super::dispatch_time::selected_pixel(&pixel.recipe.code, || matches!(pixel.recipe.program, Program::Native(_)))
+    }
+
+    fn bind(&self, template: &GraphicsTemplate, key: [u8; 32]) -> Option<(Bound, GraphicsVariant, bool)> {
+        self.bind_own(template, key).or_else(|| self.translated()?.bind_own(template, key))
+    }
+
+    fn bind_own(&self, template: &GraphicsTemplate, key: [u8; 32]) -> Option<(Bound, GraphicsVariant, bool)> {
         let vk = backend::get()?;
         let (programs, staged) = (self.programs, &self.staged);
-        // A draw needs every stage: nothing after a refused one is made.
         let made = self.stages(vk, || key, |plan, make| {
             let mut variant = GraphicsVariant::default();
-            let mut stages = Vec::with_capacity(plan.len());
-            for planned in plan {
+            let mut temporary = false;
+            let stages = demand::draw(vk, template, self.targets, key, plan, make, |planned| {
                 if vk.graphics_families_active(planned.input.stage)
                     && let Some(stage) = pixel::draw(vk, programs, staged, planned, &mut variant)
                 {
-                    stages.push(stage);
-                } else {
-                    stages.push(make(planned)?);
+                    return Some(stage);
                 }
-            }
-            Ok::<_, Refusal>((stages, variant))
+                let Source::Title(at) = planned.source else { return None };
+                let stage = update::select(vk, &staged[at].recipe, &planned.input)?;
+                temporary = true;
+                Some(stage)
+            })?;
+            Ok::<_, Refusal>((stages, variant, temporary))
         });
-        let (mut stages, variant) = made.ok()?.ok()?;
+        let (mut stages, variant, temporary) = made.ok()?.ok()?;
         let stream = if let Some(at) = stages.iter().position(|s| s.object.stage() == VK_SHADER_STAGE_COMPUTE_BIT) {
             let mesh = &staged.iter().find(|s| s.recipe.stage == HwStage::Ms)?.recipe;
             let layout = pengvin_shader::spirv::MeshStream::new(&mesh.code, &mesh.options).ok()?;
@@ -3090,7 +3451,7 @@ impl<'a> Staging<'a> {
             None
         };
         let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
-        used_in_title(&stages, &ids.join("/"), "graphics", || key);
+        used_in_title(&stages, &ids.join("/"), "graphics", temporary, || key);
         let stream = stream.map(|(at, layout)| (layout, stages.remove(at).object));
         Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
             .map(|bound| bound.with_stream(stream))
@@ -3100,17 +3461,21 @@ impl<'a> Staging<'a> {
             })
             .ok()
             .map(|mut bound| {
-                if let Some(pixel) = staged.iter().find(|s| s.recipe.stage == HwStage::Ps) {
-                    bound.timed_pixel = super::dispatch_time::selected_pixel(&pixel.recipe.code, || {
-                        matches!(pixel.recipe.program, Program::Native(_))
-                    });
-                }
+                bound.timed_pixel = self.timed_pixel();
                 let ids = std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()));
-                (bound.of_programs(ids), variant)
+                (bound.of_programs(ids), variant, temporary)
             })
     }
 
     fn precompile(&self, vk: &backend::VkBackend) -> (Built, Option<Refusal>) {
+        let made = self.precompile_own(vk);
+        match &made {
+            (_, Some(Refusal { why: Why::Driver(_), .. })) => self.translated().map_or(made, |again| again.precompile_own(vk)),
+            _ => made,
+        }
+    }
+
+    fn precompile_own(&self, vk: &backend::VkBackend) -> (Built, Option<Refusal>) {
         let name = || programs_name(self.programs);
         self.stages(vk, || self.key(), |plan, make| {
             let remaining = plan.iter().filter(|p| {
@@ -3172,6 +3537,11 @@ type OutputCell = Arc<OutputMasks>;
 static OUTPUTS: std::sync::LazyLock<Mutex<HashMap<[u8; 32], OutputCell>>> = std::sync::LazyLock::new(Default::default);
 static OUTPUT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static NEW_OUTPUTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static RECODES: std::sync::LazyLock<Mutex<HashMap<[u8; 32], bool>>> = std::sync::LazyLock::new(Default::default);
+static NEW_RECODES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+const RECODED: &str = "stage-recodes.bin";
+const RECODED_RECORD: usize = 88;
+const RECODED_MAGIC: &[u8; 8] = b"PVRECO01";
 const MASKS: &str = "stage-masks.bin";
 const MASK_RECORD: usize = 112;
 const MASK_MAGIC: &[u8; 8] = b"PVMASK02";
@@ -3197,18 +3567,46 @@ pub(super) fn load_outputs(store: &super::object_store::ObjectStore) {
             pixel: OnceLock::new(),
         }));
     }
+    drop(outputs);
+    load_recodes(catalog, dir);
     if writable {
         let _ = OUTPUT_DIR.set(dir.to_owned());
     }
 }
 
+fn load_recodes(catalog: &super::object_store::catalog::Catalog, dir: &std::path::Path) {
+    let (data, _) = super::first_use::records_in(dir, RECODED, RECODED_MAGIC, |body| body.len() / RECODED_RECORD * RECODED_RECORD);
+    let mut known = RECODES.lock().unwrap_or_else(|e| e.into_inner());
+    for row in data.as_chunks::<RECODED_RECORD>().0 {
+        if catalog.accepts(row[32..64].try_into().unwrap()) && blake3::hash(&row[..72]).as_bytes()[..16] == row[72..] {
+            known.entry(row[..32].try_into().unwrap()).or_insert(row[64] != 0);
+        }
+    }
+}
+
+fn note_recodes(key: &[u8; 32], proof: &[u8; 32], takes: bool) {
+    if OUTPUT_DIR.get().is_none() || !super::object_store::ObjectStore::keeps() {
+        return;
+    }
+    let mut row = [0u8; RECODED_RECORD];
+    row[..32].copy_from_slice(key);
+    row[32..64].copy_from_slice(proof);
+    row[64] = u8::from(takes);
+    let hash = blake3::hash(&row[..72]);
+    row[72..].copy_from_slice(&hash.as_bytes()[..16]);
+    NEW_RECODES.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&row);
+}
+
 pub(super) fn flush_outputs() {
     let Some(dir) = OUTPUT_DIR.get() else { return };
-    let bytes = std::mem::take(&mut *NEW_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()));
-    if !bytes.is_empty() && super::object_store::ObjectStore::keeps()
-        && !super::first_use::append_fixed(dir, MASKS, MASK_MAGIC, MASK_RECORD, &bytes)
-    {
-        NEW_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&bytes);
+    let files = [(&NEW_OUTPUTS, MASKS, MASK_MAGIC, MASK_RECORD), (&NEW_RECODES, RECODED, RECODED_MAGIC, RECODED_RECORD)];
+    for (queue, name, magic, record) in files {
+        let bytes = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
+        if !bytes.is_empty() && super::object_store::ObjectStore::keeps()
+            && !super::first_use::append_fixed(dir, name, magic, record, &bytes)
+        {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&bytes);
+        }
     }
 }
 
@@ -3298,6 +3696,15 @@ enum Source {
 struct Planned {
     input: StageInput,
     source: Source,
+}
+
+impl Planned {
+    fn program(&self, programs: &[(HwStage, CodeBlob, StageInputs)]) -> u32 {
+        match self.source {
+            Source::Title(at) | Source::MeshVertex(at) | Source::Rect { vertex: Some(at), .. } => programs[at].1.program_id(),
+            Source::Rect { vertex: None, .. } => 0,
+        }
+    }
 }
 
 /// How a stage set meets the console's rect list on this host.
@@ -3492,12 +3899,15 @@ fn mesh_batch_allowed(
     native_mesh: impl FnOnce(&[u8], &StageInputs) -> bool,
     grid: impl FnOnce(&[u8], &StageInputs, Option<(&[u8], &StageInputs)>) -> bool,
 ) -> bool {
-    use crate::vk::host::MenuFacts;
+    use crate::vk::host::{MenuFacts, MeshBatches, driver_mesh_batches};
     use pengvin_shader::HostGfx::{Gfx10_1, Gfx10_3, Gfx11, Gfx12};
-    if driver_id == crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY {
-        // Translated mesh grids require native lanes. Only batch a standalone native mesh stage.
-        let [(HwStage::Ms, code, ms)] = stages.as_slice() else { return false };
-        return native_mesh(code, ms);
+    match driver_mesh_batches(driver_id) {
+        MeshBatches::Never => return false,
+        MeshBatches::NativeMesh => {
+            let [(HwStage::Ms, code, ms)] = stages.as_slice() else { return false };
+            return native_mesh(code, ms);
+        }
+        MeshBatches::Grid => {}
     }
     let supported = match host_gfx {
         Gfx10_1 => false,
@@ -3505,7 +3915,7 @@ fn mesh_batch_allowed(
         Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
         Gfx12 => true,
     };
-    if !supported || driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV {
+    if !supported {
         return false;
     }
     match stages.as_slice() {
@@ -3521,7 +3931,7 @@ fn mesh_batch_allowed(
 fn graphics_user_layout(stages: &mut Stages) -> bool {
     let shared = match stages.as_slice() {
         [(HwStage::Ms, _, ms), (HwStage::Ps, _, ps)] | [(HwStage::Ps, _, ps), (HwStage::Ms, _, ms)] => {
-            ms.user_sgprs == ps.user_sgprs && ms.user_sgprs < 32
+            ms.user_sgprs == ps.user_sgprs && ms.user_sgprs < 32 && !backend::shader_target().mesh_via_compute
         }
         _ => false,
     };
@@ -3711,7 +4121,7 @@ pub(crate) extern "win64" fn create_graphics(
                 super::first_use::PLAIN_GRAPHICS,
                 origin_payload(bytes, &PLAIN_GRAPHICS_STAGES, &PLAIN_GRAPHICS_POINTERS, &layout),
             ));
-            object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+            hand_out(pso, iid, out)
         }
         Err(why) => {
             tracing::warn!(%why, "CreateGraphicsPipelineState failed");
@@ -3737,11 +4147,11 @@ pub(crate) extern "win64" fn create_compute(
         Ok(mut pso) => {
             let bytes = unsafe { std::slice::from_raw_parts(desc, PLAIN_COMPUTE_DESC) };
             pso.root_flags = crate::root::flags(unsafe { desc.cast::<This>().read_unaligned() });
-            pso.source = Some(super::first_use::Origin::recorded(
+            pso.record_source(super::first_use::Origin::recorded(
                 super::first_use::PLAIN_COMPUTE,
                 origin_payload(bytes, &[PLAIN_COMPUTE_STAGE], &PLAIN_COMPUTE_POINTERS, &[]),
             ));
-            object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+            hand_out(pso, iid, out)
         }
         Err(why) => {
             tracing::warn!(%why, "CreateComputePipelineState failed");
@@ -4256,8 +4666,8 @@ pub(crate) extern "win64" fn create_stream(
     .and_then(|stream| stream_pso(&stream, true));
     match made.and_then(|made| stream_state(made, true)) {
         Ok(mut pso) => {
-            pso.source = Some(super::first_use::Origin::recorded(super::first_use::STREAM, stream_origin(bytes)));
-            object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+            pso.record_source(super::first_use::Origin::recorded(super::first_use::STREAM, stream_origin(bytes)));
+            hand_out(pso, iid, out)
         }
         Err(why) => {
             tracing::warn!(%why, "CreatePipelineState failed");
@@ -4372,6 +4782,14 @@ fn vgprs_from_rsrc1(rsrc1: u32, wave64: bool) -> u16 {
     (granules * if wave64 { 4 } else { 8 }).min(256) as u16
 }
 
+fn graphics_views(meta: &[u8]) -> Vec<native::UsedResource> {
+    if backend::shader_target().nvk_ir {
+        pengvin_shader::spirv::table_views(&native::fspx_used(meta, true))
+    } else {
+        Vec::new()
+    }
+}
+
 fn trim_native_piece(code_slice: &[u8], meta_slice: &[u8]) -> Vec<u8> {
     let dwords = u32_at(meta_slice, 8) as usize;
     let len = if dwords > 0 && dwords * 4 <= code_slice.len() {
@@ -4468,6 +4886,7 @@ fn build_native_graphics_from_slices(
                 ps_z_format,
                 db_shader_control,
                 ps_per_sample,
+                table_views: graphics_views(ps_meta_s),
                 ..StageInputs::default()
             },
         ));
@@ -4508,6 +4927,7 @@ fn build_native_graphics_from_slices(
                 vs_pos_format: p.pos_format,
                 vs_clip_cntl: p.clip_cntl,
                 ngg_es_verts: p.es_verts,
+                table_views: graphics_views(ms_meta_s),
                 mesh_topology: match p.topology {
                     0 => MeshTopology::Points,
                     1 => MeshTopology::Lines,
@@ -4620,6 +5040,7 @@ pub(crate) extern "win64" fn create_native_graphics(
         .filter_map(|(stage, piece)| piece.map(|(_, meta)| (stage, meta)))
         .collect();
     probe_programs(&pso, &metas);
+    pso.storage = metas.iter().any(|(_, meta)| native::graphics_storage(meta));
     pso.root_flags = crate::root::flags(words[0] as This);
     pso.source = Some(super::first_use::Origin::native(super::shipped::graphics_source(
         header,
@@ -4628,7 +5049,7 @@ pub(crate) extern "win64" fn create_native_graphics(
         vs_piece,
         ms_piece,
     )));
-    object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+    hand_out(pso, iid, out)
 }
 
 const DERIVED_PATCH: usize = 0x14c;
@@ -4806,7 +5227,7 @@ pub(crate) extern "win64" fn create_derived(
         }
     };
     let pso = base.derive(template, FixedStateRef::intern(state), new_parts);
-    object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+    hand_out(pso, iid, out)
 }
 
 pub(crate) extern "win64" fn create_native_compute(
@@ -4837,9 +5258,9 @@ pub(crate) extern "win64" fn create_native_compute(
         Ok(cs) => {
             let mut pso = build_compute_pso(cs, true);
             probe_programs(&pso, &[(HwStage::Cs, meta)]);
-            pso.source = Some(super::first_use::Origin::native(source));
+            pso.record_source(super::first_use::Origin::native(source));
             pso.root_flags = root_flags;
-            object::hand_out(PIPELINE, Box::new(pso), iid, &PIPELINE_IIDS, out)
+            hand_out(pso, iid, out)
         }
         Err(why) => {
             tracing::warn!(%why, "CreateNativeComputePipelineState (0x218) failed");
@@ -5146,7 +5567,7 @@ fn dump_pso(dir: &std::path::Path, name: &str) -> Result<StreamPso, String> {
 
 fn compile_dump_object(vk: &backend::VkBackend, words: &[u32], stage: u32, link: objects::Link, wave64: bool) -> Result<Option<IsaStats>, String> {
     with_dump_object(vk, words, stage, link, wave64, |shader| {
-        Ok(vk.shader_object_binary(shader).ok().and_then(|blob| IsaStats::of_radv_blob(&blob)))
+        Ok(vk.shader_object_binary(shader).ok().and_then(|blob| IsaStats::of_radv_blob(super::twins::first(&blob))))
     })
 }
 
@@ -5334,7 +5755,8 @@ fn compile_dump_graphics(
             opts.ps_dual_source = state.dual_source(&targets);
         }
     }
-    let stages = link(stages);
+    let mut stages = link(stages);
+    pair_recodes(&mut stages, &state, &targets);
     let stage_hashes: Vec<_> = stages.iter().map(Linked::descriptor).collect();
     let key = hash_graphics_vk(&stage_hashes, &state);
     if let Some(cached) = cached_dump(key, kind) {
@@ -5463,78 +5885,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nvidia_mesh_link_keeps_exact_channels_only_for_native_programs() {
-        use crate::d3d12x::native::tests::{nvidia_vehicle_opts, select_vehicle};
-
-        let mut options = nvidia_vehicle_opts(72);
-        let channels = options.pixel_reads.0.take().unwrap();
-        let mut producer = Linked::new(Recipe {
-            code: Cow::Borrowed(&[1]),
-            options,
-            program: Program::Title,
-            stage: HwStage::Ms,
-            id: 0,
-            full_groups: false,
-        });
-        let writes = [0x3fff; 4];
-        producer.link_outputs(channels, writes, |recipe| {
-            recipe.program = Program::Native(select_vehicle(&recipe.code, &recipe.options).unwrap());
-        });
-        assert_eq!(producer.recipe.options.pixel_reads.0, Some(channels));
-
-        producer.link_outputs(channels, writes, Recipe::select);
-        assert!(matches!(producer.recipe.program, Program::Title));
-        assert_eq!(producer.recipe.options.pixel_reads.0, Some([0x3f1f; 4]));
-        assert_eq!(producer.key, producer.recipe.translation());
-    }
-
-    #[test]
-    fn read_only_equal_matches_only_plain_equal_depth_tests() {
-        let mut state = FixedState::default();
-        state.depth[0] = 1;
-        state.depth[8] = 3;
-        assert!(state.read_only_equal());
-
-        for (byte, value) in [(12, 1), (4, 1), (0, 0), (8, 8)] {
-            let mut other = state.clone();
-            other.depth[byte] = value;
-            assert!(!other.read_only_equal(), "depth state byte {byte} changed to {value}");
-        }
-        state.depth_bounds = true;
-        assert!(!state.read_only_equal());
-    }
-
-    #[test]
-    fn mesh_batch_allowed_gates_nvidia_and_radv_stages() {
-        use crate::vk::ffi::{VK_DRIVER_ID_MESA_RADV as RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY as NVIDIA};
-        use crate::vk::host::Card;
-        use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
-        use HwStage::{Ms, Ps};
-
-        let nv = Card { vendor: 0x10de, device: 0x2684, pipeline_cache_uuid: [0; 16] };
-        let rdna3 = Card { vendor: 0x1002, device: 0x744c, pipeline_cache_uuid: [0; 16] };
-        let rdna4 = Card { device: 0x7550, ..rdna3 };
-        let stage = |stage| (stage, vec![if stage == Ms { 1 } else { 2 }], StageInputs::default());
-        let mesh = vec![stage(Ms)];
-        let pair = vec![stage(Ms), stage(Ps)];
-        let cases = [
-            (NVIDIA, Gfx10_3, nv, &mesh, false, true, true),
-            (NVIDIA, Gfx10_3, nv, &mesh, false, false, false),
-            (NVIDIA, Gfx10_3, nv, &pair, true, true, false),
-            (RADV, Gfx11, rdna3, &pair, true, false, true),
-            (RADV, Gfx11, rdna3, &pair, false, false, false),
-            (RADV, Gfx12, rdna4, &pair, true, false, false),
-            (RADV, Gfx12, rdna4, &mesh, false, false, true),
-        ];
-        for (driver, gfx, card, stages, multi, native, want) in cases {
-            let allowed = mesh_batch_allowed(stages, driver, gfx, card, multi, |code, _| native && code == [1], |code, _, pixel| {
-                code == [1] && pixel.map(|(ps, _)| ps) == (stages.len() == 2).then_some(&[2][..])
-            });
-            assert_eq!(allowed, want, "{gfx:?} stages={} multi={multi} native={native}", stages.len());
-        }
-    }
-
-    #[test]
     fn precomputed_mesh_batch_and_depth_flags_match_state() {
         let make_pso = |stages: Vec<(HwStage, bool)>, state: FixedState| {
             let programs: GraphicsPrograms = stages
@@ -5601,87 +5951,6 @@ mod tests {
         assert!(build_graphics_pso(too_many, FixedState::default(), false).is_err());
     }
 
-    #[test]
-    fn a_dual_sourced_state_blends_into_its_first_target_alone() {
-        const R16G16B16A16_FLOAT: u32 = 10;
-        let plain = FixedState { rtv_count: 2, rtv_formats: [R16G16B16A16_FLOAT, R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0], topology_type: 3, ..FixedState::default() };
-        let before = declared_targets(&plain, false).unwrap();
-        assert_eq!(before.count, 2);
-        assert!(!plain.dual_source(&before), "the plain state blends nothing");
-        let dual = dual_source_state(&plain).unwrap();
-        let after = declared_targets(&dual, false).unwrap();
-        assert_eq!((after.count, after.colors[0], after.colors[1]), (1, before.colors[0], 0), "target 0 alone, its format kept");
-        assert!(dual.dual_source(&after), "the pixel stage is keyed dual-source");
-        let word = |at: usize| u32::from_le_bytes(dual.blend[at..at + 4].try_into().unwrap());
-        assert_eq!((word(8), word(16), word(20)), (1, 2, 16), "target 0: enabled, ONE x source + SRC1_COLOR x destination");
-        const R8G8B8A8_UINT: u32 = 30;
-        let integer = FixedState { rtv_formats: [R8G8B8A8_UINT, R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0], ..plain.clone() };
-        assert!(dual_source_state(&integer).is_none(), "an integer first target is not blended: the pipeline would be the plain one");
-        let none = FixedState { rtv_formats: [0; 8], ..plain };
-        assert!(dual_source_state(&none).is_none(), "no first target to blend into");
-    }
-
-    #[test]
-    fn a_precompile_keeps_every_stage_that_is_made_though_another_is_refused() {
-        let refusal = |why| Refusal { programs: String::new(), why: Why::Translation(why) };
-        let make = |stage: &u32| if stage.is_multiple_of(2) { Ok(*stage) } else { Err(refusal(format!("stage {stage}"))) };
-        let why = |built: (Built, Option<Refusal>)| match built {
-            (Built::Failed, Some(Refusal { why: Why::Translation(why), .. })) => why,
-            (Built::Failed, Some(Refusal { why: Why::NotStored(why), .. })) => why.to_string(),
-            (Built::Compiled, None) => "compiled".to_string(),
-            _ => "other".to_string(),
-        };
-        // (plan, the stages kept, the result where they are stored, and where they are not)
-        let cases: [(&[u32], &[u32], &str, &str); 4] = [
-            (&[2, 4], &[2, 4], "compiled", "not stored"),
-            (&[2, 3], &[2], "stage 3", "not stored"),
-            (&[1, 2, 3, 4], &[2, 4], "stage 1", "not stored"),
-            (&[1], &[], "stage 1", "not stored"),
-        ];
-        for (plan, kept, stored, unstored) in cases {
-            let mut seen = Vec::new();
-            let built = precompiled(plan, make, |stages| {
-                seen = stages.to_vec();
-                (Built::Compiled, None)
-            });
-            assert_eq!(seen, kept, "{plan:?}: every stage made reaches the store");
-            assert_eq!(why(built), stored, "{plan:?}");
-            let built = precompiled(plan, make, |_| (Built::Failed, Refusal::new(String::new(), Why::NotStored("not stored"))));
-            assert_eq!(why(built), unstored, "{plan:?}: a store failure is the one reported");
-        }
-    }
-
-    #[test]
-    fn compile_heartbeat_separates_exact_and_delta_binary_hits() {
-        let times = CreationTimes::default();
-        for (made, us) in [(Made::Binary, 120), (Made::DeltaBinary, 340), (Made::Shared, 90), (Made::Compiled, 7100)] {
-            times.note(made, std::time::Duration::from_micros(us));
-        }
-        let line = times.line();
-        let fields: HashMap<_, _> = line.split_whitespace().map(|kv| kv.split_once('=').unwrap()).collect();
-        assert_eq!((fields["from_binary"], fields["from_binary_us"]), ("2", "460"));
-        assert_eq!((fields["exact_binary_us"], fields["delta_binary_us"]), ("120", "340"));
-        assert_eq!((fields["spirv_shared_us"], fields["shared"]), ("90", "0"));
-        assert_eq!((fields["misses"], fields["missed_ms"], fields["longest_miss_ms"]), ("1", "7", "7"));
-    }
-
-    #[test]
-    fn a_stage_the_title_shared_by_spirv_is_stored_under_its_own_key() {
-        // (made, kept after the title, stored when absent, stored when present)
-        let cases = [
-            (Made::Compiled, true, true, true),
-            (Made::DeltaBinary, true, true, false),
-            (Made::Shared, true, true, false),
-            (Made::Registry, false, true, false),
-            (Made::Binary, false, false, false),
-        ];
-        for (made, kept, absent, present) in cases {
-            assert_eq!(kept_after_title(made), kept, "{made:?} kept after the title");
-            assert_eq!(needs_storing(made, false), absent, "{made:?} stored when absent");
-            assert_eq!(needs_storing(made, true), present, "{made:?} stored when present");
-        }
-    }
-
     fn header(poly_offset: [f32; 3], conservative_cntl: u32) -> FixedState {
         let state = native::RenderState {
             blend: [0; 8],
@@ -5703,103 +5972,5 @@ mod tests {
     fn a_shipped_slope_register_becomes_the_vulkan_slope_radv_writes_back() {
         assert_eq!(header([0.003, 29.0, 0.0], 0x10_0000).depth_bias(), (0.0, 0.003, 1.8125));
         assert_eq!(header([0.0, 16.0, 1.0], 0x10_0000).depth_bias(), (1.0, 0.0, 1.0));
-    }
-
-    #[test]
-    fn a_light_proxy_header_rasterizes_conservatively() {
-        assert_eq!(u32_at(&header([0.0; 3], 0xe0_0441).rasterizer, 40), 1);
-        assert_eq!(u32_at(&header([0.0; 3], 0x10_0000).rasterizer, 40), 0);
-    }
-
-    #[test]
-    fn a_streamed_topology_type_carries_its_strip_cut_above_the_type() {
-        // Two of the title's streams give 0x13 for a triangle pipeline, as the native header packs it.
-        let stream: Vec<u8> = [14u32, 0x13].iter().flat_map(|w| w.to_le_bytes()).collect();
-        let parsed = parse_stream(&stream, |_| None, |_| None).unwrap();
-        assert_eq!(parsed.state.topology_type, 3);
-        assert_eq!(parsed.state.strip_cut, 0xffff);
-    }
-
-    #[test]
-    fn canonical_derived_patches_replay_single_and_chained_derivations_exactly() {
-        let mut base_state = FixedState {
-            bias_units: Some(1.5),
-            stencil_back_masks: Some([0xaa, 0x55]),
-            rtv_count: 1,
-            ..FixedState::default()
-        };
-        base_state.rtv_formats[0] = 28;
-        let base_pso = build_graphics_pso(
-            vec![(
-                HwStage::Ps,
-                vec![0x00, 0x00, 0x81, 0xbf],
-                StageInputs { wave64: true, float_mode: native::FLOAT_MODE, user_sgprs: 30, ..StageInputs::default() },
-            )],
-            base_state.clone(),
-            true,
-        )
-        .unwrap();
-
-        let make_patch = |kind: u32, payload: &[u8], garbage: u8| {
-            let mut p = vec![garbage; DERIVED_PATCH];
-            p[..4].copy_from_slice(&kind.to_le_bytes());
-            p[4..4 + payload.len()].copy_from_slice(payload);
-            p
-        };
-
-        let mut depth = [0u8; 52];
-        depth[0..4].copy_from_slice(&1u32.to_le_bytes());
-        depth[16] = 0x0f;
-        let mut blend = [0u8; 328];
-        blend[4..8].copy_from_slice(&1u32.to_le_bytes());
-        blend[8 + 36] = 0x7;
-        let mut p1 = Vec::new();
-        p1.extend_from_slice(&make_patch(0, &depth, 0xcc));
-        p1.extend_from_slice(&make_patch(2, &blend, 0xdd));
-        p1.extend_from_slice(&make_patch(5, &[], 0xee));
-
-        let mid = replay_derived(&base_pso, &p1).expect("step 1 derived");
-        assert_eq!(mid.derived_parts, Some((1 << 0) | (1 << 2)));
-        let mid_state = &mid.graphics_template().unwrap().state;
-        assert_eq!(mid_state.bias_units, Some(1.5), "unpatched part 1 preserves bias_units");
-        assert_eq!(mid_state.stencil_back_masks, None, "patched part 0 clears stencil_back_masks");
-
-        let replayed_mid = replay_derived(&base_pso, &canonical_patches(mid_state, mid.derived_parts.unwrap())).unwrap();
-        assert_eq!(
-            &*replayed_mid.graphics_template().unwrap().state,
-            &**mid_state,
-            "canonical single-step patches replay identical FixedState"
-        );
-        let targets = Targets {
-            colors: [37, 0, 0, 0, 0, 0, 0, 0],
-            count: 1,
-            samples: 1,
-            topology_type: 3,
-            ..Targets::default()
-        };
-        assert_eq!(mid.variant_key(&targets), replayed_mid.variant_key(&targets));
-
-        let mut rast = [0u8; 44];
-        rast[0..4].copy_from_slice(&2u32.to_le_bytes());
-        rast[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let mut blend2 = blend;
-        blend2[8 + 36] = 0x3;
-        let mut p2 = Vec::new();
-        p2.extend_from_slice(&make_patch(1, &rast, 0xaa));
-        p2.extend_from_slice(&make_patch(3, &0x00ff_00ffu32.to_le_bytes(), 0xbb));
-        p2.extend_from_slice(&make_patch(2, &blend2, 0x99));
-
-        let leaf = replay_derived(&mid, &p2).expect("step 2 derived");
-        assert_eq!(leaf.derived_parts, Some(0x0f));
-        let leaf_state = &leaf.graphics_template().unwrap().state;
-        assert_eq!(leaf_state.bias_units, None, "patched part 1 clears bias_units");
-
-        let replayed_leaf = replay_derived(&base_pso, &canonical_patches(leaf_state, leaf.derived_parts.unwrap())).unwrap();
-        assert_eq!(
-            &*replayed_leaf.graphics_template().unwrap().state,
-            &**leaf_state,
-            "canonical chained patches replay identical FixedState directly from root"
-        );
-        assert_eq!(leaf.variant_key(&targets), replayed_leaf.variant_key(&targets));
     }
 }

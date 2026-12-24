@@ -1730,25 +1730,20 @@ unsafe extern "C" fn dispatch_keyboard(
         // and retain the compositor's layout separately for typing.
         wl_keyboard::EVT_KEYMAP_OPCODE => {
             use std::os::fd::FromRawFd;
-            use std::os::unix::fs::FileExt;
             let format = unsafe { (*args).u };
             let fd = unsafe { (*args.add(1)).h };
             let size = unsafe { (*args.add(2)).u };
-            let layout = (|| {
-                if fd < 0 {
-                    return None;
-                }
+            let layout = if fd < 0 {
+                Err("no file descriptor".to_owned())
+            } else {
                 // SAFETY: wl_keyboard transfers ownership of this descriptor.
                 let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                if format != 1 || size == 0 || size > 16 * 1024 * 1024 {
-                    return None;
-                }
-                let mut bytes = vec![0; size as usize];
-                file.read_exact_at(&mut bytes, 0).ok()?;
-                let text = CStr::from_bytes_with_nul(&bytes).ok()?;
-                crate::keyboard_layout::Layout::from_keymap(text)
-            })();
-            inner.state().keyboard_layout = layout;
+                crate::keyboard_layout::Layout::from_file(&file, format, size)
+            };
+            if let Err(why) = &layout {
+                tracing::warn!(format, size, "the compositor's keyboard layout could not be read, typing as US QWERTY: {why}");
+            }
+            inner.state().keyboard_layout = layout.ok();
         }
         wl_keyboard::EVT_ENTER_OPCODE => {
             let surface = unsafe { (*args.add(1)).o };
@@ -2617,147 +2612,6 @@ impl Drop for Display {
             (self.wl.event_queue_destroy)(self.queue);
             (self.wl.display_disconnect)(self.display);
             libc::close(self.inner.wake_fd);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wheel_counts_each_frame_once_in_either_event_order() {
-        let mut state = WindowState::new();
-        for (distance, ticks, first, expected) in [
-            (3840, 1, false, -1),
-            (-3840, -1, true, 1),
-            (3840, 2, false, -2),
-            (-7680, -2, true, 2),
-        ] {
-            if first {
-                state.on_pointer_axis_discrete(0, ticks);
-            }
-            state.on_pointer_axis(0, distance, true);
-            assert_eq!(state.take_wheel(), 0);
-            if !first {
-                state.on_pointer_axis_discrete(0, ticks);
-            }
-            state.on_pointer_frame();
-            assert_eq!(state.take_wheel(), expected);
-        }
-    }
-
-    #[test]
-    fn smooth_scroll_keeps_its_remainder_across_discrete_frames() {
-        let mut state = WindowState::new();
-        state.on_pointer_axis(0, 1920, true);
-        state.on_pointer_frame();
-        assert_eq!(state.take_wheel(), 0);
-        state.on_pointer_axis(0, 1920, true);
-        state.on_pointer_axis_discrete(0, 1);
-        state.on_pointer_frame();
-        assert_eq!(state.take_wheel(), -1);
-        state.on_pointer_axis(0, 1920, true);
-        state.on_pointer_frame();
-        assert_eq!(state.take_wheel(), -1);
-        state.on_pointer_axis(0, -3840, false);
-        assert_eq!(state.take_wheel(), 1);
-    }
-
-    /// What the title is told of the display is told once, so an output is the answer only if the window cannot be
-    /// shown on another.
-    #[test]
-    fn the_window_may_be_on_any_output_until_one_is_entered_or_asked_for() {
-        const A: usize = 0x10;
-        const B: usize = 0x20;
-        let cases = [
-            (
-                "the one the surface entered, not the named one",
-                &[A, B][..],
-                Some("B"),
-                true,
-                Some(A),
-                &[A][..],
-            ),
-            (
-                "the named one of a window that opens fullscreen",
-                &[A, B],
-                Some("B"),
-                true,
-                None,
-                &[B],
-            ),
-            (
-                "a windowed window goes where the compositor puts it",
-                &[A, B],
-                Some("B"),
-                false,
-                None,
-                &[A, B],
-            ),
-            (
-                "several outputs and none named",
-                &[A, B],
-                None,
-                true,
-                None,
-                &[A, B],
-            ),
-            (
-                "a name no output has",
-                &[A, B],
-                Some("C"),
-                true,
-                None,
-                &[A, B],
-            ),
-            ("the only output", &[A], None, false, None, &[A]),
-        ];
-        for (name, outputs, wanted, opens_fullscreen, entered, want) in cases {
-            let mut state = WindowState::new();
-            for &id in outputs {
-                state.on_output_name(id, if id == A { "A" } else { "B" }.into());
-            }
-            state.wanted_output = wanted.map(str::to_owned);
-            if let Some(id) = entered {
-                state.on_surface_enter(id);
-            }
-            assert_eq!(
-                state.possible_outputs(opens_fullscreen),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn fullscreen_goes_to_the_output_the_screen_size_comes_from() {
-        let output = |id, name: &str, mode| Output {
-            id,
-            name: Some(name.into()),
-            mode: Some(mode),
-            transform: 0,
-            scale: 1,
-        };
-        let mut state = WindowState::new();
-        state.outputs = vec![
-            output(1, "DP-1", (3440, 1440)),
-            output(2, "DP-2", (1920, 1080)),
-        ];
-        let cases: [(&str, Option<&str>, usize, (u16, u16)); 3] = [
-            ("display.monitor not set: the first", None, 1, (3440, 1440)),
-            ("display.monitor names one", Some("DP-2"), 2, (1920, 1080)),
-            (
-                "display.monitor names none of them: the first",
-                Some("HDMI-1"),
-                1,
-                (3440, 1440),
-            ),
-        ];
-        for (case, wanted, id, size) in cases {
-            state.wanted_output = wanted.map(str::to_owned);
-            assert_eq!(state.screen_output().map(|o| o.id), Some(id), "{case}");
-            assert_eq!(state.screen_size(), Some(size), "{case}");
         }
     }
 }

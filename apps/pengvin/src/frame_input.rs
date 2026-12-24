@@ -11,10 +11,17 @@ pub fn session(display: DisplayState, scaling: Scaling, upscaler: Upscaler, outp
         world_mip_bias: Box::new(move || crate::pengvin_menu::ultrawide::world_mip_bias(scaling, upscaler, output)),
         input,
         hud: pengvin_runtime::hud::status,
-        hud_inset: pengvin_game::ultrawide::hud_inset,
+        hud_inset,
         camera: || script_hook::camera().map(|camera| camera[0]),
         phase_name: render_phases::name,
     }
+}
+
+fn hud_inset(width: u32, height: u32) -> Option<i32> {
+    let inset = pengvin_game::ultrawide::hud_inset(width, height)?;
+    let route = keys::capture();
+    let in_menu = (route.menu && !route.trigger_minigame && !route.tabs) || pengvin_gpu::pacing::policy().menu_open();
+    (!in_menu).then_some(inset)
 }
 
 fn input(extent: Option<(u32, u32)>) -> FrameContext {

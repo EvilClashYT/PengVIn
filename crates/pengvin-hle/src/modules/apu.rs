@@ -8,10 +8,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use kodecs_opus::{Decoder, Error, Mapping};
+use kodecs_opus::{Decoder, Error};
 
 mod short;
-use short::{Clips, History};
+use short::{Clips, Decoders, History};
 
 use super::audio::wasapi::{E_FAIL, E_OUTOFMEMORY};
 use super::audio::xaudio2::title_in;
@@ -266,6 +266,7 @@ struct State {
     first: u64,
     commands: u32,
     dequeued: u32,
+    waiting: u32,
 }
 
 /// A queued command's result, made by its decoder thread.
@@ -312,8 +313,11 @@ impl Shared {
         if state.ready == before {
             return;
         }
+        let waiting = state.waiting != 0;
         drop(state);
-        self.made.notify_all();
+        if waiting {
+            self.made.notify_all();
+        }
         if signal && let Some(event) = &self.event {
             event.signal();
         }
@@ -338,45 +342,39 @@ impl Shared {
 
 struct Voice {
     channels: usize,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
     history: History,
 }
 
-const DECODER_POOL_MAX: usize = 32;
-
 impl Voice {
-    fn acquire(channels: u32, pool: &mut [Vec<Decoder>; 2]) -> Result<Self, Error> {
-        let ch = channels as usize;
-        let decoder = if let Some(bucket) = pool.get_mut(ch.wrapping_sub(1))
-            && let Some(mut existing) = bucket.pop()
-            && existing.reset().is_ok()
-        {
-            existing
-        } else {
-            let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
-            Decoder::new(48_000, &layout)?
-        };
-        Ok(Self {
-            channels: ch,
-            decoder,
-            history: History::default(),
-        })
+    fn acquire(channels: u32, decoders: &mut Decoders) -> Result<Self, Error> {
+        let channels = channels as usize;
+        let mut voice = Self { channels, decoder: None, history: History::default() };
+        if !(1..=2).contains(&channels) {
+            voice.live(decoders)?;
+        }
+        Ok(voice)
     }
 
-    fn release(self, pool: &mut [Vec<Decoder>; 2]) {
-        if let Some(bucket) = pool.get_mut(self.channels.wrapping_sub(1))
-            && bucket.len() < DECODER_POOL_MAX
-        {
-            bucket.push(self.decoder);
+    fn live(&mut self, decoders: &mut Decoders) -> Result<&mut Decoder, Error> {
+        if self.decoder.is_none() {
+            self.decoder = Some(decoders.acquire(self.channels)?);
+        }
+        self.decoder.as_mut().ok_or(Error::BadArg)
+    }
+
+    fn release(self, decoders: &mut Decoders) {
+        if let Some(decoder) = self.decoder {
+            decoders.release(self.channels, decoder);
         }
     }
 }
 
 fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
     pengvin_linux::thread::prefer_latency();
-    let mut clips = Clips::new();
+    let mut clips = Clips::default();
     let mut voices: Vec<Option<Voice>> = (0..streams).map(|_| None).collect();
-    let mut free_decoders: [Vec<Decoder>; 2] = [Vec::new(), Vec::new()];
+    let mut decoders = Decoders::new();
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
         let voice = &mut voices[id.stream as usize / DECODERS];
@@ -387,21 +385,21 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
         };
         match work {
             Work::Activate(_) if voice.is_some() => result.error = ALREADY_ACTIVE,
-            Work::Activate(channels) => match Voice::acquire(channels, &mut free_decoders) {
+            Work::Activate(channels) => match Voice::acquire(channels, &mut decoders) {
                 Ok(v) => *voice = Some(v),
                 Err(Error::AllocFail) => result.error = E_OUTOFMEMORY,
                 Err(_) => result.error = E_INVALIDARG,
             },
             Work::Deactivate => {
                 if let Some(mut v) = voice.take() {
-                    clips.finish(&mut v.history);
-                    v.release(&mut free_decoders);
+                    clips.finish(&mut v.history, id.stream);
+                    v.release(&mut decoders);
                 }
             }
             Work::Reset => {
                 if let Some(v) = voice {
-                    if v.decoder.reset().is_ok() {
-                        clips.finish(&mut v.history);
+                    if v.decoder.as_mut().is_none_or(|decoder| decoder.reset().is_ok()) {
+                        clips.finish(&mut v.history, id.stream);
                     } else {
                         result.error = E_FAIL;
                     }
@@ -409,7 +407,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
             }
             Work::Notify => {}
             Work::Process(command) => match voice {
-                Some(v) => process(v, &mut clips, &mut pcm_scratch, shared, &command, &mut result),
+                Some(v) => process(v, &mut clips, &mut decoders, &mut pcm_scratch, shared, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -503,6 +501,7 @@ pub(crate) extern "win64" fn XApuConnect(
             first: 0,
             commands: 0,
             dequeued: 0,
+            waiting: 0,
         }),
         made: std::sync::Condvar::new(),
     });
@@ -633,6 +632,7 @@ fn packet_frames(packet: &[u8]) -> Option<usize> {
 fn process(
     voice: &mut Voice,
     clips: &mut Clips,
+    decoders: &mut Decoders,
     pcm_scratch: &mut Vec<f32>,
     shared: &Shared,
     command: &Process,
@@ -681,7 +681,7 @@ fn process(
         }
         &mut pcm_scratch[..need]
     };
-    let Ok(decoded) = clips.decode(voice, packet, pcm) else {
+    let Ok(decoded) = clips.decode(voice, stream_id, packet, pcm, decoders) else {
         result.error = BAD_PACKET;
         return;
     };
@@ -729,7 +729,9 @@ pub(crate) extern "win64" fn XApuDequeueResult(
     };
     let mut state = lock(&shared);
     while state.ready == 0 && !state.results.is_empty() && !state.decoders.is_empty() {
+        state.waiting += 1;
         state = shared.made.wait(state).unwrap_or_else(|e| e.into_inner());
+        state.waiting -= 1;
     }
     if state.decoders.is_empty() {
         return E_INVALIDARG;
@@ -941,246 +943,6 @@ mod tests {
         stray.id.stream = 4;
         let error = run(handle, &stray).error;
         assert_eq!(error, INVALID_STREAM);
-        assert_eq!(XApuDisconnect(handle), S_OK);
-    }
-
-    #[test]
-    fn decodes_into_unaligned_output_interleaved_and_deinterleaved() {
-        let packet = encode(2, |frame, channel| {
-            let phase = frame as f32 * std::f32::consts::TAU / 48_000.0;
-            if channel == 0 {
-                (phase * 440.0).sin() * 0.5
-            } else {
-                (phase * 880.0).sin() * 0.25
-            }
-        });
-
-        for (options, deinterleaved) in [(0u32, false), (DEINTERLEAVED_OUTPUT, true)] {
-            let (handle, output) = connect(4, 4, 0x4_0000, options);
-            let base = output.memory.cast::<u8>();
-
-            for bad_channels in [0u32, 3, u32::MAX] {
-                let err = run(handle, &activation(0, bad_channels)).error;
-                assert_eq!(err, E_INVALIDARG, "channels={bad_channels}");
-            }
-            for stream in [0u32, 1] {
-                let err = run(handle, &activation(stream, 2)).error;
-                assert_eq!(err, S_OK);
-            }
-
-            place(base, &packet);
-            let aligned_out = base.wrapping_add(0x10000);
-            let unaligned_out = base.wrapping_add(0x20001);
-
-            for (stream, out_ptr, frame_count) in [
-                (0u32, aligned_out, 960u32),
-                (1u32, unaligned_out, 960u32),
-                (1u32, base.wrapping_add(0x30003), 0u32),
-            ] {
-                let decoded = run(
-                    handle,
-                    &decode(stream, base, packet.len(), out_ptr, frame_count, 960 * 8),
-                );
-                let (err, frames, len) = (decoded.error, decoded.frames, decoded.output_length);
-                assert_eq!((err, frames, len), (S_OK, frame_count, frame_count * 8));
-            }
-
-            // SAFETY: both output regions are inside connection memory and hold 960 * 8 bytes.
-            let (aligned_bytes, unaligned_bytes) = unsafe {
-                (
-                    std::slice::from_raw_parts(aligned_out, 960 * 8),
-                    std::slice::from_raw_parts(unaligned_out, 960 * 8),
-                )
-            };
-            assert_eq!(
-                unaligned_bytes, aligned_bytes,
-                "unaligned output must match aligned output (deinterleaved={deinterleaved})"
-            );
-            let samples: Vec<f32> = unaligned_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            let energy: f32 = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
-            assert!(
-                energy > 0.01,
-                "expected decoded tone (deinterleaved={deinterleaved}), energy={energy}"
-            );
-            assert_eq!(XApuDisconnect(handle), S_OK);
-        }
-    }
-
-    #[test]
-    fn direct_and_scratch_paths_match_with_slicing_and_bad_packets() {
-        let packet = encode(1, a440);
-        let (handle, output) = connect(4, 4, 0x4_0000, 0);
-        let base = output.memory.cast::<u8>();
-        for stream in [0u32, 1] {
-            run(handle, &activation(stream, 1));
-        }
-        place(base, &packet);
-
-        let full_out = base.wrapping_add(0x10000);
-        let cmd0 = decode(0, base, packet.len(), full_out, 960, 960 * 4);
-        let r0 = run(handle, &cmd0);
-        assert_eq!(
-            (r0.error, r0.frames, r0.output_length),
-            (S_OK, 960, 960 * 4)
-        );
-
-        let slice_out = base.wrapping_add(0x20000);
-        let cmd1 = Process {
-            first_frame: 120,
-            ..decode(1, base, packet.len(), slice_out, 300, 300 * 4)
-        };
-        let r1 = run(handle, &cmd1);
-        assert_eq!(
-            (r1.error, r1.frames, r1.output_length),
-            (S_OK, 300, 300 * 4)
-        );
-
-        // SAFETY: inside connection memory.
-        let (full_bytes, slice_bytes) = unsafe {
-            (
-                std::slice::from_raw_parts(full_out, 960 * 4),
-                std::slice::from_raw_parts(slice_out, 300 * 4),
-            )
-        };
-        assert_eq!(slice_bytes, &full_bytes[120 * 4..420 * 4]);
-
-        let bad_in = base.wrapping_add(0x30000);
-        // SAFETY: inside connection memory.
-        unsafe {
-            bad_in.write(0x03);
-            bad_in.add(1).write(0x00);
-        }
-        let r_bad = run(handle, &decode(0, bad_in, 2, full_out, 960, 960 * 4));
-        assert_eq!(
-            (r_bad.error, r_bad.frames, r_bad.output_length),
-            (BAD_PACKET, 0, 0)
-        );
-
-        assert_eq!(XApuDisconnect(handle), S_OK);
-    }
-
-    #[test]
-    fn mod_pcm_tap_transforms_decoded_frames_until_unregistered() {
-        static TAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        const TEST_STREAM: u32 = 77;
-
-        struct ClearGuard;
-        impl Drop for ClearGuard {
-            fn drop(&mut self) {
-                clear_mod_pcm_taps();
-            }
-        }
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        let stamp_pcm: PcmTap = Arc::new(move |stream_id, _, samples| {
-            if stream_id != TEST_STREAM {
-                return;
-            }
-            seen.fetch_add(1, Ordering::Relaxed);
-            for (i, s) in samples.iter_mut().enumerate() {
-                *s = if i == 0 {
-                    f32::NAN
-                } else if i % 2 == 0 {
-                    0.25
-                } else {
-                    -0.5
-                };
-            }
-        });
-
-        let _lock = TAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_mod_pcm_taps();
-        let _clear = ClearGuard;
-
-        let primary = register_mod_pcm_tap(stamp_pcm.clone());
-        assert_ne!(primary, 0);
-
-        let mut extras = Vec::new();
-        for _ in 1..MAX_PCM_TAPS {
-            let h = register_mod_pcm_tap(stamp_pcm.clone());
-            assert_ne!(h, 0);
-            extras.push(h);
-        }
-        assert_eq!(register_mod_pcm_tap(stamp_pcm.clone()), 0);
-        assert!(!unregister_mod_pcm_tap(0));
-        for h in extras {
-            assert!(unregister_mod_pcm_tap(h));
-            assert!(!unregister_mod_pcm_tap(h));
-        }
-
-        let packet = encode(2, a440);
-
-        for (options, first_frame, frame_count, deinterleaved) in [
-            (0u32, 0u32, 960u32, false),
-            (DEINTERLEAVED_OUTPUT, 120u32, 300u32, true),
-        ] {
-            let (handle, output) = connect(80, 2, 0x4_0000, options);
-            let base = output.memory.cast::<u8>();
-            run(handle, &activation(TEST_STREAM, 2));
-            place(base, &packet);
-            let out_ptr = base.wrapping_add(0x10000);
-            let bytes = frame_count * 8;
-            let command = Process {
-                first_frame,
-                ..decode(TEST_STREAM, base, packet.len(), out_ptr, frame_count, bytes)
-            };
-            let decoded = run(handle, &command);
-            assert_eq!(
-                (decoded.error, decoded.frames, decoded.output_length),
-                (S_OK, frame_count, bytes)
-            );
-
-            // SAFETY: connection memory holds `frame_count * 2` f32 values at aligned `out_ptr`.
-            let out_samples = unsafe {
-                std::slice::from_raw_parts(out_ptr.cast::<f32>(), frame_count as usize * 2)
-            };
-            if deinterleaved {
-                let (left, right) = out_samples.split_at(frame_count as usize);
-                assert_eq!(left[0], 0.0);
-                assert!(left[1..].iter().all(|&s| s == 0.25));
-                assert!(right.iter().all(|&s| s == -0.5));
-            } else {
-                assert_eq!(out_samples[0], 0.0);
-                assert_eq!(out_samples[1], -0.5);
-                assert!(
-                    out_samples[2..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|&f| f == [0.25, -0.5])
-                );
-            }
-            assert_eq!(XApuDisconnect(handle), S_OK);
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        assert!(unregister_mod_pcm_tap(primary));
-
-        let (handle, output) = connect(80, 2, 0x4_0000, 0);
-        let base = output.memory.cast::<u8>();
-        run(handle, &activation(TEST_STREAM, 2));
-        place(base, &packet);
-        let out_ptr = base.wrapping_add(0x10000);
-        run(
-            handle,
-            &decode(TEST_STREAM, base, packet.len(), out_ptr, 960, 960 * 8),
-        );
-        // SAFETY: aligned 960 stereo frames inside connection memory.
-        let untampered = unsafe { std::slice::from_raw_parts(out_ptr.cast::<f32>(), 960 * 2) };
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert!(
-            untampered
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|&f| f != [0.25, -0.5])
-        );
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

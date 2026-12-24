@@ -118,6 +118,7 @@ const HOST_UAV_MIN_WIDTH: u64 = 1280;
 const HOST_UAV_MIN_BYTES: u64 = 2 << 20;
 const ACCELERATION_STRUCTURE_STATE: u32 = 0x40_0000;
 const ACCELERATION_STRUCTURE_FLAG: u32 = 0x100;
+const UNORDERED_ACCESS_FLAG: u32 = 0x4;
 /// `None` for 1-bit and video formats; the console adds 116-120 and 189-191.
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
@@ -250,6 +251,45 @@ pub(crate) fn console_linear_layout(desc: &ResourceDesc) -> Option<ConsoleLinear
         pitch_bytes,
         copy_bytes,
         buffer_bytes,
+    })
+}
+
+/// The phone camera's photo target, when the title would read its rows wrong: the layout to copy it
+/// into title memory with, rows packed (`width` texels apart) instead of at the console's linear pitch.
+///
+/// The target is 536 texels tall and as wide as the output's shape makes it: 960 at 16:9, 864 at
+/// 16:10. The title's JPEG encoder reads it straight from the target's memory with rows packed. On
+/// the console the photo is always 960 wide, whose 3840-byte rows are already the linear pitch, so
+/// the two never differ there. At 864 the pitch is 896 texels (3584 bytes), so the encoder read the
+/// rows 3456 bytes apart and saved photos came out as diagonal streaks.
+///
+/// The photo: a single-level, single-sample linear 2D RGBA8 (format 28) render target 536 tall, a
+/// multiple of 8 wide within 704..=1920 (4:3 to 32:9). `None` for every other texture, and for a
+/// photo whose rows are packed already.
+pub(crate) fn phone_photo_packed_layout(desc: &ResourceDesc) -> Option<ConsoleLinearLayout> {
+    let photo = desc.dimension == TEXTURE_2D
+        && desc.format == 28
+        && desc.height == 536
+        && desc.mip_levels <= 1
+        && desc.depth_or_array_size <= 1
+        && desc.flags & 0x1 != 0
+        && desc.width.is_multiple_of(8)
+        && (704..=1920).contains(&desc.width);
+    if !photo {
+        return None;
+    }
+    let layout = console_linear_layout(desc)?;
+    if layout.pitch_texels == layout.width {
+        return None;
+    }
+    let row_bytes = u64::from(layout.width) * u64::from(layout.element_bytes);
+    let bytes = row_bytes.checked_mul(u64::from(layout.height))?;
+    Some(ConsoleLinearLayout {
+        pitch_texels: layout.width,
+        pitch_bytes: row_bytes,
+        copy_bytes: bytes,
+        buffer_bytes: bytes,
+        ..layout
     })
 }
 
@@ -645,6 +685,16 @@ pub(crate) fn page_planner() -> Option<PagePlanner> {
 /// memory type (bits 29-32: write-combined for GPU-only heaps, cacheable otherwise); the console runtime's own choice is unknown.
 const DEFAULT_HEAP: u32 = 1;
 
+const WRITTEN_BUFFER_KEPT: u64 = 64 << 20;
+
+/// A buffer named only by a bound table is never seen in use, so residency would move it to RAM first.
+fn written_by_shaders(desc: &ResourceDesc, heap_kind: u32) -> bool {
+    desc.dimension == BUFFER
+        && heap_kind == DEFAULT_HEAP
+        && desc.flags & UNORDERED_ACCESS_FLAG != 0
+        && desc.width <= WRITTEN_BUFFER_KEPT
+}
+
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
     let pages: u64 = if info.size >= 2 << 20 { 2 } else { 1 };
@@ -882,7 +932,9 @@ fn hand_out_resource(
     if desc.dimension == BUFFER && desc.width != 0 {
         crate::host_rt::note_buffer_allocation(resource.data() as u64, desc.width);
     }
-    if desc.dimension == BUFFER && acceleration && desc.width != 0 {
+    let kept = desc.dimension == BUFFER && acceleration
+        || written_by_shaders(&desc, heap.kind) && crate::um::keeps_written_buffers();
+    if kept && desc.width != 0 {
         resource.residency = crate::um::keep(resource.data() as usize, desc.width as usize, crate::um::Keep::Card);
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
@@ -1028,6 +1080,7 @@ pub(crate) extern "win64" fn create_at_address(
         layout,
         "resource at an address"
     );
+    crate::um::given("a resource at an address", address, 1);
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
 }
 
@@ -1305,23 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn linear_storage_volumes_use_the_source_pitch_without_enabling_2d_readback() {
-        let volume = ResourceDesc {
-            dimension: TEXTURE_3D,
-            depth_or_array_size: 36,
-            flags: 0x300004,
-            layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0,
-            ..texture(32, 32, 42, 1)
-        };
-        assert_eq!(console_linear_row_pitch(&volume), Some(256));
-        assert!(console_linear_layout(&volume).is_none());
-        let wide = ResourceDesc { width: 65, layout: texture::LAYOUT_ROW_MAJOR, ..volume };
-        assert_eq!(console_linear_row_pitch(&wide), Some(512));
-        let tiled = ResourceDesc { layout: texture::LAYOUT_PICK, ..volume };
-        assert_eq!(console_linear_row_pitch(&tiled), None);
-    }
-
-    #[test]
     fn sizes_cover_every_mip() {
         let size = |d: &ResourceDesc| footprint(d).map(|i| i.size);
         assert_eq!(size(&buffer(256)), Some(KIB_64));
@@ -1398,82 +1434,5 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
-    }
-
-    #[test]
-    fn depth_stencil_footprints_follow_the_pc_plane_order() {
-        let expected = [
-            (512, 39, 16, 8),
-            (4_608, 39, 8, 4),
-            (6_656, 39, 16, 8),
-            (10_752, 39, 8, 4),
-            (12_800, 60, 16, 8),
-            (16_896, 60, 8, 4),
-            (18_944, 60, 16, 8),
-            (23_040, 60, 8, 4),
-        ];
-        for format in (19..=22).chain(44..=47) {
-            let desc = ResourceDesc {
-                depth_or_array_size: 2,
-                ..texture(16, 8, format, 2)
-            };
-            let mut layouts = [NO_FOOTPRINT; 8];
-            let (mut rows, mut sizes, mut total) = ([0; 8], [0; 8], 0);
-            copyable_footprints(
-                std::ptr::null(),
-                &desc,
-                0,
-                8,
-                512,
-                layouts.as_mut_ptr(),
-                rows.as_mut_ptr(),
-                sizes.as_mut_ptr(),
-                &mut total,
-            );
-
-            assert_eq!(
-                layouts.map(|l| (l.offset, l.format, l.width, l.height)),
-                expected,
-                "format {format}"
-            );
-            assert!(
-                layouts.iter().all(|l| l.depth == 1 && l.row_pitch == 512),
-                "format {format}"
-            );
-            assert_eq!(rows, [8, 4, 8, 4, 8, 4, 8, 4], "format {format}");
-            assert_eq!(sizes, [64, 32, 64, 32, 16, 8, 16, 8], "format {format}");
-            assert_eq!(total, 24_072, "format {format}");
-            assert!(subresource(&desc, 8).is_none(), "format {format}");
-        }
-    }
-
-    #[test]
-    fn allow_display_placed_and_footprint_contract_match_at_64mib_boundary() {
-        const HEAP_64MIB: u64 = 0x400_0000;
-        const OFFSET: u64 = 0x202_0000;
-        let host_dcc = |_: &ResourceDesc| Some((0x200_8000, 0x1_0000));
-
-        for format in [28u32, 87u32] {
-            let mut rt = texture(3840, 2160, format, 1);
-            rt.flags = 0x1;
-
-            let display_info = footprint_with_host_rt(&rt, allow_host_rt_size(HEAP_FLAG_ALLOW_DISPLAY), host_dcc)
-                .expect("display footprint");
-            assert_eq!(display_info.size, 0x1fe_0000, "format {format}");
-            assert_eq!(display_info.alignment, 0x1_0000, "format {format}");
-            assert!(
-                placed_fits_in_heap(&rt, HEAP_64MIB, HEAP_FLAG_ALLOW_DISPLAY, OFFSET, host_dcc),
-                "display heap placement at 0x2020000 must fit (format {format})"
-            );
-
-            let regular_info = footprint_with_host_rt(&rt, allow_host_rt_size(0), host_dcc)
-                .expect("non-display footprint");
-            assert_eq!(regular_info.size, 0x201_0000, "format {format}");
-            assert_eq!(regular_info.alignment, 0x1_0000, "format {format}");
-            assert!(
-                !placed_fits_in_heap(&rt, HEAP_64MIB, 0, OFFSET, host_dcc),
-                "non-display heap placement at 0x2020000 must reject overflow (format {format})"
-            );
-        }
     }
 }

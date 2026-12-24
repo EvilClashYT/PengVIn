@@ -5,7 +5,7 @@ use pengvin_shader::gfx10::{self, Encoding, Fields, Instruction, Operand};
 use pengvin_shader::harness::corpus;
 
 const USAGE: &str = "scc_live [DUMP_DIR] [NAME,NAME...]: for every use of the named instructions
-(default s_lshl1_add_u32..s_lshl4_add_u32) in a PSO dump (default /mnt/Games/pengvin-data/pso-dump),
+(default s_lshl1_add_u32..s_lshl4_add_u32) in a PSO dump (default pso-dump),
 follows every path of the program as gfx10::decode decodes it (both sides of a conditional branch, a
 call's target and its return) until SCC is written again, and counts the use as live (an instruction
 reads SCC first: listed with the reader), unknown (a path reaches an indirect jump or the end of the
@@ -119,7 +119,7 @@ fn main() {
         println!("{USAGE}");
         return;
     }
-    let dir = PathBuf::from(args.get(1).map_or("/mnt/Games/pengvin-data/pso-dump", String::as_str));
+    let dir = PathBuf::from(args.get(1).map_or("pso-dump", String::as_str));
     let names: Vec<String> = args.get(2).map_or_else(
         || (1..=4).map(|n| format!("s_lshl{n}_add_u32")).collect(),
         |list| list.split(',').map(str::to_owned).collect(),

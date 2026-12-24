@@ -3,10 +3,11 @@ use pengvin_mod::input::{PAD_DPAD_RIGHT, PAD_X, PAD_Y, Pad};
 
 use super::{
     LAUNCH, LookStick, Native, Natives, PARK, PICKUP, Ped, STOP, World, call, controls, distance,
-    f, flag, nearby, path, rendered_camera, reset_movement, turn, vector,
+    f, flag, nearby, path, press_enter, rendered_camera, reset_movement, turn, vector,
 };
 
-use super::gear::{C4, PISTOL, Weapon, current, select};
+use super::gear::{C4, PISTOL, WEAPONS, Weapon, current, select};
+use crate::route::downtown::{Spawning, hold_task};
 
 const BOARD: f32 = 100.85;
 const PLANT: f32 = 52.8;
@@ -126,17 +127,33 @@ impl Police {
     }
 }
 
+/// The shots of a burst, by the rounds in the clip at each tick: a reload within the burst fills the clip again, so
+/// its first and last counts alone can hide every shot.
+struct Burst {
+    clip: u32,
+    shots: u32,
+}
+
+impl Burst {
+    fn read(&mut self, clip: u32) {
+        self.shots += self.clip.saturating_sub(clip);
+        self.clip = clip;
+    }
+}
+
 pub(super) struct Pursuit {
     ped: Ped,
     original: u64,
     pistol: Weapon,
     c4: Weapon,
+    /// The weapons on their way, with the script thread that asked for each.
+    giving: Vec<(usize, u64, Spawning)>,
     crossing_fire: bool,
     stick: LookStick,
     police: Police,
     charges: u64,
     used: u64,
-    rounds_before_burst: Option<u32>,
+    burst: Option<Burst>,
     reloaded: bool,
     exploded: bool,
 }
@@ -148,20 +165,71 @@ impl Pursuit {
             original: current(n, ped),
             pistol: Weapon::new(n, ped, PISTOL),
             c4: Weapon::new(n, ped, C4),
+            giving: Vec::new(),
             crossing_fire: false,
             stick: LookStick::default(),
             police: Police::default(),
             charges: 0,
             used: 0,
-            rounds_before_burst: None,
+            burst: None,
             reloaded: false,
             exploded: false,
         }
     }
 
     pub(super) fn equip(&mut self, n: &Natives<'_>, token: u32) {
-        self.pistol.equip(n, self.ped, token);
-        self.c4.equip(n, self.ped, token);
+        for weapon in [&mut self.pistol, &mut self.c4] {
+            let Some(task) = weapon.equip(n, self.ped, token) else {
+                continue;
+            };
+            match hold_task(n, task, "give weapon") {
+                Ok(task) => self.giving.push((n.script_thread(), weapon.hash, task)),
+                Err(e) => tracing::warn!(weapon = weapon.hash, "Rush hour: {e}"),
+            }
+        }
+    }
+
+    pub(super) fn arming(&self) -> bool {
+        !self.giving.is_empty()
+    }
+
+    pub(super) fn arrive(&mut self, n: &Natives<'_>) {
+        let [a, b] = self.ped;
+        self.giving.retain_mut(|(thread, weapon, task)| {
+            if *thread != n.script_thread() {
+                // The script that asked may be gone, and only its thread may end the task.
+                return !task.expired();
+            }
+            let Some(ended) = task.ended(n) else {
+                return true;
+            };
+            let carried = flag(n, Native::CarryingWeapon, &[a, b, *weapon]);
+            tracing::info!(weapon = *weapon, ?ended, carried, "Rush hour: weapon given");
+            false
+        });
+    }
+
+    /// Checks the weapons before the drive. A player who could not take the pistol uses the sidearm carried instead.
+    pub(super) fn armed(&mut self, n: &Natives<'_>) -> Result<(), String> {
+        let [a, b] = self.ped;
+        let group = |weapon: u64| call(n, Native::WeaponGroup, &[weapon], 1)[0] as u32;
+        if !self.c4.carried(n, self.ped) {
+            return Err("The player could not be given the C4".into());
+        }
+        if !self.pistol.carried(n, self.ped) {
+            let sidearms = group(PISTOL);
+            self.pistol = WEAPONS
+                .iter()
+                .map(|&weapon| u64::from(weapon))
+                .filter(|&weapon| {
+                    flag(n, Native::CarryingWeapon, &[a, b, weapon]) && group(weapon) == sidearms
+                })
+                .map(|weapon| Weapon::new(n, self.ped, weapon))
+                .find(Weapon::takes_ammo)
+                .ok_or("The player could not be given the pistol")?;
+            tracing::info!(weapon = self.pistol.hash, "Rush hour: using the player's own sidearm");
+        }
+        Ok(())
     }
 
     pub(super) fn restore(&mut self, n: &Natives<'_>) {
@@ -202,14 +270,18 @@ impl Pursuit {
         for (aim, _, end) in BURSTS {
             if crossed(aim) {
                 // The reserve AmmoCount does not fall when the pistol fires; the clip does.
-                self.rounds_before_burst = self.pistol.clip_count(n, self.ped);
+                self.burst = self
+                    .pistol
+                    .clip_count(n, self.ped)
+                    .map(|clip| Burst { clip, shots: 0 });
+            } else if ((aim..end).contains(&t) || crossed(end))
+                && let Some(burst) = &mut self.burst
+                && let Some(clip) = self.pistol.clip_count(n, self.ped)
+            {
+                burst.read(clip);
             }
             if crossed(end) {
-                let shots = self
-                    .rounds_before_burst
-                    .take()
-                    .zip(self.pistol.clip_count(n, self.ped))
-                    .map_or(0, |(before, after)| before.saturating_sub(after));
+                let shots = self.burst.take().map_or(0, |burst| burst.shots);
                 if shots == 0 {
                     return Err(format!("No pistol shots after the explosion at {aim:.1} s"));
                 }
@@ -271,7 +343,7 @@ impl Pursuit {
             }
             self.pistol
                 .refill(n, self.ped, if t < FLEE { 60 } else { 8 })?;
-            select(n, self.ped, PISTOL);
+            select(n, self.ped, self.pistol.hash);
         }
         if (DRAW..VOLLEY).contains(&t) {
             self.pistol.remember(n, self.ped);
@@ -325,7 +397,7 @@ impl Pursuit {
             if last < BOARD {
                 reset_movement(n, self.ped);
             }
-            if t < BOARD + 0.4 {
+            if press_enter(last, t, BOARD) {
                 pad.buttons = PAD_Y;
             }
             controls(Some(pad));

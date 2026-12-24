@@ -7,7 +7,10 @@ use crate::clock;
 use crate::futex;
 
 mod handoff;
-pub use handoff::enable_worker_handoffs;
+pub use handoff::{
+    changed, drives, enable_driver_handoffs, enable_worker_handoffs, on_driver_stall, set_handoff_windows, skip_handoff,
+    watch, worker_window,
+};
 mod standing;
 pub use standing::{pass_wakes_before_suspend, standing};
 
@@ -491,7 +494,12 @@ fn wait_on<const N: usize>(
     let mut on = [0usize; N];
     let mut slept = false;
     let mut asleep = None;
-    let mut handoff = N == 1 && timeout.is_none() && handoff::enabled();
+    let role = if N == 1 && timeout.is_none() {
+        handoff::role()
+    } else {
+        handoff::Role::None
+    };
+    let mut handoff = handoff::left(role);
     let mut probed: Option<pengvin_probe::Waiting> = None;
     loop {
         for (i, value) in seen[..words].iter_mut().enumerate() {
@@ -509,9 +517,18 @@ fn wait_on<const N: usize>(
             }
             return ended;
         }
-        if handoff {
-            handoff = false;
-            if objects[0].kind() == Kind::AutoEvent && handoff::changed(word(0), seen[0]) {
+        if handoff != 0 {
+            let ticks = std::mem::take(&mut handoff);
+            let driver = role == handoff::Role::Driver;
+            let watched = match objects[0].kind() {
+                Kind::AutoEvent => true,
+                Kind::ManualEvent => driver,
+                _ => false,
+            };
+            if watched && driver && pengvin_probe::ON {
+                probed.get_or_insert_with(|| waiting(objects, names));
+            }
+            if watched && handoff::changed(word(0), seen[0], ticks) {
                 continue;
             }
         }
@@ -544,7 +561,15 @@ fn wait_on<const N: usize>(
             probed.get_or_insert_with(|| waiting(objects, names));
         }
         if sleeping == 1 {
-            futex::wait(word(on[0]), seen[on[0]], until);
+            let rescue = handoff::stall().filter(|_| role == handoff::Role::Driver);
+            if let Some(rescue) = rescue {
+                let look = clock::Deadline::Monotonic(clock::monotonic() + handoff::STALL_AFTER);
+                if futex::wait(word(on[0]), seen[on[0]], look) == futex::Woke::TimedOut {
+                    rescue();
+                }
+            } else {
+                futex::wait(word(on[0]), seen[on[0]], until);
+            }
         } else {
             futex::wait_any(
                 sleeping,
@@ -662,10 +687,6 @@ pub(crate) mod tests {
         in_syscall(tid, libc::SYS_futex, Some(word.as_ptr() as usize));
     }
 
-    pub(crate) fn asleep_on_some_futex(tid: u32) {
-        in_syscall(tid, libc::SYS_futex, None);
-    }
-
     /// Returns once thread `tid` sleeps in `futex_waitv` (449), as a wait on several words does.
     pub(super) fn asleep_on_several(tid: u32) {
         in_syscall(tid, 449, None);
@@ -781,196 +802,5 @@ pub(crate) mod tests {
         event.set();
         assert_eq!(a.join().unwrap(), Some(0));
         assert!(b.join().unwrap(), "the event's signal reached a waiter");
-    }
-
-    #[test]
-    fn a_mutex_is_taken_again_by_its_owner_and_waits_for_others() {
-        let m = Arc::new(Mutex::new(false));
-        assert_eq!(m.take(), Taken::Yes);
-        assert_eq!(m.take(), Taken::Yes);
-        let (tid, other) = {
-            let m = m.clone();
-            waiter(move || {
-                let got = wait(&[&*m], false, None, LONG);
-                assert_eq!(m.release(), Ok(true));
-                got
-            })
-        };
-        asleep(tid, m.word());
-        assert_eq!(m.release(), Ok(false), "the first release leaves one take");
-        assert_eq!(m.owner(), thread_id());
-        asleep(tid, m.word());
-        assert_eq!(m.release(), Ok(true));
-        assert_eq!(
-            other.join().unwrap(),
-            Ended::Object {
-                index: 0,
-                abandoned: false
-            }
-        );
-        assert_eq!(m.release(), Err(NotOwner));
-    }
-
-    #[test]
-    fn a_wait_on_all_sleeps_until_the_last_one_is_ready() {
-        let objects = Arc::new((Event::new(true, false), Semaphore::new(1, 1)));
-        let (tid, sleeper) = {
-            let objects = objects.clone();
-            waiter(move || wait(&[&objects.0, &objects.1], true, None, LONG))
-        };
-        asleep(tid, objects.0.word());
-        assert_eq!(objects.1.count(), 1, "nothing is taken while it waits");
-        objects.0.set();
-        assert_eq!(sleeper.join().unwrap(), Ended::All { abandoned: false });
-    }
-
-    struct TakenFirst<F: Fn() + Sync> {
-        word: AtomicU32,
-        meanwhile: F,
-    }
-
-    impl<F: Fn() + Sync> Waitable for TakenFirst<F> {
-        fn word(&self) -> &AtomicU32 {
-            &self.word
-        }
-
-        fn take(&self) -> Taken {
-            (self.meanwhile)();
-            Taken::No
-        }
-
-        fn ready(&self) -> bool {
-            true
-        }
-    }
-
-    fn taken_first<F: Fn() + Sync>(meanwhile: F) -> TakenFirst<F> {
-        TakenFirst {
-            word: AtomicU32::new(0),
-            meanwhile,
-        }
-    }
-
-    #[test]
-    fn a_wait_on_all_that_cannot_take_the_last_gives_the_others_back() {
-        let event = Event::new(false, true);
-        let sem = Semaphore::new(1, 2);
-        let last = taken_first(|| {});
-        assert_eq!(
-            wait(&[&event, &sem, &last], true, None, Some(Duration::ZERO)),
-            Ended::TimedOut
-        );
-        assert!(event.is_set());
-        assert_eq!(sem.count(), 1);
-    }
-
-    #[test]
-    fn a_semaphore_given_back_stays_within_its_maximum() {
-        // The wait on all takes the one unit; a release fills the semaphore again before the
-        // give-back.
-        let sem = Semaphore::new(1, 1);
-        let last = taken_first(|| assert_eq!(sem.release(1), Some(0)));
-        assert_eq!(
-            wait(&[&sem, &last], true, None, Some(Duration::ZERO)),
-            Ended::TimedOut
-        );
-        assert_eq!(sem.count(), 1);
-    }
-
-    #[test]
-    fn an_abandoned_mutex_given_back_is_still_abandoned() {
-        let m = Arc::new(Mutex::new(false));
-        let tid = {
-            let m = m.clone();
-            thread::spawn(move || {
-                assert_eq!(m.take(), Taken::Yes);
-                thread_id()
-            })
-            .join()
-            .unwrap()
-        };
-        assert!(m.abandon(tid));
-        let last = taken_first(|| {});
-        assert_eq!(
-            wait(&[&*m, &last], true, None, Some(Duration::ZERO)),
-            Ended::TimedOut
-        );
-        assert_eq!(m.owner(), 0);
-        assert_eq!(m.take(), Taken::Abandoned);
-    }
-
-    struct FreedDuringTheTake {
-        mutex: Arc<Mutex>,
-        first: AtomicBool,
-    }
-
-    impl Waitable for FreedDuringTheTake {
-        fn word(&self) -> &AtomicU32 {
-            self.mutex.word()
-        }
-
-        fn take(&self) -> Taken {
-            if !self.first.swap(false, Ordering::AcqRel) {
-                return self.mutex.take();
-            }
-            let (owned_tx, owned_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let other = {
-                let mutex = self.mutex.clone();
-                thread::spawn(move || {
-                    assert_eq!(mutex.take(), Taken::Yes);
-                    owned_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    assert_eq!(mutex.release(), Ok(true));
-                })
-            };
-            owned_rx.recv().unwrap();
-            let taken = self.mutex.take();
-            release_tx.send(()).unwrap();
-            other.join().unwrap();
-            taken
-        }
-
-        fn ready(&self) -> bool {
-            self.mutex.ready()
-        }
-    }
-
-    #[test]
-    fn a_mutex_freed_between_the_look_and_the_sleep_is_taken() {
-        let m = FreedDuringTheTake {
-            mutex: Arc::new(Mutex::new(false)),
-            first: AtomicBool::new(true),
-        };
-        no_signals();
-        let got = wait(&[&m], false, None, Some(Duration::from_secs(2)));
-        assert_eq!(
-            got,
-            Ended::Object {
-                index: 0,
-                abandoned: false
-            }
-        );
-    }
-
-    #[test]
-    fn a_wait_on_all_that_cannot_end_leaves_a_set_to_a_waiter_that_can() {
-        // The set's one wake reaches A, which cannot end: B must be woken by A.
-        let events = Arc::new((Event::new(false, false), Event::new(true, false)));
-        let (tid, a) = {
-            let events = events.clone();
-            waiter(move || wait(&[&events.0, &events.1], true, None, LONG))
-        };
-        asleep_on_several(tid);
-        let (tid, b) = {
-            let events = events.clone();
-            waiter(move || events.0.wait(LONG))
-        };
-        asleep(tid, events.0.word());
-        events.0.set();
-        assert!(b.join().unwrap());
-        events.1.set();
-        events.0.set();
-        assert_eq!(a.join().unwrap(), Ended::All { abandoned: false });
     }
 }

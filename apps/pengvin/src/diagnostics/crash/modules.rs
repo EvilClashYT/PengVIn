@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use object::Object;
-use pengvin_core::diagnostics::crash::{Origin, file_name};
+use pengvin_core::diagnostics::crash::{Origin, file_name, mod_name};
 use pengvin_loader::TitleFrames;
 use pengvin_profile::symbols::{self, Elf};
 use pengvin_profile::unwind::Cfi;
 
 use super::Options;
 use super::process::Region;
+
+const MOD_COPY: &str = ".pengvin-mod-";
 
 pub struct File {
     pub data: &'static [u8],
@@ -140,17 +142,45 @@ fn driver(name: &str) -> bool {
     DRIVERS.iter().any(|prefix| name.starts_with(prefix))
 }
 
+fn in_mods<'a>(path: &'a Path, options: &Options) -> Option<&'a Path> {
+    let mods = options.mods.as_deref()?;
+    let real = || path.strip_prefix(mods.canonicalize().ok()?).ok();
+    path.strip_prefix(mods).ok().or_else(real)
+}
+
+fn mod_id(path: &Path, options: &Options) -> Option<String> {
+    if let Some(inside) = in_mods(path, options) {
+        let mut parts = inside.iter();
+        let first = parts.next()?;
+        if parts.next().is_some() {
+            return Some(first.to_str()?.to_owned());
+        }
+    }
+    let file = path.file_name()?.to_str()?;
+    let id = match file.strip_prefix(MOD_COPY) {
+        Some(copy) => copy.rsplit_once('-')?.0,
+        None => file.strip_suffix(".so").unwrap_or(file),
+    };
+    Some(id.to_owned())
+}
+
+fn owner(path: &Path, options: &Options) -> (String, Origin) {
+    let named = || {
+        let names = options.mod_names.as_ref()?;
+        let id = mod_id(path, options)?;
+        let name = names.get(&id).cloned().unwrap_or_else(|| mod_name(&id));
+        Some(name).filter(|name| !name.is_empty())
+    };
+    (named().unwrap_or_else(|| "mod".to_owned()), Origin::Mod)
+}
+
 fn library(path: &str, options: &Options, exe: Option<&Path>) -> (String, Origin) {
     let at = Path::new(path);
     if exe == Some(at) || at == options.exe {
         return ("pengvin".to_owned(), Origin::Pengvin);
     }
-    if options
-        .mods
-        .as_deref()
-        .is_some_and(|mods| at.starts_with(mods))
-    {
-        return ("mod".to_owned(), Origin::Mod);
+    if in_mods(at, options).is_some() {
+        return owner(at, options);
     }
     let name = file_name(path);
     match name.as_str() {
@@ -163,8 +193,8 @@ fn library(path: &str, options: &Options, exe: Option<&Path>) -> (String, Origin
 fn image(path: &Path, options: &Options) -> (String, Origin) {
     use crate::run::plan::{GAME_EXE, TITLE_DLLS};
 
-    if options.mods.as_deref().is_some_and(|mods| path.starts_with(mods)) {
-        return ("mod".to_owned(), Origin::Mod);
+    if in_mods(path, options).is_some() {
+        return owner(path, options);
     }
     if options.providers.iter().any(|provider| provider == path) {
         return (file_name(&path.to_string_lossy()), Origin::Library);
@@ -189,7 +219,7 @@ fn image(path: &Path, options: &Options) -> (String, Origin) {
             return (original.to_owned(), Origin::Title);
         }
     }
-    ("mod".to_owned(), Origin::Mod)
+    owner(path, options)
 }
 
 fn mod_copies(pid: i32) -> HashMap<PathBuf, PathBuf> {
@@ -202,7 +232,7 @@ fn mod_copies(pid: i32) -> HashMap<PathBuf, PathBuf> {
             continue;
         };
         if let Some(name) = target.file_name().and_then(|v| v.to_str())
-            && name.starts_with(".pengvin-mod-")
+            && name.starts_with(MOD_COPY)
             && let Some(file) = name.strip_suffix(" (deleted)")
         {
             copies.insert(target.with_file_name(file), fd.path());
@@ -252,7 +282,7 @@ impl Modules {
             let mapped = format!("/proc/{pid}/map_files/{:x}-{:x}", region.start, region.end);
             let path = Path::new(&region.path);
             let copy = path.file_name()
-                .filter(|name| name.as_encoded_bytes().starts_with(b".pengvin-mod-"))
+                .filter(|name| name.as_encoded_bytes().starts_with(MOD_COPY.as_bytes()))
                 .and_then(|_| copies.get_or_init(|| mod_copies(pid)).get(path));
             let file = path.is_absolute()
                 .then(|| File::open(Path::new(&mapped), copy.map_or(path, PathBuf::as_path)))
@@ -263,7 +293,7 @@ impl Modules {
             let module = match (file, bias) {
                 (Some(file), Some(bias)) => {
                     let (name, origin) = if copy.is_some() {
-                        ("mod".to_owned(), Origin::Mod)
+                        owner(path, options)
                     } else {
                         library(&region.path, options, exe.as_deref())
                     };

@@ -13,10 +13,16 @@ struct Region {
     uint index;
     uint vertices;
     uint groupBytes;
-    uint pad;
+    uint indexRecords;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Batch { Region row[]; };
+#ifdef QUEUED
+#include "queued.glsl"
+layout(push_constant, std430) uniform Input { Jobs jobs; Commands commands; uint rows; uint size; Batch batch; } pc;
+shared uint slot[REGION_ROWS];
+#else
 layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; } pc;
+#endif
 shared uint count[REGION_ROWS];
 shared uint place[REGION_ROWS];
 #ifdef PARALLEL
@@ -26,6 +32,9 @@ shared uint room[REGION_ROWS];
 
 void placeDraws(Stats stats) {
     uint used = 0, dropped = 0, wanted = 0;
+#ifdef QUEUED
+    uint live = 0;
+#endif
     for (uint row = 0; row < pc.rows; ++row) {
         uint bytes = place[row];
 #ifdef PARALLEL
@@ -45,11 +54,17 @@ void placeDraws(Stats stats) {
             count[row] = 0;
         } else if (requested != 0u) {
             used = end * bytes;
+#ifdef QUEUED
+            slot[row] = live++;
+#endif
         }
         uint pieces = ((bytes + 255u) >> 8) * requested;
         const uint unit = WANTED_UNIT >> 8;
         wanted += (pieces + unit - 1u) / unit;
     }
+#ifdef QUEUED
+    pc.commands.count = uvec4(live, 0, 0, 0);
+#endif
     if (dropped != 0u) atomicAdd(stats.word[DROPPED], dropped);
     if (wanted != 0u) atomicMax(stats.word[WANTED], wanted);
 }
@@ -69,5 +84,15 @@ void main() {
     barrier();
     if (i == 0u && pc.rows != 0u) placeDraws(Stats(row.stats));
     barrier();
-    if (i < pc.rows) stream(row.destination, count[i], row.vertices, place[i]);
+    if (i >= pc.rows) return;
+    stream(row.destination, count[i], row.vertices, place[i]);
+#ifdef QUEUED
+    if (count[i] != 0u) enqueue(pc.jobs, pc.commands, i, slot[i], uvec3(count[i], 1, 1));
+#endif
+    if (row.indexRecords != 0u) {
+        uint words = row.groupBytes >> 2;
+        uint indices = (row.vertices + 3u) & ~3u;
+        indexedStream(row.destination + row.indexRecords, count[i], row.vertices, place[i],
+                      place[i] * words, words - indices);
+    }
 }

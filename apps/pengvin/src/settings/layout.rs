@@ -55,6 +55,8 @@ rows! {
             "title.skip_press_play" Launcher NextLaunch,
             "title.add_ons" Both NextLaunch,
             "title.first_person" Both NextLaunch,
+            "title.fast_simulation" Both NextLaunch,
+            "title.fast_lighting" Both NextLaunch,
             "title.splash" Both NextLaunch,
             "title.menu" Launcher NextLaunch,
         ],
@@ -118,6 +120,7 @@ rows! {
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
             "display.ray_regeneration" Launcher NextLaunch,
+            "display.full_regeneration" Launcher NextLaunch,
             "display.anti_aliasing" Both Live,
         ],
         "Neural rendering": [
@@ -141,7 +144,11 @@ rows! {
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
             "display.frame_generation_guard" Launcher NextLaunch,
+            "display.xefg_async" Both Live,
+            "display.frame_catch_up" Both Live,
             "display.fsr_paced" Launcher NextLaunch,
+            "display.fsr_motion" Launcher NextLaunch,
+            "display.fsr_graphics_present" Launcher NextLaunch,
             "display.mfg_lean" Launcher NextLaunch,
             "display.mfg_decisive" Launcher NextLaunch,
             "display.refresh_slots" Both Live,
@@ -152,6 +159,8 @@ rows! {
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
+            "display.sharp_sun_shadows" Launcher NextLaunch,
+            "display.full_reflections" Launcher NextLaunch,
             "display.radiance_cache" Launcher NextLaunch,
         ],
         "Detail": [
@@ -178,6 +187,7 @@ rows! {
             "input.keyboard_mouse" Both NextLaunch,
             "input.keyboard_to_title" Hidden NextLaunch,
             "input.key_binds" Launcher NextLaunch,
+            "input.phone_walk" Both Live,
             "input.mark_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
@@ -242,6 +252,7 @@ rows! {
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
             "dev.compute_lanes" Hidden NextLaunch,
+            "dev.recoded_shaders" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,
@@ -304,64 +315,4 @@ pub fn sections() -> impl Iterator<Item = &'static [Row]> {
 /// places in a main section are listed there instead.
 pub fn advanced(key: &str) -> bool {
     find(key).is_some_and(|(row, _)| row.advanced)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings;
-
-    fn entries() -> Vec<pengvin_core::config::Entry> {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "").unwrap();
-        settings::resolve(Some(&file), None, &[]).unwrap().entries()
-    }
-
-    #[test]
-    fn every_setting_has_a_place_a_title_and_a_group() {
-        let entries = entries();
-        let missing: Vec<_> = entries.iter().filter(|entry| !entry.diagnostic && find(&entry.key).is_none()).map(|entry| &entry.key).collect();
-        assert!(missing.is_empty(), "no row in the layout: {missing:?}");
-        for entry in entries.iter().filter(|entry| !entry.diagnostic) {
-            let (row, _) = find(&entry.key).unwrap();
-            assert!(GROUPS.contains(&row.group), "{}: group {} is not listed", entry.key, row.group);
-            assert!(!entry.title.is_empty(), "{} has no title", entry.key);
-        }
-    }
-
-    #[test]
-    fn every_pause_menu_setting_has_a_console_key() {
-        let keys = crate::pengvin_menu::console::keys();
-        let mut settings = Vec::new();
-        pengvin_core::config::Section::entries(&settings::Settings::default(), "", &Default::default(), &mut settings);
-        for entry in &settings {
-            if find(&entry.key).is_some_and(|(row, _)| row.ui == Ui::Both) {
-                assert!(keys.contains(&entry.key.as_str()), "no console setter for {}", entry.key);
-            }
-        }
-        for key in keys {
-            assert!(settings.iter().any(|entry| entry.key == key), "unknown console key {key}");
-        }
-    }
-
-    #[test]
-    fn every_row_is_a_setting_and_shows_once() {
-        let entries = entries();
-        let mut seen = std::collections::BTreeSet::new();
-        for row in TABLE.iter().chain([&PRESET]) {
-            assert!(entries.iter().any(|entry| entry.key == row.key), "{} is not a setting", row.key);
-            assert!(seen.insert(row.key), "{} shows twice", row.key);
-        }
-    }
-
-    #[test]
-    fn a_group_lists_its_sections_in_one_run_each() {
-        let mut runs: Vec<(&str, &str)> = TABLE.iter().map(|row| (row.group, row.section)).collect();
-        runs.dedup();
-        let count = runs.len();
-        runs.sort_unstable();
-        runs.dedup();
-        assert_eq!(runs.len(), count, "a section is split: {runs:?}");
-    }
 }

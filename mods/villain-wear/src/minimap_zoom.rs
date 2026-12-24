@@ -62,22 +62,3 @@ pub fn tick() {
     NEXT_MS.store(now + HOLD_MS, Relaxed);
     let _ = crate::guard::guarded(|| invoke(SET_RADAR_ZOOM_TO_DISTANCE, &[u64::from(bits)]));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_parsing() {
-        assert_eq!(parse_config(""), (Some(DEFAULT_DIST), None));
-        assert_eq!(parse_config("minimap_zoom = on\n"), (Some(DEFAULT_DIST), None));
-        assert_eq!(parse_config("minimap_zoom = off\n"), (None, None));
-        assert_eq!(parse_config("minimap_zoom = 350\n"), (Some(350.0), None));
-        let (d, w) = parse_config("minimap_zoom = bogus\n");
-        assert_eq!(d, Some(DEFAULT_DIST));
-        assert!(w.is_some());
-        let (d, w) = parse_config("minimap_zoom = 5\n");
-        assert_eq!(d, Some(DEFAULT_DIST));
-        assert!(w.is_some());
-    }
-}

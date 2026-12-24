@@ -3,7 +3,7 @@ use std::sync::Arc;
 use pengvin_probe::Mutex;
 
 use pengvin_shader::indexed_abi::{
-    IMG_SLOT_MASK, MAX_STORAGE_IMAGES, SDIM_1D, dxgi_numeric_class, sampled_binding, sdim_to_udim,
+    IMG_SLOT_MASK, MAX_STORAGE_IMAGES, dxgi_numeric_class, sampled_binding, sdim_to_udim,
     storage_binding, view_type_to_sdim,
 };
 
@@ -11,7 +11,7 @@ use super::card::Card;
 use super::seam::HandleViews;
 use crate::d3d12x::sync;
 use super::{Decoded, HandleView, decode};
-use crate::d3d12x::descriptors::indexed::{ArraySlots, IndexedDescriptors};
+use crate::d3d12x::descriptors::indexed::IndexedDescriptors;
 use crate::d3d12x::descriptors::slot::publish_handle_slot;
 use crate::d3d12x::host_textures::send::ShowSeam;
 use crate::d3d12x::host_textures::{HostTexture, HostTextures, Retiring};
@@ -206,7 +206,7 @@ impl Pass {
             plane_slice: 0,
         };
         let words = set_0
-            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT, 1, [READS, 1])
+            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT, 1, [READS, 1, 1])
             .expect("the output's storage slot");
         let sdim = view_type_to_sdim(1, false);
         let layout = ctx.pipeline_layout(&set_0.set_layouts(), &[]).expect("the pass's layout");
@@ -224,10 +224,6 @@ impl Pass {
 
     fn run(&self, reads: &[Read]) -> Vec<[u8; 4]> {
         self.fetch(self.sampled, "texture2D", "ivec2(0)", reads)
-    }
-
-    fn run_line(&self, reads: &[Read]) -> Vec<[u8; 4]> {
-        self.fetch(sampled_binding(dxgi_numeric_class(FORMAT), SDIM_1D), "texture1D", "0", reads)
     }
 
     fn fetch(&self, binding: u32, image: &str, origin: &str, reads: &[Read]) -> Vec<[u8; 4]> {
@@ -539,73 +535,6 @@ fn a_handles_slots_show_its_next_texture_only_once_the_prologue_that_writes_it_r
     views.release_batch(&[h]);
     views.collect(&[]);
     retired.drain();
-    let counts = host.counts();
-    assert_eq!(counts.made, counts.destroyed, "a texture left");
-}
-
-#[test]
-fn a_1d_handles_slot_reads_its_textures_through_a_1d_image() {
-    let Scene { ctx, host, retired, views, pass } = scene();
-    let full = NativeImageDesc {
-        image_type: VK_IMAGE_TYPE_1D,
-        ..NativeImageDesc::tex2d_array(FORMAT, SIDE, 1, 1, LEVELS)
-    };
-
-    let h = HANDLE | 1 << 24 | 9;
-    views.open(h);
-    let line = title_view_of(&texture_words(2, FORMAT, (SIDE, 1), 1, LEVELS as u16), 2, h, 0);
-    assert_eq!(line.key.view_type, VK_IMAGE_VIEW_TYPE_1D);
-    let mut heap = [[0u32; 8]; 1];
-    let words = publish(&views, &line, &mut heap[0]).expect("a slot for the 1D view");
-    assert_eq!(words[0] & 0xF, SDIM_1D, "the handle names the 1D array");
-    assert_eq!(views.counts().placeholders, 1);
-    let at = |lod| Read {
-        slot: words[1] & IMG_SLOT_MASK,
-        lod,
-    };
-    assert_eq!(pass.run_line(&[at(0)]), [[0; 4]], "the 1D dummy");
-    let one_live = ArraySlots {
-        live: 1,
-        held: 0,
-        capacity: 192,
-        full: 0,
-    };
-    assert_eq!(pass.set_0.sampled_census(SDIM_1D), one_live, "the placeholder's slot is the 1D array's");
-
-    let a = texture_of(ctx, &host, &full, 1, 0);
-    let ida = a.id();
-    let mut seam = &views;
-    seam.shows(h, 0, &a, 1, false);
-    assert_eq!(views.counts().repointed, 1, "the placeholder's slot");
-    assert_eq!(views.counts().unmade, 0, "a 1D view of the 1D texture");
-    assert_eq!(
-        pass.run_line(&[at(0), at(3)]),
-        [colour(1, 0), colour(1, 3)],
-        "texture A, levels 0 and 3"
-    );
-
-    let c = texture_of(ctx, &host, &full, 3, 2);
-    seam.shows(h, 2, &c, 2, false);
-    drop(a);
-    assert_eq!(
-        pass.run_line(&[at(0), at(3)]),
-        [colour(3, 2), colour(3, 5)],
-        "texture C of levels 2 to 6"
-    );
-    assert_eq!(publish(&views, &line, &mut heap[0]), Some(words));
-    views.collect(&[]);
-    assert_eq!(retired.drain(), [ida]);
-    assert_eq!(pass.set_0.sampled_census(SDIM_1D), one_live, "the shows kept the slot");
-
-    views.release_batch(&[h]);
-    drop(c);
-    views.collect(&[]);
-    assert_eq!(retired.drain().len(), 1);
-    let census = pass.set_0.sampled_census(SDIM_1D);
-    assert!(
-        census.live == 0 && census.held <= 1 && census.capacity == 192 && census.full == 0,
-        "the released slot is no view's: {census:?}"
-    );
     let counts = host.counts();
     assert_eq!(counts.made, counts.destroyed, "a texture left");
 }

@@ -44,14 +44,16 @@ pub fn roles(recording: &Recording, first: u64, last: u64) -> Vec<Role> {
         listed
     };
     let mut calls = vec![0u64; streams];
-    for [_, stream, slot, count, _] in recording.tallied(first, last, None) {
+    let mut counted = std::collections::HashSet::new();
+    for [frame, stream, slot, count, _] in recording.tallied(first, last, None) {
+        counted.insert(frame);
         if listed.get(slot as usize).copied().unwrap_or(false)
             && let Some(sum) = calls.get_mut(stream as usize)
         {
             *sum += count;
         }
     }
-    let frames = last.saturating_sub(first).max(1).min(recording.frames.len() as u64);
+    let frames = counted.len().max(1) as u64;
     let frame = recording.frame_stream();
     (0..streams as u32)
         .map(|stream| {
@@ -231,7 +233,7 @@ pub fn over(recording: &Recording, frames: &[FrameTime]) -> Result<Holds, String
     }
     let inside = steady.as_slice();
     let (Some(first), Some(last)) = (inside.first(), inside.last()) else {
-        return Err("no frame here to follow: the title never began one".to_owned());
+        return Err("no recorded frame here to follow".to_owned());
     };
     let (from, to) = (first.at, last.at + last.took);
     let length: u64 = inside.iter().map(|frame| frame.took).sum();

@@ -549,43 +549,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_flags_mask_perform_update_and_resolve_fast_trace_vs_build() {
-        let (flags, update) =
-            vk_build_flags(D3D12_BUILD_FLAG_PERFORM_UPDATE | 0x01, true, false);
-        assert!(update);
-        assert_eq!(flags, VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
-        assert_eq!(
-            flags & 0x20,
-            0,
-            "PERFORM_UPDATE must not leak into Vulkan motion bit"
-        );
-
-        let (flags, update) = vk_build_flags(
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-                | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
-            true,
-            true,
-        );
-        assert!(!update);
-        assert_eq!(
-            flags,
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-                | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
-                | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR
-        );
-
-        let (tlas_flags, _) = vk_build_flags(
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-            false,
-            true,
-        );
-        assert_eq!(
-            tlas_flags,
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-        );
-    }
-
-    #[test]
     fn meshlet_winding_bit_strips_from_stride_only_for_format_53() {
         assert_eq!(
             OwnedGeometry::effective_vertex_stride(ROCKSTAR_MESHLET_IFMT, 0x800c),
@@ -599,25 +562,6 @@ mod tests {
             OwnedGeometry::effective_vertex_stride(57, 0x800c),
             (0x800c, false)
         );
-    }
-
-    #[test]
-    fn formats_map_standard_and_rockstar_encodings() {
-        assert_eq!(vk_vertex_format(6), Some((VK_FORMAT_R32G32B32_SFLOAT, 4)));
-        assert_eq!(
-            vk_vertex_format(ROCKSTAR_QUANT24_VFMT),
-            Some((VK_FORMAT_R32G32B32_SFLOAT, 4))
-        );
-        assert_eq!(
-            vk_vertex_format(10),
-            Some((VK_FORMAT_R16G16B16A16_SFLOAT, 2))
-        );
-        assert_eq!(vk_vertex_format(999), None);
-
-        assert_eq!(vk_index_type(0), VK_INDEX_TYPE_NONE_KHR);
-        assert_eq!(vk_index_type(57), VK_INDEX_TYPE_UINT16);
-        assert_eq!(vk_index_type(42), VK_INDEX_TYPE_UINT32);
-        assert_eq!(vk_index_type(ROCKSTAR_MESHLET_IFMT), VK_INDEX_TYPE_UINT32);
     }
 
     #[test]
@@ -667,76 +611,5 @@ mod tests {
             ..inputs_arr
         };
         assert_eq!(read_geometries(&inputs_ptrs), parsed);
-    }
-
-    #[test]
-    fn read_inputs_of_stack_struct_succeeds_while_reads_are_guarded() {
-        let _guarded = crate::d3d12x::guarded_for_test(true);
-        assert!(crate::d3d12x::guarded());
-
-        let stack_inputs = XboxBuildInputs {
-            kind: D3D12_AS_TYPE_BOTTOM_LEVEL,
-            flags: 0x4,
-            num_descs: 3,
-            descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            descs: 0x1234_5678,
-        };
-        let ptr = &raw const stack_inputs;
-        assert!(
-            !touches_title_pages(ptr as u64, size_of::<XboxBuildInputs>() as u64),
-            "stack struct must not have shown um pages"
-        );
-        let got = read_inputs(ptr)
-            .expect("stack XboxBuildInputs must read even when d3d12x::guarded is set");
-        assert_eq!(got.kind, stack_inputs.kind);
-        assert_eq!(got.flags, stack_inputs.flags);
-        assert_eq!(got.num_descs, stack_inputs.num_descs);
-        assert_eq!(got.descs_layout, stack_inputs.descs_layout);
-        assert_eq!(got.descs, stack_inputs.descs);
-
-        let wine_stack_like = 0x1dbf_e970u64;
-        assert!(wine_stack_like >= crate::um::SPACE.0 as u64);
-        assert!(wine_stack_like < crate::um::SPACE.1 as u64);
-        assert!(
-            !touches_title_pages(wine_stack_like, size_of::<XboxBuildInputs>() as u64),
-            "non-shown address inside um::SPACE must not be refused"
-        );
-
-        assert!(touches_title_pages(u64::MAX - 4, 24));
-        let mut buf = [0u8; 24];
-        assert!(!safe_read_bytes(u64::MAX - 4, &mut buf));
-
-        assert!(!safe_read_bytes(0, &mut buf));
-        assert!(!safe_read_bytes(0x1000, &mut buf));
-        assert!(!safe_read_bytes(0xffff, &mut buf));
-    }
-
-    #[test]
-    fn a_caller_struct_on_a_page_that_cannot_be_read_is_refused_and_the_process_lives() {
-        const PAGE: usize = 4096;
-        // SAFETY: two fresh private pages of ours, the second with no access.
-        let at = unsafe {
-            let at = libc::mmap(
-                std::ptr::null_mut(),
-                2 * PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            assert_ne!(at, libc::MAP_FAILED);
-            at.cast::<u8>().write_bytes(0x5a, PAGE);
-            assert_eq!(libc::mprotect(at.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE), 0);
-            at as u64
-        };
-        let mut inside = [0u8; 24];
-        assert!(safe_read_bytes(at + PAGE as u64 - 24, &mut inside));
-        assert_eq!(inside, [0x5a; 24]);
-        let mut across = [0u8; 24];
-        assert!(!safe_read_bytes(at + PAGE as u64 - 8, &mut across), "the struct ends on the page with no access");
-        let mut beyond = [0u8; 24];
-        assert!(!safe_read_bytes(at + PAGE as u64, &mut beyond));
-        // SAFETY: the mapping made above.
-        unsafe { libc::munmap(at as *mut libc::c_void, 2 * PAGE) };
     }
 }

@@ -7,20 +7,22 @@
 //     -> outputs[k] = generated frame at time (k+1)/(N+1) between the previous and the current frame
 //
 // The ML network runs once per real frame (t = 1/2, as AMD's provider does). Only the final compositor
-// (mlfi_*_pass190) runs again per extra frame, as a SPIR-V variant that scales the network's flows to
-// time t and tilts the blend weights toward the nearer frame (variants_vk.h, build_variants_vk.py).
+// (mlfi_*_pass190) runs again per extra frame, as a SPIR-V variant that reads the network's outputs where
+// each pixel's point is at t = 1/2, follows its flows to time t, and tilts the blend weights toward the
+// nearer frame (variants_vk.h, build_variants_vk.py, make_pass190_spv.py).
 // AMD's VK backend loads its device functions through the vkGetDeviceProcAddr of the backend
-// description; the shim hands it its own, which wraps vkCreateShaderModule, vkCreateComputePipelines,
-// vkCmdBindPipeline and vkCmdDispatch. The variants are re-dispatched right after the provider's own
-// pass190 dispatch, with its descriptor sets and push constants still bound (same pipeline layout).
-// pass190 writes outputs[0]; each extra frame is made there and copied to its output.
+// description; the shim hands it its own, which wraps vkCreateShaderModule, vkDestroyShaderModule,
+// vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch. The variants are
+// re-dispatched right after the provider's own pass190 dispatch, with its descriptor sets and push
+// constants still bound (same pipeline layout). pass190 writes outputs[0]; each extra frame is made there
+// and copied to its output.
 //
 // The host loads the real DLL itself and binds it with ffxMfgBind: PengVIn's PE loader answers few
 // kernel32 calls, so this DLL has no CRT and imports only OutputDebugStringA and GetCurrentThreadId.
 // Lean (1|2|3|4|6|12) and decisive (1|2|3) change live (ffxMfgSetLean, ffxMfgSetDecisive); variant
 // pipelines are made on first use.
 //
-// N == 1, other dispatch types, and non-ML providers pass straight through.
+// N == 1, other dispatch types, and unknown providers pass straight through.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -99,6 +101,9 @@ static PFN_vkCmdDispatch o_Disp;
 static PFN_vkCmdPipelineBarrier o_Barrier;
 static PFN_vkCmdCopyImage o_Copy;
 static PFN_vkDestroyShaderModule o_DSM;
+static PFN_vkDestroyPipeline o_DP;
+static PFN_vkCmdBindDescriptorSets o_Sets;
+static PFN_vkCmdClearColorImage o_Clear;
 
 static int built(int lean, int q)
 {
@@ -110,7 +115,7 @@ static int built(int lean, int q)
 static volatile int g_lean = 1, g_decisive = 1;
 
 #define VARIANTS (sizeof(PASS190_VARIANTS) / sizeof(PASS190_VARIANTS[0]))
-#define SLOTS 8
+#define SLOTS 32
 static Lock g_mx;
 static struct { VkShaderModule module; int model; } g_modules[SLOTS];
 typedef struct {
@@ -138,7 +143,11 @@ static VkResult VKAPI_CALL h_CSM(VkDevice d, const VkShaderModuleCreateInfo* ci,
     VkResult r = o_CSM(d, ci, a, m);
     if (r != VK_SUCCESS || !ci)
         return r;
-    for (int model = 0; model < 2; model++) {
+    lock(&g_mx);
+    for (int i = 0; i < SLOTS; i++)
+        if (g_modules[i].module == *m) g_modules[i].module = VK_NULL_HANDLE;
+    unlock(&g_mx);
+    for (int model = 0; model < MODELS; model++) {
         if (ci->codeSize != PASS190_SIZE[model] || fnv(ci->pCode, ci->codeSize) != PASS190_FNV[model])
             continue;
         lock(&g_mx);
@@ -147,6 +156,34 @@ static VkResult VKAPI_CALL h_CSM(VkDevice d, const VkShaderModuleCreateInfo* ci,
         unlock(&g_mx);
     }
     return r;
+}
+
+static void VKAPI_CALL h_DSM(VkDevice d, VkShaderModule m, const VkAllocationCallbacks* a)
+{
+    lock(&g_mx);
+    for (int i = 0; i < SLOTS; i++)
+        if (m && g_modules[i].module == m) g_modules[i].module = VK_NULL_HANDLE;
+    unlock(&g_mx);
+    o_DSM(d, m, a);
+}
+
+static void VKAPI_CALL h_DP(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a)
+{
+    VkPipeline variants[VARIANTS];
+    unsigned n = 0;
+    lock(&g_mx);
+    for (int i = 0; i < SLOTS; i++) {
+        if (!p || g_pass190[i].amd != p)
+            continue;
+        for (unsigned v = 0; v < VARIANTS; v++)
+            if (g_pass190[i].variant[v] && n < VARIANTS) variants[n++] = g_pass190[i].variant[v];
+        g_pass190[i].amd = VK_NULL_HANDLE;
+        break;
+    }
+    unlock(&g_mx);
+    while (n)
+        o_DP(d, variants[--n], 0);
+    o_DP(d, p, a);
 }
 
 static VkResult VKAPI_CALL h_CCP(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* ci,
@@ -192,7 +229,9 @@ static VkResult VKAPI_CALL h_CCP(VkDevice d, VkPipelineCache c, uint32_t n, cons
                 p->amd = out[k];
         }
         unlock(&g_mx);
-        if (model >= 0)
+        if (model == MODEL_INPAINT)
+            mfg_log("[ffx-mfg-vk] FSR 3 frame interpolation: its passes at any time, lean %d\n", g_lean);
+        else if (model >= 0 && model < MODEL_FI)
             mfg_log("[ffx-mfg-vk] pass190 (%s) pipeline %p: variants made on use, lean %d, decisive %d\n",
                  model ? "8k" : "4k", (void*)out[k], g_lean, g_decisive);
         else if (model == -2)
@@ -205,17 +244,112 @@ static VkResult VKAPI_CALL h_CCP(VkDevice d, VkPipelineCache c, uint32_t n, cons
 static struct {
     DWORD thread;
     uint32_t n;
+    uint32_t num[4], den;
     Resource outputs[4];
     int done;
     VkPipeline pipe;
     VkCommandBuffer cmd;
+    int taping;
+    int model;
 } g_req;
+
+enum { TAPE_BIND, TAPE_SETS, TAPE_DISPATCH, TAPE_CLEAR, TAPE_BARRIER };
+#define TAPE_OPS 96
+#define TAPE_IMAGES 256
+typedef struct {
+    int kind;
+    union {
+        struct { VkPipeline amd; Pass190* pass; } bind;
+        struct { VkPipelineLayout layout; uint32_t first, count; VkDescriptorSet sets[4]; } sets;
+        uint32_t groups[3];
+        struct { VkImage image; VkImageLayout layout; VkClearColorValue value; VkImageSubresourceRange range; } clear;
+        struct { VkPipelineStageFlags from, to; VkDependencyFlags flags; VkMemoryBarrier memory; uint32_t memories, images, first, buffers; VkBufferMemoryBarrier buffer[2]; } barrier;
+    };
+} TapeOp;
+static struct { TapeOp op[TAPE_OPS]; uint32_t ops; VkImageMemoryBarrier image[TAPE_IMAGES]; uint32_t images; int full; } g_tape;
+
+static int taping(VkCommandBuffer cb)
+{
+    return g_req.thread && g_req.taping && g_req.cmd == cb && g_req.thread == GetCurrentThreadId();
+}
+
+static TapeOp* tape(int kind)
+{
+    if (g_tape.ops == TAPE_OPS) {
+        g_tape.full = 1;
+        return 0;
+    }
+    TapeOp* op = &g_tape.op[g_tape.ops++];
+    op->kind = kind;
+    return op;
+}
+
+static VkPipeline variant_for(Pass190* p, uint32_t num, uint32_t den);
 
 static void VKAPI_CALL h_Bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
 {
     if (g_req.thread && g_req.thread == GetCurrentThreadId() && bp == VK_PIPELINE_BIND_POINT_COMPUTE)
-        g_req.pipe = p, g_req.cmd = cb;
+    {
+        g_req.pipe = p, g_req.cmd = cb, g_req.model = -1;
+        Pass190* pass = 0;
+        lock(&g_mx);
+        for (int i = 0; i < SLOTS; i++)
+            if (g_pass190[i].amd && g_pass190[i].amd == p) pass = &g_pass190[i];
+        unlock(&g_mx);
+        if (pass)
+            g_req.model = pass->model;
+        if (g_req.taping) {
+            TapeOp* op = tape(TAPE_BIND);
+            if (op)
+                op->bind.amd = p, op->bind.pass = pass;
+        }
+        VkPipeline v = pass && pass->model >= MODEL_FI ? variant_for(pass, g_req.num[g_req.n - 1], g_req.den) : VK_NULL_HANDLE;
+        if (v)
+            p = v;
+    }
     o_Bind(cb, bp, p);
+}
+
+static void VKAPI_CALL h_Sets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first, uint32_t n,
+                              const VkDescriptorSet* sets, uint32_t dynamic, const uint32_t* offsets)
+{
+    TapeOp* op;
+    if (taping(cb) && (op = tape(TAPE_SETS))) {
+        if (n > 4 || dynamic) g_tape.full = 1;
+        op->sets.layout = layout, op->sets.first = first, op->sets.count = n;
+        for (uint32_t i = 0; i < n && i < 4; i++) op->sets.sets[i] = sets[i];
+    }
+    o_Sets(cb, bp, layout, first, n, sets, dynamic, offsets);
+}
+
+static void VKAPI_CALL h_Clear(VkCommandBuffer cb, VkImage image, VkImageLayout layout, const VkClearColorValue* value, uint32_t n,
+                               const VkImageSubresourceRange* ranges)
+{
+    TapeOp* op;
+    if (taping(cb) && (op = tape(TAPE_CLEAR))) {
+        if (n != 1) g_tape.full = 1;
+        op->clear.image = image, op->clear.layout = layout, op->clear.value = *value, op->clear.range = ranges[0];
+    }
+    o_Clear(cb, image, layout, value, n, ranges);
+}
+
+static void VKAPI_CALL h_Barrier(VkCommandBuffer cb, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags,
+                                 uint32_t mn, const VkMemoryBarrier* m, uint32_t bn, const VkBufferMemoryBarrier* b, uint32_t in,
+                                 const VkImageMemoryBarrier* im)
+{
+    TapeOp* op;
+    if (taping(cb) && (op = tape(TAPE_BARRIER))) {
+        if (mn > 1 || bn > 2 || g_tape.images + in > TAPE_IMAGES)
+            g_tape.full = 1;
+        else {
+            op->barrier.from = from, op->barrier.to = to, op->barrier.flags = flags;
+            op->barrier.memories = mn, op->barrier.buffers = bn, op->barrier.images = in, op->barrier.first = g_tape.images;
+            if (mn) op->barrier.memory = *m;
+            for (uint32_t i = 0; i < bn; i++) op->barrier.buffer[i] = b[i];
+            for (uint32_t i = 0; i < in; i++) g_tape.image[g_tape.images++] = im[i];
+        }
+    }
+    o_Barrier(cb, from, to, flags, mn, m, bn, b, in, im);
 }
 
 // The layout AMD's Vulkan backend gives an image in a FidelityFX resource state (PengVIn's layout_of).
@@ -272,7 +406,7 @@ static VkPipeline variant_for(Pass190* p, uint32_t num, uint32_t den)
     const int lean = g_lean, q = g_decisive;
     for (unsigned i = 0; i < VARIANTS; i++) {
         const Pass190Variant* v = &PASS190_VARIANTS[i];
-        if (v->model != p->model || v->decisive != q || (v->lean != lean && v->lean != 0) || (uint32_t)v->num * den != num * (uint32_t)v->den)
+        if (v->model != p->model || (v->decisive != q && v->decisive != 0) || (v->lean != lean && v->lean != 0) || (uint32_t)v->num * den != num * (uint32_t)v->den)
             continue;
         if (!p->variant[i] && !p->failed[i]) {
             VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, v->size, v->code};
@@ -292,8 +426,78 @@ static VkPipeline variant_for(Pass190* p, uint32_t num, uint32_t den)
     return VK_NULL_HANDLE;
 }
 
+static void replay(VkCommandBuffer cb, uint32_t num, uint32_t den)
+{
+    VkImageMemoryBarrier back[32];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_tape.images; i++) {
+        const VkImageMemoryBarrier* first = &g_tape.image[i];
+        uint32_t seen = 0;
+        while (seen < i && g_tape.image[seen].image != first->image) seen++;
+        if (seen < i || n == 32)
+            continue;
+        VkImageLayout last = first->newLayout;
+        for (uint32_t j = i; j < g_tape.images; j++)
+            if (g_tape.image[j].image == first->image) last = g_tape.image[j].newLayout;
+        if (last == first->oldLayout || first->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+            continue;
+        VkImageMemoryBarrier b = *first;
+        b.oldLayout = last, b.newLayout = first->oldLayout, b.srcAccessMask = b.dstAccessMask = ALL_ACCESS;
+        b.subresourceRange.baseMipLevel = b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.levelCount = b.subresourceRange.layerCount = VK_REMAINING_MIP_LEVELS;
+        back[n++] = b;
+    }
+    VkMemoryBarrier m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, 0, ALL_ACCESS, ALL_ACCESS};
+    o_Barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, 0, n, back);
+    for (uint32_t i = 0; i < g_tape.ops; i++) {
+        const TapeOp* op = &g_tape.op[i];
+        VkPipeline v;
+        switch (op->kind) {
+        case TAPE_BIND:
+            v = op->bind.pass ? variant_for(op->bind.pass, num, den) : VK_NULL_HANDLE;
+            o_Bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v ? v : op->bind.amd);
+            break;
+        case TAPE_SETS:
+            o_Sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, op->sets.layout, op->sets.first, op->sets.count, op->sets.sets, 0, 0);
+            break;
+        case TAPE_DISPATCH:
+            o_Disp(cb, op->groups[0], op->groups[1], op->groups[2]);
+            break;
+        case TAPE_CLEAR:
+            o_Clear(cb, op->clear.image, op->clear.layout, &op->clear.value, 1, &op->clear.range);
+            break;
+        default:
+            o_Barrier(cb, op->barrier.from, op->barrier.to, op->barrier.flags, op->barrier.memories, &op->barrier.memory,
+                      op->barrier.buffers, op->barrier.buffer, op->barrier.images, &g_tape.image[op->barrier.first]);
+        }
+    }
+}
+
 static void VKAPI_CALL h_Disp(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
 {
+    if (g_req.thread && g_req.thread == GetCurrentThreadId() && !g_req.done && g_req.cmd == cb && g_req.model >= MODEL_FI) {
+        if (g_req.model != MODEL_FLOW && g_req.model != MODEL_PYRAMID && g_req.model != MODEL_INPAINT) {
+            TapeOp* op = g_req.taping ? tape(TAPE_DISPATCH) : 0;
+            if (op) op->groups[0] = x, op->groups[1] = y, op->groups[2] = z;
+            o_Disp(cb, x, y, z);
+        }
+        if (g_req.model == MODEL_SETUP) {
+            g_req.taping = 1;
+            g_tape.ops = g_tape.images = 0, g_tape.full = 0;
+        } else if (g_req.model == MODEL_INPAINT && g_req.taping) {
+            g_req.taping = 0;
+            g_req.done = g_tape.full ? -1 : 1;
+            for (int k = (int)g_req.n - 1; k > 0 && !g_tape.full; k--) {
+                copy_out(cb, VK_IMAGE_LAYOUT_GENERAL, k);
+                replay(cb, g_req.num[k - 1], g_req.den);
+            }
+        }
+        return;
+    }
+    if (taping(cb)) {
+        TapeOp* op = tape(TAPE_DISPATCH);
+        if (op) op->groups[0] = x, op->groups[1] = y, op->groups[2] = z;
+    }
     Pass190* p = 0;
     if (g_req.thread && g_req.thread == GetCurrentThreadId() && !g_req.done && g_req.cmd == cb && g_req.pipe) {
         lock(&g_mx);
@@ -305,27 +509,19 @@ static void VKAPI_CALL h_Disp(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32
         o_Disp(cb, x, y, z);
         return;
     }
-    const uint32_t n = g_req.n, den = n + 1;
-    // Frame k is at time (k+1)/(n+1); AMD's own dispatch makes t = 1/2 in outputs[0], in GENERAL (a storage image).
-    const int mid = (den % 2 == 0) ? (int)den / 2 - 1 : -1;   // index of t = 1/2, if n is odd
-    const int own_mid = mid > 0 && variant_for(p, 1, 2);       // decisive > 1 has its own t = 1/2
+    const uint32_t n = g_req.n;
     VkPipeline v[4] = {0};
-    int all = 1;
-    for (int k = 0; k < (int)n; k++)
-        if (k != mid || own_mid)
-            all &= (v[k] = variant_for(p, k + 1, den)) != VK_NULL_HANDLE;
-    if (!all) {
-        o_Disp(cb, x, y, z);
-        g_req.done = -1;
-        return;
-    }
-    if (mid > 0 && !own_mid) {
-        o_Disp(cb, x, y, z);
-        copy_out(cb, VK_IMAGE_LAYOUT_GENERAL, mid);
+    for (uint32_t k = 0; k < n; k++) {
+        v[k] = variant_for(p, g_req.num[k], g_req.den);
+        if (!v[k] && g_req.num[k] * 2 == g_req.den)
+            v[k] = p->amd;
+        if (!v[k]) {
+            o_Disp(cb, x, y, z);
+            g_req.done = -1;
+            return;
+        }
     }
     for (int k = (int)n - 1; k >= 0; k--) {
-        if (!v[k])
-            continue;
         barrier(cb, 0, 0, 0, 0, 0, 0);
         o_Bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v[k]);
         o_Disp(cb, x, y, z);
@@ -343,14 +539,19 @@ static PFN_vkVoidFunction VKAPI_CALL h_gdpa(VkDevice d, const char* name)
         return f;
     if (streq(name, "vkCreateShaderModule")) return o_CSM = (PFN_vkCreateShaderModule)f, (PFN_vkVoidFunction)h_CSM;
     if (streq(name, "vkCreateComputePipelines")) return o_CCP = (PFN_vkCreateComputePipelines)f, (PFN_vkVoidFunction)h_CCP;
+    if (streq(name, "vkDestroyShaderModule")) return o_DSM = (PFN_vkDestroyShaderModule)f, (PFN_vkVoidFunction)h_DSM;
+    if (streq(name, "vkDestroyPipeline")) return o_DP = (PFN_vkDestroyPipeline)f, (PFN_vkVoidFunction)h_DP;
     if (streq(name, "vkCmdBindPipeline")) return o_Bind = (PFN_vkCmdBindPipeline)f, (PFN_vkVoidFunction)h_Bind;
+    if (streq(name, "vkCmdBindDescriptorSets")) return o_Sets = (PFN_vkCmdBindDescriptorSets)f, (PFN_vkVoidFunction)h_Sets;
+    if (streq(name, "vkCmdClearColorImage")) return o_Clear = (PFN_vkCmdClearColorImage)f, (PFN_vkVoidFunction)h_Clear;
+    if (streq(name, "vkCmdPipelineBarrier")) return o_Barrier = (PFN_vkCmdPipelineBarrier)f, (PFN_vkVoidFunction)h_Barrier;
     if (streq(name, "vkCmdDispatch")) return o_Disp = (PFN_vkCmdDispatch)f, (PFN_vkVoidFunction)h_Disp;
     return f;
 }
 
 static int hooks_ready(void)
 {
-    return o_CSM && o_CCP && o_Bind && o_Disp && o_Barrier && o_Copy && o_DSM;
+    return o_CSM && o_CCP && o_Bind && o_Disp && o_Barrier && o_Copy && o_DSM && o_DP && o_Sets && o_Clear;
 }
 
 // ------------------------------------------------------------------------------------------- exports
@@ -368,6 +569,7 @@ EXPORT uint32_t ffxCreateContext(void** ctx, Header* desc, const void* mem)
             o_Barrier = (PFN_vkCmdPipelineBarrier)o_gdpa(g_dev, "vkCmdPipelineBarrier");
             o_Copy = (PFN_vkCmdCopyImage)o_gdpa(g_dev, "vkCmdCopyImage");
             o_DSM = (PFN_vkDestroyShaderModule)o_gdpa(g_dev, "vkDestroyShaderModule");
+            o_DP = (PFN_vkDestroyPipeline)o_gdpa(g_dev, "vkDestroyPipeline");
             be->gdpa = h_gdpa;
         }
     }
@@ -396,6 +598,9 @@ EXPORT uint32_t ffxDispatch(void** ctx, Header* desc)
     const uint32_t n = fg->count;
     memset(&g_req, 0, sizeof(g_req));
     g_req.n = n;
+    g_req.den = n + 1;
+    for (uint32_t k = 0; k < n && k < 4; k++)
+        g_req.num[k] = k + 1;
     memcpy(g_req.outputs, fg->outputs, sizeof(g_req.outputs));
     g_req.thread = GetCurrentThreadId();
     fg->count = 1;
@@ -405,11 +610,11 @@ EXPORT uint32_t ffxDispatch(void** ctx, Header* desc)
     g_req.thread = 0;
     if (rc == 0 && done < 0)
         return ERROR_RUNTIME;
-    if (rc == 0 && !done) {
+    if (rc == 0 && !done && n > 1) {
         // not the ML provider (or it skipped generation): duplicate the one frame it made
         static int warned;
         if (!warned++)
-            mfg_log("[ffx-mfg-vk] provider did not run the ML compositor; duplicating its frame\n");
+            mfg_log("[ffx-mfg-vk] provider ran no pass the shim knows (or skipped generation); duplicating its frame\n");
         VkImageLayout s0 = layout_of(fg->outputs[0].state);
         for (uint32_t k = 1; k < n; k++)
             copy_out(fg->cmd, s0, (int)k);

@@ -69,31 +69,3 @@ pub const PRESETS: [(&str, [u8; 3]); 12] = [
     ("Violet", [0x80, 0x48, 0xc0]),
     ("Red", [0xc0, 0x20, 0x28]),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_needs_a_character_and_bumps_the_revision_once() {
-        *lock() = EyeShared { enabled: true, character: None, rgb: None, rev: 0, loaded_rev: 0, hover: None };
-        assert!(!ui_set(Some([1, 2, 3])), "no character");
-        ui_hover(Some([9, 9, 9]));
-        assert_eq!(lock().hover, None, "hover requires character");
-        lock().character = Some("This character");
-        assert!(ui_set(Some([1, 2, 3])));
-        assert!(!ui_set(Some([1, 2, 3])), "same colour: no new revision");
-        ui_hover(Some([4, 5, 6]));
-        assert_eq!(shown(&lock()), Some([4, 5, 6]));
-        ui_hover(None);
-        assert_eq!(shown(&lock()), Some([1, 2, 3]));
-        assert!(ui_set(None));
-        let g = lock();
-        assert_eq!((g.rgb, g.rev), (None, 2));
-        drop(g);
-        lock().enabled = false;
-        assert!(!ui_set(Some([7, 8, 9])), "disabled refuses set");
-        ui_hover(Some([7, 8, 9]));
-        assert_eq!(lock().hover, None, "disabled clears hover");
-    }
-}

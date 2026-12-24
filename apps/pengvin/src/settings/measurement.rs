@@ -101,7 +101,9 @@ impl Settings {
     ) -> anyhow::Result<String> {
         v.validate_controls()?;
         let mut settings = if v.defaults {
-            Self::default()
+            let mut defaults = Self::default();
+            defaults.driver.vulkan = self.driver.vulkan.clone();
+            defaults
         } else {
             self.clone()
         };
@@ -183,6 +185,8 @@ impl Settings {
                     entry.key.as_str(),
                     "title.console"
                         | "title.affinity"
+                        | "title.fast_simulation"
+                        | "title.fast_lighting"
                         | "run.precompile"
                         | "run.warm_objects"
                         | "driver.vulkan"
@@ -190,7 +194,11 @@ impl Settings {
                 );
             let inherited = inherited
                 && !(entry.key == "display.frame_warp" && !settings.display.frame_warp)
+                && !(entry.key == "display.fsr_motion" && settings.display.fsr_motion == FsrMotion::Off)
                 && !(entry.key == "display.frame_generation_guard" && !settings.display.frame_generation_guard)
+                && !(entry.key == "display.xefg_async" && settings.display.xefg_async)
+                && !(entry.key == "display.frame_catch_up" && settings.display.frame_catch_up)
+                && !(entry.key == "display.fsr_graphics_present" && !settings.display.fsr_graphics_present)
                 && !(entry.key == "display.hud_placement" && settings.display.hud_placement == HudPlacement::Edges)
                 && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
                 && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)

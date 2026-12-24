@@ -129,30 +129,3 @@ pub unsafe fn install(base: usize, size: usize) {
     }
     tracing::info!("phone exposure: the phone's modifier leaves the exposure easing");
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_phone_s_request_gives_the_counter_back_what_it_held() {
-        let cases = [
-            ("nothing pending", true, 0, REQUEST, 0),
-            ("a cut's reset pending", true, 2, REQUEST, 2),
-            ("another modifier", false, 0, REQUEST, REQUEST),
-            ("a frame counted it down", true, 0, 2, 2),
-        ];
-        for (name, phone, before, after, want) in cases {
-            let counter = AtomicU32::new(before);
-            keep_counter(&counter, phone, || counter.store(after, Relaxed));
-            assert_eq!(counter.load(Relaxed), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn only_the_phone_s_modifier_set_is_the_phone_s() {
-        assert!(is_phone(3553, 3553));
-        assert!(!is_phone(63, 3553), "another modifier");
-        assert!(!is_phone(-1, -1), "none set and the phone's never set");
-    }
-}

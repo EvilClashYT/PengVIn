@@ -121,7 +121,7 @@ impl Composer {
     ) {
         let scene = &planes[..1];
         let hdr = (self.output == Output::Hdr10).then(|| {
-            if scene[0].shape().covers(extent) && !self.correcting() {
+            if scene[0].shape().covers(extent) && !self.correcting(&scene[0]) {
                 Hdr::Unchanged
             } else {
                 Hdr::Grid(

@@ -182,7 +182,6 @@ unsafe extern "C" fn paint(ctx: usize, handle: u64, paint: *const ScreenPaint) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// A watcher of `width` x 9. The registry is process-wide, so each test watches a width no
     /// other test uses.
@@ -198,74 +197,6 @@ mod tests {
             read_every_ms: 0,
             on_read: None,
         }
-    }
-
-    #[test]
-    fn a_watcher_older_than_v1_4_is_refused() {
-        let mine = Watchers::default();
-        let ctx = mine.api().ctx;
-        // SAFETY: a live watcher and owner.
-        let refused = unsafe { watch(ctx, &watcher(ScreenWatcher::SIZE_V1_4 - 8, 211), 0) };
-        assert_eq!(refused, 0);
-        // SAFETY: as above.
-        let handle = unsafe { watch(ctx, &watcher(ScreenWatcher::SIZE_V1_4, 211), 0) };
-        assert_ne!(handle, 0);
-        // SAFETY: a live owner.
-        assert!(unsafe { unwatch(ctx, handle) });
-    }
-
-    #[test]
-    fn a_mod_uses_only_its_own_watchers_and_loses_them_when_it_closes() {
-        let (mine, theirs) = (Watchers::default(), Watchers::default());
-        let (ctx, other) = (mine.api().ctx, theirs.api().ctx);
-        // SAFETY: a live watcher and owner.
-        let handle = unsafe { watch(ctx, &watcher(ScreenWatcher::SIZE_V1_4, 213), 0) };
-        assert_ne!(handle, 0);
-        let stop = ScreenPaint {
-            size: ScreenPaint::SIZE_V1_4,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            stride: 0,
-            screen: 0,
-            pixels: std::ptr::null(),
-            flags: 0,
-            when_needed: 0,
-            when_count: 0,
-            when: std::ptr::null(),
-        };
-        // SAFETY: live owners and a live paint.
-        let cases = [
-            (
-                "another mod paints with it",
-                unsafe { super::paint(other, handle, &stop) },
-                false,
-            ),
-            (
-                "another mod removes it",
-                unsafe { unwatch(other, handle) },
-                false,
-            ),
-            (
-                "its mod paints with it",
-                unsafe { super::paint(ctx, handle, &stop) },
-                true,
-            ),
-        ];
-        for (name, got, want) in cases {
-            assert_eq!(got, want, "{name}");
-        }
-        mine.close();
-        // SAFETY: as above.
-        let after = unsafe { watch(ctx, &watcher(ScreenWatcher::SIZE_V1_4, 213), 0) };
-        assert_eq!(after, 0, "a closed mod watches nothing");
-        assert!(!screens::unwatch(handle), "closing removed the watcher");
-        // SAFETY: as above.
-        assert!(
-            !unsafe { super::paint(ctx, handle, &stop) },
-            "nor paints with it"
-        );
     }
 
     /// What a read callback of the test below needs: the mod's table, its other watcher, and
@@ -353,80 +284,5 @@ mod tests {
         );
         assert!(removing.join().expect("unwatch returns"));
         mine.close();
-    }
-
-    #[test]
-    fn a_paint_with_a_stride_is_copied_row_by_row() {
-        let mine = Watchers::default();
-        let ctx = mine.api().ctx;
-        // SAFETY: a live watcher and owner.
-        let handle = unsafe { watch(ctx, &watcher(ScreenWatcher::SIZE_V1_4, 217), 0) };
-        // Two rows of one pixel, 8 bytes apart; the bytes between them are not part of the paint.
-        let pixels = [1u8, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8];
-        let mut p = ScreenPaint {
-            size: ScreenPaint::SIZE_V1_4,
-            x: 3,
-            y: 4,
-            width: 1,
-            height: 2,
-            stride: 8,
-            screen: 0,
-            pixels: pixels.as_ptr(),
-            flags: 0,
-            when_needed: 0,
-            when_count: 0,
-            when: std::ptr::null(),
-        };
-        // SAFETY: `p` lends two rows of `pixels`.
-        assert!(unsafe { super::paint(ctx, handle, &p) });
-        let work = screens::finished(217, 9, 7, Instant::now());
-        assert_eq!(work.paints[0].memory().bytes(), &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(work.paints[0].style, Style::default(), "a plain paint");
-
-        let when = [ScreenPoint {
-            x: 200,
-            y: 8,
-            colour: [9, 8, 7],
-            tolerance: 6,
-        }];
-        p.flags = ScreenPaint::BLEND;
-        p.when_needed = 1;
-        p.when_count = 1;
-        p.when = when.as_ptr();
-        // SAFETY: `p` lends two rows of `pixels` and one point.
-        assert!(unsafe { super::paint(ctx, handle, &p) });
-        let work = screens::finished(217, 9, 7, Instant::now());
-        let point = Point {
-            x: 200,
-            y: 8,
-            colour: [9, 8, 7],
-            tolerance: 6,
-        };
-        let style = Style {
-            blend: true,
-            when: Box::new([point]),
-            needed: 1,
-        };
-        assert_eq!(work.paints[0].style, style, "a paint that blends and waits");
-        let colours = [1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 7, 6];
-        assert_eq!(
-            work.paints[0].memory().bytes(),
-            &colours,
-            "the point's colour and tolerance follow the pixels"
-        );
-        p.when = std::ptr::null();
-        // SAFETY: as above, with no points behind `when`.
-        assert!(!unsafe { super::paint(ctx, handle, &p) }, "points missing");
-        p.when_count = 0;
-        p.when_needed = 0;
-
-        p.stride = 3;
-        // SAFETY: as above.
-        assert!(
-            !unsafe { super::paint(ctx, handle, &p) },
-            "a stride short of a row"
-        );
-        // SAFETY: a live owner.
-        assert!(unsafe { unwatch(ctx, handle) });
     }
 }

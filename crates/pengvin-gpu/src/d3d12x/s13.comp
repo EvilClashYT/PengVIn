@@ -1,9 +1,13 @@
 #version 460
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
 #ifndef REBASED
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_spirv_intrinsics : require
+#endif
+#include "buffer_format.glsl"
+#ifndef REBASED
 #define COMPACT [[dont_unroll]]
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
@@ -317,7 +321,7 @@ struct TypedBuf {
 };
 
 TypedBuf to_typed_buf(uvec4 d) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
 #ifndef REBASED
     if ((d.w & 0xfffu) == 0xfacu && fmt >= 75u && fmt <= 77u) {
         uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
@@ -421,7 +425,7 @@ uvec4 format_load_idxen(TypedBuf b, uint idx) {
 }
 
 void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
-    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint fmt = bufferFormat(d.w);
 #ifndef REBASED
     uint elem_bytes = (fmt >= 20u && fmt <= 22u) ? 4u :
                       (fmt >= 62u && fmt <= 64u) ? 8u :

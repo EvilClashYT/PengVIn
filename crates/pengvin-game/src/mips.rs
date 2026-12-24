@@ -1,16 +1,20 @@
 //! The mip functions run on the stream tick's thread under `g_tex_mip_lock`; the address getter and view writers on any thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::hooks::{CallSite, Function, Mips};
 use pengvin_core::gpu::streamed::{self, Content, Kind, Loaded, MipStream, Note, Plain, Range, Reader};
 use pengvin_loader::replace::{Call, Entry as Replacement, ReplaceError};
 
+mod ahead;
+mod hold;
 mod loaded;
 mod lod_scale;
+mod pace;
 mod readback;
 mod readers;
 mod residency;
@@ -27,6 +31,9 @@ pub(crate) struct State {
     slot_drop: Box<[AtomicU8]>,
     texinfo_drop: Mutex<HashMap<usize, u8>>,
     texinfo_drop_len: AtomicUsize,
+    pace: pace::Pace,
+    hold: Mutex<hold::Hold>,
+    ahead: Mutex<ahead::Ahead>,
 }
 
 impl Default for State {
@@ -42,6 +49,9 @@ impl Default for State {
                 .into_boxed_slice(),
             texinfo_drop: Mutex::default(),
             texinfo_drop_len: AtomicUsize::new(0),
+            pace: pace::Pace::default(),
+            hold: Mutex::default(),
+            ahead: Mutex::default(),
         }
     }
 }
@@ -52,6 +62,7 @@ pub(crate) struct At {
     layer: &'static dyn MipStream,
     tls_block: fn() -> Option<usize>,
     launch_lod: fn() -> Option<f32>,
+    render_room: fn(Duration) -> Option<Duration>,
     state: State,
 }
 
@@ -63,6 +74,14 @@ thread_local! {
 
 pub fn reading_levels() -> bool {
     READING.get()
+}
+
+pub fn travelling() -> bool {
+    AT.get().is_some_and(|t| locked(&t.state.ahead).travelling())
+}
+
+pub fn moving() -> f32 {
+    ahead::moving()
 }
 
 /// The top levels every streamed texture goes without: 0 full detail, 1 half its size, 2 a quarter.
@@ -616,6 +635,7 @@ pub unsafe fn install(
     m: &'static Mips,
     start: fn() -> Result<&'static dyn MipStream, String>,
     launch_lod: fn() -> Option<f32>,
+    render_room: fn(Duration) -> Option<Duration>,
 ) -> Result<usize, NotPlaced> {
     if let Some(why) = refusal(pengvin_loader::title_tls_index()) {
         return Err(NotPlaced::Refused(why));
@@ -639,6 +659,7 @@ pub unsafe fn install(
                     layer,
                     tls_block: pengvin_loader::title_tls_block,
                     launch_lod,
+                    render_room,
                     state: State::default(),
                 });
             }
@@ -677,6 +698,9 @@ fn group_of(base: usize, m: &Mips) -> Group {
         .collect();
     let calls = readers::calls(m)
         .into_iter()
+        .chain(pace::calls(m))
+        .chain(hold::calls(m))
+        .chain(ahead::calls(m))
         .map(|(name, site, with)| Call {
             name,
             at: base + site.rva,

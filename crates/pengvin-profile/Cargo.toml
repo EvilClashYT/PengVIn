@@ -21,7 +21,13 @@ pengvin-loader = { workspace = true, optional = true }
 pengvin-linux = { workspace = true, optional = true }
 
 [features]
+default = ["read"]
+read = []
 record = ["dep:iced-x86", "pengvin-probe/profiling", "dep:pengvin-loader", "dep:pengvin-linux"]
+
+[[example]]
+name = "s27_saved_laps"
+required-features = ["read"]
 
 [lints]
 workspace = true

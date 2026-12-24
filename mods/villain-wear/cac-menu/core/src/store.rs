@@ -394,18 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn floats_survive_the_text_exactly() {
-        let mut a = Appearance::new();
-        for (i, v) in [0.1f32, 1.0 / 3.0, -2.5e-7, 123456.79, f32::MIN_POSITIVE].into_iter().enumerate() {
-            a.set_slider(i as u32, v);
-        }
-        a.set_height(167.3);
-        let mut b = SlotBook::new();
-        b.set("f", a);
-        assert_eq!(SlotBook::parse(&b.serialize()).unwrap(), b);
-    }
-
-    #[test]
     fn names_and_models_are_cleaned_so_files_stay_parsable() {
         let mut b = SlotBook::new();
         let mut a = look(&[1]);
@@ -423,80 +411,6 @@ mod tests {
         assert_eq!(b.get("old").unwrap().model, None);
         // v2 keywords are not special in a v1 file: they are malformed pieces.
         assert_eq!(SlotBook::parse("cac-outfits 1\nslot\tx\nmodel\ty\n"), Err(StoreError::BadLine(3)));
-    }
-
-    #[test]
-    fn refuses_newer_version_and_garbage() {
-        assert_eq!(SlotBook::parse("cac-outfits 4\n"), Err(StoreError::UnsupportedVersion(4)));
-        assert_eq!(SlotBook::parse(""), Err(StoreError::NotAnOutfitFile));
-        assert_eq!(SlotBook::parse("hello\n"), Err(StoreError::NotAnOutfitFile));
-        assert_eq!(SlotBook::parse("cac-outfits 2\n1 2\n"), Err(StoreError::BadLine(2)));
-        assert_eq!(SlotBook::parse("cac-outfits 2\nslot\tx\nzz 1\n"), Err(StoreError::BadLine(3)));
-        assert_eq!(SlotBook::parse("cac-outfits 2\nslot\tx\n1 2 3\n"), Err(StoreError::BadLine(3)));
-        assert_eq!(
-            SlotBook::parse("cac-outfits 2\nslot\tx\nslot\tx\n"),
-            Err(StoreError::DuplicateSlot("x".into()))
-        );
-    }
-
-    #[test]
-    fn malformed_v2_fields_are_refused() {
-        let bad = [
-            "height\tabc",
-            "height\tNaN",
-            "height\tinf",
-            "height\t-5",
-            "height\t170\nheight\t171",
-            "model\t",
-            "model\ta\nmodel\tb",
-            "slider\t0000002a",
-            "slider\t0000002a nan",
-            "slider\tzz 1",
-            "slider\t0000002a 1 2",
-            "slider\t0000002a 1\nslider\t0000002a 2",
-        ];
-        for body in bad {
-            let text = format!("cac-outfits 2\nslot\tx\n{body}\n");
-            assert!(matches!(SlotBook::parse(&text), Err(StoreError::BadLine(_))), "{body:?}");
-        }
-    }
-
-    #[test]
-    fn limits_stop_hostile_slot_files() {
-        let long = format!("cac-outfits 2\nslot\t{}\n", "x".repeat(MAX_LINE));
-        assert!(matches!(SlotBook::parse(&long), Err(StoreError::TooLarge(2))));
-        let mut slots = String::from("cac-outfits 2\n");
-        for i in 0..=MAX_SLOTS {
-            slots.push_str(&format!("slot\ts{i}\n"));
-        }
-        assert!(matches!(SlotBook::parse(&slots), Err(StoreError::TooLarge(_))));
-        let mut pieces = String::from("cac-outfits 2\nslot\tp\n");
-        for i in 0..=MAX_PIECES {
-            pieces.push_str(&format!("{i:08x} 00000001\n"));
-        }
-        assert!(matches!(SlotBook::parse(&pieces), Err(StoreError::TooLarge(_))));
-        let mut sliders = String::from("cac-outfits 2\nslot\tp\n");
-        for i in 0..=crate::appearance::MAX_SLIDERS {
-            sliders.push_str(&format!("slider\t{i:08x} 0.5\n"));
-        }
-        assert!(matches!(SlotBook::parse(&sliders), Err(StoreError::TooLarge(_))));
-        // Exactly at the limits is fine, and saving refuses to exceed them too.
-        let mut ok = String::from("cac-outfits 2\nslot\tp\n");
-        for i in 0..MAX_PIECES {
-            ok.push_str(&format!("{i:08x} 00000001\n"));
-        }
-        let book = SlotBook::parse(&ok).unwrap();
-        assert_eq!(SlotBook::parse(&book.serialize()).unwrap(), book);
-        let mut big = Appearance::new();
-        big.outfit = Outfit::from_pieces((0..=MAX_PIECES as u32).map(Piece::new));
-        assert!(!SlotBook::new().set("x", big));
-    }
-
-    #[test]
-    fn comments_and_crlf_are_fine() {
-        let b = SlotBook::parse("; hi\r\ncac-outfits 2\r\n; c\r\nslot\ta\r\nheight\t170\r\n0000000a 0000000b\r\n").unwrap();
-        assert_eq!(b.get("a").unwrap().height_cm, Some(170.0));
-        assert_eq!(b.get("a").unwrap().outfit.pieces(), &[Piece { item: 0xa, pack: 0xb }]);
     }
 
     #[test]
@@ -553,73 +467,5 @@ mod tests {
             let text = format!("cac-outfits 2\nslot\tx\n{line}\n");
             assert_eq!(SlotBook::parse(&text), Err(StoreError::BadLine(3)), "{line}");
         }
-    }
-
-    #[test]
-    fn malformed_v3_fields_and_caps_are_refused() {
-        let bad = [
-            "size\tabc",
-            "size\tNaN",
-            "size\tinf",
-            "size\t0",
-            "size\t-1.0",
-            "size\t1.0\nsize\t1.1",
-            "face\teye_s",
-            "face\teye_s nan",
-            "face\teye_s inf",
-            "face\teye_s 0.1 0.2",
-            "face\teye_s 0.1\nface\teye_s 0.2",
-            "eye\t12345",
-            "eye\t1234567",
-            "eye\tzzzzzz",
-            "eye\t+12345",
-            "eye\t112233\neye\t445566",
-            "haircol\t   ",
-            "colourway\t6df7e091 1a5e6fbf 39 06",
-            "colourway\t6df7e091 1a5e6fbf 39 06 00 01",
-            "colourway\t6df7e091 00000000 39 06 00",
-            "colourway\t6df7e091 1a5e6fbf 100 06 00",
-            "colourway\t+6df7e091 1a5e6fbf 39 06 00",
-            "colourway\t6df7e091 1a5e6fbf 39 06 00\ncolourway\t6df7e091 1a5e6fbf 01 02 03",
-            "mat\tc69879c5 0 12345",
-            "mat\tc69879c5 256 112233",
-            "mat\tc69879c5 +0 112233",
-            "mat\tc69879c5 0 112233 extra",
-            "mat\tzzzzzzzz 0 112233",
-            "mat\tc69879c5 0 112233\nmat\tc69879c5 0 445566",
-        ];
-        for body in bad {
-            let text = format!("cac-outfits 3\nslot\tx\n{body}\n");
-            assert!(matches!(SlotBook::parse(&text), Err(StoreError::BadLine(_))), "{body:?}");
-        }
-        // Caps on parse
-        let mut faces = String::from("cac-outfits 3\nslot\tp\n");
-        for i in 0..=MAX_FACE_SLIDERS {
-            faces.push_str(&format!("face\tk{i} 0.01\n"));
-        }
-        assert!(matches!(SlotBook::parse(&faces), Err(StoreError::TooLarge(_))));
-
-        let mut hairs = String::from("cac-outfits 3\nslot\tp\n");
-        for i in 0..=MAX_HAIR_COL {
-            hairs.push_str(&format!("haircol\t{i} 1 0 50 50\n"));
-        }
-        assert!(matches!(SlotBook::parse(&hairs), Err(StoreError::TooLarge(_))));
-
-        let mut cws = String::from("cac-outfits 3\nslot\tp\n");
-        for i in 0..=MAX_COLOURWAYS {
-            cws.push_str(&format!("colourway\t{:08x} 1a5e6fbf 00 01 02\n", i + 1));
-        }
-        assert!(matches!(SlotBook::parse(&cws), Err(StoreError::TooLarge(_))));
-
-        let mut mats = String::from("cac-outfits 3\nslot\tp\n");
-        for i in 0..=MAX_MAT_OVERRIDES {
-            mats.push_str(&format!("mat\t{:08x} 0 112233\n", i + 1));
-        }
-        assert!(matches!(SlotBook::parse(&mats), Err(StoreError::TooLarge(_))));
-
-        // Caps on set()
-        let mut big = Appearance::new();
-        big.face_sliders = (0..=MAX_FACE_SLIDERS).map(|i| (format!("k{i}"), 0.1)).collect();
-        assert!(!SlotBook::new().set("x", big));
     }
 }

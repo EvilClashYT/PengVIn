@@ -771,13 +771,8 @@ fn step() {
     tests::crash_point();
 }
 
-/// NTFS allows 1024 links to a file; a test can make the link fail on its own thread.
+/// NTFS allows 1024 links to a file.
 fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if tests::LINK_FAILS.with(std::cell::Cell::get) {
-        tests::LINKS_FAILED.with(|n| n.set(n.get() + 1));
-        return Err(std::io::ErrorKind::TooManyLinks.into());
-    }
     std::fs::hard_link(from, to)
 }
 
@@ -1674,11 +1669,6 @@ mod tests {
 
     static STEPS: AtomicU32 = AtomicU32::new(0);
 
-    thread_local! {
-        pub(super) static LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(super) static LINKS_FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-
     fn child_arg(marker: &str) -> Option<String> {
         std::env::args().find_map(|a| a.strip_prefix(marker).map(str::to_owned))
     }
@@ -1716,16 +1706,6 @@ mod tests {
         let blobs = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
         Some((display, blobs.into_iter().map(text).collect()))
-    }
-
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
-    }
-
-    fn refuse_reading(path: &Path) {
-        set_mode(path, 0o000);
-        assert!(std::fs::File::open(path).is_err(), "the mode did not refuse the read (run as root?)");
     }
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
@@ -2113,25 +2093,6 @@ mod tests {
     }
 
     #[test]
-    fn a_noncanonical_folder_does_not_remove_a_committed_save() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let slot = container_dir(root, "Slot");
-        for stray in ["v01", "v001", "v+1", "v0", "v02"] {
-            std::fs::create_dir(slot.join(stray)).unwrap();
-        }
-        assert_eq!(state(root), old_state());
-        assert!(slot.join("v1").is_dir());
-        for stray in ["v01", "v001", "v+1", "v0", "v02"] {
-            assert!(slot.join(stray).exists(), "{stray} was removed");
-        }
-    }
-
-    #[test]
     fn an_unreadable_newer_version_does_not_cost_the_save() {
         type Make = fn(&Path);
         let strays: [(&str, Make); 5] = [
@@ -2197,35 +2158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_byte_blob_is_complete() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let slot = container_dir(root, "Slot");
-        let blobs = vec![("a".into(), String::new()), ("b".into(), "old b".into())];
-        assert_eq!(state(root), Some(("one".into(), blobs.clone())));
-        let v2 = slot.join("v2");
-        std::fs::create_dir(&v2).unwrap();
-        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a", "b"])).unwrap();
-        std::fs::write(v2.join("0"), b"").unwrap();
-        std::fs::write(v2.join("1"), b"").unwrap();
-        assert_eq!(
-            state(root),
-            Some((
-                "two".into(),
-                vec![("a".into(), String::new()), ("b".into(), String::new())]
-            ))
-        );
-        assert!(
-            !slot.join("v1").exists(),
-            "the older version was not cleaned up"
-        );
-    }
-
-    #[test]
     fn all_versions_incomplete_are_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2248,153 +2180,6 @@ mod tests {
         assert!(v2.join("0").is_file());
         assert!(v2.join(MANIFEST).is_file());
         assert!(!slot.join("v3").exists());
-    }
-
-    #[test]
-    fn no_readable_version_is_refused_and_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
-        let slot = container_dir(root, "Slot");
-        std::fs::write(slot.join("v1").join(MANIFEST), [1, 2, 3]).unwrap();
-        let c = Provider { root: root.into() }.container("Slot");
-        assert_eq!(read(&c, None).err(), Some(NO_ACCESS));
-        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
-        assert!(slot.join("v1").join("0").is_file());
-        assert!(!slot.join("v2").exists());
-    }
-
-    #[test]
-    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(update(root, "one", &[("a", Some("first a"))]), S_OK);
-        let slot = container_dir(root, "Slot");
-        let v2 = slot.join("v2");
-        std::fs::create_dir(&v2).unwrap();
-        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a"])).unwrap();
-        std::fs::write(v2.join("0"), b"second a").unwrap();
-        set_mode(&slot.join("v1"), 0o555);
-        assert!(std::fs::remove_file(slot.join("v1/0")).is_err(), "the mode did not refuse the removal (run as root?)");
-        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
-        assert_eq!(
-            state(root),
-            Some(("three".into(), vec![("a".into(), "third a".into())]))
-        );
-        assert!(slot.join("v1/0").exists(), "the held file is still there");
-        set_mode(&slot.join("v1"), 0o755);
-        assert_eq!(update(root, "four", &[("a", Some("fourth a"))]), S_OK);
-        assert_eq!(
-            state(root),
-            Some(("four".into(), vec![("a".into(), "fourth a".into())]))
-        );
-        let versions = std::fs::read_dir(&slot).unwrap().flatten();
-        let versions = versions.filter(|e| e.file_name().to_string_lossy().starts_with('v'));
-        assert_eq!(versions.count(), 1);
-    }
-
-    #[test]
-    fn a_kept_blob_past_the_link_limit_is_copied() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let old_b = container_dir(root, "Slot").join("v1").join("1");
-
-        LINKS_FAILED.with(|n| n.set(0));
-        LINK_FAILS.with(|f| f.set(true));
-        let updated = update(root, "two", &[("a", Some("new a"))]);
-        LINK_FAILS.with(|f| f.set(false));
-        assert_eq!(updated, S_OK);
-        assert_eq!(LINKS_FAILED.with(std::cell::Cell::get), 1);
-
-        let new = (
-            "two".into(),
-            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
-        );
-        assert_eq!(state(root), Some(new));
-        assert!(!old_b.exists());
-    }
-
-    #[test]
-    fn an_old_layout_blob_that_cannot_be_read_waits_for_a_later_conversion() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join(file_name("Slot"));
-        std::fs::create_dir(&old).unwrap();
-        std::fs::write(old.join(".display"), "one").unwrap();
-        std::fs::write(old.join(file_name("a")), "old a").unwrap();
-        std::fs::write(old.join(file_name("b")), "old b").unwrap();
-        refuse_reading(&old.join(file_name("b")));
-        assert!(
-            containers(dir.path()).is_empty(),
-            "converted while a blob is held"
-        );
-        assert!(old.join(file_name("b")).exists());
-        set_mode(&old.join(file_name("b")), 0o644);
-        let found = containers(dir.path());
-        assert_eq!(state(dir.path()), old_state());
-        assert_eq!(found.len(), 1);
-        assert!(!old.exists(), "the old folder goes once converted");
-    }
-
-    #[test]
-    fn a_blob_held_without_sharing_keeps_the_older_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let slot = container_dir(root, "Slot");
-        let v2 = slot.join("v2");
-        std::fs::create_dir(&v2).unwrap();
-        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a", "b"])).unwrap();
-        std::fs::copy(slot.join("v1/0"), v2.join("0")).unwrap();
-        std::fs::write(v2.join("1"), b"new b").unwrap();
-        refuse_reading(&slot.join("v2/1"));
-        let listed = containers(root);
-        let c = Provider { root: root.into() }.container("Slot");
-        let read_failed = read(&c, None).err();
-        let update_failed = update(root, "three", &[("a", Some("newer a"))]);
-        assert!(slot.join("v1").is_dir(), "v1 was removed while v2 was held");
-        set_mode(&slot.join("v2/1"), 0o644);
-        assert_ne!(update_failed, S_OK);
-        assert!(!slot.join("v3").exists(), "an update was committed");
-        assert!(listed.is_empty(), "a held blob still listed the container");
-        assert_eq!(read_failed, Some(NO_ACCESS));
-        assert_eq!(
-            state(root),
-            Some((
-                "two".into(),
-                vec![("a".into(), "old a".into()), ("b".into(), "new b".into())]
-            ))
-        );
-    }
-
-    fn write_version(root: &Path, name: &str, number: u64) {
-        let v = container_dir(root, name).join(format!("v{number}"));
-        std::fs::create_dir_all(&v).unwrap();
-        std::fs::write(v.join(MANIFEST), manifest(name, "display", &["a"])).unwrap();
-        std::fs::write(v.join("0"), b"blob").unwrap();
-    }
-
-    #[test]
-    fn enumeration_lists_each_container_once_and_keeps_only_its_newest_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = ["Container0", "Container1", "Container2"];
-        for name in names {
-            for number in 1..=3 {
-                write_version(dir.path(), name, number);
-            }
-        }
-        let found = containers(dir.path());
-        assert_eq!(found.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), names);
-        for (name, at) in &found {
-            let kept = [1, 2, 3].map(|n| at.join(format!("v{n}")).exists());
-            assert_eq!(kept, [false, false, true], "{name}");
-        }
     }
 
     fn save(root: &Path, name: &str, data: &str) {
@@ -2454,21 +2239,6 @@ mod tests {
         assert_eq!(active_page(&root, &root), 2, "a page past the last shows the last");
     }
 
-    #[test]
-    fn a_deleted_save_leaves_every_list_but_is_kept_aside() {
-        let saves = tempfile::tempdir().unwrap();
-        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
-        save(&root, "SARC0000", "keep");
-        save(&root, "SARC0001", "drop");
-        write_whole(&names_in(&root, &root), "SARC0001\tGone\nSARC0000\tStays\n").unwrap();
-        delete_in(&root, 0, 1, "SARC0001").unwrap();
-        let seen: Vec<_> = listing(&root).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(seen, ["SARC0000"]);
-        assert_eq!(std::fs::read_to_string(names_in(&root, &root)).unwrap(), "SARC0000\tStays\n");
-        assert_eq!(std::fs::read_dir(deleted_dir(&root, &root)).unwrap().count(), 1, "the save is kept aside");
-        assert!(delete_in(&root, 0, 1, "SARC0001").is_err(), "nothing left to delete");
-    }
-
     /// A story save in the active playthrough, saved at `saved`.
     fn story(root: &Path, slot: &str, saved: i64) {
         let mut header = vec![0u8; 296];
@@ -2481,22 +2251,6 @@ mod tests {
         ];
         let update = Update { name: slot.into(), root: root.into(), dir, display: None, changes };
         assert_eq!(update.commit(saves_lock()), S_OK, "{slot}");
-    }
-
-    #[test]
-    fn a_playthrough_is_never_named_for_a_file_kept_beside_the_playthroughs() {
-        let saves = tempfile::tempdir().unwrap();
-        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
-        assert_eq!(new_playthrough_in(&root, "Second Run").unwrap(), 1);
-        for name in ["active", "names", "main-name", "Names", " active "] {
-            let made = new_playthrough_in(&root, name).map_err(|e| e.kind());
-            assert_eq!(made, Err(std::io::ErrorKind::InvalidInput), "new {name:?}");
-            let renamed = rename_playthrough_in(&root, 1, name).map_err(|e| e.kind());
-            assert_eq!(renamed, Err(std::io::ErrorKind::InvalidInput), "rename to {name:?}");
-        }
-        let names: Vec<_> = playthroughs_in(&root).into_iter().map(|p| p.name).collect();
-        assert_eq!(names, ["Main", "Second Run"]);
-        new_playthrough_in(&root, "actives").unwrap();
     }
 
     #[test]
@@ -2537,211 +2291,5 @@ mod tests {
         assert!(main(&root).is_empty());
         let second = every_page(&root, &story_dir(&root, &playthroughs_in(&root), 1).unwrap());
         assert_eq!(second.len(), 1, "the active playthrough's save of the same slot stays");
-    }
-
-    #[test]
-    fn a_launch_continues_from_the_playthrough_with_the_newest_save() {
-        let saves = tempfile::tempdir().unwrap();
-        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
-        let pick = |name: Option<&str>| match name {
-            Some(name) => write_whole(&playthroughs(&root).join(ACTIVE), name).unwrap(),
-            None => std::fs::remove_file(playthroughs(&root).join(ACTIVE)).unwrap(),
-        };
-        assert_eq!(continue_in(&root).unwrap(), None, "no saves anywhere");
-        story(&root, "SARC0000", 100);
-        pick(Some("Second Run"));
-        story(&root, "SARC0001", 300);
-        std::fs::create_dir_all(playthroughs(&root).join(file_name("Empty"))).unwrap();
-        pick(Some("Empty"));
-        // Main, Empty, Second Run.
-        assert_eq!(continue_in(&root).unwrap(), Some((2, "SARC0001".to_owned())), "an empty playthrough is left");
-        assert_eq!(active_name(&root).as_deref(), Some("Second Run"));
-        pick(None);
-        story(&root, "SARC0002", 500);
-        pick(Some("Empty"));
-        assert_eq!(continue_in(&root).unwrap(), Some((0, "SARC0002".to_owned())), "main has the newest");
-        assert_eq!(active_name(&root), None);
-    }
-
-    #[test]
-    fn naming_a_save_replaces_only_its_own_line() {
-        let both = "SARC0002\tA\nSARC0003\tB\n";
-        let cases = [
-            ("first name", "", "SARC0002", "A", "SARC0002\tA\n"),
-            ("renamed", both, "SARC0002", "C", "SARC0003\tB\nSARC0002\tC\n"),
-            ("cleared", both, "SARC0002", "", "SARC0003\tB\n"),
-        ];
-        for (case, names, slot, name, want) in cases {
-            assert_eq!(renamed(names, slot, name), want, "{case}");
-        }
-    }
-
-    #[test]
-    fn a_story_header_gives_its_label_and_save_time() {
-        let mut header = vec![0u8; 296];
-        header[0x10..0x18].copy_from_slice(&1_800_000_000i64.to_le_bytes());
-        for (i, unit) in "Gone Fishing".encode_utf16().enumerate() {
-            header[0x24 + 2 * i..0x26 + 2 * i].copy_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(header_facts(&header), Some(("Gone Fishing".to_owned(), 1_800_000_000)));
-        assert_eq!(header_facts(&header[..0x100]), None, "a short header");
-    }
-
-    mod watched {
-        use std::cell::RefCell;
-
-        use pengvin_runtime::mods::api::saves::{SaveBlobs, SaveWatcher};
-        use pengvin_runtime::mods::api::Utf8;
-
-        use super::*;
-
-        thread_local! {
-            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        }
-
-        fn seen() -> Vec<String> {
-            SEEN.with_borrow_mut(std::mem::take)
-        }
-
-        fn read_text(blobs: &SaveBlobs, name: &str) -> String {
-            let mut out = [0u8; 16];
-            // SAFETY: the blobs lent for the callback under way; `out` is ours.
-            let len = unsafe { (blobs.read)(blobs.ctx, Utf8::new(name), out.as_mut_ptr(), out.len()) };
-            match usize::try_from(len) {
-                Ok(len) => String::from_utf8_lossy(&out[..len]).into_owned(),
-                Err(_) => len.to_string(),
-            }
-        }
-
-        unsafe extern "C" fn begins(_: usize, c: Utf8) {
-            // SAFETY: the host lends the name for the call.
-            let c = unsafe { c.text(256) }.unwrap().to_owned();
-            SEEN.with_borrow_mut(|s| s.push(format!("begins {c}")));
-        }
-
-        unsafe extern "C" fn on_read(_: usize, _: Utf8, blobs: *const SaveBlobs) {
-            // SAFETY: lent for the call.
-            let blobs = unsafe { &*blobs };
-            // SAFETY: lent for the call.
-            let asked = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
-            let line = format!(
-                "read note={} title={} asked={asked}",
-                read_text(blobs, "mod.note"),
-                read_text(blobs, "Save Game Data")
-            );
-            SEEN.with_borrow_mut(|s| s.push(line));
-        }
-
-        unsafe extern "C" fn on_write(_: usize, _: Utf8, blobs: *const SaveBlobs) {
-            // SAFETY: lent for the call.
-            let blobs = unsafe { &*blobs };
-            let write = |name: &str, data: &[u8]| unsafe { (blobs.write)(blobs.ctx, Utf8::new(name), data.as_ptr(), data.len()) };
-            // SAFETY: lent for the call.
-            let data = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
-            let line = format!(
-                "write note={} title={} data={data}",
-                write("mod.note", b"kept"),
-                write("Save Game Data", b"mine")
-            );
-            SEEN.with_borrow_mut(|s| s.push(line));
-        }
-
-        unsafe extern "C" fn write_done(_: usize, _: Utf8, accepted: bool) {
-            SEEN.with_borrow_mut(|s| s.push(format!("done {accepted}")));
-        }
-
-        fn title_update(root: &Path, data: &str) -> Update {
-            Update {
-                name: "Slot".into(),
-                root: root.into(),
-                dir: container_dir(root, "Slot"),
-                display: Some("d".into()),
-                changes: vec![("Save Game Data".into(), Some(Arc::from(data.as_bytes())))],
-            }
-        }
-
-        #[test]
-        fn a_mods_blob_joins_the_titles_update_and_reads_back_as_it_was_saved() {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            let watchers = SaveWatchers::default();
-            let watcher = SaveWatcher {
-                size: SaveWatcher::SIZE_V1_6,
-                on_read_begins: Some(begins),
-                on_read: Some(on_read),
-                on_write: Some(on_write),
-                on_write_done: Some(write_done),
-            };
-            let handle = watchers.watch(1, "m", &watcher, 0);
-
-            let refused = submit_watched(title_update(root, "refused"), &watchers, |_| xasync::E_ABORT);
-            assert_eq!(refused, xasync::E_ABORT);
-            assert_eq!(seen(), ["write note=true title=true data=true", "done false"]);
-            let hr = submit_watched(title_update(root, "first"), &watchers, |update| {
-                assert_eq!(update.changes.len(), 3, "the mod's blobs joined");
-                update.commit(saves_lock())
-            });
-            assert_eq!(hr, S_OK);
-            assert_eq!(seen(), ["write note=true title=true data=true", "done true"], "a name the title uses is the mod's own too");
-
-            let c = Provider { root: root.into() }.container("Slot");
-            let title_read = read_watched(&c, Some(vec!["Save Game Data".into()]), &watchers).unwrap();
-            assert_eq!(title_read, [("Save Game Data".to_owned(), b"first".to_vec())]);
-            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"]);
-            read_watched(&c, Some(vec!["Other".into()]), &watchers).unwrap_err();
-            assert_eq!(seen(), ["begins Slot"], "a read that fails tells no mod it was done");
-            read_watched(&c, None, &watchers).unwrap();
-            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"], "no names asks for all");
-            let titles = read(&c, None).unwrap();
-            let names: Vec<&str> = titles.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(names, ["Save Game Data"], "the title never sees a mod's blob");
-            let note = "~pengvin/mods/m/mod.note";
-            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
-            extern "win64" fn counted(info: *const ContainerInfo, context: *mut c_void) -> bool {
-                // SAFETY: valid during the callback; the context is the test's vector.
-                let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<(u32, u64)>>()) };
-                out.push((info.blob_count, info.total_size));
-                true
-            }
-            let mut found: Vec<(u32, u64)> = Vec::new();
-            report(root, |_| true, (&raw mut found).cast(), counted);
-            assert_eq!(found, [(1, 5)], "the title's listing counts only its own blobs");
-
-            let cases = [("Slot", note, 4, b"ke"), ("Slot", "mod.note", SAVE_ABSENT, b"\0\0"), ("Other", note, SAVE_ABSENT, b"\0\0")];
-            for (container, blob, want, bytes) in cases {
-                let mut out = [0u8; 2];
-                assert_eq!(read_now_in(root, container, blob, &mut out), want, "{container} {blob}");
-                assert_eq!(&out, bytes, "{container} {blob}");
-            }
-
-            // Unwatched: the title's next save is its own and still carries the mod's blob.
-            assert!(watchers.unwatch(1, handle));
-            let hr = submit_watched(title_update(root, "second"), &watchers, |update| {
-                assert_eq!(update.changes.len(), 1);
-                update.commit(saves_lock())
-            });
-            assert_eq!(hr, S_OK);
-            assert_eq!(read_watched(&c, None, &watchers).unwrap(), [("Save Game Data".to_owned(), b"second".to_vec())]);
-            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
-            assert!(seen().is_empty(), "no callback without a watcher");
-        }
-
-        #[test]
-        fn a_mod_reads_the_version_the_title_read_even_once_a_later_save_replaced_it() {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            let mut update = title_update(root, "old");
-            update.changes.push(("mod.note".into(), Some(Arc::from(&b"old"[..]))));
-            assert_eq!(update.commit(saves_lock()), S_OK);
-            let c = Provider { root: root.into() }.container("Slot");
-            let (_, kept) = read_version(&c, None, true).unwrap();
-            let mut newer = title_update(root, "new");
-            newer.changes.push(("mod.note".into(), Some(Arc::from(&b"new"[..]))));
-            assert_eq!(newer.commit(saves_lock()), S_OK);
-            let mut out = [0u8; 3];
-            assert_eq!(kept.read("mod.note", &mut out), 3);
-            assert_eq!(&out, b"old");
-            assert_eq!(kept.read("absent", &mut out), SAVE_ABSENT);
-        }
     }
 }

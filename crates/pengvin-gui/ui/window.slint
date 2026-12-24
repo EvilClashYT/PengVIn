@@ -1,4 +1,4 @@
-import { Ink, IconButton } from "kit.slint";
+import { Ink, Locale, IconButton } from "kit.slint";
 
 export enum WindowAction { minimize, toggle-maximize, close }
 
@@ -64,16 +64,16 @@ export component TitleBar inherits Rectangle {
         width: self.preferred-width; height: self.preferred-height;
         spacing: Ink.space-1;
         WindowButton {
-            icon: "minus"; accessible-label: "Minimize";
+            icon: "minus"; accessible-label: Locale.t("Minimize");
             activate => { root.action(WindowAction.minimize); }
         }
         WindowButton {
             icon: Ink.window-maximized ? "squares" : "square";
-            accessible-label: Ink.window-maximized ? "Restore" : "Maximize";
+            accessible-label: Ink.window-maximized ? Locale.t("Restore") : Locale.t("Maximize");
             activate => { root.action(WindowAction.toggle-maximize); }
         }
         WindowButton {
-            icon: "x"; accessible-label: "Close window";
+            icon: "x"; accessible-label: Locale.t("Close window");
             activate => { root.action(WindowAction.close); }
         }
     }

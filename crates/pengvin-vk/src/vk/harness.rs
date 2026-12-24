@@ -82,9 +82,11 @@ impl Runner {
     }
 
     fn build(&self, spirv: &[u32], lanes: u32, layout: VkPipelineLayout, flags: VkFlags) -> Result<VkPipeline, VkError> {
-        let size = self.ctx.subgroup(VK_SHADER_STAGE_COMPUTE_BIT, lanes)
-            .ok_or_else(|| VkError::Unsupported(format!("compute subgroups of {lanes} lanes")))?;
-        self.ctx.compute_variant(spirv, layout, VK_NULL_HANDLE, flags, Some(size))
+        let size = self.ctx.subgroup(VK_SHADER_STAGE_COMPUTE_BIT, lanes);
+        if size.is_none() && !self.ctx.subgroups.fixed(lanes) {
+            return Err(VkError::Unsupported(format!("compute subgroups of {lanes} lanes")));
+        }
+        self.ctx.compute_variant(spirv, layout, VK_NULL_HANDLE, flags, size)
     }
 
     fn inputs(&self, seen: &[Seen], stages: VkFlags) -> Result<PushLayout, VkError> {

@@ -143,6 +143,9 @@
         cargoBuildFlags = [
           "-p"
           "pengvin"
+          "--no-default-features"
+          "--features"
+          "launcher"
         ];
         doCheck = false;
 

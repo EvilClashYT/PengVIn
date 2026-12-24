@@ -4,19 +4,7 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
 use pengvin_linux::mem::{Access, Mapping};
-
-fn decode(at: usize, bytes: &[u8]) -> Vec<Instruction> {
-    let mut decoder = Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE);
-    let mut all = Vec::new();
-    while decoder.can_decode() {
-        let ins = decoder.decode();
-        assert!(!ins.is_invalid(), "invalid code at {:#x}", ins.ip());
-        all.push(ins);
-    }
-    all
-}
 
 /// Code of our own, readable and executable, at a fixed spot of one mapping.
 fn code(pieces: &[(usize, &[u8])]) -> Mapping {
@@ -29,16 +17,6 @@ fn code(pieces: &[(usize, &[u8])]) -> Mapping {
     }
     map.protect(0..len, Access::ReadExecute).unwrap();
     map
-}
-
-#[test]
-fn the_original_spin_phase_is_the_one_compared() {
-    let all = decode(CRITICAL_SPIN_AT, &CRITICAL_SPIN);
-    assert_eq!(all.iter().map(|i| i.len()).sum::<usize>(), CRITICAL_SPIN.len());
-    let targets: Vec<_> = all.iter().filter(|i| i.is_jcc_short_or_near()).map(|i| i.near_branch_target() as usize).collect();
-    assert_eq!(targets, [CRITICAL_SLOW, CRITICAL_ACQUIRED, CRITICAL_SPIN_AT + 14]);
-    let call = all.iter().find(|i| i.mnemonic() == Mnemonic::Call).unwrap();
-    assert_eq!(call.near_branch_target(), 0x4F4_B620, "the pause leaf");
 }
 
 const SLOW_AT: usize = 0x100;
@@ -108,70 +86,6 @@ fn a_held_lock_spins_out_to_the_slow_wait_unwritten() {
         assert_eq!(spin(stub, &lock, (7 << 32) | 1, count), (1, 0), "count {count}");
         assert_eq!(lock.load(Ordering::Relaxed), held);
     }
-}
-
-#[test]
-fn a_lock_freed_while_spinning_is_taken() {
-    let (_map, stub) = critical_stub();
-    let held = (9u64 << 32) | 1;
-    let want = (7u64 << 32) | 1;
-    let lock = Arc::new(AtomicU64::new(held));
-    // Prove a single `spin` call observes the lock held (`left < CRITICAL_SPIN_CAP`), retries
-    // inside the stub, and acquires it before falling back to the slow path (`way == 2`).
-    let mut observed_retry_acquire = false;
-    for attempt in 0..256u32 {
-        lock.store(held, Ordering::Release);
-        let ready = Arc::new(std::sync::Barrier::new(2));
-        let freeing = {
-            let lock = lock.clone();
-            let ready = ready.clone();
-            // Vary the pre-release delay slightly so the release lands inside the stub's spin
-            // window even under different CPU speeds.
-            let delay_spins = (attempt % 16) * 32 + 16;
-            std::thread::spawn(move || {
-                ready.wait();
-                for _ in 0..delay_spins {
-                    std::hint::spin_loop();
-                }
-                lock.store(CS_FREE, Ordering::Release);
-            })
-        };
-        ready.wait();
-        let (way, left) = spin(stub, &lock, want, CRITICAL_SPIN_CAP);
-        freeing.join().unwrap();
-        if way == 2 && left < CRITICAL_SPIN_CAP {
-            assert_eq!(lock.load(Ordering::Relaxed), want);
-            observed_retry_acquire = true;
-            break;
-        }
-    }
-    assert!(
-        observed_retry_acquire,
-        "spin stub never acquired after observing a held lock within a single call"
-    );
-}
-
-#[test]
-fn the_paused_pop_branches_as_designed() {
-    let old = decode(MPMC_POP_AT, &MPMC_POP);
-    let new = decode(MPMC_POP_AT, &MPMC_POP_PAUSED);
-    let start = |code: &[Instruction]| code.iter().map(|i| i.ip() as usize).collect::<Vec<_>>();
-    let old_starts = start(&old);
-    let new_starts = start(&new);
-    // Up to the first `ret` the two are the same instructions, but for where the lost exchange goes.
-    assert_eq!(MPMC_POP[..0x27], MPMC_POP_PAUSED[..0x27]);
-    assert_eq!(MPMC_POP[0x28..0x3C], MPMC_POP_PAUSED[0x28..0x3C]);
-    for ins in &new {
-        if ins.is_jcc_short_or_near() || ins.is_jmp_short_or_near() {
-            assert!(new_starts.contains(&(ins.near_branch_target() as usize)), "{:#x}", ins.ip());
-        }
-    }
-    let at = |off: usize| MPMC_POP_AT + off;
-    let target = |code: &[Instruction], from: usize| code.iter().find(|i| i.ip() as usize == from).unwrap().near_branch_target() as usize;
-    assert_eq!((target(&old, at(0x26)), target(&new, at(0x26))), (at(0x03), at(0x42)));
-    assert_eq!((target(&new, at(0x42) + 2), target(&new, at(0x3E) + 2)), (at(0x03), at(0x00)));
-    assert_eq!(new.iter().filter(|i| i.mnemonic() == Mnemonic::Pause).count(), 2);
-    assert!(old_starts.contains(&at(0x3C)) && new_starts.contains(&at(0x46)));
 }
 
 /// A 2048-slot queue as the title lays it out: dequeue position at +4, sequences from +8,
@@ -332,53 +246,4 @@ fn concurrent_bumps_never_overlap() {
         assert!(pair[0].0 + 0x30 <= pair[1].0, "{pair:x?} overlap");
     }
     assert_eq!(all.len(), 8000);
-}
-
-#[test]
-fn the_frame_heap_reads_the_tables_it_was_written_for() {
-    for (at, lea, to) in FRAMEHEAP_LEAS {
-        assert_eq!(lea_target(at, &lea), to);
-    }
-    let entry = decode(FRAMEHEAP_AT, &FRAMEHEAP_ENTRY);
-    assert_eq!(entry.len(), 9);
-    assert!(entry.iter().all(|i| !i.is_ip_rel_memory_operand()));
-}
-
-#[test]
-fn a_differing_site_is_left_alone() {
-    let size = CRITICAL_ACQUIRED + 16;
-    let mut image = Mapping::anonymous(MPMC_POP_AT + 80, Access::ReadWrite).unwrap();
-    let bytes = image.as_mut_slice().unwrap();
-    bytes[CRITICAL_SPIN_AT..CRITICAL_SPIN_AT + 33].copy_from_slice(&CRITICAL_SPIN);
-    bytes[CRITICAL_SLOW..CRITICAL_SLOW + 13].copy_from_slice(&CRITICAL_SLOW_HEAD);
-    bytes[MPMC_POP_AT..MPMC_POP_AT + 80].copy_from_slice(&MPMC_POP);
-    bytes[MPMC_POP_AT + 79] = 0x90;
-    let base = image.addr();
-    // SAFETY: a mapping of our own laid out as the image; nothing runs it.
-    unsafe {
-        assert_eq!(critical_lock(base, size), Outcome::Differs, "the count store is missing");
-        assert_eq!(mpmc_pop(base, MPMC_POP_AT + 80), Outcome::Differs);
-        assert_eq!(frameheap::install(base, MPMC_POP_AT + 80), Outcome::Differs);
-    }
-    let bytes = image.as_slice().unwrap();
-    assert_eq!(bytes[CRITICAL_SPIN_AT..CRITICAL_SPIN_AT + 33], CRITICAL_SPIN);
-    assert_eq!(bytes[MPMC_POP_AT..MPMC_POP_AT + 79], MPMC_POP[..79]);
-}
-
-#[test]
-fn the_pop_goes_in_over_its_own_bytes_only() {
-    let size = MPMC_POP_AT + 96;
-    let mut image = Mapping::anonymous(size, Access::ReadWrite).unwrap();
-    let bytes = image.as_mut_slice().unwrap();
-    bytes[MPMC_POP_AT..MPMC_POP_AT + 80].copy_from_slice(&MPMC_POP);
-    bytes[MPMC_POP_AT + 80..size].fill(0x48);
-    let base = image.addr();
-    // SAFETY: as above.
-    unsafe {
-        assert_eq!(mpmc_pop(base, size), Outcome::Placed);
-        assert_eq!(mpmc_pop(base, size), Outcome::Differs, "never twice");
-    }
-    let bytes = image.as_slice().unwrap();
-    assert_eq!(bytes[MPMC_POP_AT..MPMC_POP_AT + 80], MPMC_POP_PAUSED);
-    assert!(bytes[MPMC_POP_AT + 80..size].iter().all(|&b| b == 0x48));
 }

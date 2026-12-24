@@ -72,7 +72,7 @@ fn print_errors(title: &str, tally: &Tally) {
 }
 
 fn main() {
-    let mut dump_dir = PathBuf::from("/mnt/Games/pengvin-data/pso-dump");
+    let mut dump_dir = PathBuf::from("pso-dump");
     let mut limit: Option<usize> = None;
     let mut no_val = false;
     let mut emit: Option<PathBuf> = None;

@@ -8,10 +8,11 @@ use pengvin_core::measurement::rush_hour::{
 use pengvin_core::measurement::view::{Scene, View, distance};
 use pengvin_mod::input::{PAD_A, PAD_LEFT_SHOULDER, PAD_Y, Pad};
 use pengvin_probe::Mutex;
+use pengvin_probe::facts::RouteStep;
 
 use super::downtown::{self, Spawning};
 use super::flight::{BENCHMARK_CLOCK, BENCHMARK_WEATHER};
-use super::{DENSITY, Ped, World, call, cells, f, flag, seat, vector, vehicle_of};
+use super::{DENSITY, Ped, World, call, cells, f, flag, vector, vehicle_of};
 use crate::script_hook::{Native, Natives, rendered_camera};
 
 mod gear;
@@ -30,9 +31,15 @@ const FAST_KMH: f32 = 300.;
 const FAST_SECONDS: u32 = 12;
 const CAR: [f32; 3] = [-792.8, -17.5, 2.15];
 const DOOR: [f32; 3] = [-794.45, -17.35, 2.2];
+const ENTER: f32 = 13.35;
+const ENTER_REACH: f32 = 1.8;
 const DEPARTURE: f32 = DRIVE as f32 - 0.2;
+const ENTRY_GRACE: f32 = 1.5;
 const PARK: f32 = EXIT as f32 - 0.4;
 const STOP: [f32; 3] = [-446.9, -149., 2.2];
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+// A weapon task that never ends must be given up while the player's own sidearm can still replace the pistol.
+const _: () = assert!(downtown::TASK_WAIT.as_secs() < LOAD_WAIT.as_secs());
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAD: Mutex<Option<Pad>> = Mutex::new(None);
@@ -474,9 +481,10 @@ impl Driver {
 fn drive(n: &Natives<'_>, car: Ped, t: f32, at: [f32; 3], target: Point) -> (f32, f32) {
     let [a, b] = car;
     let [vx, vy] = target.velocity;
-    let dx = (target.at[0] - at[0]) * 3.;
-    let dy = (target.at[1] - at[1]) * 3.;
-    let correction = 1. / (dx.hypot(dy) / 8.).max(1.);
+    let [x, y] = pursue(
+        [target.at[0] - at[0], target.at[1] - at[1]],
+        target.velocity,
+    );
     let [nx, ny] = road(t + 0.12).velocity;
     let heading = f32::from_bits(call(n, Native::GetHeading, &car, 1)[0] as u32);
     let yaw = turn((-nx).atan2(ny) - heading);
@@ -487,7 +495,6 @@ fn drive(n: &Natives<'_>, car: Ped, t: f32, at: [f32; 3], target: Point) -> (f32
         &[a, b, 0, f(rotational)],
         0,
     );
-    let (x, y) = (vx + dx * correction, vy + dy * correction);
     let before = velocity(n, car, x, y);
     let acceleration = (nx.hypot(ny) - vx.hypot(vy)) / 0.12;
     controls(Some(Pad {
@@ -497,6 +504,17 @@ fn drive(n: &Natives<'_>, car: Ped, t: f32, at: [f32; 3], target: Point) -> (f32
         ..Pad::default()
     }));
     (before, x.hypot(y))
+}
+
+/// The velocity that takes the car back to the route: the route's own, plus 3 m/s for each metre the car is `off` it.
+/// After a long frame the car is far behind, because the route's clock went on and the title's world did not. The extra
+/// speed may then reach 20 m/s, so that the car is back before the next check of its place, but only up to 100 m/s in
+/// all, the fastest the car is known to take, and never less than the 8 m/s it always had.
+fn pursue([dx, dy]: [f32; 2], [vx, vy]: [f32; 2]) -> [f32; 2] {
+    let most = (100. - vx.hypot(vy)).clamp(8., 20.);
+    let (dx, dy) = (dx * 3., dy * 3.);
+    let correction = 1. / (dx.hypot(dy) / most).max(1.);
+    [vx + dx * correction, vy + dy * correction]
 }
 
 fn on_foot(t: f32) -> [f32; 3] {
@@ -510,9 +528,40 @@ fn on_foot(t: f32) -> [f32; 3] {
         (4.6, [-790., -10., 2.4]),
         (10.9, [-790., -10., 2.4]),
         (12.35, [-794., -13.8, 2.4]),
-        (13.95, DOOR),
+        (ENTER, DOOR),
     ];
     path(&stops, t)
+}
+
+pub(super) fn press_enter(last: f32, t: f32, start: f32) -> bool {
+    (last < start && t >= start) || (start..start + 0.4).contains(&t)
+}
+
+fn trigger_enter(entered_at: &mut Option<f32>, last: f32, t: f32, at: [f32; 3]) -> bool {
+    if entered_at.is_none() && t >= ENTER && distance(at, DOOR) <= ENTER_REACH {
+        *entered_at = Some(t);
+    }
+    entered_at.is_some_and(|start| press_enter(last, t, start))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boarding {
+    Seated,
+    Wait,
+    MissedDoor,
+    TimedOut,
+}
+
+fn boarding_state(in_car: bool, at: [f32; 3], parked: [f32; 3], t: f32, start: f32) -> Boarding {
+    if in_car {
+        Boarding::Seated
+    } else if distance(at, parked) > 4. {
+        Boarding::MissedDoor
+    } else if t >= start + ENTRY_GRACE {
+        Boarding::TimedOut
+    } else {
+        Boarding::Wait
+    }
 }
 
 fn path(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
@@ -561,6 +610,7 @@ struct LookStick {
     x: f32,
     y: f32,
     vault: Option<f32>,
+    entered_at: Option<f32>,
 }
 
 impl LookStick {
@@ -598,6 +648,7 @@ fn reset_movement(n: &Natives<'_>, ped: Ped) {
 fn walk(
     n: &Natives<'_>,
     ped: Ped,
+    last: f32,
     t: f32,
     at: [f32; 3],
     stick: &mut LookStick,
@@ -621,11 +672,11 @@ fn walk(
         if shots.into_iter().any(|at| (at..at + 0.21).contains(&t)) {
             input.right_trigger = 1.;
         }
-    } else if (13.85..14.25).contains(&t) {
+    } else if trigger_enter(&mut stick.entered_at, last, t, at) {
         input.buttons |= PAD_Y;
     }
 
-    if t < 13.85 {
+    if stick.entered_at.is_none() {
         let to = on_foot(t + 0.35);
         let (dx, dy) = (to[0] - at[0], to[1] - at[1]);
         let running = (-6.65..4.1).contains(&t) || (11.1..12.95).contains(&t);
@@ -655,6 +706,82 @@ fn walk(
     controls(Some(input));
 }
 
+/// Whether the check that fell due at `due` may give its verdict at `t`. A long frame throws the car and the player
+/// back, because the route's clock went on and the title's world did not, and for the half second after it ended
+/// they are still catching up: a verdict then would end the run for the frame, not for what the gameplay does. It
+/// is given 0.9 s after it fell due at the latest, so that every second keeps its verdict.
+fn settled(due: f32, long_frame_ended: Option<f32>, t: f32) -> bool {
+    t >= due && (long_frame_ended.is_none_or(|end| t - end >= 0.5) || t - due >= 0.9)
+}
+
+/// When the route looks at the gameplay and when it judges it: a look each second, and a verdict for each look.
+struct Checks {
+    next: f32,
+    /// When the look fell due that found the gameplay off the route just after a long frame: its verdict waits.
+    owed: Option<f32>,
+}
+
+/// What a tick has to judge.
+struct Turn {
+    /// This tick takes the second's look.
+    look: bool,
+    /// The look that fell due then has waited and gets its verdict in this tick.
+    owed: Option<f32>,
+}
+
+impl Turn {
+    fn judges(&self) -> bool {
+        self.look || self.owed.is_some()
+    }
+}
+
+/// What comes of the gameplay a tick has seen.
+#[derive(Debug, PartialEq)]
+enum Ruling {
+    /// The gameplay is on the route. The looks that fell due at these times have their verdict, the one that waited
+    /// first, and the view the tick saw is reported for each: the host wants one view for each second.
+    Passed([Option<f32>; 2]),
+    /// The look found the gameplay off the route just after a long frame: its verdict waits.
+    Waits,
+    /// The gameplay has left the route and the run ends.
+    Left,
+}
+
+impl Checks {
+    /// What this tick has to judge. A verdict that waits falls due when the gameplay has settled, and at the next
+    /// look or when the route is `over` at the latest: no look goes without one.
+    fn turn(&mut self, t: f32, long_frame_ended: Option<f32>, over: bool) -> Turn {
+        if over {
+            return Turn {
+                look: false,
+                owed: self.owed.take(),
+            };
+        }
+        let look = t >= self.next;
+        if look {
+            self.next = t.floor() + 1.;
+        }
+        let owed = self
+            .owed
+            .take_if(|due| look || settled(*due, long_frame_ended, t));
+        Turn { look, owed }
+    }
+
+    /// The ruling on what the tick of `turn` saw, `left` when the gameplay is off the route. A look that finds the
+    /// gameplay on the route has its verdict at once, also just after a long frame, and its view is the one of
+    /// that moment. Only a look that finds it off the route within half a second of a long frame waits, once.
+    fn rule(&mut self, turn: &Turn, t: f32, long_frame_ended: Option<f32>, left: bool) -> Ruling {
+        if !left {
+            return Ruling::Passed([turn.owed, turn.look.then_some(t)]);
+        }
+        if turn.look && turn.owed.is_none() && !settled(t, long_frame_ended, t) {
+            self.owed = Some(t);
+            return Ruling::Waits;
+        }
+        Ruling::Left
+    }
+}
+
 pub(super) enum Step {
     Loading,
     Settling,
@@ -673,7 +800,9 @@ pub(super) struct Run {
     getaway: Option<Ped>,
     started: Option<Instant>,
     last: f32,
-    next_check: f32,
+    checks: Checks,
+    /// When the last frame of 100 ms or more ended.
+    long_frame_ended: Option<f32>,
     settled: Option<Instant>,
     driver: Driver,
     lane: lane::Lane,
@@ -682,6 +811,10 @@ pub(super) struct Run {
     pursuit: Pursuit,
     /// The on-foot view is held: the player is out of the route's car.
     view_held: bool,
+    /// The player finished entering the active car for the current driving leg.
+    boarded: bool,
+    /// Waiting for an in-progress natural entry animation to finish past departure.
+    waiting_entry: bool,
 }
 
 impl Run {
@@ -708,7 +841,11 @@ impl Run {
             getaway: None,
             started: None,
             last: -WARMUP,
-            next_check: -WARMUP,
+            checks: Checks {
+                next: -WARMUP,
+                owed: None,
+            },
+            long_frame_ended: None,
             settled: None,
             driver: Driver::default(),
             lane: lane::Lane::new(n),
@@ -719,6 +856,8 @@ impl Run {
             },
             pursuit: Pursuit::new(n, ped),
             view_held: true,
+            boarded: false,
+            waiting_entry: false,
         }
     }
 
@@ -763,25 +902,53 @@ impl Run {
     }
 
     pub(super) fn needs_script(&mut self, n: &Natives<'_>) -> bool {
+        self.pursuit.arrive(n);
         if self.spawn_error.is_some() || !self.needs_car() {
-            return false;
+            return self.pursuit.arming();
         }
         if let Err(e) = self.spawn_car(n) {
             self.spawn_error = Some(e.to_string());
             return false;
         }
-        self.needs_car()
+        self.needs_car() || self.pursuit.arming()
     }
 
-    fn board(&self, n: &Natives<'_>, car: Ped, at: [f32; 3]) -> Result<(), String> {
-        if vehicle_of(n, self.ped) != car {
-            if distance(at, n.coords(car)) > 4. {
-                return Err(format!("Missed the driver's door at {at:?}"));
-            }
-            tracing::info!(?at, parked=?n.coords(car), "Rush hour: completing entry");
-            seat(n, self.ped, car);
+    fn await_boarding(
+        &mut self,
+        n: &Natives<'_>,
+        car: Ped,
+        at: [f32; 3],
+        t: f32,
+        start: f32,
+        in_car: bool,
+    ) -> Result<bool, String> {
+        if self.boarded {
+            return Ok(true);
         }
-        Ok(())
+        let parked = n.coords(car);
+        match boarding_state(in_car, at, parked, t, start) {
+            Boarding::Seated => {
+                if self.waiting_entry {
+                    tracing::info!(t, wait = t - start, "Rush hour: entry finished");
+                }
+                self.boarded = true;
+                self.waiting_entry = false;
+                self.driver = Driver::default();
+                Ok(true)
+            }
+            Boarding::Wait => {
+                if !self.waiting_entry {
+                    self.waiting_entry = true;
+                    tracing::info!(t, ?at, ?parked, "Rush hour: waiting for entry");
+                }
+                controls(Some(Pad::default()));
+                Ok(false)
+            }
+            Boarding::MissedDoor => Err(format!("Missed the driver's door at {at:?}")),
+            Boarding::TimedOut => Err(format!(
+                "Did not finish entering the car by {t:.1} s at {at:?}"
+            )),
+        }
     }
 
     fn load(&mut self, n: &Natives<'_>) -> Result<Step, String> {
@@ -796,6 +963,8 @@ impl Run {
                 why
             } else if call(n, Native::HasCollisionLoadedAroundEntity, &car, 1)[0] & 0xff == 0 {
                 "collision around the car"
+            } else if self.pursuit.arming() {
+                "the weapons"
             } else {
                 let Some(settled) = self.settled else {
                     controls(Some(Pad::default()));
@@ -816,6 +985,7 @@ impl Run {
                 if delay < 4.5 {
                     return Ok(Step::Loading);
                 }
+                self.pursuit.armed(n)?;
                 tracing::info!(player=?n.coords(self.ped), car=?n.coords(car), "Rush hour ready");
                 rain(n, 0.);
                 self.started = Some(Instant::now());
@@ -831,7 +1001,7 @@ impl Run {
             self.waiting_for = Some(resource);
             tracing::info!(resource, "Rush hour: waiting");
         }
-        if self.waiting.elapsed() > Duration::from_secs(30) {
+        if self.waiting.elapsed() > LOAD_WAIT {
             return Err(format!("Timed out waiting for {resource}"));
         }
         Ok(Step::Loading)
@@ -883,6 +1053,14 @@ impl Run {
             super::stretch_end();
             super::marker();
         }
+        for (scene, &(name, start)) in SCENES.iter().enumerate() {
+            let end = SCENES.get(scene + 1).map_or(DURATION, |next| next.1 as f32);
+            for (at, step) in [(start as f32, RouteStep::Arrived), (end, RouteStep::Left)] {
+                if self.last < at && t >= at {
+                    super::tour::checkpoint(scene, name, step);
+                }
+            }
+        }
         self.lights.advance(n, t);
         self.lane.reserve(n, self.ped, first, self.getaway, t);
         if (t >= 4.1 && self.last < 4.1) || (t >= 12.95 && self.last < 12.95) {
@@ -894,12 +1072,17 @@ impl Run {
         let last = self.last;
         let dt = t - last;
         self.last = t;
+        if dt >= 0.1 && t >= 0. {
+            self.long_frame_ended = Some(t);
+        }
         if last < 42. && t >= 42. {
             n.max_wanted_level(5);
         }
         let target = if t < DEPARTURE {
+            self.boarded = false;
+            self.waiting_entry = false;
             let [_, _, _, forward] = rendered_camera(n).ok_or("Missing gameplay camera")?;
-            if t < 13.85
+            if t < ENTER
                 && !self.stick.vault.is_some_and(|start| t - start < 2.4)
                 && [Native::IsPedJumping, Native::IsVaulting]
                     .into_iter()
@@ -907,51 +1090,49 @@ impl Run {
             {
                 return Err(format!("The player jumped at {t:.1} s near {at:?}"));
             }
-            walk(n, self.ped, t, at, &mut self.stick, dt, forward);
-            if last < 17.6 && t >= 17.6 {
-                self.board(n, car, at)?;
-            }
+            walk(n, self.ped, last, t, at, &mut self.stick, dt, forward);
             on_foot(t)
         } else if (PARK..LAUNCH).contains(&t) {
+            self.boarded = false;
+            self.waiting_entry = false;
             self.pursuit.tick(n, first, at, last, t)?;
             pursuit::target(t)
         } else {
-            if last < LAUNCH && t >= LAUNCH {
-                self.board(n, car, at)?;
-                self.driver = Driver::default();
-            }
+            let start = if t >= LAUNCH { LAUNCH } else { DEPARTURE };
             let goal = road(t);
-            self.driver.steer(n, car, t, dt, goal)?;
+            if self.await_boarding(n, car, at, t, start, !out)? {
+                self.driver.steer(n, car, t, dt, goal)?;
+            }
             goal.at
         };
-        if t >= DURATION {
-            return Ok(Step::Playing(elapsed));
-        }
-        if t >= 0. {
+        let ended = self.long_frame_ended;
+        let turn = self.checks.turn(t, ended, t >= DURATION);
+        if (0.0..DURATION).contains(&t) {
             super::advance((t * 1000. / DURATION) as u32);
         }
-        if t >= self.next_check {
-            self.next_check = t.floor() + 1.;
-            let [camera, _, _, forward] =
-                rendered_camera(n).ok_or("The gameplay camera is missing")?;
-            let mut traffic = 0;
-            nearby(n, self.ped, Native::NearbyVehicles, |other| {
-                if other != car && !self.lane.cleared.contains(&other) {
-                    traffic += 1;
-                }
-            });
-            let view = View {
-                at_us: 0,
-                scene: Scene::RushHour,
-                player: at,
-                camera,
-                forward,
-                target: Some(target),
-                nearby_vehicles: Some(traffic),
-                police_engaged: Some(self.pursuit.police_engaged()),
-            };
-            let in_car = vehicle_of(n, self.ped) == car;
-            let driving = (DRIVE as f32..PARK).contains(&t) || t >= LAUNCH;
+        if !turn.judges() {
+            return Ok(Step::Playing(elapsed));
+        }
+        let [camera, _, _, forward] = rendered_camera(n).ok_or("The gameplay camera is missing")?;
+        let mut traffic = 0;
+        nearby(n, self.ped, Native::NearbyVehicles, |other| {
+            if other != car && !self.lane.cleared.contains(&other) {
+                traffic += 1;
+            }
+        });
+        let view = View {
+            at_us: 0,
+            scene: Scene::RushHour,
+            player: at,
+            camera,
+            forward,
+            target: Some(target),
+            nearby_vehicles: Some(traffic),
+            police_engaged: Some(self.pursuit.police_engaged()),
+        };
+        let in_car = vehicle_of(n, self.ped) == car;
+        let driving = (DRIVE as f32..PARK).contains(&t) || t >= LAUNCH;
+        if turn.look {
             tracing::info!(
                 t,
                 ?at,
@@ -978,19 +1159,25 @@ impl Run {
                 view = ?follow_view(n),
                 "Rush hour"
             );
-            if !view.valid()
-                || !downtown::visible(n, true)
-                || (driving && !in_car)
-                || ((53.0..APPROACH).contains(&t) && in_car)
-            {
+        }
+        let left = !view.valid()
+            || !downtown::visible(n, true)
+            || (driving && !in_car && !self.waiting_entry)
+            || ((53.0..APPROACH).contains(&t) && in_car);
+        match self.checks.rule(&turn, t, ended, left) {
+            // A view is only reported once it has passed: the host takes one outside the limits as a broken reading.
+            Ruling::Passed(looks) => {
+                for _ in looks.into_iter().flatten().filter(|due| *due >= 0.) {
+                    if let Some(report) = super::VIEW.get() {
+                        report(view);
+                    }
+                }
+            }
+            Ruling::Waits => {}
+            Ruling::Left => {
                 return Err(format!(
                     "Gameplay diverged at {t:.1} s: player {at:?}, target {target:?}, camera {camera:?}, driving {in_car}"
                 ));
-            }
-            if t >= 0.
-                && let Some(report) = super::VIEW.get()
-            {
-                report(view);
             }
         }
         Ok(Step::Playing(elapsed))

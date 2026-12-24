@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use pengvin_experiments::{session::Command, studio::Action};
+use pengvin_gui::locale::en;
 use pengvin_gui::{
     Destination, ExperimentDetail, ExperimentNav,
     slint::{ComponentHandle, Model, ModelRc, VecModel},
@@ -114,7 +115,7 @@ impl App {
             Err(error) => error.to_string(),
         };
         nav.set_source(s(if source.is_empty() {
-            "No source changes."
+            en("No source changes.")
         } else {
             &source
         }));
@@ -133,7 +134,7 @@ impl App {
             Ok(data) => nav.set_result(result(&data)),
             Err(error) => {
                 tracing::warn!(?error, "could not load experiment detail");
-                nav.set_detail_error(s("Couldn't read the full result on this PC."));
+                nav.set_detail_error(s(en("Couldn't read the full result on this PC.")));
             }
         }
     }

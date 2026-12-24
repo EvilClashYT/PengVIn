@@ -24,13 +24,6 @@ pub(super) unsafe fn run(
     unreachable!("no vector path here")
 }
 
-#[cfg(all(test, not(target_arch = "x86_64")))]
-pub(super) unsafe fn rans_all(_: &Tables, _: u8, _: &[u32]) -> Vec<(u32, u32)> {
-    unreachable!("no vector path here")
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(super) use x86::rans_all;
 #[cfg(target_arch = "x86_64")]
 pub(super) use x86::run;
 
@@ -236,31 +229,6 @@ mod x86 {
             rem
         );
         (sym, next)
-    }
-
-    /// # Safety
-    /// The processor has AVX2.
-    #[cfg(test)]
-    #[target_feature(enable = "avx2")]
-    pub(in crate::bcpack) unsafe fn rans_all(t: &Tables, model: u8, x: &[u32]) -> Vec<(u32, u32)> {
-        let mut l = Lanes::new(&[3; 16], 1, &[]);
-        for j in 0..16 {
-            // A header that keeps the full alphabet, of a lane whose width is the model's group.
-            l.width[j] = model / 16;
-            l.latch[j] = u32::from(model & 15);
-            l.latched |= 1 << j;
-            l.header(t, j);
-            assert_eq!(l.model[j], model);
-        }
-        let mut decoded = Vec::with_capacity(x.len());
-        for x in x.as_chunks::<16>().0 {
-            let (sym, next) = rans(&l.bounds, &l.freqs, load(x));
-            let (mut a, mut b) = ([0; 16], [0; 16]);
-            store(&mut a, sym);
-            store(&mut b, next);
-            decoded.extend(a.into_iter().zip(b));
-        }
-        decoded
     }
 
     /// # Safety

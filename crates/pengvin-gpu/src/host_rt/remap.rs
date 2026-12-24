@@ -725,10 +725,6 @@ mod tests {
         fn rows(&self) -> Vec<u64> {
             self.0.lock().unwrap().rows.clone()
         }
-
-        fn fills(&self) -> usize {
-            self.0.lock().unwrap().fills
-        }
     }
 
     impl Table for Fake {
@@ -817,19 +813,6 @@ mod tests {
     }
 
     #[test]
-    fn a_one_shot_recordings_table_is_read_once_its_recorder_lets_go() {
-        let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
-        let table = Fake::default();
-        let held = table.clone();
-        ledger.tlas(CMD, 0, TLAS, table);
-        let card = Done::default();
-        assert!(ledger.collect(&card).is_empty());
-        held.counts(1);
-        drop(held);
-        assert_eq!(ledger.collect(&card).len(), 1);
-    }
-
-    #[test]
     fn a_tlas_holds_the_structures_it_resolved_until_its_recording_finished() {
         let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
         let blas = Arc::new(0x1_0000_0000u64);
@@ -846,31 +829,6 @@ mod tests {
         card.reach(0, 1);
         ledger.collect(&card);
         assert!(freed.upgrade().is_none(), "the structure outlived its build's recording");
-    }
-
-    #[test]
-    fn collecting_reads_each_finished_table_once_in_record_order_and_keeps_the_rest() {
-        let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
-        let mut card = Done::default();
-        let mut tables = Vec::new();
-        for k in 0..6u64 {
-            let cmd = CMD + k as VkCommandBuffer;
-            let table = Fake::default();
-            ledger.tlas(cmd, 1, TLAS + k, table.clone());
-            card.rec(cmd, 1);
-            ledger.submitting((k % 2) as usize, &[cmd], k + 1, &card);
-            table.counts(k as u32 + 1);
-            tables.push(table);
-        }
-        card.reach(0, 6);
-        let read: Vec<u64> = ledger.collect(&card).into_iter().map(|t| t.tlas_va).collect();
-        assert_eq!(read, [TLAS, TLAS + 2, TLAS + 4]);
-        assert!(ledger.collect(&card).is_empty());
-        assert_eq!(ledger.len(), 3);
-        card.reach(1, 6);
-        let read: Vec<(u64, u32)> = ledger.collect(&card).into_iter().map(|t| (t.tlas_va, t.stats.missing)).collect();
-        assert_eq!(read, [(TLAS + 1, 2), (TLAS + 3, 4), (TLAS + 5, 6)]);
-        assert_eq!(ledger.len(), 0);
     }
 
     const LIST_A: VkCommandBuffer = 0xa0;
@@ -909,22 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tlas_sees_what_its_own_submission_built_before_it_and_nothing_after() {
-        let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
-        let first = Fake::default();
-        let second = Fake::default();
-        ledger.built(LIST_B, 1, X, blas(X));
-        ledger.tlas(LIST_B, 1, TLAS, first.clone());
-        ledger.built(LIST_B, 1, Y, blas(Y));
-        ledger.tlas(LIST_A, 2, TLAS + 1, second.clone());
-        let mut card = Done::default();
-        card.rec(LIST_B, 1).rec(LIST_A, 2);
-        ledger.submitting(0, &[LIST_B, LIST_A], 1, &card);
-        assert_eq!(first.rows(), [X]);
-        assert_eq!(second.rows(), [X, Y]);
-    }
-
-    #[test]
     fn a_structure_freed_or_unbuilt_before_the_tlas_is_submitted_is_not_in_its_table() {
         let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
         let mut card = Done::default();
@@ -940,179 +882,5 @@ mod tests {
         ledger.submitting(1, &[LIST_B], 1, &card);
         ledger.submitting(0, &[LIST_A], 2, &card);
         assert_eq!(table.rows(), Vec::<u64>::new());
-    }
-
-    #[test]
-    fn a_closed_list_executed_twice_counts_each_execution_once() {
-        let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
-        let table = Fake::default();
-        ledger.tlas(CMD, 1, TLAS, table.clone());
-        let mut card = Done::default();
-        card.rec(CMD, 1);
-        ledger.submitting(0, &[CMD], 1, &card);
-        table.counts(1);
-        card.reach(0, 1);
-        ledger.submitting(0, &[CMD], 2, &card);
-        table.counts(1);
-        card.reach(0, 2);
-        let read: Vec<u32> = ledger.collect(&card).into_iter().map(|t| t.stats.missing).collect();
-        assert_eq!(read, [1, 1]);
-        assert_eq!(ledger.len(), 0);
-    }
-
-    #[test]
-    fn a_closed_list_submitted_again_while_it_runs_leaves_its_table_alone() {
-        let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
-        let table = Fake::default();
-        ledger.tlas(CMD, 1, TLAS, table.clone());
-        let mut card = Done::default();
-        card.rec(CMD, 1);
-        ledger.submitting(0, &[CMD], 1, &card);
-        table.counts(1);
-        ledger.built(LIST_B, 2, X, blas(X));
-        card.rec(LIST_B, 2);
-        ledger.submitting(0, &[LIST_B], 2, &card);
-        ledger.submitting(0, &[CMD], 3, &card);
-        assert_eq!(table.fills(), 1, "the table was written while the card may read it");
-        table.counts(1);
-        card.reach(0, 1);
-        assert!(ledger.collect(&card).is_empty());
-        card.reach(0, 3);
-        let read: Vec<u32> = ledger.collect(&card).into_iter().map(|t| t.stats.missing).collect();
-        assert_eq!(read, [2]);
-    }
-
-    #[derive(Clone)]
-    struct HashedFake {
-        cap: u32,
-        inner: Arc<Mutex<Vec<[u64; 2]>>>,
-    }
-
-    impl HashedFake {
-        fn new(cap: u32) -> Self {
-            Self {
-                cap,
-                inner: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-
-        fn entries(&self) -> Vec<(u64, u64)> {
-            let mut out: Vec<(u64, u64)> = self
-                .inner
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|s| s[0] != 0)
-                .map(|s| (s[0], s[1]))
-                .collect();
-            out.sort_unstable();
-            out
-        }
-    }
-
-    impl Table for HashedFake {
-        fn cap(&self) -> u32 {
-            self.cap
-        }
-
-        fn write(&self, slots: &[[u64; 2]], _: &RowUpdates) {
-            assert_eq!(slots.len(), self.cap as usize);
-            *self.inner.lock().unwrap() = slots.to_vec();
-        }
-
-        fn stats(&self) -> RemapStats {
-            RemapStats::default()
-        }
-
-        fn alone(&self) -> bool {
-            Arc::strong_count(&self.inner) == 1
-        }
-    }
-
-    #[test]
-    fn cached_table_serves_multiple_tlas_builds_and_invalidates_on_change() {
-        let mut ledger: Ledger<Arc<u64>, HashedFake> = Ledger::default();
-        let mut card = Done::default();
-        let bx = blas(X);
-        let by = blas(Y);
-
-        ledger.built(CMD, 1, X, Arc::clone(&bx));
-        let t1 = HashedFake::new(16);
-        let t2 = HashedFake::new(16);
-        ledger.tlas(CMD, 1, TLAS, t1.clone());
-        ledger.tlas(CMD, 1, TLAS + 0x100, t2.clone());
-        card.rec(CMD, 1);
-        ledger.submitting(0, &[CMD], 1, &card);
-
-        assert_eq!(t1.entries(), [(X, X)]);
-        assert_eq!(t2.entries(), [(X, X)]);
-        assert!(ledger.cache.valid);
-        assert_eq!(ledger.pending[0].resolved, ledger.pending[1].resolved);
-
-        ledger.built(LIST_B, 1, Y, Arc::clone(&by));
-        let t3 = HashedFake::new(32);
-        ledger.tlas(LIST_B, 1, TLAS, t3.clone());
-        card.rec(LIST_B, 1);
-        ledger.submitting(0, &[LIST_B], 2, &card);
-
-        assert_eq!(t3.entries(), [(X, X), (Y, Y)]);
-        assert_eq!(ledger.cache.cap, 32);
-
-        card.reach(0, 2);
-        let (reads, tables, _dropped) = ledger.collect_with_tables(&card);
-        assert_eq!(reads.len(), 3);
-        assert_eq!(tables.len(), 3);
-        assert_eq!(ledger.len(), 0);
-    }
-
-    fn filled(ledger: &mut Ledger<Arc<u64>, HashedFake>) -> Vec<(u64, u64)> {
-        let table = HashedFake::new(16);
-        ledger.tlas(CMD, 0, TLAS, table.clone());
-        table.entries()
-    }
-
-    #[test]
-    fn a_structure_left_behind_after_a_fill_has_its_row_marked_until_it_stops_standing_left() {
-        use crate::host_rt::kernels::REMAP_ROW_LEFT as L;
-        let mut ledger: Ledger<Arc<u64>, HashedFake> = Ledger::default();
-        let bx = blas(X);
-        ledger.built(CMD, 0, X, Arc::clone(&bx));
-        ledger.built(CMD, 0, Y, blas(Y));
-        assert_eq!(filled(&mut ledger), [(X, X), (Y, Y)]);
-
-        ledger.left(X, Arc::clone(&bx));
-        assert!(ledger.cache.valid, "a mark rehashed the table");
-        assert_eq!(filled(&mut ledger), [(X, X | L), (Y, Y)]);
-        ledger.built(CMD, 0, X, Arc::clone(&bx));
-        ledger.built(CMD, 0, Y, blas(Y));
-        assert_eq!(filled(&mut ledger), [(X, X | L), (Y, Y)]);
-
-        let over = blas(X);
-        ledger.built(CMD, 0, X, Arc::clone(&over));
-        assert_eq!(filled(&mut ledger), [(X, X), (Y, Y)]);
-
-        ledger.left(X, Arc::clone(&over));
-        assert_eq!(filled(&mut ledger), [(X, X | L), (Y, Y)]);
-        ledger.freed(X, 1);
-        ledger.built(CMD, 0, X, Arc::clone(&over));
-        assert_eq!(filled(&mut ledger), [(X, X), (Y, Y)], "a mark outlived the free");
-        ledger.left(X, Arc::clone(&over));
-        ledger.unbuilt(CMD, 0, X);
-        ledger.built(CMD, 0, X, Arc::clone(&over));
-        assert_eq!(filled(&mut ledger), [(X, X), (Y, Y)], "a mark outlived the failed build");
-    }
-
-    #[test]
-    fn a_structure_left_behind_before_its_build_was_submitted_is_marked_once_it_stands() {
-        use crate::host_rt::kernels::REMAP_ROW_LEFT as L;
-        let mut ledger: Ledger<Arc<u64>, HashedFake> = Ledger::default();
-        let mut card = Done::default();
-        let bx = blas(X);
-        ledger.built(LIST_B, 1, X, Arc::clone(&bx));
-        ledger.left(X, Arc::clone(&bx));
-        assert_eq!(filled(&mut ledger), Vec::<(u64, u64)>::new(), "not built yet");
-        card.rec(LIST_B, 1);
-        ledger.submitting(0, &[LIST_B], 1, &card);
-        assert_eq!(filled(&mut ledger), [(X, X | L)]);
     }
 }

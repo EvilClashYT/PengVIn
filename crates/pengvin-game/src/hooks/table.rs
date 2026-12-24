@@ -139,6 +139,9 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
         prereserved_b: 0x71B_F978,
         prereserved_b_load: (0x1E6_C173, &[0x48, 0x8B, 0x15, 0xFE, 0x37, 0x35, 0x05]),
         prereserved_size: 0x71B_F980,
+        nothing_to_drop: call(0x227_9D9C, &[0xE8, 0x1F, 0x4E, 0x21, 0xFE]),
+        nothing_to_drop_check: (0x227_9DA5, &[0xF6, 0xC3, 0x01]),
+        loading_pass: 0xAB7_31E0,
         window_a: 0x9E1_DAC0,
         window_size: 0x9E1_DAC8,
         window_b: 0x9E1_DAD0,
@@ -231,6 +234,9 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
         mip_ready: function(0x55C_C120, &[0x48, 0x8B, 0x05, 0xE1, 0x1F, 0x67, 0x04]).rip(&[3]),
         ramp_address: call(0x77_A75D, &[0xE8, 0xDE, 0x81, 0x85, 0x04]),
         ramp_layout: call(0x77_A876, &[0xE8, 0x45, 0xF3, 0x1F, 0x00]),
+        append_change: call(0x4F9_A598, &[0xE8, 0x13, 0x2A, 0x16, 0xFB]),
+        group_tier: call(0x4DA_B6BD, &[0xE8, 0x5E, 0x00, 0x00, 0x00]),
+        look: call(0x509_91A9, &[0xE8, 0x42, 0x01, 0x00, 0x00]),
         calls: MipsCalls {
             pool_release: 0x221_C130,
             round_size: 0x4FD_2840,
@@ -286,6 +292,13 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
             classes: 0x9C3_E1D0,
             slots: 0x9C3_E108,
             jobs_pending: 0x9C3_D808,
+            tick: 0xA94_37AC,
+            groups: 0x98C_C208,
+            pool_used: 0x98D_26D8,
+            pool_budget: 0x9C3_E060,
+            viewer: 0x99F_ECD8,
+            zoom_per_reach: 0x712_8834,
+            detail_per_zoom: 0x712_8840,
             jobs_reading: 0x9C3_D818,
             jobs_reading_tail: 0x9C3_D820,
             tracked: 0xA94_3AB8,
@@ -809,6 +822,10 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
     }),
     frame_trace: Some(FrameTrace {
         mark: function(0xA1_C290, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30]),
+        render_wait: [
+            (0x23C_F6EA, &[0x48, 0x89, 0x05, 0xA7, 0x16, 0xE4, 0x07]),
+            (0x23C_F76E, &[0x48, 0x89, 0x05, 0x2B, 0x16, 0xE4, 0x07]),
+        ],
     }),
     // Retail render-phase table and invoke prologue ported from gamingwithhomie/larp.
     render_phases: Some(RenderPhases {

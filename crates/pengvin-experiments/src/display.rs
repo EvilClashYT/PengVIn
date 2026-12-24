@@ -83,8 +83,8 @@ impl Display {
         let listener = UnixListener::bind(&upstream)?;
         let (guard, close) = UnixStream::pair()?;
         let context = manager.create_listener(listener.as_fd(), close.as_fd(), &handle, ());
-        context.set_sandbox_engine("io.github.lobomfz.PengVIn".into());
-        context.set_app_id("io.github.lobomfz.PengVIn.Experiment".into());
+        context.set_sandbox_engine("dev.pengvin.PengVIn".into());
+        context.set_app_id("dev.pengvin.PengVIn.Experiment".into());
         context.commit();
         context.destroy();
         manager.destroy();

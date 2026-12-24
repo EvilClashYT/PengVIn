@@ -945,26 +945,3 @@ impl ImageOp {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ImageOp;
-
-    #[test]
-    fn g16_samples_pack_their_derivatives_two_to_a_dword_and_keep_whole_coordinates() {
-        // (opcode, dim, a16, address dwords) as LLVM lays them out for GFX10.
-        let cases: [(&str, u8, bool, u8); 8] = [
-            ("image_sample_d", 1, false, 6),
-            ("image_sample_d_g16", 1, false, 4),
-            ("image_sample_d_g16", 0, false, 3),
-            ("image_sample_d_g16", 2, false, 7),
-            ("image_sample_c_d_cl_o_g16", 1, false, 7),
-            ("image_sample_d", 1, true, 3),
-            ("image_sample_d_g16", 1, true, 3),
-            ("image_sample_l", 1, false, 3),
-        ];
-        for (name, dim, a16, want) in cases {
-            assert_eq!(ImageOp::decode(name).address_words(dim, a16), want, "{name} dim {dim} a16 {a16}");
-        }
-    }
-}

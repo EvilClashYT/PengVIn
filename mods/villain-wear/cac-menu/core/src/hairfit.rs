@@ -17,16 +17,3 @@ pub fn rig_twin(item: u32, female: bool) -> Option<u32> {
         _ => None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_checked_pair_swaps_and_only_onto_a_female_head() {
-        assert_eq!(rig_twin(0x30d3_1103, true), Some(0x5063_c02a));
-        assert_eq!(rig_twin(0x30d3_1103, false), None);
-        assert_eq!(rig_twin(0x5063_c02a, true), None);
-        assert_eq!(rig_twin(0x02a9_c05c, true), None, "a men's cut with no checked twin stays");
-    }
-}

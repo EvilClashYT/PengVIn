@@ -1,12 +1,43 @@
+mod alone;
+mod awaited_threads;
+mod batches;
+mod body;
+mod chores;
+mod claims;
+mod coronas;
+mod decide;
+mod draws;
+mod entity_rates;
+mod fan;
+mod herds;
+mod identity;
+mod idle_locks;
+mod image;
+mod instance_indices;
+mod light_volumes;
+mod lone;
+mod peek;
+mod pose_locks;
+pub(super) mod prepare;
 mod ready;
+mod scene;
 mod simulation;
+mod single;
+mod sweeps;
+mod texture_table;
 mod visibility;
+mod visible;
+mod waiters;
 
 use pengvin_game::hooks::{Function, Hooks};
 use pengvin_loader::replace::{Entry, ReplaceError, replace_all};
 use std::arch::x86_64::*;
 
-pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<(), ReplaceError> {
+pub(super) unsafe fn install(
+    base: usize,
+    hooks: &Hooks,
+    fast_simulation: bool,
+) -> Result<(), ReplaceError> {
     let place = |name, function: Function, with| {
         let entry = Entry {
             name,
@@ -27,17 +58,43 @@ pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<(), ReplaceEr
         place("index_lookup", job, lookup as *const () as usize)?;
     }
     if hooks.blake3 == pengvin_game::RETAIL_BLAKE3 {
+        image::mapped(base);
+        awaited_threads::install(base);
         unsafe { ready::install(base) }?;
         unsafe { simulation::install(base) }?;
+        body::install(fast_simulation)?;
+        unsafe { batches::install(base) }?;
+        unsafe { claims::install(base) }?;
+        if fast_simulation {
+            unsafe { entity_rates::install(base) }?;
+        }
+        unsafe { idle_locks::install(base) }?;
+        unsafe { waiters::install(base) }?;
+        pose_locks::install()?;
+        draws::install()?;
+        texture_table::install()?;
+        instance_indices::install();
+        coronas::install()?;
+        light_volumes::install()?;
     }
     if !is_x86_feature_detected!("avx2") {
         return Ok(());
     }
     if hooks.blake3 == pengvin_game::RETAIL_BLAKE3 {
+        chores::install()?;
+        lone::install()?;
+        alone::install()?;
         unsafe { install_dependency_updates(base) }?;
         if is_x86_feature_detected!("popcnt") {
             unsafe { visibility::install(base) }?;
         }
+        scene::install()?;
+        prepare::install()?;
+        sweeps::install()?;
+        herds::install()?;
+        unsafe { visible::install(base) }?;
+        single::install()?;
+        decide::install();
     }
     if let Some(job) = hooks.sphere_select
         && is_x86_feature_detected!("fma")

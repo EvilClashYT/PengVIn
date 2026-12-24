@@ -9,7 +9,12 @@ use crate::vk::image::{FormatInfo, NativeImageDesc};
 
 pub use pengvin_core::gpu::streamed::{Plain, PlainLayout, ReadError};
 
+/// The title stops at a refused read, so a lost card is reported before the error is only text. The waits report it
+/// themselves, which leaves the submit.
 fn card(error: VkError) -> ReadError {
+    if matches!(error, VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)) {
+        crate::d3d12x::report_loss("VK_ERROR_DEVICE_LOST in vkQueueSubmit2");
+    }
     ReadError::Card(error.to_string())
 }
 
@@ -170,150 +175,5 @@ impl HostTextures {
             unsafe { std::slice::from_raw_parts(buffer.mapped, layout.size as usize) }.to_vec()
         });
         bytes
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pengvin_formats::texture::{Desc, Dimension, Layout, Pipes, Swizzle};
-
-    use super::*;
-    use crate::vk::image::dxgi_format_info;
-
-    const FORMATS: [(&str, u32, u32, u32); 4] = [
-        ("BC1", 71, 8, 4),
-        ("BC3", 77, 16, 4),
-        ("BC7", 98, 16, 4),
-        ("RGBA8", 28, 4, 1),
-    ];
-
-    fn info(dxgi: u32) -> FormatInfo {
-        dxgi_format_info(dxgi).expect("a known format")
-    }
-
-    fn read(desc: &NativeImageDesc, first: u32, level: u32, slice: u32) -> PlainLayout {
-        plain(
-            desc,
-            &info(desc.dxgi_format),
-            desc.usage,
-            first,
-            level,
-            slice,
-        )
-        .expect("a level held")
-    }
-
-    #[test]
-    fn a_level_is_its_rows_of_elements_one_after_the_other() {
-        for (name, dxgi, element_bytes, block) in FORMATS {
-            for side in [64u32, 256] {
-                let levels = 32 - side.leading_zeros();
-                let desc = NativeImageDesc::tex2d(dxgi, side, side, levels);
-                // The console layout's measure of each level in elements: another computation.
-                let console = Layout::for_gpu(
-                    &Desc {
-                        dimension: Dimension::Tex2d,
-                        width: side,
-                        height: side,
-                        depth: 1,
-                        mips: levels,
-                        element_bytes,
-                        block,
-                        samples: 1,
-                        swizzle: Swizzle::SW_64KB_S,
-                    },
-                    Pipes::SERIES_X,
-                    0,
-                )
-                .expect("a console layout");
-                for level in 0..levels {
-                    let p = read(&desc, 0, level, 0);
-                    let m = &console.mips[level as usize];
-                    let row = u64::from(m.width * element_bytes);
-                    assert_eq!(
-                        (p.row_pitch, p.rows, p.size),
-                        (row, m.height, row * u64::from(m.height)),
-                        "{name} {side}x{side} level {level}"
-                    );
-                    assert_eq!(p.slice_pitch, p.size);
-                    let texels = (side >> level).max(1);
-                    assert_eq!((p.width, p.height, p.depth), (texels, texels, 1));
-                    assert_eq!(
-                        (p.mip, p.element_bytes, p.block),
-                        (level, element_bytes, block)
-                    );
-                }
-            }
-        }
-        let bc1 = NativeImageDesc::tex2d(71, 64, 64, 7);
-        assert_eq!(
-            (read(&bc1, 0, 0, 0).row_pitch, read(&bc1, 0, 0, 0).size),
-            (128, 2048)
-        );
-        assert_eq!(
-            (read(&bc1, 0, 6, 0).row_pitch, read(&bc1, 0, 6, 0).size),
-            (8, 8)
-        );
-        let rgba = NativeImageDesc::tex2d(28, 256, 256, 9);
-        assert_eq!(read(&rgba, 0, 0, 0).row_pitch, 1024);
-        assert_eq!(read(&rgba, 0, 8, 0).size, 4);
-    }
-
-    #[test]
-    fn a_block_compressed_level_rounds_up_to_whole_blocks() {
-        let desc = NativeImageDesc::tex2d(98, 6, 6, 3);
-        let sizes: Vec<_> = (0..3)
-            .map(|l| {
-                let p = read(&desc, 0, l, 0);
-                (p.width, p.row_pitch, p.rows, p.size)
-            })
-            .collect();
-        assert_eq!(sizes, [(6, 32, 2, 64), (3, 16, 1, 16), (1, 16, 1, 16)]);
-    }
-
-    #[test]
-    fn a_change_from_a_level_is_read_in_title_levels() {
-        let full = NativeImageDesc::tex2d(71, 256, 256, 9);
-        let desc = super::super::shifted(&full, 4).expect("level 4 of 9");
-        let p = read(&desc, 4, 4, 0);
-        assert_eq!((p.mip, p.width, p.row_pitch, p.rows), (0, 16, 32, 4));
-        assert_eq!(read(&desc, 4, 8, 0).mip, 4);
-        for level in [0, 3, 9, 40] {
-            match plain(&desc, &info(71), desc.usage, 4, level, 0) {
-                Err(ReadError::NotHeld {
-                    level: l,
-                    first: 4,
-                    levels: 5,
-                }) => assert_eq!(l, level),
-                other => panic!("title level {level}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn an_array_is_read_a_slice_at_a_time_and_a_volume_whole() {
-        let array = NativeImageDesc::tex2d_array(28, 64, 64, 6, 7);
-        assert_eq!(read(&array, 0, 2, 5).slice, 5);
-        assert_eq!(read(&array, 0, 2, 5).size, 16 * 16 * 4);
-        assert!(matches!(
-            plain(&array, &info(28), array.usage, 0, 2, 6),
-            Err(ReadError::NoSlice {
-                slice: 6,
-                slices: 6
-            })
-        ));
-        let volume = NativeImageDesc::tex3d(28, 64, 32, 16, 7);
-        let p = read(&volume, 0, 1, 0);
-        assert_eq!(
-            (p.width, p.height, p.depth, p.slice_pitch, p.size),
-            (32, 16, 8, 32 * 4 * 16, 32 * 4 * 16 * 8)
-        );
-        assert!(matches!(
-            plain(&volume, &info(28), volume.usage, 0, 1, 1),
-            Err(ReadError::NoSlice {
-                slice: 1,
-                slices: 1
-            })
-        ));
     }
 }

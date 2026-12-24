@@ -69,7 +69,7 @@ impl Card {
                 let format = dxgi_format_info(view.key.dxgi_format).map_or(0, |f| f.vk_format);
                 let words = slots.sampled_image_slot(
                     host.view, view.key, format, view.desc.sample_count.max(1),
-                    [view.desc.width.min(u64::from(u32::MAX)) as u32, view.desc.height],
+                    [view.desc.width.min(u64::from(u32::MAX)) as u32, view.desc.height, view.desc.depth_or_array_size.into()],
                 )?;
                 Some(write(words, &mut |store| {
                     store_words(&words.slot, || slot_map::cleared(at, store))

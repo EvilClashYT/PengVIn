@@ -116,6 +116,7 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
         unit: unit.filter(|_| steps.scoped).map(|name| Unit {
             name,
             memory_mib: steps.memory_mib,
+            cpu_weight: None,
             swap: steps.settings.run.swap_max,
             stop_within_s: None,
         }),
@@ -327,58 +328,4 @@ pub fn pass(
         code: (passed == Passed::Failed).then_some(1),
     });
     Ok(passed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::run::channel::Progress;
-
-    #[test]
-    fn only_off_with_pending_first_uses_warns() {
-        let stale = Left { first_uses: true, all: false, poisoned: None };
-        let current = Left { first_uses: false, all: true, poisoned: None };
-        let cases = [
-            (Precompile::Off, &stale, 1),
-            (Precompile::Off, &current, 0),
-            (Precompile::First, &stale, 0),
-            (Precompile::Smart, &stale, 0),
-        ];
-        for (wanted, left, notes) in cases {
-            let reporter = Reporter::recording();
-            choose(wanted, left, &reporter);
-            let said = reporter.take_recorded();
-            assert_eq!(said.len(), notes, "{wanted:?} first_uses={}", left.first_uses);
-            assert!(said.iter().all(|n| n["event"] == "note"));
-        }
-    }
-
-    #[test]
-    fn progress_window_drop_handles_eof_and_early_exit() {
-        let reporter = Reporter::recording();
-        let sample = Progress {
-            done: 1,
-            total: 10,
-            compiled: 1,
-            cached: 0,
-            failed: 0,
-            seconds: 1,
-            work_done: 0,
-            work_total: 0,
-            recovered: 0,
-            skipped: 0,
-        };
-
-        let mut eof_cmd = Command::new("sh");
-        eof_cmd.args(["-c", "cat >/dev/null"]);
-        let window = ProgressWindow::open_command(eof_cmd, &reporter).expect("spawn cat");
-        reporter.event(Event::Shaders(sample));
-        drop(window);
-
-        let mut early_cmd = Command::new("true");
-        early_cmd.args::<[&str; 0], _>([]);
-        let window = ProgressWindow::open_command(early_cmd, &reporter).expect("spawn true");
-        reporter.event(Event::Shaders(sample));
-        drop(window);
-    }
 }

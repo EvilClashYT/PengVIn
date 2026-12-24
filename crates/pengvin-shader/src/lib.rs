@@ -7,6 +7,7 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, fspx_compute_slices,
     native_programs,
 };
+pub use ir::nir::VERSION as NIR_VERSION;
 pub use spirv::{
     Addresses, CompiledShader, Descriptors, HostGfx, LdsLimits,
     LiteralSamplerSlot, RayNodes, ShaderOptions, ShaderStage, SpirvError, SpirvShape, Target,

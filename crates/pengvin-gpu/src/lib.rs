@@ -43,28 +43,6 @@ fn compile_glsl(stage: &str, source: &str) -> Vec<u32> {
     crate::vk::shader_words(&std::fs::read(binary).unwrap())
 }
 
-#[cfg(test)]
-fn validate_spirv(label: &str, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut child = std::process::Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn spirv-val");
-    {
-        use std::io::Write as _;
-        child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
-    }
-    let out = child.wait_with_output().expect("wait spirv-val");
-    assert!(
-        out.status.success(),
-        "{label} failed spirv-val:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 pub use pengvin_vk::console;
 pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;
@@ -73,6 +51,7 @@ pub mod device;
 pub mod external;
 pub(crate) use pengvin_vk::fast_hash;
 pub use pengvin_vk::frame;
+pub use pengvin_vk::frame_cost;
 pub mod host_rt;
 pub(crate) mod host_thread;
 pub use pengvin_vk::hud;
@@ -184,8 +163,12 @@ pub fn set_table_copy_hold(hold: TableCopyHold, batch: TableCopyBatch) {
 /// A table scan over a pool: its start and end, what marks a write and what ends the scan.
 pub type PoolTableScan = fn(u64, u64, fn(u64), fn());
 
-pub fn set_pool_table_scan(scan: PoolTableScan) {
-    d3d12x::bindless_split::set_pool_table_scan(scan);
+pub fn set_pool_table_scan(scan: PoolTableScan, ahead: PoolTableScan) {
+    d3d12x::bindless_split::set_pool_table_scan(scan, ahead);
+}
+
+pub fn scan_table_writes_ahead() {
+    d3d12x::bindless_split::scan_table_writes_ahead();
 }
 
 pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running};
@@ -205,6 +188,8 @@ pub fn start_marks() -> impl Drop {
 pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id};
 
 pub fn start_slot_map() {
+    d3d12x::list::boxes::register();
+    d3d12x::barriers::register_cuts();
     d3d12x::slot_map::start();
 }
 
@@ -225,18 +210,23 @@ pub extern "win64" fn title_stored(at: u64, value: u64, init: bool) {
     d3d12x::queue::title_stored(at, value, init);
 }
 
+pub fn plain_descriptors_by_sign() -> bool {
+    d3d12x::slot_map::plain_by_sign()
+}
+
 pub fn begin_table_drain() -> u64 {
     d3d12x::slot_map::begin_table_drain()
 }
 
 pub fn table_copies_compact(
     copies: &[(u64, [u32; 8])],
+    plain: &[u64],
     lost: u64,
     next: u64,
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    d3d12x::slot_map::table_copied_compact(copies, lost, next, prev_epoch, stragglers);
+    d3d12x::slot_map::table_copied_compact(copies, plain, lost, next, prev_epoch, stragglers);
 }
 
 pub fn frames_begun() -> u64 {

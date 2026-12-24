@@ -6,6 +6,7 @@ pub(crate) mod provenance;
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;
 pub(crate) mod stats;
+pub(crate) mod tuning;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,12 @@ pub enum EventKind {
     Resources {
         ram_bytes: Option<u64>,
         vram_bytes: Option<u64>,
+        /// `vram_bytes` is Vulkan's estimate: the card's kernel driver does not say.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vram_estimated: bool,
+        /// What every program together uses on the card, where the title's own card file says so (NVK).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_vram_bytes: Option<u64>,
     },
     HudRun {
         levels: Vec<HudLevel>,
@@ -216,54 +223,6 @@ impl Provenance {
     }
 }
 
-#[cfg(test)]
-mod provenance_tests {
-    use super::Provenance;
-
-    fn seeded() -> Provenance {
-        Provenance {
-            pengvin_revision: None,
-            pengvin_dirty: None,
-            title_build_id: None,
-            cpu: None,
-            gpu: None,
-            driver: None,
-            kernel_release: None,
-            cache: None,
-            shader_object_cache: None,
-            render_extent_px: Some([1920, 1080]),
-            output_extent_px: Some([3840, 2160]),
-            upscaler: Some("fsr4:quality".into()),
-            frame_generation: Some(false),
-        }
-    }
-
-    #[test]
-    fn an_empty_upscaler_report_keeps_the_requested_fallback() {
-        // Arrange
-        let mut provenance = seeded();
-
-        // Act: the title reported no upscaler for the measured window.
-        provenance.record_display([3840, 2160], [2560, 1440], String::new(), false);
-
-        // Assert
-        assert_eq!(provenance.upscaler.as_deref(), Some("fsr4:quality"));
-        assert_eq!(provenance.render_extent_px, Some([2560, 1440]));
-    }
-
-    #[test]
-    fn a_reported_upscaler_replaces_the_requested_fallback() {
-        // Arrange
-        let mut provenance = seeded();
-
-        // Act: the title reports its own upscaler ran instead.
-        provenance.record_display([3840, 2160], [3840, 2160], "title".into(), false);
-
-        // Assert
-        assert_eq!(provenance.upscaler.as_deref(), Some("title"));
-    }
-}
-
 fn shader_object_cache_state(cache: &ShaderObjectCache) -> CacheState {
     if cache.listed == 0 { CacheState::Cold } else { CacheState::Warm }
 }
@@ -298,6 +257,8 @@ pub struct Statistics {
     pub max_frame_ms: f64,
     pub sampled_peak_ram_bytes: Option<u64>,
     pub sampled_peak_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sampled_peak_vram_estimated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

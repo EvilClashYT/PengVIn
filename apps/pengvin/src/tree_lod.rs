@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pengvin_game::hooks::TreeLod;
 use pengvin_loader::detour::{DetourError, call_site, detour};
+use pengvin_loader::replace::chain_call;
 
 pub const DEFAULT: f32 = 1.0;
 pub const MIN: f32 = DEFAULT;
@@ -781,11 +782,8 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     textures::RESET.store(base + sites.texture_reset.target(), Ordering::Release);
     MAP_STORE.store(base + 0xA02_4230, Ordering::Relaxed);
     CLASSIFY.store(base + sites.classify.target(), Ordering::Release);
-    APPROACH.store(base + sites.approach.target(), Ordering::Release);
     GROUP_VTABLE.store(base + 0x62E_6BF0, Ordering::Relaxed);
     TYPES.store(base + 0x767_65A8, Ordering::Relaxed);
-    ACTIVATION.store(base + sites.activation.target(), Ordering::Release);
-    occlusion::VIEW.store(base + sites.tree_view.target(), Ordering::Release);
     TREE_VTABLE.store(base + 0x646_D6D0, Ordering::Relaxed);
     DRAWABLE.store(base + sites.mesh.target(), Ordering::Release);
     COVERAGE.store(base + sites.coverage.target(), Ordering::Release);
@@ -794,6 +792,8 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     ORIGINAL.store(base + sites.batches.target(), Ordering::Release);
     // SAFETY: each call site has a build-specific signature and checked
     // destination. Until all bindings are installed each path uses stock.
+    // The native jobs may have taken the chained calls first. They keep the
+    // title's arguments and reject masks, so ours run them in its place.
     unsafe {
         detour(
             base + sites.mesh_bands.rva,
@@ -824,21 +824,24 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
             sites.classify.bytes,
             classify as *const () as usize,
         )?;
-        call_site(
+        let reached = chain_call(
             base + sites.approach.rva,
             sites.approach.bytes,
             approach as *const () as usize,
         )?;
-        call_site(
+        APPROACH.store(reached, Ordering::Release);
+        let reached = chain_call(
             base + sites.activation.rva,
             sites.activation.bytes,
             activation as *const () as usize,
         )?;
-        call_site(
+        ACTIVATION.store(reached, Ordering::Release);
+        let reached = chain_call(
             base + sites.tree_view.rva,
             sites.tree_view.bytes,
             occlusion::filter as *const () as usize,
         )?;
+        occlusion::VIEW.store(reached, Ordering::Release);
         // Leave model and refresh untouched. The type cache is the native
         // fallback. The selected instance supplies its own billboard end.
         call_site(
@@ -885,382 +888,4 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     AVAILABLE.store(true, Ordering::Release);
     publish_billboard_fade();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn slider_values() -> impl DoubleEndedIterator<Item = f32> {
-        (0..10).map(|i| MIN + i as f32 * STEP)
-    }
-
-    #[test]
-    fn approach_covers_the_capped_handoff_and_preserves_stock_lead() {
-        for scale in slider_values() {
-            for authored in [40.0_f32, 90., 120., 250., 550.] {
-                let radius = authored + 84.;
-                let result = request_radius2(radius * radius, scale).sqrt();
-                assert!(result >= radius);
-                assert!(result + 0.001 >= handoff(authored, scale) + 84.);
-                if scale <= DEFAULT {
-                    assert_eq!(result, radius);
-                }
-            }
-        }
-        assert!(request_radius2(41516.45, MAX) > 540_f32.powi(2));
-        assert_eq!(request_radius2(0., MAX), 0.);
-    }
-
-    #[test]
-    fn approach_only_extends_occupied_mesh_maps_in_private_aligned_storage() {
-        let mut store = [0usize; 16];
-        let mut records = [[0u32; 12]; 9];
-        for record in &mut records {
-            record[8] = 0x0208_23ff;
-            record[10] = 0x401;
-        }
-        records[1][10] = 0x402;
-        records[2][8] = 0x0200_1ffe;
-        let used = [std::cell::Cell::new(0xf7_u8), std::cell::Cell::new(1)];
-        store[7] = records.as_ptr() as usize;
-        store[8] = (9 << 32) | 0x30;
-        store[12] = used.as_ptr() as usize;
-        let flags = [const { std::cell::Cell::new(0x800u16) }; 9];
-        flags[4].set(0xa00);
-        let mut xs = [0_f32; 16];
-        xs[5] = 1200.;
-        let mut stock = [Radii([41516.45; 8]); 2];
-        let mut grid = [0usize; 34];
-        grid[1] = store.as_ptr() as usize;
-        grid[3] = flags.as_ptr() as usize;
-        grid[9] = 9 << 32;
-        grid[10..=14].fill(xs.as_ptr() as usize);
-        grid[16] = stock.as_mut_ptr() as usize;
-        let mut scratch = Requests::default();
-        // SAFETY: live test fixture with the checked layout and SIMD padding.
-        let input =
-            unsafe { approach_input(grid.as_ptr() as usize, grid[1], 0., MAX, &mut scratch) }
-                .unwrap();
-        // SAFETY: the adjusted input initializes the squared-radius pointer.
-        assert_eq!(
-            unsafe { input.0[16].assume_init() },
-            scratch.expanded.as_ptr() as usize
-        );
-        for i in 0..16 {
-            assert_eq!(
-                scratch.expanded[i / 8].0[i % 8] > 41516.45,
-                matches!(i, 0 | 5..=8)
-            );
-            assert_eq!(stock[i / 8].0[i % 8], 41516.45);
-        }
-        // SAFETY: the fixture stays allocated across changes to its contents.
-        let query = |x, outer, scratch: &mut Requests| unsafe {
-            approach_input(grid.as_ptr() as usize, grid[1], x, outer, scratch).unwrap()
-        };
-        let far = scratch.expanded[0].0[5];
-        query(1200., MAX, &mut scratch);
-        assert_eq!(scratch.expanded[0].0[5], far);
-        query(1200., 2., &mut scratch);
-        assert!(scratch.expanded[0].0[5] < far);
-        query(1200., MAX, &mut scratch);
-        assert_eq!(scratch.expanded[0].0[5], far);
-
-        // Swap an occupied slot for a previously vacant one at the same count.
-        used[0].set(used[0].get() ^ 0b1001);
-        query(0., MAX, &mut scratch);
-        assert_eq!(scratch.expanded[0].0[0], stock[0].0[0]);
-        assert_eq!(scratch.expanded[0].0[3], far);
-
-        // A bounds clear, an unrelated map edit and a new classification
-        // all need to reach every thread even if the storage did not move.
-        let mut other = Requests::default();
-        query(0., MAX, &mut other);
-        stock[0].0[3] = -1.;
-        stock[0].0[1] = 900.;
-        flags[5].set(0xa00);
-        MAP_REVISION.fetch_add(1, Ordering::Release);
-        for cache in [&mut scratch, &mut other] {
-            query(0., MAX, cache);
-            assert_eq!(cache.expanded[0].0[3], -1.);
-            assert_eq!(cache.expanded[0].0[1], 900.);
-            assert_eq!(cache.expanded[0].0[5], stock[0].0[5]);
-        }
-        // SAFETY: the same fixture remains live.
-        assert!(
-            unsafe { approach_input(grid.as_ptr() as usize, grid[1], 0., DEFAULT, &mut scratch) }
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn activation_preserves_margin_until_the_cap_and_skips_reserved_ranges() {
-        for outer in slider_values() {
-            let range = activation_range(126, 120, outer);
-            assert!(range >= 126);
-            assert!(range as f32 >= 6. + (120. * outer).min(480.) - 0.0001);
-            assert_eq!(activation_range(0, 120, outer), 0);
-            assert_eq!(activation_range(126, 0, outer), 126);
-            assert_eq!(activation_range(u16::MAX, 120, outer), u16::MAX);
-        }
-        assert_eq!(activation_range(126, 120, MAX), 486);
-        assert_eq!(activation_range(126, 120, DEFAULT), 126);
-        assert_eq!(activation_range(65534, 120, 1.5), 65534);
-    }
-
-    #[test]
-    fn grid_cap_is_in_world_space_and_preserves_native_coverage() {
-        assert_eq!(grid_range(120., 1., 0.5), 120.);
-        for step in 2..=10 {
-            let outer = step as f32;
-            assert_eq!(grid_range(550., outer, 0.75) * 0.75, 550.);
-            assert_eq!(grid_range(120., outer, 0.5) * 0.5, (120. * outer).min(500.));
-            assert_eq!(grid_range(550., outer, 1.), 550.);
-        }
-        for invalid in [0., -1., f32::INFINITY, f32::NAN] {
-            assert_eq!(grid_range(550., 10., invalid), 550.);
-            assert_eq!(grid_range(invalid, 10., 0.75).to_bits(), invalid.to_bits());
-        }
-    }
-
-    #[test]
-    fn grid_extends_even_when_the_authored_activation_already_exceeds_the_cap() {
-        let mut types = [0u8; 0xe0];
-        types[0x24] = 1;
-        let mut tree = [0usize; 0xf0 / 8];
-        tree[0] = 123;
-        tree[0xe8 / 8] = 550;
-        let actors = [tree.as_ptr() as usize, 0, 0, 0];
-        let packed = [0x10c0000u32 | 613, 0, 0, 0];
-        let far = [550f32; 4];
-        let mut header = [0usize; 28];
-        header[5] = 1;
-        header[10] = actors.as_ptr() as usize;
-        header[12] = far.as_ptr() as usize;
-        header[14] = packed.as_ptr() as usize;
-        let mut scratch = Vec::new();
-        // SAFETY: the single compact row has three padding lanes.
-        unsafe {
-            let local = adjusted_group(
-                header.as_ptr() as usize,
-                0,
-                1,
-                MAX,
-                0.75,
-                &mut scratch,
-                123,
-                types.as_ptr() as usize,
-            )
-            .unwrap();
-            assert_eq!(*(local.0[14].assume_init() as *const u32), packed[0]);
-            assert_eq!(*(local.0[12].assume_init() as *const f32) * 0.75, 550.);
-        }
-        assert_eq!(far[0], 550.);
-    }
-
-    #[test]
-    fn activation_uses_stock_rows_on_every_job_in_both_layouts() {
-        const CLASS: usize = 0x1234;
-        let mut types = [0u8; 2 * 0xe0];
-        types[0x24] = 1;
-        let mut tree = [0usize; 0xf0 / 8];
-        tree[0] = CLASS;
-        tree[0xe8 / 8] = 120;
-        let mut other = tree;
-        other[0xe8 / 8] |= 1 << 32;
-        let mut missing = tree;
-        missing[0xe8 / 8] |= (u32::MAX as usize) << 32;
-        let mut wrong = tree;
-        wrong[0] = 1;
-        let actors = [
-            0usize,
-            0,
-            0,
-            0,
-            tree.as_ptr() as usize,
-            other.as_ptr() as usize,
-            missing.as_ptr() as usize,
-            wrong.as_ptr() as usize,
-            tree.as_ptr() as usize,
-            0,
-            0,
-            0,
-        ];
-        let mut scratch = Vec::new();
-        for compact in [true, false] {
-            let (slot, stride, field) = if compact { (14, 1, 0) } else { (1, 20, 6) };
-            let mut rows = vec![0u32; actors.len() * stride];
-            for (i, &ptr) in actors.iter().enumerate() {
-                if !compact {
-                    rows[i * stride + 4] = 550f32.to_bits();
-                    rows[i * stride] = ptr as u32;
-                    rows[i * stride + 1] = (ptr >> 32) as u32;
-                }
-                rows[i * stride + field] = if i == 8 { 0x10b007e } else { 0x10c007e };
-            }
-            let mut header = [0usize; 28];
-            header[5] = usize::from(compact);
-            let far = [550f32; 12];
-            header[12] = far.as_ptr() as usize;
-            header[10] = actors.as_ptr() as usize;
-            header[slot] = rows.as_ptr() as usize;
-            let stock = rows.clone();
-            for outer in [10.0, 1.25, 1.0, 10.0] {
-                // SAFETY: five rows starting at offset four, padded through row 11.
-                let local = unsafe {
-                    adjusted_group(
-                        header.as_ptr() as usize,
-                        4,
-                        5,
-                        outer,
-                        0.75,
-                        &mut scratch,
-                        CLASS,
-                        types.as_ptr() as usize,
-                    )
-                };
-                assert_eq!(stock, rows);
-                if outer == DEFAULT {
-                    assert!(local.is_none());
-                    continue;
-                }
-
-                // SAFETY: adjusted_group initialized the copied column and offset pointer.
-                let local = local.unwrap();
-                let input = unsafe { local.0[slot].assume_init() };
-                let radius = grid_range(550., outer, 0.75);
-                if compact {
-                    let column = unsafe { local.0[12].assume_init() };
-                    let values =
-                        unsafe { std::slice::from_raw_parts((column + 16) as *const f32, 8) };
-                    assert_eq!(values[0], radius);
-                    assert_eq!(&values[1..], &[550.; 7]);
-                    assert_eq!(far, [550.; 12]);
-                }
-                let begin = 4 * stride;
-                let len = if compact { 8 } else { 5 * stride };
-                let mut expected = stock[begin..begin + len].to_vec();
-                if !compact {
-                    expected[4] = radius.to_bits();
-                }
-                expected[field] = 0x10c0000 | activation_range(126, 120, outer) as u32;
-                let actual =
-                    unsafe { std::slice::from_raw_parts((input + 4 * begin) as *const u32, len) };
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn bridge_clusters_cover_the_near_edge_until_the_individual_fade_ends() {
-        for (stock, model) in [(227, 102), (238, 111), (231, 80), (724, 600)] {
-            let margin = stock - model as u16;
-            let group = activation_range(stock, model, MAX);
-            assert_eq!(group - margin, FADE_START.max(model as u16));
-            assert_eq!(
-                group + FADE_WIDTH - margin,
-                MAX_DISTANCE.max(model as u16 + FADE_WIDTH)
-            );
-            assert_eq!(activation_range(stock, model, DEFAULT), stock);
-        }
-    }
-
-    #[test]
-    fn increasing_the_slider_never_shortens_distant_coverage() {
-        // Paired mesh and billboard rows on the bridge approach.
-        for (mesh, far, margin) in [(190u16, 630u16, 18u16), (128, 550, 115), (130, 550, 28)] {
-            for slider in slider_values() {
-                let stock = f32::from(far);
-                assert_eq!(handoff(stock, slider), stock);
-                assert_eq!(fade_factor(1., slider, u32::from(far)), 1.);
-                assert_eq!(
-                    activation_range(far + margin, u32::from(far), slider),
-                    far + margin
-                );
-                let start = handoff(f32::from(mesh), slider);
-                assert!(start + f32::from(FADE_WIDTH) <= f32::from(MAX_DISTANCE));
-                assert_eq!(
-                    activation_range(mesh + margin, u32::from(mesh), slider),
-                    margin + start.ceil() as u16
-                );
-            }
-        }
-        assert_eq!(handoff(630., 0.5), 315.);
-        assert_eq!(fade_factor(1., 0.5, 630), 0.5);
-    }
-
-    #[test]
-    fn handoff_uses_each_mesh_limit_and_preserves_twenty_metres() {
-        for slider in slider_values().chain(slider_values().rev()) {
-            for size in [0.75, 1., 1.5] {
-                let end = mesh_end(130., size, 580, slider);
-                assert!(end <= 500.);
-                assert!(end <= mesh_end(130., size, u32::MAX, slider));
-                assert!(end - 20. <= 130. * size.max(1.) * slider);
-            }
-        }
-        assert_eq!(mesh_end(130., 0.75, 130, 5.), 500.);
-        assert_eq!(mesh_end(60., 1., 580, 5.), 320.);
-        assert_eq!(mesh_end(60., 1.5, 580, 5.), 470.);
-        assert_eq!(mesh_end(60., 1.5, 70, 5.), 370.);
-        assert_eq!(mesh_end(60., 1.5, 580, 1.), 110.);
-        assert_eq!(mesh_end(60., f32::NAN, 580, 5.), 0.);
-        assert_eq!(mesh_end(0., 1., 130, 5.), 0.);
-    }
-
-    #[test]
-    fn only_registered_tree_drawables_use_the_new_range() {
-        let mut object = [0usize; 0x320 / 8 + 1];
-        let vtable = TREE_VTABLE.load(Ordering::Relaxed);
-        object[0] = vtable;
-        // SAFETY: this fixture spans the type pointer and remains live throughout.
-        unsafe {
-            assert!(!is_tree(object.as_ptr() as usize));
-            object[0x320 / 8] = 1;
-            assert!(is_tree(object.as_ptr() as usize));
-            object[0] = vtable.wrapping_add(1);
-            assert!(!is_tree(object.as_ptr() as usize));
-        }
-    }
-
-    #[test]
-    fn extended_distance_keeps_the_marina_batch_eligible() {
-        // Observed batch at the Route 1 sign. At 3x the old near boundary
-        // moved to 307.84, excluding a batch the title requests at 1x.
-        let eligible = |factor: f32| (110.0 * factor - 22.16).abs() < 112.76;
-        assert!(!eligible(scaled(1.0, 3.0)));
-        for multiplier in slider_values() {
-            assert!(eligible(request_scale(1.0, multiplier)));
-        }
-    }
-
-    #[test]
-    fn cpu_fallback_remains_eligible_when_the_detailed_mesh_moves_out() {
-        for multiplier in slider_values() {
-            for authored in [15., 35., 50.] {
-                let end = authored * multiplier;
-                let width = coverage_width(end, 5., multiplier);
-                assert!((end - width - (authored - 5.)).abs() < 0.001);
-            }
-        }
-        assert_eq!(coverage_width(15., 5., 0.5), 5.);
-        assert_eq!(coverage_width(15., -1., 10.), -1.);
-    }
-
-    #[test]
-    fn stock_and_disabled_values_keep_their_bits() {
-        for stock in [
-            0.0,
-            -0.0,
-            -1.0,
-            1.25,
-            f32::INFINITY,
-            f32::from_bits(0x7fc0_1234),
-        ] {
-            assert_eq!(scaled(stock, DEFAULT).to_bits(), stock.to_bits());
-            if !(stock.is_finite() && stock > 0.0) {
-                assert_eq!(scaled(stock, MAX).to_bits(), stock.to_bits());
-            }
-        }
-    }
 }

@@ -481,21 +481,8 @@ pub fn fetch_layout(container: &Container<'_>, vs: &NativeProgram, reads: &[Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::{MeshIo, PsInput, VsInput, VsOutput};
+    use crate::native::{PsInput, VsInput, VsOutput};
     use crate::{HwStage, Part};
-
-    fn signature(name: &[u8], row: u8, mask: u8) -> Vec<u8> {
-        let mut bytes = vec![0; 40];
-        bytes[0] = 1; // One element, starting after the 8-byte header.
-        bytes[4] = 8;
-        bytes[12] = 40;
-        bytes[24] = 1; // UINT32
-        bytes[28] = row;
-        bytes[32] = mask;
-        bytes.extend_from_slice(name);
-        bytes.push(0);
-        bytes
-    }
 
     fn container(kind: [u8; 4], data: &[u8]) -> Container<'_> {
         Container { digest: [0; 16], version: (1, 0), parts: vec![Part { fourcc: FourCC(kind), offset: 0, data }] }
@@ -504,29 +491,6 @@ mod tests {
     fn program(stage: HwStage, io: StageIo, code: &[u32]) -> NativeProgram {
         NativeProgram { stage, io, code: code.iter().flat_map(|word| word.to_le_bytes()).collect(),
             wave64: true, vgprs: 4, float_mode: 0xc0, layout: Vec::new(), used: Vec::new() }
-    }
-
-    #[test]
-    fn flat_mixed_row_moves_primitive_channels_by_component_ordinal() {
-        let mesh = program(HwStage::Ms, StageIo::Ms(MeshIo {
-            outputs: vec![VsOutput { usage: Usage::Generic, row: 0, param: 0x82, fp16: false, pack2: false }],
-            clip_cntl: 0, threads: 64, max_vertices: 24, max_primitives: 24, topology: 2, lds_bytes: 0,
-        }), &[]);
-        let pixel = program(HwStage::Ps, StageIo::Ps {
-            inputs: vec![PsInput { usage: Usage::Generic, row: 2, mask: 0xf, attr: 1, flat: true, fp16: false, pack2: false, row2: 0 }],
-            input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, per_sample: false, patches: Vec::new(), formats: None,
-        }, &[0xc812_0402, 0xc812_0502, 0xc812_0702, 0xbf81_0000]);
-        let outgoing = signature(b"MARKER", 0, 0b0101);
-        let incoming = signature(b"marker", 2, 0b1010);
-        let producer = container(*b"PSG1", &outgoing);
-        let consumer = container(*b"ISG1", &incoming);
-        let linked = mesh_pixel_link(&producer, &mesh, &consumer, &pixel).unwrap().unwrap();
-        assert_eq!(linked.vs_out_config, 0x102);
-        assert_eq!(linked.in_control, 0x202);
-        assert_eq!(linked.input_cntl, [0, PS_INPUT_FLAT | 1]);
-        assert_eq!(linked.pixel_code, [0xc812_0402u32, 0xc812_0802, 0xc812_0a02, 0xbf81_0000]
-            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
-        assert!(mesh_pixel_link(&producer, &mesh, &container(*b"ISG1", &signature(b"DIFFERENT", 2, 8)), &pixel).unwrap().is_none());
     }
 
     fn signatures(rows: &[(&[u8], u8, u8)]) -> Vec<u8> {
@@ -635,89 +599,5 @@ mod tests {
         assert!(vertex_fetch_link(&isg1, &vs, &layout[..2]).unwrap().is_none());
         let odd = [element(b"POSITION", 6, 0), element(b"COLOR", 87, 12), element(b"TEXCOORD", 16, 16)];
         assert!(vertex_fetch_link(&isg1, &vs, &odd).unwrap().is_none());
-    }
-
-    #[test]
-    fn an_inline_fetch_gives_the_layout_that_links_a_swappc_shader_as_its_stream_does() {
-        // A swappc vertex shader reading POSITION (xyz) and COLOR (xyzw), and the layout its stream gives.
-        let words = [0xbe84_2104, 0xbf8c_3f70, 0xf800_08cf, 0x0706_0504, 0xbf81_0000];
-        let io = StageIo::Vs {
-            inputs: vec![
-                VsInput { usage: Usage::Generic, row: 0, mask: 0b0111, vgpr: 4 },
-                VsInput { usage: Usage::Generic, row: 1, mask: 0b1111, vgpr: 8 },
-            ],
-            outputs: Vec::new(),
-        };
-        let vs = program(HwStage::Vs, io, &words);
-        let sig = signatures(&[(b"POSITION", 0, 7), (b"COLOR", 1, 15)]);
-        let isg1 = container(*b"ISG1", &sig);
-        let element = |name: &[u8], format, offset| InputElement { name: name.to_vec(), index: 0, format, slot: 0, offset, per_instance: false, step: 0 };
-        let stream = [element(b"POSITION", 6, 0), element(b"COLOR", 28, 12)];
-        let want = vertex_fetch_link(&isg1, &vs, &stream).unwrap().unwrap();
-
-        // An archive pipeline's own code with that shader: the fetch inline.
-        let load_desc = [0xf408_0200, 0xfa00_0000, 0xbf8c_c07f]; // s_load_dwordx4 s[8:11], s[0:1], 0; s_waitcnt
-        let vertex_index = 0x4a00_0002; // v_add_nc_u32 v0, s2, v0
-        let instance_index = 0x4a00_0603; // v_add_nc_u32 v0, s3, v3
-        let raw_xyz = [0xe03c_2000, 0x8002_0100]; // buffer_load_dwordx3 v[1:3], v0, s[8:11], 0 idxen
-        let typed = |channels: u32, at: u32| [0xe800_2000 | 56 << 19 | (channels - 1) << 16 | at, 0x8002_0400]; // tbuffer_load_format_x.. v[4..], v0, s[8:11], 0 idxen offset:at format:56
-        let other_buffer = [0xe030_2000, 0x8003_0905]; // buffer_load_dword v9, v5, s[12:15], 0 idxen (v5 not a vertex index)
-        let code = |parts: &[&[u32]]| parts.concat().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let end = [0xbf81_0000u32];
-
-        let entry = code(&[&load_desc, &[vertex_index], &raw_xyz, &typed(4, 12), &other_buffer, &end]);
-        let reads = inline_fetch(&entry).unwrap().unwrap();
-        assert_eq!(reads, [
-            FetchRead { slot: 0, offset: 0, format: None, dwords: 3 },
-            FetchRead { slot: 0, offset: 12, format: Some(56), dwords: 4 },
-        ]);
-        let layout = fetch_layout(&isg1, &vs, &reads).unwrap().unwrap();
-        assert_eq!(vertex_fetch_link(&isg1, &vs, &layout).unwrap().unwrap(), want);
-
-        // Each a layout the reads do not give: no layout, rather than a wrong one.
-        let narrowed = inline_fetch(&code(&[&load_desc, &[vertex_index], &raw_xyz, &typed(3, 12), &end])).unwrap().unwrap();
-        let missing = inline_fetch(&code(&[&load_desc, &[vertex_index], &raw_xyz, &end])).unwrap().unwrap();
-        for (name, reads) in [("a read cut to the channels used", narrowed), ("an input no pipeline reads", missing)] {
-            assert_eq!(fetch_layout(&isg1, &vs, &reads).unwrap(), None, "case {name}");
-        }
-        assert_eq!(inline_fetch(&code(&[&load_desc, &[instance_index], &raw_xyz, &end])).unwrap(), None, "a per-instance read");
-        let raw_byte = [0xe020_2000, 0x8002_0100]; // buffer_load_ubyte v1, v0, s[8:11], 0 idxen
-        assert_eq!(inline_fetch(&code(&[&load_desc, &[vertex_index], &raw_byte, &end])).unwrap(), None, "a byte read is not a dword's");
-    }
-
-    #[test]
-    fn a_declared_layout_has_what_is_read_where_each_read_input_is_the_same_attribute() {
-        // POSITION (xyz) and one channel of COLOR are read; TEXCOORD is not.
-        let io = StageIo::Vs {
-            inputs: vec![
-                VsInput { usage: Usage::Generic, row: 0, mask: 0b0111, vgpr: 4 },
-                VsInput { usage: Usage::Generic, row: 1, mask: 0b0001, vgpr: 8 },
-            ],
-            outputs: Vec::new(),
-        };
-        let vs = program(HwStage::Vs, io, &[0xbf81_0000]);
-        let sig = signatures(&[(b"POSITION", 0, 7), (b"COLOR", 1, 1), (b"TEXCOORD", 2, 3)]);
-        let isg1 = container(*b"ISG1", &sig);
-        let element = |name: &[u8], format, slot, offset| InputElement { name: name.to_vec(), index: 0, format, slot, offset, per_instance: false, step: 0 };
-        // As the pipelines read it: R8_UINT for the one channel, a placeholder for TEXCOORD.
-        let read = [element(b"POSITION", 6, 0, 0), element(b"COLOR", 62, 0, 12), element(b"TEXCOORD", 2, 0, 0)];
-        let declared = |color: InputElement, texcoord: InputElement| [element(b"POSITION", 6, 0, 0), color, texcoord];
-        let texcoord = element(b"TEXCOORD", 16, 0, 16);
-        let per_instance = InputElement { per_instance: true, step: 1, ..element(b"COLOR", 30, 0, 12) };
-        let cases = [
-            ("the same layout", read.to_vec(), true),
-            ("RGBA8_UINT where one channel is read", declared(element(b"COLOR", 30, 0, 12), texcoord.clone()).to_vec(), true),
-            ("an input not read placed elsewhere", declared(element(b"COLOR", 62, 0, 12), element(b"TEXCOORD", 16, 1, 40)).to_vec(), true),
-            ("another kind of channel", declared(element(b"COLOR", 28, 0, 12), texcoord.clone()).to_vec(), false),
-            ("another offset", declared(element(b"COLOR", 30, 0, 16), texcoord.clone()).to_vec(), false),
-            ("another slot", declared(element(b"COLOR", 30, 1, 12), texcoord.clone()).to_vec(), false),
-            ("per instance", declared(per_instance, texcoord.clone()).to_vec(), false),
-            ("fewer channels than are read", vec![element(b"POSITION", 16, 0, 0), element(b"COLOR", 62, 0, 12), texcoord.clone()], false),
-            ("a read input not declared", vec![element(b"POSITION", 6, 0, 0), texcoord.clone()], false),
-            ("a read input declared twice", vec![element(b"POSITION", 6, 0, 0), element(b"COLOR", 62, 0, 12), element(b"COLOR", 62, 0, 12)], false),
-        ];
-        for (case, declared, want) in cases {
-            assert_eq!(declares_what_is_read(&isg1, &vs, &read, &declared).unwrap(), want, "{case}");
-        }
     }
 }

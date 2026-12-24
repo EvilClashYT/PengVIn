@@ -735,6 +735,75 @@ pub(crate) fn lane_regs(cfg: &Cfg, wave64: bool) -> std::collections::HashMap<u8
     regs
 }
 
+pub(super) fn saved_lane_reads(
+    cfg: &Cfg,
+    regs: &std::collections::HashMap<u8, LaneReg>,
+) -> std::collections::HashSet<usize> {
+    let mut reads = std::collections::HashSet::new();
+    let mut mixed = Vgprs::NONE;
+    for (&reg, usage) in regs {
+        if !usage.pure {
+            mixed.insert(reg);
+        }
+    }
+    if mixed == Vgprs::NONE || cfg.uses_dynamic_vgprs || cfg.blocks.iter().any(|b| {
+        matches!(b.term, Terminator::Call { .. } | Terminator::IndirectJump { .. })
+    }) {
+        return reads;
+    }
+    let mut index = [0; 256];
+    let mut slots = 0;
+    for reg in mixed.regs() {
+        index[usize::from(reg)] = slots;
+        slots += 1;
+    }
+    let step = |values: &mut [u32], inst: &Instruction| {
+        let name = inst.name().unwrap_or("");
+        let fields = inst.fields(false);
+        if let Fields::Valu(v) = &fields
+            && name == "v_writelane_b32"
+            && let Some(Operand::Vector { reg, .. }) = v.dst
+            && mixed.contains(reg)
+            && let Some(lane) = const_lane(&v.src[1], false)
+            && matches!(v.src[0], Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))
+        {
+            values[index[usize::from(reg)]] |= 1 << lane;
+        } else {
+            for reg in effects::vgprs(&fields, name).write.and(mixed).regs() {
+                values[index[usize::from(reg)]] = 0;
+            }
+        }
+    };
+    let inputs = cfg.propagate(vec![0; slots], |values, block| {
+        for inst in &block.insts {
+            step(values, inst);
+        }
+    }, |old, new| {
+        let mut changed = false;
+        for (a, b) in old.iter_mut().zip(new) {
+            changed |= *a & !*b != 0;
+            *a &= *b;
+        }
+        changed
+    });
+    for (block, input) in cfg.blocks.iter().zip(inputs) {
+        let Some(mut values) = input else { continue };
+        for inst in &block.insts {
+            if inst.name() == Some("v_readlane_b32")
+                && let Fields::Valu(v) = inst.fields(false)
+                && let Operand::Vector { reg, .. } = v.src[0]
+                && mixed.contains(reg)
+                && let Some(lane) = const_lane(&v.src[1], false)
+                && values[index[usize::from(reg)]] & (1 << lane) != 0
+            {
+                reads.insert(inst.offset);
+            }
+            step(&mut values, inst);
+        }
+    }
+    reads
+}
+
 pub(crate) fn region_reads(cfg: &Cfg, wave64: bool, pixel: bool, quads: bool, counted: bool) -> Vec<(usize, String, usize, String, u8)> {
     let mut found = Vec::new();
     if !cfg.modifies_exec {

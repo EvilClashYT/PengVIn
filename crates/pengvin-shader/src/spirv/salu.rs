@@ -221,6 +221,17 @@ impl<'a> LoweringCtx<'a> {
                 let sh = u32::from(name.as_bytes()[6] - b'0');
                 let a = self.read_op_u32(&src[0]);
                 let b = self.read_op_u32(&src[1]);
+                if self.opts.nvk_ir() {
+                    let factor = self.b.const_u32(1 << sh);
+                    let sum = self.b.nvk_imad(a, factor, b);
+                    let max = self.b.const_u32(u32::MAX >> sh);
+                    let shifted_out = self.b.emit_res(OP_U_GREATER_THAN, bool_ty, &[a, max]);
+                    let wrapped = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[sum, b]);
+                    let carry = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[shifted_out, wrapped]);
+                    self.write_sgpr(dst_code, sum);
+                    self.write_scc(carry);
+                    return Ok(());
+                }
                 let csh = self.b.const_u32(sh);
                 let shifted = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[a, csh]);
                 let (sum, carry) = self.carry_parts(OP_I_ADD_CARRY, shifted, b);
@@ -323,6 +334,14 @@ impl<'a> LoweringCtx<'a> {
                 let off = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[ctrl, m31]);
                 let w_sh = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[ctrl, c16]);
                 let width = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w_sh, m7f]);
+                if self.opts.nvk_ir() {
+                    let room = self.b.emit_res(OP_I_SUB, u32_ty, &[c32, off]);
+                    let bits = self.b.glsl(u32_ty, GLSL_U_MIN, &[width, room]);
+                    let op = if name == "s_bfe_i32" { OP_BITFIELD_S_EXTRACT } else { OP_BITFIELD_U_EXTRACT };
+                    let value = self.b.emit_res(op, u32_ty, &[a, off, bits]);
+                    self.write_sgpr_nz(dst_code, value, wide);
+                    return Ok(());
+                }
                 let kept = self.b.glsl(u32_ty, GLSL_U_MIN, &[width, c32]);
                 let from = self.b.emit_res(right, u32_ty, &[a, off]);
                 let above = self.b.emit_res(OP_I_SUB, u32_ty, &[c32, kept]);
@@ -830,7 +849,7 @@ impl<'a> LoweringCtx<'a> {
         let zero = self.b.const_u32(0);
         let zero64 = self.b.const_u64(0);
         let dword = self.b.const_u64(4);
-        let (arena, arena_size) = self.b.arena_and_size();
+        let (arena, arena_size) = self.arena_and_size();
         let last_base = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, dword]);
         let in_arena = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[base_va, last_base]);
         let room = self.b.emit_res(OP_I_SUB, u64_ty, &[arena_size, base_va]);
@@ -838,6 +857,9 @@ impl<'a> LoweringCtx<'a> {
         let valid_limit = self.b.glsl(u64_ty, GLSL_U_MIN, &[limit, avail]);
         let base_off = self.b.select(u64_ty, in_arena, base_va, zero64);
         let read_only = self.scalar_cache_only && !self.coherent;
+        if read_only && self.nvk_bounded_loads() {
+            return self.nvk_bounded_words(base_off, total, valid_limit, usize::from(dwords));
+        }
         let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
         let mut vals = Vec::with_capacity(usize::from(dwords));
         for k in 0..u64::from(dwords) {
@@ -1086,8 +1108,17 @@ impl<'a> LoweringCtx<'a> {
             };
             let total = self.b.emit_res(OP_I_ADD, u64_ty, &[soff64, imm]);
             let bytes = self.b.emit_res(OP_U_CONVERT, u64_ty, &[num_records]);
-            let strided_bytes = self.pack_u64(vsharp.scaled_lo, vsharp.scaled_hi);
-            let limit = self.b.select(u64_ty, vsharp.unstrided, bytes, strided_bytes);
+            let limit = match self.table_views.buffers.get(&inst.offset).and_then(|binding| binding.view.stride()) {
+                Some(0) => bytes,
+                Some(stride) => {
+                    let step = self.b.const_u64(u64::from(stride));
+                    self.b.emit_res(OP_I_MUL, u64_ty, &[bytes, step])
+                }
+                None => {
+                    let strided_bytes = self.pack_u64(vsharp.scaled_lo, vsharp.scaled_hi);
+                    self.b.select(u64_ty, vsharp.unstrided, bytes, strided_bytes)
+                }
+            };
             let dword = self.b.const_u64(4);
             let offset_at = |ctx: &mut Self, k: u8| -> (u32, u32) {
                 let delta = ctx.b.const_u64(4 * u64::from(k));
@@ -1188,10 +1219,9 @@ impl<'a> LoweringCtx<'a> {
         let soff = self.read_op_u32(&soffset);
         let base_va = self.read_op_u64(&base);
         let (base_va, soff, offset) = if name.starts_with("s_load_dword") {
-            let align_base = self.b.const_u64(!3);
             let align_offset = self.b.const_u32(!3);
             (
-                self.b.emit_res(OP_BITWISE_AND, u64_ty, &[base_va, align_base]),
+                self.scalar_load_base(base_va),
                 self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, align_offset]),
                 offset & !3,
             )
@@ -1301,7 +1331,7 @@ impl<'a> LoweringCtx<'a> {
     pub(crate) fn native_scalar_vsharp(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
         let known = KnownModes { oob_select: Some(3), ..KnownModes::default() };
         let raw = self.b.const_u32(3 << 28);
-        self.native_raw_vsharp([w0, w1, records, raw], false, known)
+        self.native_raw_vsharp([w0, w1, records, raw], false, known, false)
     }
 
     fn scalar_window_in_halves(&mut self, vsharp: CachedSBufferVSharp, soff: u32, imm: u32) -> (u32, u32, u32) {

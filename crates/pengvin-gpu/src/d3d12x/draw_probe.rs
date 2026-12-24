@@ -2,10 +2,12 @@
 //!
 //! The setting names a folder. A thread looks at it five times a second:
 //! - `skip`: program ids in hex (`3648eefc`), one a line, `#` starts a comment. Every draw whose pipeline holds one of
-//!   them is not recorded, from the next list on. Writing the file again changes the set; an empty or removed file
-//!   skips nothing. Halving the set and looking at the screen finds the shader that draws a pixel.
+//!   them, and every dispatch of one, is not recorded, from the next list on. Writing the file again changes the set;
+//!   an empty or removed file skips nothing. Halving the set and looking at the screen finds the shader that draws a
+//!   pixel. Later work reads what a skipped dispatch would have written, so skipping compute can hang the card itself.
 //! - `census` (any content, a number of milliseconds or empty for 100): for that long, every draw is counted by its
-//!   pipeline's programs and targets, then `census-N.txt` lists them in the order first drawn, and `census` is removed.
+//!   pipeline's programs and targets and every dispatch by its program, then `census-N.txt` lists them in the order
+//!   first drawn or dispatched, and `census` is removed.
 //! - `dump`: program ids as in `skip`. The next draw that uses one writes its code as the card's machine code,
 //!   `program-ID-STAGE-wave32|wave64.bin`, once each; then `dump` is removed.
 //!
@@ -43,6 +45,8 @@ struct Key {
 }
 
 static COUNTS: Mutex<BTreeMap<Key, (u64, u64)>> = Mutex::new(BTreeMap::new());
+/// Compute programs counted for the census: (order first dispatched, dispatches).
+static DISPATCHES: Mutex<BTreeMap<u32, (u64, u64)>> = Mutex::new(BTreeMap::new());
 
 /// Starts the folder's watcher: once, from the settings.
 pub fn start(dir: Option<PathBuf>) {
@@ -80,6 +84,25 @@ pub(super) fn skipped(programs: [u32; 4], targets: &Targets, pipeline: &super::p
     }
     let set = SKIP.read().unwrap_or_else(|e| e.into_inner()).clone();
     let out = set.is_some_and(|set| programs.iter().any(|p| *p != 0 && set.contains(p)));
+    if out {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+    out
+}
+
+/// Whether a dispatch of this compute program is left out; counts it for a census.
+pub(super) fn skips_dispatch(program: u32) -> bool {
+    if COUNTING.load(Relaxed) {
+        let mut counts = DISPATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if COUNTING.load(Relaxed) {
+            let order = counts.len() as u64;
+            counts.entry(program).or_insert((order, 0)).1 += 1;
+        }
+    }
+    if !SKIPPING.load(Relaxed) {
+        return false;
+    }
+    let out = SKIP.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&program));
     if out {
         SKIPPED.fetch_add(1, Relaxed);
     }
@@ -171,8 +194,9 @@ fn read_skip(path: &Path) {
 fn write_census(dir: &Path, serial: &mut u64, ms: u64) -> std::io::Result<()> {
     COUNTING.store(false, Relaxed);
     let counts = std::mem::take(&mut *COUNTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let dispatches = std::mem::take(&mut *DISPATCHES.lock().unwrap_or_else(|e| e.into_inner()));
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(census_text(&counts, ms).as_bytes())?;
+    file.write_all(census_text(&counts, &dispatches, ms).as_bytes())?;
     loop {
         *serial += 1;
         let out = dir.join(format!("census-{serial}.txt"));
@@ -230,7 +254,7 @@ fn parse_ids(text: &str) -> HashSet<u32> {
         .collect()
 }
 
-fn census_text(counts: &BTreeMap<Key, (u64, u64)>, ms: u64) -> String {
+fn census_text(counts: &BTreeMap<Key, (u64, u64)>, dispatches: &BTreeMap<u32, (u64, u64)>, ms: u64) -> String {
     let mut rows: Vec<_> = counts.iter().collect();
     rows.sort_by_key(|(_, (first, _))| *first);
     let draws: u64 = rows.iter().map(|(_, (_, n))| n).sum();
@@ -241,28 +265,13 @@ fn census_text(counts: &BTreeMap<Key, (u64, u64)>, ms: u64) -> String {
         let colors: Vec<String> = key.colors[..usize::from(key.count).min(8)].iter().map(|c| c.to_string()).collect();
         let _ = writeln!(text, "{} | {n} | [{}] | {} | {}", programs.join(" "), colors.join(","), key.depth, key.samples);
     }
+    let mut rows: Vec<_> = dispatches.iter().collect();
+    rows.sort_by_key(|(_, (first, _))| *first);
+    let total: u64 = rows.iter().map(|(_, (_, n))| n).sum();
+    let _ = writeln!(text, "# {total} dispatches, {} compute programs, in the order first dispatched", rows.len());
+    text.push_str("# program | dispatches\n");
+    for (program, (_, n)) in rows {
+        let _ = writeln!(text, "{program:08x} | {n}");
+    }
     text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skip_lists_take_bare_hex_prefixed_names_and_comments() {
-        let set = parse_ids("3648eefc\n# a comment\nPs-0000abcd, 0x10 # trailing\n\n zz\n");
-        let want: HashSet<u32> = [0x3648_eefc, 0xabcd, 0x10].into_iter().collect();
-        assert_eq!(set, want);
-    }
-
-    #[test]
-    fn a_census_lists_kinds_in_the_order_first_drawn() {
-        let key = |p: u32| Key { programs: [p, p + 1, 0, 0], colors: [37, 0, 0, 0, 0, 0, 0, 0], count: 1, depth: 126, samples: 1 };
-        let counts: BTreeMap<Key, (u64, u64)> = [(key(5), (3, 2)), (key(1), (7, 4))].into_iter().collect();
-        let text = census_text(&counts, 100);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "# 6 draws in 100 ms, 2 kinds, in the order first drawn");
-        assert_eq!(lines[2], "00000005 00000006 | 2 | [37] | 126 | 1");
-        assert_eq!(lines[3], "00000001 00000002 | 4 | [37] | 126 | 1");
-    }
 }

@@ -379,7 +379,7 @@ fn dispatch(
             };
             pengvin_gpu::external::hold_upscaler(cmd, &ctx.lifetime);
             check("xessVKExecute", unsafe {
-                (api.execute)(handle, cmd, &exec)
+                (api.execute)(handle, pengvin_gpu::vk::tape::driver(cmd), &exec)
             })
         },
         |cmd, depth, motion| super::prepare_generation(d, ctx.flags, reset, cmd, depth, motion),

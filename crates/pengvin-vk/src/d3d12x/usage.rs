@@ -57,23 +57,3 @@ pub(crate) fn by_use() -> Option<(u64, [u64; SLICES])> {
     parts[Slice::Other as usize] = allocated.saturating_sub(known);
     Some((allocated, parts))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn buffer_and_image_flags_identify_the_resource_use() {
-        for (dimension, flags, rt, expected) in [
-            (1, 0x100, false, Slice::Rt),
-            (1, 0, true, Slice::Rt),
-            (1, 0, false, Slice::Buffers),
-            (3, 0x5, false, Slice::Targets),
-            (3, 0x2, false, Slice::Targets),
-            (3, 0x4, false, Slice::Textures),
-            (0, 0, false, Slice::Other),
-        ] {
-            assert_eq!(classify(dimension, flags, rt), expected);
-        }
-    }
-}

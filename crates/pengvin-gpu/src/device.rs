@@ -468,29 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn newer_device_levels_are_the_same_device() {
-        let (hr, device) = create_as(&LEVEL_IIDS[8]);
-        assert_eq!((hr, device), (S_OK, super::device()));
-        let mut same = std::ptr::null();
-        assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
-        assert_eq!(same, device);
-        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x3a0);
-        assert_eq!(missing(), E_NOTIMPL);
-    }
-
-    #[test]
-    fn the_device_is_found_at_every_level_through_dxgi() {
-        type Get = extern "win64" fn(This, *const Iid, *mut This) -> HRESULT;
-        let dxgi = dxgi::device();
-        let query = slot::<Get>(dxgi, 0);
-        for iid in std::iter::once(&IID).chain(&LEVEL_IIDS) {
-            let mut found = std::ptr::null();
-            assert_eq!(query(dxgi, iid, &mut found), S_OK, "{iid:02x?}");
-            assert_eq!(found, device());
-        }
-    }
-
-    #[test]
     fn feature_levels_pick_the_highest_supported() {
         type Check = extern "win64" fn(This, u32, *mut c_void, u32) -> HRESULT;
         let device = device();

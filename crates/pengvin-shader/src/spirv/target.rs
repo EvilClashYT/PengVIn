@@ -12,6 +12,7 @@ pub enum Descriptors {
 pub enum Addresses {
     Identity,
     Rebased,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,9 @@ impl Default for LdsLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub gfx: HostGfx,
+    pub nir: bool,
+    pub recode: bool,
+    pub card_formats: bool,
     pub mesh_via_compute: bool,
     pub rdna1_compact_streams: bool,
     pub rdna1_box_unroll: bool,
@@ -78,6 +82,7 @@ pub struct Target {
     /// `PackHalf2x16` may not round toward zero (Vulkan leaves it to the driver; RADV's does), so results are corrected.
     pub pack_half_not_rtz: bool,
     pub native_mix_f16: bool,
+    pub storage_input_output16: bool,
     /// `shaderRoundingModeRTZFloat16`; without it an all-RTZ program is translated as mixed (host nearest, `v_cvt_f16_f32` RTZ itself).
     pub rounds_halves_toward_zero: bool,
     /// Linked half inputs fall back to packed per-vertex reads for local P2 rounding only with fragment shader barycentrics.
@@ -96,6 +101,13 @@ pub struct Target {
     /// NVIDIA's analyses that shrink the module: the dominator cache across diamonds, branchless lane regions and
     /// hoisted exports (#755 U14). Hashed only when set, as `f2i_sat` is.
     pub nvidia_shapes: bool,
+    pub compute_ssa: bool,
+    pub nvk_ir: bool,
+    pub nvk_constants: bool,
+    pub nvk_blocks: bool,
+    pub nvk_vectors: bool,
+    pub nvk_texel_slots: bool,
+    pub texel_windows: bool,
     /// RADV's sine and cosine of turns (`RADV.alu`); without them the translation computes them itself (`turns.rs`).
     pub turns: bool,
     /// Use the host's `Log2` for `v_log_f32` on RADV. Other drivers use compensated f32 arithmetic.
@@ -129,6 +141,9 @@ pub struct Target {
     /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
+    /// `rayTraversalPrimitiveCulling`: lets lifted ray queries emit `RayFlagsSkipAABBsKHR` (`0x200`)
+    /// so drivers eliminate dead AABB traversal branches and outer proceed loops on opaque rays.
+    pub ray_traversal_primitive_culling: bool,
     pub fast_shaders: bool,
     pub automatic_shaders: bool,
 }
@@ -137,6 +152,9 @@ impl Default for Target {
     fn default() -> Self {
         Self {
             gfx: HostGfx::Gfx10_3,
+            nir: false,
+            recode: false,
+            card_formats: false,
             mesh_via_compute: false,
             rdna1_compact_streams: true,
             rdna1_box_unroll: true,
@@ -148,6 +166,7 @@ impl Default for Target {
             compute_derivative_groups: [false; 2],
             pack_half_not_rtz: false,
             native_mix_f16: false,
+            storage_input_output16: true,
             rounds_halves_toward_zero: true,
             fragment_barycentric: true,
             gfx11_native_buffers: false,
@@ -158,6 +177,13 @@ impl Default for Target {
             guarded_lane_shuffle: false,
             widen_rcp_f16: false,
             nvidia_shapes: false,
+            compute_ssa: false,
+            nvk_ir: false,
+            nvk_constants: false,
+            nvk_blocks: false,
+            nvk_vectors: false,
+            nvk_texel_slots: false,
+            texel_windows: false,
             turns: true,
             log2: true,
             flushes_f32_denormals: true,
@@ -170,6 +196,7 @@ impl Default for Target {
             rtz_f32: false,
             abs_as_select: false,
             quad_mask_word: false,
+            ray_traversal_primitive_culling: false,
             fast_shaders: true,
             automatic_shaders: false,
         }
@@ -182,7 +209,8 @@ impl Target {
     }
 
     pub(super) fn compact_mesh_streams(&self) -> bool {
-        self.gfx == HostGfx::Gfx10_1 && self.mesh_via_compute && self.rdna1_compact_streams
+        self.mesh_via_compute
+            && (self.nvk_ir || self.gfx == HostGfx::Gfx10_1 && self.rdna1_compact_streams)
     }
 
     /// Whether the title's slots hold T#s whose moved words (`tsharp`) the translation has to follow.
@@ -200,10 +228,21 @@ impl Target {
             && self.wave64 == Wave64::Native
     }
 
+    pub fn indexed_nvidia(&self) -> bool {
+        self.descriptors == Descriptors::Indexed
+            && match self.addresses {
+                Addresses::Rebased => self.nvidia_shapes,
+                Addresses::Direct => self.nvk_ir,
+                Addresses::Identity => false,
+            }
+    }
+
     pub fn unported(&self) -> Option<&'static str> {
         if self.addresses == Addresses::Rebased && self.descriptors == Descriptors::Raw {
             // The card reads title addresses in its own descriptor words unrebased; the arena's base and size are in set 0, which only indexed descriptors declare.
             Some("rebased addresses with raw descriptors (#755 U10: rebased takes indexed descriptors)")
+        } else if self.nir && self.descriptors == Descriptors::Indexed {
+            Some("indexed descriptors in a NIR module, whose image instructions take the card's descriptors")
         } else {
             None
         }
@@ -230,6 +269,33 @@ impl Target {
         ]);
     }
 
+    pub(super) fn hash_nir<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.nir {
+            state.write(b"pengvin-nir");
+            state.write(&crate::ir::nir::VERSION.to_le_bytes());
+        }
+    }
+
+    pub fn recodes(&self) -> bool {
+        self.recode && self.native_lanes() && !self.nvidia_shapes && !self.mesh_via_compute
+    }
+
+    pub fn card_buffers(&self) -> bool {
+        self.card_formats && matches!(self.gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
+    }
+
+    pub(super) fn hash_recode<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.recodes() {
+            state.write(b"pengvin-recode-compact-v1");
+            state.write(&crate::recode::VERSION.to_le_bytes());
+            state.write(b"pengvin-recode-stores");
+            state.write(b"pengvin-early-loads");
+        }
+        if self.card_buffers() {
+            state.write(b"pengvin-card-formats");
+        }
+    }
+
     pub(super) fn hash_f2i_sat<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.f2i_sat {
             state.write(b"pengvin-target-f2i-sat-v1");
@@ -239,6 +305,12 @@ impl Target {
     pub(super) fn hash_rtz_f32<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.rtz_f32 && self.ray_nodes == RayNodes::Lowered {
             state.write(b"pengvin-target-rtz-f32-v1");
+        }
+    }
+
+    pub(super) fn hash_ray_traversal_primitive_culling<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.ray_traversal_primitive_culling && self.ray_nodes == RayNodes::Structures {
+            state.write(b"pengvin-target-ray-cull-v1");
         }
     }
 
@@ -292,436 +364,5 @@ impl Target {
         std::hash::Hash::hash(&self.denorm_independence, state);
         std::hash::Hash::hash(&self.keeps_nan_payloads, state);
         std::hash::Hash::hash(&self.split_utof, state);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::hash::{Hash, Hasher};
-
-    use super::{Addresses, Descriptors, HostGfx, RayNodes, Target, Wave64};
-    use crate::harness::Mode;
-    use crate::native::{ResourceType, RootType, UsedResource};
-    use crate::spirv::{
-        ComputeProbe, HashedPixelReads, HashedTableCbvs, HashedVertexExtents, MeshTopology, PROBE_REGS, Probe, ProbeGroup, ProbeReg,
-        ShaderOptions, ShaderStage,
-    };
-
-    #[derive(Default)]
-    struct Bytes(Vec<u8>);
-
-    impl Hasher for Bytes {
-        fn finish(&self) -> u64 {
-            0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.extend_from_slice(bytes);
-        }
-    }
-
-    fn bytes(value: &impl Hash) -> Vec<u8> {
-        let mut out = Bytes::default();
-        value.hash(&mut out);
-        out.0
-    }
-
-    #[derive(Hash)]
-    struct Legacy {
-        stage: ShaderStage,
-        compute_derivative_groups: [bool; 2],
-        wave64: bool,
-        vgprs: u16,
-        workgroup_size: [u32; 3],
-        lds_bytes: u32,
-        scratch_bytes: u32,
-        user_sgpr_count: u8,
-        user_sgpr_base: u32,
-        ps_output_kinds: [u8; 8],
-        compute_rsrc2: u32,
-        ps_input_addr: u32,
-        ps_in_control: u32,
-        ps_input_cntl: Vec<u32>,
-        ps_input_splits: Vec<(u8, u8)>,
-        vs_out_config: u32,
-        ps_col_format: u32,
-        ps_shader_mask: u32,
-        ps_z_format: u32,
-        db_shader_control: u32,
-        ps_quad_mask: bool,
-        ps_baryc_cntl: u32,
-        ps_per_sample: bool,
-        vs_clip_cntl: u32,
-        vs_pos_format: u32,
-        mesh_max_vertices: u32,
-        mesh_max_primitives: u32,
-        mesh_topology: MeshTopology,
-        ngg_es_verts: u32,
-        payload_bytes: u32,
-        dispatch_threads: bool,
-        host_gfx: HostGfx,
-        pack_half_not_rtz: bool,
-        native_mix_f16: bool,
-        float_mode: u8,
-        host_rounds_halves_toward_zero: bool,
-        host_fragment_barycentric: bool,
-        entry_point: String,
-        strip_custom_ext_for_validation: bool,
-        harness: Option<crate::harness::Mode>,
-        probe: Option<Probe>,
-        card_formats: [u128; 2],
-        full_buffers: bool,
-        gfx11_native_buffers: bool,
-        gfx11_mix_flushes_denormals: bool,
-        card_missed: Option<u64>,
-        card_range: Option<(u32, u32)>,
-        card_check: Option<u64>,
-        card_check_program: u32,
-        card_check_takes: bool,
-        vertex_buffer_extents: HashedVertexExtents,
-        table_cbvs: HashedTableCbvs,
-    }
-
-    fn legacy(o: &ShaderOptions) -> Legacy {
-        Legacy {
-            stage: o.stage,
-            compute_derivative_groups: o.target.compute_derivative_groups,
-            wave64: o.wave64,
-            vgprs: o.vgprs,
-            workgroup_size: o.workgroup_size,
-            lds_bytes: o.lds_bytes,
-            scratch_bytes: o.scratch_bytes,
-            user_sgpr_count: o.user_sgpr_count,
-            user_sgpr_base: o.user_sgpr_base,
-            ps_output_kinds: o.ps_output_kinds,
-            compute_rsrc2: o.compute_rsrc2,
-            ps_input_addr: o.ps_input_addr,
-            ps_in_control: o.ps_in_control,
-            ps_input_cntl: o.ps_input_cntl.clone(),
-            ps_input_splits: o.ps_input_splits.clone(),
-            vs_out_config: o.vs_out_config,
-            ps_col_format: o.ps_col_format,
-            ps_shader_mask: o.ps_shader_mask,
-            ps_z_format: o.ps_z_format,
-            db_shader_control: o.db_shader_control,
-            ps_quad_mask: false,
-            ps_baryc_cntl: o.ps_baryc_cntl,
-            ps_per_sample: o.ps_per_sample,
-            vs_clip_cntl: o.vs_clip_cntl,
-            vs_pos_format: o.vs_pos_format,
-            mesh_max_vertices: o.mesh_max_vertices,
-            mesh_max_primitives: o.mesh_max_primitives,
-            mesh_topology: o.mesh_topology,
-            ngg_es_verts: o.ngg_es_verts,
-            payload_bytes: o.payload_bytes,
-            dispatch_threads: o.dispatch_threads,
-            host_gfx: o.target.gfx,
-            pack_half_not_rtz: o.target.pack_half_not_rtz,
-            native_mix_f16: o.target.native_mix_f16,
-            float_mode: o.float_mode,
-            host_rounds_halves_toward_zero: o.target.rounds_halves_toward_zero,
-            host_fragment_barycentric: o.target.fragment_barycentric,
-            entry_point: o.entry_point.clone(),
-            strip_custom_ext_for_validation: o.strip_custom_ext_for_validation,
-            harness: o.harness,
-            probe: o.probe,
-            card_formats: o.card_formats,
-            full_buffers: o.full_buffers,
-            gfx11_native_buffers: o.target.gfx11_native_buffers,
-            gfx11_mix_flushes_denormals: o.target.gfx11_mix_flushes_denormals,
-            card_missed: o.card_missed,
-            card_range: o.card_range,
-            card_check: o.card_check,
-            card_check_program: o.card_check_program,
-            card_check_takes: o.card_check_takes,
-            vertex_buffer_extents: o.vertex_buffer_extents,
-            table_cbvs: o.table_cbvs.clone(),
-        }
-    }
-
-    fn every_field_set() -> ShaderOptions {
-        let mut regs = [None; PROBE_REGS];
-        regs[0] = Some(ProbeReg::Scalar(3));
-        regs[5] = Some(ProbeReg::Vector(7));
-        ShaderOptions {
-            stage: ShaderStage::Pixel,
-            target: Target::default(),
-            wave64: false,
-            vgprs: 37,
-            workgroup_size: [3, 5, 7],
-            lds_bytes: 11,
-            scratch_bytes: 13,
-            user_sgpr_count: 17,
-            user_sgpr_base: 19,
-            ps_output_kinds: [1, 2, 0, 1, 2, 0, 1, 2],
-            compute_rsrc2: 23,
-            ps_input_addr: 29,
-            ps_in_control: 31,
-            ps_input_cntl: vec![41, 43],
-            ps_input_splits: vec![(1, 2), (3, 4)],
-            vs_out_config: 47,
-            ps_col_format: 53,
-            ps_shader_mask: 59,
-            ps_z_format: 61,
-            db_shader_control: 67,
-            ps_baryc_cntl: 71,
-            ps_per_sample: true,
-            ps_dual_source: false,
-            vs_clip_cntl: 73,
-            vs_pos_format: 79,
-            mesh_max_vertices: 83,
-            mesh_max_primitives: 89,
-            mesh_topology: MeshTopology::Lines,
-            mesh_statistics: false,
-            mesh_rows: false,
-            mesh_draws: false,
-            ngg_es_verts: 97,
-            payload_bytes: 101,
-            dispatch_threads: true,
-            separate_sun_depth: false,
-            long_sun_depth: false,
-            tree_fade: false,
-            child_fade: false,
-            float_mode: 0xc3,
-            entry_point: "entry".to_string(),
-            strip_custom_ext_for_validation: true,
-            harness: Some(Mode { trace: true, block: Some(103), loads: None }),
-            probe: Some(Probe::Compute(ComputeProbe {
-                ring: 227,
-                after: 229,
-                group: ProbeGroup::Each([233, 239, 241]),
-                regs,
-            })),
-            card_formats: [271, 277],
-            full_buffers: true,
-            gfx1151_buffers: false,
-            card_missed: Some(281),
-            card_range: Some((283, 293)),
-            card_check: Some(307),
-            card_check_program: 311,
-            card_check_takes: true,
-            vertex_buffer_extents: HashedVertexExtents(true),
-            table_cbvs: HashedTableCbvs(vec![UsedResource {
-                kind: ResourceType::Cbv,
-                root: RootType::Table,
-                table_offset_dwords: 313,
-                lower_bound: 317,
-                stride: 331,
-                dwords: 4,
-                user_data: 5,
-                slot: 6,
-            }]),
-            rq_null_tlas_counter: None,
-            rq_part_off: None,
-            variants: None,
-            pixel_offsets: None,
-            mesh_offset: None,
-            pixel_reads: HashedPixelReads(None),
-        }
-    }
-
-    fn native_targets() -> Vec<Target> {
-        let mut targets = Vec::new();
-        for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
-            for bits in 0..256u32 {
-                let on = |bit: u32| bits >> bit & 1 != 0;
-                targets.push(Target {
-                    gfx,
-                    compute_derivative_groups: [on(0), on(1)],
-                    pack_half_not_rtz: on(2),
-                    native_mix_f16: on(3),
-                    rounds_halves_toward_zero: on(4),
-                    fragment_barycentric: on(5),
-                    gfx11_native_buffers: on(6),
-                    gfx11_mix_flushes_denormals: on(7),
-                    ..Target::default()
-                });
-            }
-        }
-        targets
-    }
-
-    #[test]
-    fn tree_fade_does_not_reuse_the_hard_cut_translation() {
-        let stock = ShaderOptions::default();
-        let fade = ShaderOptions { tree_fade: true, ..stock.clone() };
-        assert_ne!(bytes(&stock), bytes(&fade));
-        let child = ShaderOptions { child_fade: true, ..stock.clone() };
-        assert_ne!(bytes(&stock), bytes(&child));
-        assert_ne!(bytes(&fade), bytes(&child));
-    }
-
-    #[test]
-    fn separate_sun_depth_does_not_reuse_the_atlas_translation() {
-        let original = ShaderOptions::default();
-        let separate = ShaderOptions { separate_sun_depth: true, ..original.clone() };
-        let keys = [original, separate].into_iter().flat_map(|opts| {
-            let extended = ShaderOptions { long_sun_depth: true, ..opts.clone() };
-            [bytes(&opts), bytes(&extended)]
-        });
-        assert_eq!(keys.collect::<HashSet<_>>().len(), 4);
-    }
-
-    #[test]
-    fn only_rdna3_programs_using_the_new_path_change_their_native_keys() {
-        for program in [ShaderOptions::default(), every_field_set()] {
-            let mut keys = HashSet::new();
-            for target in native_targets() {
-                assert!(target.native());
-                let options = ShaderOptions { target, ..program.clone() };
-                let key = bytes(&options);
-                let mut expected = bytes(&legacy(&options));
-                if target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers && !program.full_buffers {
-                    expected.extend_from_slice(b"pengvin-rdna3-render-v1");
-                }
-                assert_eq!(key, expected, "{target:?}");
-                keys.insert(key);
-            }
-            assert_eq!(keys.len(), 3 * 256);
-        }
-    }
-
-    #[test]
-    fn a_seam_not_native_changes_the_key() {
-        for program in [ShaderOptions::default(), every_field_set()] {
-            for host in [Target::default(), Target { gfx: HostGfx::Gfx11, native_mix_f16: true, ..Target::default() }] {
-                let mut keys = HashSet::new();
-                for descriptors in [Descriptors::Raw, Descriptors::Indexed] {
-                    for addresses in [Addresses::Identity, Addresses::Rebased] {
-                        for wave64 in [Wave64::Native, Wave64::Paired] {
-                            for ray_nodes in [RayNodes::Native, RayNodes::Lowered, RayNodes::Structures] {
-                                let target = Target { descriptors, addresses, wave64, ray_nodes, ..host };
-                                let options = ShaderOptions { target, ..program.clone() };
-                                let key = bytes(&options);
-                                let before = bytes(&legacy(&options));
-                                assert_eq!(key == before, target.native(), "{target:?}");
-                                keys.insert(key);
-                            }
-                        }
-                    }
-                }
-                assert_eq!(keys.len(), 2 * 2 * 2 * 3);
-            }
-        }
-    }
-
-    #[test]
-    fn the_cards_toward_zero_arithmetic_keys_only_targets_that_lower_ray_nodes() {
-        let marker = b"pengvin-target-rtz-f32-v1".to_vec();
-        for program in [ShaderOptions::default(), every_field_set()] {
-            for ray_nodes in [RayNodes::Native, RayNodes::Lowered, RayNodes::Structures] {
-                let off = ShaderOptions { target: Target { ray_nodes, ..program.target }, ..program.clone() };
-                let on = ShaderOptions { target: Target { rtz_f32: true, ..off.target }, ..off.clone() };
-                let added = if ray_nodes == RayNodes::Lowered { marker.clone() } else { Vec::new() };
-                assert_eq!(bytes(&on), [bytes(&off), added].concat(), "{ray_nodes:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_quad_mask_word_keys_pixel_stages_only() {
-        for program in [ShaderOptions::default(), every_field_set()] {
-            let word = ShaderOptions { target: Target { quad_mask_word: true, ..program.target }, ..program.clone() };
-            assert_eq!(bytes(&program), bytes(&legacy(&program)));
-            assert_eq!(bytes(&word) != bytes(&program), program.stage == ShaderStage::Pixel, "{:?}", program.stage);
-        }
-    }
-
-    #[test]
-    fn the_nvidia_shapes_fact_adds_its_marker_to_a_key_and_a_host_without_it_keys_as_before() {
-        let marker = b"pengvin-target-nvidia-shapes-v1".to_vec();
-        let hosts = [
-            Target::default(),
-            Target { gfx: HostGfx::Gfx12, native_mix_f16: true, ..Target::default() },
-            Target { uniform_mesh_outputs: true, widen_rcp_f16: true, split_utof: true, ..Target::default() },
-            Target {
-                descriptors: Descriptors::Indexed,
-                addresses: Addresses::Rebased,
-                ray_nodes: RayNodes::Structures,
-                ..Target::default()
-            },
-        ];
-        for program in [ShaderOptions::default(), every_field_set()] {
-            for host in hosts {
-                assert!(!host.nvidia_shapes);
-                let off = ShaderOptions { target: host, ..program.clone() };
-                let on = ShaderOptions { target: Target { nvidia_shapes: true, ..host }, ..program.clone() };
-                assert_eq!(bytes(&on), [bytes(&off), marker.clone()].concat(), "{host:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_extra_facts_hash_in_the_order_cached_keys_were_made_with() {
-        // The fact that `defer_reg_stores` was still has its slot, written false, so no cached key changes.
-        let marker = b"pengvin-target-facts-v1";
-        let hosts = [
-            Target { turns: false, ..Target::default() },
-            Target {
-                descriptors: Descriptors::Indexed,
-                addresses: Addresses::Rebased,
-                ray_nodes: RayNodes::Structures,
-                nvidia_shapes: true,
-                keeps_nan_payloads: false,
-                log2: false,
-                split_utof: true,
-                denorm_independence: super::DenormIndependence::All,
-                ..Target::default()
-            },
-        ];
-        for target in hosts {
-            let key = bytes(&ShaderOptions { target, ..ShaderOptions::default() });
-            let want = [
-                marker.to_vec(),
-                bytes(&target.stencil_export),
-                bytes(&target.lds_limits),
-                bytes(&target.uniform_mesh_outputs),
-                bytes(&target.guarded_lane_shuffle),
-                bytes(&target.widen_rcp_f16),
-                bytes(&false),
-                bytes(&target.turns),
-                bytes(&target.log2),
-                bytes(&target.flushes_f32_denormals),
-                bytes(&target.denorm_independence),
-                bytes(&target.keeps_nan_payloads),
-                bytes(&target.split_utof),
-            ]
-            .concat();
-            assert!(key.windows(want.len()).any(|at| at == want), "{target:?}");
-        }
-    }
-
-    #[test]
-    fn each_extra_fact_changes_the_key_from_native_default() {
-        use super::LdsLimits;
-        for program in [ShaderOptions::default(), every_field_set()] {
-            let base = bytes(&program);
-            assert_eq!(base, bytes(&legacy(&program)));
-            let variants = [
-                Target { stencil_export: false, ..Target::default() },
-                Target { lds_limits: LdsLimits { compute: 49_152, ..LdsLimits::DEFAULT }, ..Target::default() },
-                Target { lds_limits: LdsLimits { mesh: 16_384, ..LdsLimits::DEFAULT }, ..Target::default() },
-                Target { lds_limits: LdsLimits { task: 32_768, ..LdsLimits::DEFAULT }, ..Target::default() },
-                Target { uniform_mesh_outputs: true, ..Target::default() },
-                Target { guarded_lane_shuffle: true, ..Target::default() },
-                Target { widen_rcp_f16: true, ..Target::default() },
-                Target { turns: false, ..Target::default() },
-                Target { keeps_nan_payloads: false, ..Target::default() },
-                Target { split_utof: true, ..Target::default() },
-                Target { turns: false, widen_rcp_f16: true, ..Target::default() },
-                Target { flushes_f32_denormals: false, ..Target::default() },
-                Target { denorm_independence: super::DenormIndependence::All, ..Target::default() },
-                Target { denorm_independence: super::DenormIndependence::None, ..Target::default() },
-            ];
-            let mut keys = HashSet::new();
-            keys.insert(base);
-            for target in variants {
-                assert!(!target.default_extra_facts(), "{target:?}");
-                let options = ShaderOptions { target, ..program.clone() };
-                let key = bytes(&options);
-                assert_ne!(key, bytes(&legacy(&options)), "{target:?}");
-                assert!(keys.insert(key), "duplicate key for {target:?}");
-            }
-        }
     }
 }

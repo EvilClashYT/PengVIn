@@ -1,3 +1,5 @@
+#include "buffer_format.glsl"
+
 #ifdef REBASED
 layout(set = 0, binding = 0, std140) uniform Globals {
     uint64_t base;
@@ -216,7 +218,7 @@ uint channel(uint bits, uint width, uint kind) {
 }
 
 uvec4 formatted(uvec4 d, uint index) {
-    uint f = (d.w >> 12) & 127u;
+    uint f = bufferFormat(d.w);
     if (f == 0 || f > 77) {
         return uvec4(0);
     }
@@ -258,7 +260,7 @@ uvec4 formatted(uvec4 d, uint index) {
 }
 
 bool direct(uvec4 d) {
-    uint f = (d.w >> 12) & 127u;
+    uint f = bufferFormat(d.w);
     uint stepBytes = stride(d);
 #ifdef MESH_ROWS
     if (uint64_t(d.z) * stepBytes + (d.x & 15u) > 0x7ffffff0u) {
@@ -279,7 +281,7 @@ uint meshletIndex(uint mode, uint group) {
 uint meshletIndex(uvec4 d, uint mode, uint group) {
 #endif
     uint index = ((mode >> 6) & 0x1ffff0u) + group;
-    uint f = (d.w >> 12) & 127u;
+    uint f = bufferFormat(d.w);
 #ifdef MESH_ROWS
     if ((d.w & 0x30000007u) == 4u && f - 20u <= 2u && stride(d) == 4u && (d.x & 3u) == 0) {
         if (index >= d.z) {

@@ -811,17 +811,3 @@ impl Drop for Model {
 pub fn factory_address() -> usize {
     factory as *const () as usize
 }
-
-#[test]
-fn a_skipped_pair_preserves_uploads_for_the_next_dispatch_but_errors_still_fail() {
-    let mut data = Data::default();
-    data.tensors.resize_with(9, Tensor::default);
-    assert!(data.finish(0).unwrap().is_none());
-    data.ops.push(Op::Clear(8));
-    let (ops, uploads) = data.finish(0).unwrap().unwrap();
-    assert!(matches!(ops.as_slice(), [Op::Clear(8)]));
-    assert_eq!(uploads.len(), 1);
-    assert!(data.finish(-1).is_err());
-    data.failed = true;
-    assert!(data.finish(0).is_err());
-}

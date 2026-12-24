@@ -2,7 +2,7 @@
 //! as a first read or a read of a key asked before, by who asked, with the time since the last ask
 //! and the decode time it costs. A profiling diagnostic: it does nothing unless a recording is
 //! attached, and its counts are tallies a recording shows a frame
-//! (`pengvin profiling calls`, "what the runtime counts").
+//! (`cargo profiling profiling calls`, "what the runtime counts").
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

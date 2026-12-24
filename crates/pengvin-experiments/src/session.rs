@@ -697,7 +697,7 @@ async fn list(
                 &offer,
                 &hints,
                 &caps.cached,
-                worker.profile.nvidia,
+                worker.hardware.vendor == crate::model::Vendor::Nvidia,
                 completed,
             );
             estimates.insert(

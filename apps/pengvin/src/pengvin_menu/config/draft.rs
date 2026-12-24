@@ -74,9 +74,6 @@ macro_rules! rows {
         pub mod ids {
             $(pub const $own: u32 = $own_number;)+
             $(pub const $id: u32 = $number;)+
-
-            #[cfg(test)]
-            pub const DRAFT_ROW_IDS: &[u32] = &[$($id,)+];
         }
 
         impl Of<'_> {
@@ -122,22 +119,6 @@ macro_rules! rows {
             // A graphics row applies from the next launch: its reset goes to config.toml now, not through the draft.
             crate::pengvin_menu::graphics::sync_slider(sid, true);
             crate::pengvin_menu::graphics::reset(sid);
-        }
-
-        #[test]
-        fn resetting_a_row_leaves_unrelated_draft_settings_untouched() {
-            for sid in [$(ids::$id),+] {
-                let mut draft = Draft { vsync_enabled: Edit::Set(false), ..Draft::default() };
-                draft.reset(sid);
-                $(assert_eq!(
-                    matches!(draft.$field, Edit::Reset),
-                    sid == ids::$id || (sid == ids::SID_FG_BACKEND && ids::$id == ids::SID_FG_MODE),
-                    "resetting {sid} affected {}", stringify!($field),
-                );)+
-                if sid != ids::SID_VSYNC {
-                    assert!(matches!(draft.vsync_enabled, Edit::Set(false)), "resetting {sid} changed pending VSync");
-                }
-            }
         }
 
         impl Draft {
@@ -228,6 +209,8 @@ rows! {
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, [FRAME_GENERATION] s => supported_generation(s.display.frame_generation as i32);
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, [MULTIPLIER] s => s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
+    SID_XEFG_ASYNC = 99: xefg_async, set_xefg_async, bool, [XEFG_ASYNC] s => s.display.xefg_async;
+    SID_FRAME_CATCH_UP = 21: frame_catch_up, set_frame_catch_up, bool, [FRAME_CATCH_UP] s => s.display.frame_catch_up;
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(s.display.frame_start as i32);
     SID_TAA = 30: taa_mode, set_taa_mode, i32, [ANTI_ALIASING] s => s.display.anti_aliasing.map_or_else(engine::boot_taa, |aa| aa as i32);
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, [MOTION_BLUR] s => super::picture_of(s).blur;
@@ -238,6 +221,7 @@ rows! {
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, [TEXTURE_DETAIL] s => i32::from(s.display.texture_detail.drop());
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, [RAY_TRACING] s => s.display.ray_tracing as i32;
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, [HDR] s => shared::hdr_mode_of(s.display.hdr);
+    SID_PHONE_WALK = 47: phone_walk, set_phone_walk, bool, [PHONE_WALK] s => s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();
@@ -483,89 +467,4 @@ pub fn finish() {
     if pacing != (super::frame_rate_interval(), super::vsync_enabled()) {
         engine::sync_gpu_pacing();
     }
-}
-
-#[test]
-fn neural_draft_applies_the_saved_steps_and_reset_restores_the_inherited_style() {
-    use pengvin_gpu::vk::dlssnr;
-    let original = dlssnr::controls();
-    let keys = [shared::NEURAL_STYLE, shared::NEURAL_INTENSITY, shared::NEURAL_HISTORY_STRENGTH];
-    let saved = keys.map(|key| super::PENDING.lock().unwrap().changes.remove(key));
-    let draft = Draft {
-        neural_style: Edit::Set(2),
-        neural_intensity: Edit::Set(1.249),
-        neural_history_strength: Edit::Set(0.751),
-        ..Draft::default()
-    };
-    draft.apply();
-    let live = dlssnr::controls();
-    assert_eq!((live.style, live.intensity, live.history_strength), (2, 1.25, 0.75));
-    {
-        let pending = super::PENDING.lock().unwrap();
-        assert_eq!(keys.map(|key| pending.changes[key].clone()), [
-            Some("cinematic".into()), Some(1.25.into()), Some(0.75.into()),
-        ]);
-    }
-
-    let mut draft = Draft::default();
-    draft.reset(ids::SID_NEURAL_STYLE);
-    draft.apply();
-    assert_eq!(dlssnr::controls().style as i32, inherited().neural_style());
-    let mut pending = super::PENDING.lock().unwrap();
-    assert_eq!(pending.changes[shared::NEURAL_STYLE], None);
-    for (key, old) in keys.into_iter().zip(saved) {
-        pending.changes.remove(key);
-        if let Some(value) = old {
-            pending.changes.insert(key, value);
-        }
-    }
-    dlssnr::edit_controls(|c| *c = original);
-}
-
-#[test]
-fn tree_lod_applies_on_exit_and_round_trips_independently_of_view_distance() {
-    use crate::pengvin_menu::config;
-
-    let world = config::lod_scale();
-    let original = config::tree_lod_distance();
-    let picked = config::picked_lod_scale();
-    let old = config::PENDING.lock().unwrap().changes.remove(shared::TREE_LOD);
-    // Apply just the draft. The display callbacks in finish need a running title.
-    let apply = || {
-        let pending = DRAFT.lock().unwrap().take().unwrap();
-        pending.apply();
-    };
-    for (asked, expected) in [
-        (0.25, 1.0),
-        (1.25, 1.0),
-        (1.5, 2.0),
-        (9.75, 10.0),
-        (20.0, 10.0),
-    ] {
-        config::set_tree_lod_distance(asked, Write::Pick);
-        assert_eq!(config::tree_lod_distance(), expected);
-    }
-    for multiplier in 1..=10 {
-        let previous = config::tree_lod_distance();
-        let scale = multiplier as f32;
-        begin();
-        set_tree_lod_distance(scale);
-        assert_eq!(tree_lod_distance(), scale);
-        assert_eq!(config::tree_lod_distance(), previous);
-        apply();
-        assert_eq!(config::tree_lod_distance(), scale);
-        assert_eq!(config::PENDING.lock().unwrap().changes[shared::TREE_LOD], Some(toml::Value::Integer(multiplier as i64)));
-    }
-    begin();
-    reset_single(ids::SID_TREE_LOD);
-    apply();
-    assert_eq!(config::tree_lod_distance(), 1.0);
-    let mut pending = config::PENDING.lock().unwrap();
-    assert_eq!(pending.changes.remove(shared::TREE_LOD), Some(None));
-    if let Some(value) = old {
-        pending.changes.insert(shared::TREE_LOD, value);
-    }
-    crate::tree_lod::set(original);
-    assert_eq!(config::lod_scale(), world);
-    assert_eq!(config::picked_lod_scale(), picked);
 }

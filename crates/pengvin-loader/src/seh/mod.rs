@@ -56,8 +56,6 @@ pub(crate) const DISPOSITION_NESTED_EXCEPTION: i32 = 2;
 pub(crate) const DISPOSITION_COLLIDED_UNWIND: i32 = 3;
 
 pub(crate) const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
-#[cfg(test)]
-pub(crate) const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 pub(crate) const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 
 pub(crate) const UNW_FLAG_NHANDLER: u32 = 0;

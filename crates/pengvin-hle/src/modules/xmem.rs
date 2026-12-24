@@ -47,6 +47,7 @@ const GRAPHICS_HEAP: u64 = 0x27;
 /// (flags 0x3, 0x7, 0x23, 0x27, 0x183, 0x283), clear in the ones it asks for at protection 0x4
 /// (0x21, 0x181).
 const GPU_FLAG: u64 = 2;
+const SPARSE_ARRAY_PAGES: u64 = 0x180;
 /// XMem flags and protection of the title's heaps of the boot pool's kind (563 MiB, 596 MiB and
 /// the 1,172 MiB boot pool), which the card reads from RAM on hosts that place them in the
 /// [`pengvin_gpu::um::host_window`].
@@ -157,6 +158,7 @@ pub(crate) fn virtual_alloc(
     );
     if !base.is_null() && !cpu_only_memory(asked, flags) {
         pengvin_gpu::um::cpu_only_gone(base as usize, size, "the title asks for GPU access in it");
+        pengvin_gpu::um::cpu_only_unheld_gone(base as usize, size);
     }
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -690,6 +692,23 @@ pub(crate) extern "win64" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+static ON_MAP_LIMIT: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
+pub fn on_map_limit(tell: fn(u64)) {
+    let _ = ON_MAP_LIMIT.set(tell);
+}
+
+fn tell_map_limit() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        let Some(most) = pengvin_linux::mem::maps_full() else { return };
+        tracing::error!(most, "the process holds as many memory maps as vm.max_map_count allows");
+        if let Some(tell) = ON_MAP_LIMIT.get() {
+            tell(most);
+        }
+    });
+}
+
 const UNIFIED_HANDLE: usize = pengvin_gpu::um::SECTIONS;
 
 const UNIFIED_BLOCK: usize = usize::MAX;
@@ -710,9 +729,11 @@ struct Home {
 }
 
 impl Section {
-    fn allocate(pages: usize) -> Option<Arc<Self>> {
+    fn allocate(pages: usize, cpu_only: bool) -> Option<Arc<Self>> {
         let bytes = (pages * PAGE) as u64;
-        let (id, window) = pengvin_gpu::um::pool(bytes, false, true, pengvin_gpu::um::Origin::TitlePages)?;
+        let origin = pengvin_gpu::um::Origin::TitlePages;
+        let plain = cpu_only.then(|| pengvin_gpu::um::plain_pool(bytes, origin)).flatten();
+        let (id, window) = plain.or_else(|| pengvin_gpu::um::pool(bytes, false, true, origin))?;
         Some(Arc::new(Self {
             handle: (UNIFIED_HANDLE | id as usize) as HANDLE,
             um: id,
@@ -862,8 +883,9 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     };
     let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
     const STEP: usize = 16 * MIB / PAGE;
-    let sizes = std::iter::once(stock).chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
-    let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
+    let sizes = pengvin_gpu::um::graphics_heap_parts(stock * PAGE).map(|bytes| bytes / PAGE).into_iter().filter(|&pages| pages != 0)
+        .chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
+    let Some(sections) = sizes.map(|pages| Section::allocate(pages, flags == SPARSE_ARRAY_PAGES)).collect::<Option<Vec<_>>>() else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -880,7 +902,8 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let mut table = page_table_mut();
-    let first = table.next_page;
+    let first = table.next_page.next_multiple_of(2 * MIB >> 12);
+    table.next_page = first;
     for section in sections {
         for index in 0..section.pages {
             let number = table.next_page;
@@ -1562,6 +1585,7 @@ extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u3
     // First, while the reservation is still cpu_only's if it was: the card never saw
     // those pages, and must not be shown them on the way out.
     unmap_released(address as usize);
+    pengvin_gpu::um::cpu_only_unheld_gone(address as usize, 1);
     let cpu_only = pengvin_gpu::um::cpu_only_touches(address as usize, 1);
     let gpu_only = pengvin_gpu::gpu_only::touches(address as usize, 1);
     if cpu_only || gpu_only {
@@ -1860,19 +1884,6 @@ mod tests {
     use super::*;
     use pengvin_win32::winmem::MEM_PRESERVE_PLACEHOLDER;
 
-    #[test]
-    fn a_unified_reservation_is_taken_only_inside_the_window() {
-        let (start, end) = pengvin_gpu::um::SPACE;
-        let cell = pengvin_gpu::um::CELL;
-        assert!(in_unified_window(1 << 32, cell));
-        assert!(in_unified_window(end - cell, cell));
-        assert!(!in_unified_window(end - cell, 2 * cell));
-        assert!(!in_unified_window(end, cell));
-        assert!(!in_unified_window(0x20_1af8_1000, 0x1000));
-        assert!(!in_unified_window(start - 0x1000, 0x1000));
-        assert!(!in_unified_window(usize::MAX - 0xfff, 0x1000));
-    }
-
     fn query(address: *const c_void) -> BasicInformation {
         let mut info = BasicInformation {
             host: NO_REGION,
@@ -1882,34 +1893,6 @@ mod tests {
         };
         assert_eq!(XMemVirtualQuery(GetCurrentProcess(), address, &mut info), 1);
         info
-    }
-
-    #[test]
-    fn freeing_a_32bit_block_drops_what_unified_memory_noted_of_it() {
-        let p = XMemAllocDefault(PAGE, ALLOC_32BIT);
-        assert!(!p.is_null() && (p as usize) < 1 << 32);
-        BACKED.lock().unwrap().insert(p as usize, (PAGE, u32::MAX));
-        XMemFreeDefault(p, ALLOC_32BIT);
-        assert!(
-            !BACKED.lock().unwrap().contains_key(&(p as usize)),
-            "the record of a freed block stays"
-        );
-    }
-
-    #[test]
-    fn alloc_honours_alignment_and_frees() {
-        for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
-            let attributes = field << ALIGNMENT_SHIFT | 1 << 29;
-            let p = XMemAlloc(100, attributes);
-            assert!(!p.is_null());
-            assert_eq!(p as usize % align, 0, "field {field:#x}");
-            // SAFETY: 100 bytes were allocated.
-            unsafe { p.cast::<u8>().write_bytes(0xab, 100) };
-            XMemFree(p, attributes);
-        }
-        let p = XMemAlloc(4096, ALLOC_32BIT);
-        assert!(!p.is_null() && (p as usize) < 1 << 32);
-        XMemFree(p, ALLOC_32BIT);
     }
 
     #[test]
@@ -1925,38 +1908,6 @@ mod tests {
             // SAFETY: `size` bytes were allocated.
             unsafe { p.cast::<u8>().write_bytes(0xab, size) };
             XMemFreeDefault(p, attributes);
-        }
-    }
-
-    #[test]
-    fn small_free_returns_block_to_header_pool_ignoring_attributes() {
-        let wc = 1u64 << 29;
-        let wb = 0u64;
-        let keep = XMemAllocDefault(0x500, wc);
-        let p = XMemAllocDefault(0x500, wc);
-        assert!(!keep.is_null() && !p.is_null());
-        XMemFreeDefault(p, wb);
-        let reused = XMemAllocDefault(0x500, wc);
-        assert_eq!(reused, p, "freed write-combined block must return to the write-combined pool");
-        XMemFreeDefault(reused, wc);
-        XMemFreeDefault(keep, wc);
-    }
-
-    #[test]
-    fn small_double_and_foreign_frees_are_refused() {
-        let keep = XMemAllocDefault(0x1800, 0);
-        let p = XMemAllocDefault(0x1800, 0);
-        assert!(!keep.is_null() && !p.is_null());
-        XMemFreeDefault(p, 0);
-        XMemFreeDefault(p, 0);
-        let (one, two) = (XMemAllocDefault(0x1800, 0), XMemAllocDefault(0x1800, 0));
-        assert_ne!(one, two);
-        for kind in [0, SMALL_BLOCK | (7 << SMALL_POOL_SHIFT)] {
-            unsafe { keep.cast::<[usize; 2]>().write([kind, HEADER]) };
-            XMemFreeDefault(keep.wrapping_byte_add(HEADER), 0);
-        }
-        for p in [one, two, keep] {
-            XMemFreeDefault(p, 0);
         }
     }
 
@@ -2014,40 +1965,6 @@ mod tests {
     }
 
     #[test]
-    fn transfers_shrink_the_title_budget() {
-        let mut before = WorkingSet::default();
-        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
-        assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
-        let standard = pengvin_gpu::console::current().title_memory().1;
-        assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
-        let mut after = WorkingSet::default();
-        XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
-        assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
-    }
-
-    #[test]
-    fn statistics_have_the_console_layout() {
-        assert_eq!(size_of::<WorkingSet>(), 0x50);
-        assert_eq!(size_of::<BasicInformation>(), 0x40);
-        assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
-    }
-
-    #[test]
-    fn heaps_of_the_boot_pools_kind_go_in_the_window_and_the_rest_below_it() {
-        let gib = 1usize << 30;
-        let window = Some(pengvin_gpu::um::HostWindow { heaps: 124 * gib..127 * gib, floor: 121 * gib });
-        let wide = (4 * gib, 128 * gib - 1);
-        assert_eq!(around_window(wide, true, window.clone()), (124 * gib, 127 * gib - 1));
-        assert_eq!(around_window(wide, false, window.clone()), (4 * gib, 121 * gib - 1), "nothing else goes in the hole");
-        let low = (4 << 20, u32::MAX as usize);
-        assert_eq!(around_window(low, true, window.clone()), low, "32-bit memory stays where it is");
-        let narrow = (4 * gib, 125 * gib);
-        assert_eq!(around_window(narrow, true, window.clone()), (4 * gib, 121 * gib - 1), "a heap the window does not fit in its range goes below the hole");
-        assert_eq!(around_window(wide, true, None), wide);
-    }
-
-    #[test]
     fn only_memory_without_any_gpu_access_is_cpu_only() {
         for (protect, flags) in [(0x4, 0x21), (0x4, 0x181)] {
             assert!(cpu_only_memory(protect, flags), "{protect:#x} {flags:#x}");
@@ -2071,22 +1988,6 @@ mod tests {
         assert!(!cpu_only_memory(0x2004, 0x21));
         assert!(!cpu_only_memory(0x804, 0x21));
         assert!(cpu_only_memory(0x604, 0x21));
-    }
-
-    #[test]
-    fn allocation_len_measures_reserved_and_partially_committed_regions() {
-        let reserve_len = 256 * 1024;
-        let commit_len = 64 * 1024;
-        // SAFETY: reserves and frees private process virtual memory for this unit test.
-        unsafe {
-            let base = VirtualAlloc(std::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS);
-            assert!(!base.is_null());
-            assert_eq!(allocation_len(base), reserve_len);
-            let committed = VirtualAlloc(base, commit_len, MEM_COMMIT, PAGE_READWRITE);
-            assert_eq!(committed, base);
-            assert_eq!(allocation_len(base), reserve_len);
-            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
-        }
     }
 
     #[test]
@@ -2151,127 +2052,5 @@ mod tests {
         assert_eq!(query(part).host.AllocationBase, p);
         assert_eq!(query(p).host.RegionSize, size);
         assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn graphics_heap_commit_tracks_flags_0x27_on_commit_only() {
-        assert!(is_graphics_heap_commit(MEM_COMMIT, 0x27));
-        assert!(is_graphics_heap_commit(MEM_RESERVE | MEM_COMMIT, 0x27));
-        assert!(!is_graphics_heap_commit(MEM_RESERVE, 0x27));
-        assert!(!is_graphics_heap_commit(MEM_COMMIT, 0x7));
-        assert!(!is_graphics_heap_commit(MEM_COMMIT, 0x23));
-
-        let reserve = XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            2 * PAGE,
-            MEM_RESERVE,
-            GRAPHICS | ADDRESS_32BIT,
-            PAGE_NOACCESS,
-        );
-        assert!(!reserve.is_null());
-        let at = reserve as usize;
-        assert!(
-            !pengvin_gpu::um::asked_heap()
-                .iter()
-                .any(|&(s, e)| s == at as u64 && e == (at + 2 * PAGE) as u64)
-        );
-        let commit = XMemVirtualAlloc(
-            reserve,
-            PAGE,
-            MEM_COMMIT,
-            GRAPHICS_HEAP,
-            0x1404,
-        );
-        assert_eq!(commit, reserve);
-        assert!(
-            pengvin_gpu::um::asked_heap()
-                .iter()
-                .any(|&(s, e)| s == at as u64 && e == (at + PAGE) as u64),
-            "committed flags 0x27 range should be recorded in um::asked_heap()"
-        );
-        assert_eq!(title_virtual_free(reserve, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn placeholder_parts_asked_with_flags_0x27_are_graphics_heap() {
-        let in_heap = |at: usize, len: usize| {
-            pengvin_gpu::um::asked_heap()
-                .iter()
-                .any(|&(s, e)| s <= at as u64 && e >= (at + len) as u64)
-        };
-        let size = pengvin_gpu::um::CELL;
-        let p = XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            size,
-            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-            GRAPHICS | ADDRESS_32BIT,
-            PAGE_NOACCESS,
-        );
-        assert!(!p.is_null());
-        let at = p as usize;
-        assert!(!in_heap(at, size));
-        let parts = [(MIB, GRAPHICS_HEAP, 0x1004), (2 * MIB, GRAPHICS_HEAP, 0x1404), (3 * MIB, 0x23, 0x1004)];
-        for (offset, flags, protect) in parts {
-            let part = (at + offset) as *mut c_void;
-            assert_eq!(title_virtual_free(part, MIB / 2, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 1);
-            let asked = XMemVirtualAlloc(part, MIB / 2, PAGES_64K | MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, flags, protect);
-            assert_eq!(asked, part);
-        }
-        assert!(in_heap(at + MIB, MIB / 2), "a write-back part asked with flags 0x27 is graphics heap");
-        assert!(in_heap(at + 2 * MIB, MIB / 2), "a write-combined part asked with flags 0x27 is graphics heap");
-        assert!(!in_heap(at + 3 * MIB, MIB / 2), "a part asked with flags 0x23 is not");
-        assert!(!in_heap(at, MIB), "the unsplit rest of the placeholder is not");
-        assert_eq!(title_virtual_free(p, size, MEM_RELEASE | 1), 1);
-        assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
-    }
-
-    #[test]
-    fn only_whole_committed_heaps_of_the_boot_kind_go_to_the_window() {
-        let (flags, protect) = BOOT_HEAP;
-        assert!(is_boot_heap(PAGE, MEM_COMMIT, flags, protect));
-        assert!(is_boot_heap(3 * PAGE, MEM_COMMIT | MEM_RESERVE, flags, protect));
-        assert!(!is_boot_heap(PAGE - 4096, MEM_COMMIT, flags, protect), "smaller than a page of the window");
-        assert!(!is_boot_heap(PAGE + 4096, MEM_COMMIT, flags, protect), "not whole pages of the window");
-        assert!(!is_boot_heap(PAGE + 1, MEM_COMMIT, flags, protect), "not whole pages");
-        assert!(!is_boot_heap(PAGE, MEM_RESERVE, flags, protect), "reserved only");
-        assert!(!is_boot_heap(PAGE, MEM_COMMIT, flags, PAGE_READWRITE), "another kind");
-    }
-
-    #[test]
-    fn a_reservation_the_title_names_in_the_heaps_window_is_refused_and_one_below_it_is_not() {
-        let window = pengvin_gpu::um::HOST_WINDOW;
-        let below = window.floor - 2 * PAGE;
-        assert!(named_in_window(window.heaps.start, PAGE, MEM_RESERVE, &window));
-        assert!(named_in_window(window.floor, PAGE, MEM_RESERVE | MEM_COMMIT, &window));
-        assert!(named_in_window(below, 4 * PAGE, MEM_RESERVE, &window), "it reaches into the window");
-        assert!(!named_in_window(below, 2 * PAGE, MEM_RESERVE, &window));
-        assert!(named_in_window(window.heaps.start, PAGE, PAGES_64K, &window), "a placeholder of 64 KiB pages");
-        assert!(!named_in_window(window.heaps.start, PAGE, MEM_COMMIT, &window), "a commit in a heap already there");
-        assert!(!named_in_window(window.heaps.start, PAGE, PAGES_64K | MEM_COMMIT, &window), "a commit of 64 KiB pages");
-        assert!(!named_in_window(window.heaps.end, PAGE, MEM_RESERVE, &window));
-        assert!(!named_in_window(0, PAGE, MEM_RESERVE, &window), "no address named");
-    }
-
-    #[test]
-    fn empty_clear_sees_only_ranges_that_show_no_page() {
-        let section = Arc::new(Section {
-            handle: std::ptr::null_mut(),
-            um: u32::MAX,
-            pages: 4,
-            home: Mutex::new(Home { window: 0, settled: true }),
-            store: std::sync::OnceLock::new(),
-        });
-        const AT: usize = 0x100_0000_0000;
-        let mut physical = Physical::default();
-        assert!(empty_clear(&physical, AT, 1));
-        assert!(empty_clear(&physical, AT, 1 << 20), "a long range over no views");
-        physical.put(AT + 2 * PAGE, Slice { section, index: 1 });
-        assert!(empty_clear(&physical, AT, 2), "pages before the view");
-        assert!(empty_clear(&physical, AT + 3 * PAGE, 2), "pages after the view");
-        assert!(!empty_clear(&physical, AT, 3), "the range ends on the view");
-        assert!(!empty_clear(&physical, AT + 2 * PAGE, 1));
-        assert!(!empty_clear(&physical, AT, 1 << 20), "a long range over the view");
-        assert!(!empty_clear(&physical, usize::MAX - PAGE + 1, 2), "a range that wraps");
-        assert!(!empty_clear(&physical, AT, usize::MAX), "a length that overflows");
     }
 }

@@ -26,7 +26,7 @@ pub fn chosen(recording: &Recording, frames: Option<(u64, u64)>, at: Option<&str
             let all = stretch::stretches(recording);
             let inside: Vec<&Stretch> = all.iter().filter(|stretch| stretch.kind != Kind::Before).collect();
             match (inside.first(), inside.last()) {
-                (Some(first), Some(last)) if all.iter().any(|stretch| stretch.kind == Kind::Before) => Ok(Stretch {
+                (Some(first), Some(last)) if first.kind != Kind::Whole => Ok(Stretch {
                     name: "the route and what follows it".to_owned(),
                     stop: String::new(),
                     kind: Kind::Whole,

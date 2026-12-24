@@ -64,7 +64,7 @@ pub struct Keys {
 
 pengvin_core::bounded!(
     /// FSR's RCAS strength: 0 sharpens nothing, 1 the most.
-    pub struct FsrSharpness(f32) = 0.0,
+    pub struct FsrSharpness(f32) = 0.2,
     strength if (0.0..=1.0).contains(&strength),
     "a strength from 0.0 to 1.0",
     slider 0.0 ..= 1.0 by 0.05

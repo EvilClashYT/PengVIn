@@ -1,3 +1,4 @@
+use super::failure::Failure;
 use super::plan::Plan;
 
 #[cfg(not(feature = "profiling"))]
@@ -5,19 +6,34 @@ pub use off::Recording;
 #[cfg(feature = "profiling")]
 pub use on::Recording;
 
-pub fn notes(plan: &Plan) -> impl Iterator<Item = String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    Throughout,
+    InTurns,
+}
+
+pub fn probed() -> Result<(), Failure> {
+    if pengvin_probe::ON {
+        return Ok(());
+    }
+    let asked: Vec<String> = std::env::args().skip(1).collect();
+    Err(Failure::Config(format!("--profiling: this build has no probes; run it as: cargo profiling {}", asked.join(" "))))
+}
+
+pub fn notes(plan: &Plan, sampling: Sampling) -> impl Iterator<Item = String> {
     let settings = &plan.settings;
     let mismatch = if plan.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) {
         crate::setup::mesa::probe_mismatch(settings)
     } else {
         None
     };
-    let sampled = match settings.profiling.sample_hz.get() {
-        0 => "no samples".to_owned(),
-        hz => format!("{hz} samples a second of each thread"),
+    let sampled = match (settings.profiling.sample_hz.get(), sampling) {
+        (0, _) => "with no samples".to_owned(),
+        (_, Sampling::InTurns) => "sampled one stretch in eight".to_owned(),
+        (hz, Sampling::Throughout) => format!("with {hz} samples a second of each thread"),
     };
     let note = format!(
-        "profiling: the run is recorded to {}, with {sampled}",
+        "profiling: the run is recorded to {}, {sampled}",
         settings.paths.logs.join("RUN.pvprof").display()
     );
     std::iter::once(note).chain(mismatch)
@@ -33,10 +49,15 @@ mod on {
     use pengvin_profile::record::{Knobs, Recorder};
 
     use crate::run::plan::Plan;
+    use super::Sampling;
     use crate::run::record;
     use crate::run::report::{Outcome, Reporter};
 
-    pub struct Recording(Option<Mutex<Recorder>>, Option<std::thread::JoinHandle<Vec<(u64, String)>>>);
+    pub struct Recording {
+        recorder: Option<Mutex<Recorder>>,
+        names: Option<std::thread::JoinHandle<Vec<(u64, String)>>>,
+        reader: &'static str,
+    }
 
     fn names(plan: &Plan) -> Option<std::thread::JoinHandle<Vec<(u64, String)>>> {
         let game = plan.game.path().to_path_buf();
@@ -67,7 +88,7 @@ mod on {
         .into()
     }
 
-    fn begin(plan: &Plan, path: &Path, run: &str, profile: Option<&str>) -> Result<Recorder, String> {
+    fn begin(plan: &Plan, path: &Path, run: &str, profile: Option<&str>, sampling: Sampling) -> Result<Recorder, String> {
         let build = plan.game.build_hash().map_err(|error| format!("{}: {error}", plan.game.exe().display()))?;
         let seeds = pengvin_game::hooks::names(&build);
         let file = names::file(&pengvin_core::paths::config_home(), &build);
@@ -84,7 +105,10 @@ mod on {
             ("expand", settings.expand.join(" ")),
             ("gpu", pengvin_core::config::name(&settings.gpu)),
             ("settings", serde_json::to_string(&plan.settings).unwrap_or_default()),
-            ("driver", format!("{:?}{}", plan.driver.family, plan.driver.icd.as_ref().map(|icd| format!(" {}", icd.display())).unwrap_or_default())),
+            ("driver", format!("{}{}",
+                plan.driver.label(&plan.settings),
+                plan.driver.icd.as_ref().map(|icd| format!(" {}", icd.display())).unwrap_or_default(),
+            )),
         ]
         .map(|(key, value)| (key.to_owned(), value))
         .into_iter()
@@ -95,6 +119,7 @@ mod on {
             sample_hz: settings.sample_hz.get(),
             stack_bytes: settings.stack_bytes.get(),
             ops: settings.ops,
+            in_turns: sampling == Sampling::InTurns,
             gpus: plan.gpus.iter().map(|gpu| gpu.sysfs.clone()).collect(),
             names: Names::load(&file, &seeds),
         };
@@ -102,32 +127,40 @@ mod on {
     }
 
     impl Recording {
-        pub fn start(plan: &Plan, path: &Path, run: &str, profile: Option<&str>, wanted: bool, reporter: &Reporter) -> Self {
-            if !wanted {
-                return Self(None, None);
-            }
-            match begin(plan, path, run, profile) {
-                Ok(recorder) => Self(Some(Mutex::new(recorder)), names(plan)),
+        pub fn start(plan: &Plan, path: &Path, run: &str, profile: Option<&str>, wanted: Option<Sampling>, reporter: &Reporter) -> Self {
+            let off = Self { recorder: None, names: None, reader: "" };
+            let Some(sampling) = wanted else {
+                return off;
+            };
+            match begin(plan, path, run, profile, sampling) {
+                Ok(recorder) => Self {
+                    recorder: Some(Mutex::new(recorder)),
+                    names: names(plan),
+                    reader: match sampling {
+                        Sampling::Throughout => "show",
+                        Sampling::InTurns => "lap",
+                    },
+                },
                 Err(why) => {
                     reporter.note(&format!("profiling: not recording: {why}"));
-                    Self(None, None)
+                    off
                 }
             }
         }
 
         pub fn probes(&self) -> Option<RawFd> {
-            self.0.as_ref().map(|recorder| recorder.lock().unwrap_or_else(|e| e.into_inner()).fd())
+            self.recorder.as_ref().map(|recorder| recorder.lock().unwrap_or_else(|e| e.into_inner()).fd())
         }
 
         pub fn watch(&self, pid: i32) {
-            if let Some(recorder) = &self.0 {
+            if let Some(recorder) = &self.recorder {
                 recorder.lock().unwrap_or_else(|e| e.into_inner()).watch(pid);
             }
         }
 
         pub fn finish(self, code: i32, outcome: Outcome, reporter: &Reporter) -> Option<PathBuf> {
-            let recorder = self.0?.into_inner().unwrap_or_else(|e| e.into_inner());
-            if let Some(names) = self.1.and_then(|thread| thread.join().ok()) {
+            let recorder = self.recorder?.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some(names) = self.names.and_then(|thread| thread.join().ok()) {
                 recorder.program_names(&names);
             }
             let facts = [
@@ -141,7 +174,7 @@ mod on {
                         reporter.note("profiling: no GPU command timestamps recorded. check the driver and probe setup in the run log");
                     }
                     let sampler = match done.sampler.as_str() {
-                        "user and kernel, counters" => String::new(),
+                        "user and kernel, counters" | "user and kernel, in turns" => String::new(),
                         other => format!("; sampler {other}"),
                     };
                     let lost = if done.lost + done.lost_perf + done.lost_switches > 0 {
@@ -150,12 +183,13 @@ mod on {
                         String::new()
                     };
                     reporter.note(&format!(
-                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with pengvin profiling show",
+                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with cargo profiling profiling {}",
                         done.path.display(),
                         done.bytes as f64 / 1_048_576.0,
                         done.frames,
                         done.events,
                         done.samples,
+                        self.reader,
                     ));
                     Some(done.path)
                 }
@@ -173,13 +207,14 @@ mod off {
     use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
 
+    use super::Sampling;
     use crate::run::plan::Plan;
     use crate::run::report::{Outcome, Reporter};
 
     pub struct Recording;
 
     impl Recording {
-        pub fn start(_: &Plan, _: &Path, _: &str, _: Option<&str>, _: bool, _: &Reporter) -> Self {
+        pub fn start(_: &Plan, _: &Path, _: &str, _: Option<&str>, _: Option<Sampling>, _: &Reporter) -> Self {
             Self
         }
 

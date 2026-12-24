@@ -46,9 +46,17 @@ pub fn attached() -> bool {
 }
 
 #[inline(always)]
+pub fn wired() -> bool {
+    false
+}
+
+#[inline(always)]
 pub fn bare() -> bool {
     false
 }
+
+#[inline(always)]
+pub fn heavy(_: bool) {}
 
 #[inline(always)]
 pub fn enter(_: &str) {}

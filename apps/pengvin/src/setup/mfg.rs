@@ -2,8 +2,9 @@
 //! shaders of AMD's frame generation DLL, which the FSR step fetches: the shaders it edits stay AMD's, cut from the
 //! user's own copy rather than carried here.
 
+use pengvin_core::config::en;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_hle::modules::fidelityfx::{FRAMEGEN_DLL, MFG_DLL};
@@ -12,15 +13,18 @@ use super::tool::{self, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 
-const SOURCES: [(&str, &str); 3] = [
+const SOURCES: [(&str, &str); 5] = [
     ("shim_vk.c", include_str!("mfg/shim_vk.c")),
     ("build_variants_vk.py", include_str!("mfg/build_variants_vk.py")),
     ("make_pass190_spv.py", include_str!("mfg/make_pass190_spv.py")),
+    ("make_fi_spv.py", include_str!("mfg/make_fi_spv.py")),
+    ("blend.comp", include_str!("mfg/blend.comp")),
 ];
 
 const BUILD: &[tool::Need] = &[
     tool("python3", "python", "python3", "python3"),
     tool("spirv-as", "spirv-tools", "spirv-tools", "spirv-tools"),
+    tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
     tool("x86_64-w64-mingw32-gcc", "mingw-w64-gcc", "mingw64-gcc", "gcc-mingw-w64-x86-64"),
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
@@ -30,6 +34,10 @@ const STAMP: &str = "amd_fidelityfx_framegeneration_vk_mfg.source";
 
 fn source() -> String {
     tool::sha1(&SOURCES.map(|(_, text)| text.as_bytes()))
+}
+
+pub fn files(dir: &Path) -> [PathBuf; 2] {
+    [dir.join(MFG_DLL), dir.join(STAMP)]
 }
 
 pub fn installed(dir: &Path) -> bool {
@@ -44,7 +52,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     tool::require("FSR multi-frame generation", BUILD)?;
     let temp = tempfile::tempdir_in(dir).at(dir.display())?;
     let work = temp.path();
-    reporter.installing("Building FSR multi-frame generation…");
+    reporter.installing(en("Building FSR multi-frame generation…"));
     for (name, text) in SOURCES {
         fs::write(work.join(name), text).at(name)?;
     }

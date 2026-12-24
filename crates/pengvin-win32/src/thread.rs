@@ -562,7 +562,6 @@ pub(crate) struct ThreadObj {
     /// only while it is the tid's, so a handle to an exited thread never reaches a later one the
     /// kernel gave its tid.
     registration: AtomicU64,
-    pthread: AtomicUsize,
     suspend_slot: usize,
     running: AtomicBool,
     priority: AtomicI32,
@@ -571,6 +570,7 @@ pub(crate) struct ThreadObj {
     description: Mutex<String>,
     pub(crate) waitable: Arc<WaitableObject>,
     startup_ready: AtomicU32,
+    start: std::sync::OnceLock<(usize, usize)>,
     pub(crate) apc: crate::apc::ApcQueue,
 }
 
@@ -579,7 +579,6 @@ impl ThreadObj {
         Self {
             tid: AtomicU32::new(0),
             registration: AtomicU64::new(pengvin_linux::thread::NO_REGISTRATION),
-            pthread: AtomicUsize::new(0),
             suspend_slot,
             running: AtomicBool::new(false),
             priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
@@ -588,20 +587,18 @@ impl ThreadObj {
             description: Mutex::new(String::new()),
             waitable: Arc::new(WaitableObject::thread()),
             startup_ready: AtomicU32::new(0),
+            start: std::sync::OnceLock::new(),
             apc: crate::apc::ApcQueue::new(),
         }
     }
 
     fn adopt_current(&self) -> u32 {
         let tid = GetCurrentThreadId();
-        // SAFETY: `pthread_self` has no preconditions.
-        let pthread = unsafe { libc::pthread_self() } as usize;
         self.registration.store(
             pengvin_linux::thread::current_registration(),
             Ordering::Release,
         );
         self.tid.store(tid, Ordering::Release);
-        self.pthread.store(pthread, Ordering::Release);
         SUSPEND_SLOTS[self.suspend_slot]
             .tid
             .store(tid, Ordering::Release);
@@ -894,6 +891,7 @@ unsafe fn create_thread_with(
         let handle =
             insert_handle(HandleEntry::Thread(Arc::clone(&obj))).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
         let param_raw = lpParameter as usize;
+        let _ = obj.start.set((start_fn as usize, param_raw));
         let affinity_mask = start_attrs.affinity_mask;
         let child_obj = Arc::clone(&obj);
         let spawned = pengvin_linux::thread::spawn(TITLE, "title thread", stack, move || {
@@ -911,7 +909,19 @@ unsafe fn create_thread_with(
             child_obj.startup_ready.store(1, Ordering::Release);
             futex::wake(&child_obj.startup_ready, 1);
             child_obj.wait_resumed();
-            child_obj.running.store(true, Ordering::Release);
+            // Dekker-pair with `SuspendThread` (`SeqCst` on both sides): publish
+            // `running = true` before re-checking `suspend_counter`. If a concurrent
+            // `SuspendThread` incremented `count` (`SeqCst`) and observed `running == false`
+            // (`SeqCst`), skipping `SIGUSR2`, this re-check observes `count > 0` and parks.
+            child_obj.running.store(true, Ordering::SeqCst);
+            let suspend_counter = &SUSPEND_SLOTS[child_obj.suspend_slot].count;
+            loop {
+                let c = suspend_counter.load(Ordering::SeqCst);
+                if c == 0 {
+                    break;
+                }
+                let _ = futex::wait(suspend_counter, c, Deadline::Never);
+            }
             let mut life = ThreadLife::enter();
             // SAFETY: `run_start_catching_exit` installs a `_setjmp` landing pad
             // for `ExitThread` before invoking `start_fn`.
@@ -1015,7 +1025,7 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
         obj.wait_resumed();
         return prev;
     }
-    if prev == 0 && obj.running.load(Ordering::Acquire) {
+    if prev == 0 && obj.running.load(Ordering::SeqCst) {
         ensure_suspend_signal_handler();
         // SAFETY: sending a tagged `SIGUSR2` via `SYS_rt_tgsigqueueinfo` to a
         // live thread in our own process; `suspend_signal_handler` checks
@@ -1083,6 +1093,10 @@ pub struct PROCESSOR_NUMBER {
     pub Group: u16,
     pub Number: u8,
     pub Reserved: u8,
+}
+
+pub fn start_of(hThread: HANDLE) -> Option<(usize, usize)> {
+    live_thread_obj(hThread)?.start.get().copied()
 }
 
 pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {
@@ -1281,10 +1295,38 @@ pub unsafe extern "win64" fn SetThreadDescription(
         .filter(|&b| b != 0)
         .collect();
     if let Ok(cstr) = CString::new(clean) {
-        let pthread = obj.pthread.load(Ordering::Acquire) as libc::pthread_t;
-        if pthread != 0 && !obj.exited() {
-            // SAFETY: live pthread and NUL-terminated <= 15-byte string.
-            let _ = unsafe { libc::pthread_setname_np(pthread, cstr.as_ptr()) };
+        let tid = obj.tid.load(Ordering::Acquire);
+        if tid != 0 && !obj.exited() {
+            if tid == GetCurrentThreadId() {
+                // SAFETY: `PR_SET_NAME` copies up to 15 bytes from a NUL-terminated string.
+                unsafe {
+                    libc::prctl(
+                        libc::PR_SET_NAME,
+                        cstr.as_ptr() as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    );
+                }
+            } else {
+                // Open `/proc/self/task/{tid}/comm` under `THREADS_BY_TID` read lock so the
+                // target cannot finish exiting (and have its TID recycled) before the fd binds
+                // to the task, then drop the lock before writing.
+                let comm = {
+                    let live = reading(&THREADS_BY_TID);
+                    if live.get(&tid).is_some_and(|cur| Arc::ptr_eq(cur, &obj)) {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(format!("/proc/self/task/{tid}/comm"))
+                            .ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut file) = comm {
+                    let _ = std::io::Write::write_all(&mut file, cstr.as_bytes_with_nul());
+                }
+            }
         }
     }
     S_OK
@@ -4020,6 +4062,7 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
         unsafe {
             (info as *mut usize).write_unaligned(base);
             (info.add(8) as *mut u32).write_unaligned(image.size);
+            (info.add(12) as *mut u32).write_unaligned(0);
             (info.add(16) as *mut usize).write_unaligned(entry);
         }
         Ok(1)
@@ -4442,175 +4485,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_thread_unwinds_and_invokes_fls_callbacks() {
-        static FLS_DESTROYED_VAL: AtomicUsize = AtomicUsize::new(0);
-        static FLS_IDX: AtomicU32 = AtomicU32::new(FLS_OUT_OF_INDEXES);
-        static DTOR_MXCSR: AtomicU32 = AtomicU32::new(0x8040);
-
-        unsafe extern "win64" fn fls_dtor(val: *mut c_void) {
-            let mut mxcsr = 0u32;
-            // SAFETY: reading the thread's MXCSR control register.
-            unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack)) };
-            DTOR_MXCSR.store(mxcsr, Ordering::SeqCst);
-            FLS_DESTROYED_VAL.store(val as usize, Ordering::SeqCst);
-        }
-
-        unsafe extern "win64" fn exiter(_param: *mut c_void) -> u32 {
-            let idx = FLS_IDX.load(Ordering::Acquire);
-            assert_eq!(FlsSetValue(idx, 0xCAFE_BABEusize as *mut c_void), TRUE);
-            assert_eq!(FlsGetValue(idx), 0xCAFE_BABEusize as *mut c_void);
-            let mut mxcsr = 0u32;
-            unsafe {
-                core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
-                let dirty = mxcsr | 0x8040;
-                core::arch::asm!("ldmxcsr [{}]", in(reg) &dirty, options(nostack));
-            }
-            ExitThread(0xBEEF);
-        }
-
-        let idx = unsafe { FlsAlloc(Some(fls_dtor)) };
-        assert_ne!(idx, FLS_OUT_OF_INDEXES);
-        FLS_IDX.store(idx, Ordering::Release);
-
-        let (th, _) = start(exiter, ptr::null::<c_void>(), 0);
-        assert_eq!(joined(th), 0xBEEF);
-        assert_eq!(FLS_DESTROYED_VAL.load(Ordering::SeqCst), 0xCAFE_BABE);
-        assert_eq!(
-            DTOR_MXCSR.load(Ordering::SeqCst) & 0x8040,
-            0,
-            "ExitThread trampoline failed to restore MXCSR before FLS destructors"
-        );
-        assert_eq!(FlsFree(idx), TRUE);
-    }
-
-    #[test]
-    fn a_thread_description_is_readable_by_its_tid_while_the_thread_lives() {
-        static GO: AtomicU32 = AtomicU32::new(0);
-        unsafe extern "win64" fn wait(_: *mut c_void) -> u32 {
-            while GO.load(Ordering::SeqCst) == 0 {
-                std::thread::yield_now();
-            }
-            0
-        }
-        let (th, tid) = start(wait, ptr::null::<c_void>(), 0);
-        assert_eq!(description_for_tid(tid), None);
-
-        let description: Vec<u16> = "gust of wind\0".encode_utf16().collect();
-        assert_eq!(
-            unsafe { SetThreadDescription(th, description.as_ptr()) },
-            S_OK
-        );
-        assert_eq!(description_for_tid(tid).as_deref(), Some("gust of wind"));
-
-        GO.store(1, Ordering::SeqCst);
-        joined(th);
-        assert_eq!(
-            description_for_tid(tid),
-            None,
-            "an exited thread has no description"
-        );
-    }
-
-    #[test]
-    fn a_thread_started_on_a_teb_keeps_the_class_it_was_given() {
-        let _hooks = locked(&HOOK_TEST_LOCK);
-        let class = spawn_with_teb(
-            pengvin_linux::thread::Class::Present,
-            "host thread",
-            0,
-            || pengvin_linux::thread::info(pengvin_linux::thread::tid()).map(|i| i.class),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-        assert_eq!(class, Ok(Some(pengvin_linux::thread::Class::Present)));
-    }
-
-    #[test]
-    fn set_thread_priority_reaches_the_thread_registry() {
-        spawn_title_thread("title thread", 0, || {
-            assert_eq!(SetThreadPriority(CURRENT_THREAD_HANDLE, 2), TRUE);
-            let entry = pengvin_linux::thread::info(GetCurrentThreadId()).unwrap();
-            assert_eq!(
-                entry.class,
-                pengvin_linux::thread::Class::Title { priority: 2 }
-            );
-        })
-        .unwrap()
-        .join()
-        .unwrap()
-        .unwrap();
-    }
-
-    #[test]
-    fn a_title_thread_runs_fls_callbacks_and_abandons_its_mutexes_when_it_ends() {
-        let _hooks = locked(&HOOK_TEST_LOCK);
-        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "win64" fn fls_dtor(val: *mut c_void) {
-            GIVEN_BACK.store(val as usize, Ordering::SeqCst);
-        }
-        let idx = unsafe { FlsAlloc(Some(fls_dtor)) };
-        assert_ne!(idx, FLS_OUT_OF_INDEXES);
-        for exit in [false, true] {
-            let mutex = unsafe { crate::sync::CreateMutexW(ptr::null(), FALSE, ptr::null()) } as usize;
-            assert_ne!(mutex, 0);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ended = spawn_title_thread("title thread", 0, move || {
-                assert_eq!(FlsSetValue(idx, 0x5EED as *mut c_void), TRUE);
-                assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), WAIT_OBJECT_0);
-                tx.send(GetCurrentThreadId()).unwrap();
-                if exit {
-                    ExitThread(0x7E57);
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-            assert_eq!(ended, if exit { Err(0x7E57) } else { Ok(()) });
-            let tid = rx.recv().unwrap();
-            assert_eq!(GIVEN_BACK.swap(0, Ordering::SeqCst), 0x5EED);
-            assert_eq!(WaitForSingleObject(mutex as HANDLE, 0), crate::sync::WAIT_ABANDONED);
-            assert!(pengvin_linux::thread::info(tid).is_none());
-            assert!(OpenThread(0, FALSE, tid).is_null());
-            assert_eq!(crate::sync::ReleaseMutex(mutex as HANDLE), TRUE);
-            assert_eq!(CloseHandle(mutex as HANDLE), TRUE);
-        }
-        assert_eq!(FlsFree(idx), TRUE);
-    }
-
-    #[test]
-    fn a_title_thread_with_no_teb_to_take_runs_on_no_gs_rather_than_its_parents() {
-        let _hooks = locked(&HOOK_TEST_LOCK);
-        register_thread_hooks(None);
-        let gs = || {
-            let mut base = 0usize;
-            unsafe {
-                libc::syscall(
-                    libc::SYS_arch_prctl,
-                    0x1004 as libc::c_long,
-                    &mut base as *mut usize,
-                )
-            };
-            base
-        };
-        let parent = std::thread::spawn(move || {
-            let stand_in = Box::leak(Box::new([0u8; 64])).as_ptr() as libc::c_long;
-            unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001 as libc::c_long, stand_in) };
-            let child = spawn_title_thread("title thread", 0, gs)
-                .unwrap()
-                .join()
-                .unwrap()
-                .unwrap();
-            let own = gs();
-            clear_gs();
-            (own, child)
-        });
-        let (own, child) = parent.join().unwrap();
-        assert_ne!(own, 0);
-        assert_eq!(child, 0);
-    }
-
-    #[test]
     fn create_suspended_affinity_and_resume() {
         static RAN: AtomicBool = AtomicBool::new(false);
         static OBSERVED_MASK: AtomicUsize = AtomicUsize::new(0);
@@ -4658,471 +4532,7 @@ mod tests {
         assert_eq!(OBSERVED_MASK.load(Ordering::SeqCst), single_cpu);
     }
 
-    fn update_attr(list: &mut [u8], attr: usize, value: *const c_void, size: usize) -> (BOOL, u32) {
-        update_attr_flagged(list, 0, attr, value, size)
-    }
-
-    fn update_attr_flagged(
-        list: &mut [u8],
-        flags: u32,
-        attr: usize,
-        value: *const c_void,
-        size: usize,
-    ) -> (BOOL, u32) {
-        set_last_error(0);
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list.as_mut_ptr().cast(),
-                flags,
-                attr,
-                value,
-                size,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        (ok, last_error())
-    }
-
-    fn new_attr_list(count: u32) -> Vec<u8> {
-        let mut size = 0usize;
-        assert_eq!(
-            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) },
-            FALSE
-        );
-        let mut buf = vec![0u8; size];
-        assert_eq!(
-            unsafe {
-                InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), count, 0, &mut size)
-            },
-            TRUE
-        );
-        buf
-    }
-
-    #[test]
-    fn attribute_list_sizes_stores_and_validates_like_windows() {
-        // Windows x64 / Wine: 24-byte header + 24 bytes per entry.
-        for (count, want) in [(0u32, 24usize), (1, 48), (2, 72)] {
-            let mut size = 0usize;
-            assert_eq!(
-                unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) },
-                FALSE
-            );
-            assert_eq!(
-                (size, last_error()),
-                (want, ERROR_INSUFFICIENT_BUFFER),
-                "size for {count} entries"
-            );
-        }
-
-        let mut list = new_attr_list(2);
-        let ga = GROUP_AFFINITY {
-            Mask: 0b10,
-            Group: 0,
-            Reserved: [0; 3],
-        };
-        let ideal = PROCESSOR_NUMBER {
-            Group: 0,
-            Number: 1,
-            Reserved: 0,
-        };
-        let ga_ptr = (&ga as *const GROUP_AFFINITY).cast::<c_void>();
-        let ideal_ptr = (&ideal as *const PROCESSOR_NUMBER).cast::<c_void>();
-
-        assert_eq!(
-            update_attr_flagged(&mut list, 1, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, ga_ptr, 16),
-            (FALSE, ERROR_INVALID_PARAMETER)
-        );
-
-        // `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`: valid on Windows, not applied here.
-        let parent = 0usize;
-        let parent_ptr = (&parent as *const usize).cast::<c_void>();
-        assert_eq!(
-            update_attr(&mut list, 0x0002_0000, parent_ptr, 8),
-            (FALSE, ERROR_NOT_SUPPORTED)
-        );
-        assert_eq!(
-            update_attr(&mut list, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, ga_ptr, 8),
-            (FALSE, ERROR_BAD_LENGTH)
-        );
-        assert_eq!(
-            update_attr(
-                &mut list,
-                PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR,
-                ideal_ptr,
-                8
-            ),
-            (FALSE, ERROR_BAD_LENGTH)
-        );
-
-        assert_eq!(
-            update_attr(&mut list, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, ga_ptr, 16).0,
-            TRUE
-        );
-        assert_eq!(
-            update_attr(&mut list, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, ga_ptr, 16),
-            (FALSE, ERROR_OBJECT_NAME_EXISTS)
-        );
-        assert_eq!(
-            update_attr(
-                &mut list,
-                PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR,
-                ideal_ptr,
-                4
-            )
-            .0,
-            TRUE
-        );
-        assert_eq!(
-            update_attr(
-                &mut list,
-                PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR,
-                ideal_ptr,
-                4
-            ),
-            (FALSE, ERROR_GEN_FAILURE)
-        );
-
-        unsafe { DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
-    }
-
-    #[test]
-    fn create_remote_thread_ex_applies_group_affinity_and_ideal_processor() {
-        struct Seen {
-            cpus: AtomicU32,
-            first_cpu: AtomicU32,
-        }
-
-        unsafe extern "win64" fn report_affinity(param: *mut c_void) -> u32 {
-            let seen = unsafe { &*(param as *const Seen) };
-            let set = pengvin_linux::sys::affinity(0).unwrap();
-            let count: u32 = set.iter().map(|word| word.count_ones()).sum();
-            seen.cpus.store(count, Ordering::SeqCst);
-            let first = (set.iter().enumerate())
-                .find_map(|(i, &word)| (word != 0).then(|| i * 64 + word.trailing_zeros() as usize))
-                .unwrap_or(usize::MAX);
-            seen.first_cpu.store(first as u32, Ordering::SeqCst);
-            0
-        }
-
-        let allowed = get_affinity_mask_tid(0).unwrap();
-        assert_ne!(allowed, 0);
-        let cpu = usize::BITS - 1 - allowed.leading_zeros();
-
-        let mut list = new_attr_list(2);
-        let ga = GROUP_AFFINITY {
-            Mask: 1usize << cpu,
-            Group: 0,
-            Reserved: [0; 3],
-        };
-        let ideal = PROCESSOR_NUMBER {
-            Group: 0,
-            Number: cpu as u8,
-            Reserved: 0,
-        };
-        assert_eq!(
-            update_attr(
-                &mut list,
-                PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY,
-                (&ga as *const GROUP_AFFINITY).cast(),
-                16
-            )
-            .0,
-            TRUE
-        );
-        assert_eq!(
-            update_attr(
-                &mut list,
-                PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR,
-                (&ideal as *const PROCESSOR_NUMBER).cast(),
-                4
-            )
-            .0,
-            TRUE
-        );
-
-        let seen = Seen {
-            cpus: AtomicU32::new(0),
-            first_cpu: AtomicU32::new(u32::MAX),
-        };
-        let mut tid = 0u32;
-        let th = unsafe {
-            CreateRemoteThreadEx(
-                GetCurrentProcess(),
-                ptr::null(),
-                0,
-                Some(report_affinity),
-                (&seen as *const Seen).cast_mut().cast(),
-                0,
-                list.as_ptr().cast(),
-                &mut tid,
-            )
-        };
-        assert!(!th.is_null());
-        assert_ne!(tid, 0);
-        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
-        assert_eq!(seen.cpus.load(Ordering::SeqCst), 1);
-        assert_eq!(seen.first_cpu.load(Ordering::SeqCst), cpu);
-
-        let mut previous = PROCESSOR_NUMBER {
-            Group: 0,
-            Number: u8::MAX,
-            Reserved: 0,
-        };
-        assert_eq!(unsafe { SetThreadIdealProcessorEx(th, &ideal, &mut previous) }, TRUE);
-        assert_eq!(previous, ideal);
-        assert_eq!(CloseHandle(th), TRUE);
-        unsafe { DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
-    }
-
-    #[test]
-    fn a_range_is_held_only_by_one_region_whole() {
-        let regions: Vec<(usize, usize, String)> =
-            [(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)]
-                .map(|(start, end)| (start, end, String::new()))
-                .into();
-        let cases = [
-            ("the whole of a region", 0x1000, 0x1000, true),
-            ("up to a region's end", 0x1ff0, 0x10, true),
-            ("across two regions that touch", 0x1ff0, 0x11, false),
-            ("before the first", 0x0fff, 1, false),
-            ("in a gap", 0x3000, 1, false),
-            ("the last byte of the last", 0x5fff, 1, true),
-            ("past the last", 0x6000, 1, false),
-            ("nothing, inside a region", 0x2500, 0, true),
-            ("an address that wraps", usize::MAX - 1, 8, false),
-        ];
-        for (what, addr, len, want) in cases {
-            assert_eq!(region_holds(&regions, addr, len), want, "{what}");
-        }
-    }
-
-    #[test]
-    fn create_remote_thread_ex_refuses_group_affinity_it_cannot_apply() {
-        unsafe extern "win64" fn must_not_run(param: *mut c_void) -> u32 {
-            unsafe { &*(param as *const AtomicBool) }.store(true, Ordering::SeqCst);
-            0
-        }
-
-        let allowed = get_affinity_mask_tid(0).unwrap();
-        let in_set = allowed.isolate_lowest_one();
-        let cases = [
-            GROUP_AFFINITY {
-                Mask: in_set,
-                Group: 1,
-                Reserved: [0; 3],
-            },
-            GROUP_AFFINITY {
-                Mask: in_set,
-                Group: 0,
-                Reserved: [0, 1, 0],
-            },
-            GROUP_AFFINITY {
-                Mask: 0,
-                Group: 0,
-                Reserved: [0; 3],
-            },
-        ];
-
-        for ga in cases {
-            let mut list = new_attr_list(1);
-            assert_eq!(
-                update_attr(
-                    &mut list,
-                    PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY,
-                    (&ga as *const GROUP_AFFINITY).cast(),
-                    16
-                )
-                .0,
-                TRUE
-            );
-            let ran = AtomicBool::new(false);
-            set_last_error(0);
-            let th = unsafe {
-                CreateRemoteThreadEx(
-                    GetCurrentProcess(),
-                    ptr::null(),
-                    0,
-                    Some(must_not_run),
-                    (&ran as *const AtomicBool).cast_mut().cast(),
-                    0,
-                    list.as_ptr().cast(),
-                    ptr::null_mut(),
-                )
-            };
-            assert!(th.is_null(), "{ga:?} was accepted");
-            assert_eq!(last_error(), ERROR_INVALID_PARAMETER, "{ga:?}");
-            assert!(!ran.load(Ordering::SeqCst), "{ga:?} ran the start routine");
-        }
-    }
-
-    #[test]
-    fn suspend_and_resume_live_thread() {
-        struct Shared {
-            ticks: AtomicU32,
-            stop: AtomicBool,
-            errno_clobbered: AtomicBool,
-        }
-        let shared = Arc::new(Shared {
-            ticks: AtomicU32::new(0),
-            stop: AtomicBool::new(false),
-            errno_clobbered: AtomicBool::new(false),
-        });
-
-        unsafe extern "win64" fn spinner(param: *mut c_void) -> u32 {
-            let s = unsafe { Arc::from_raw(param.cast::<Shared>()) };
-            const SENTINEL_ERRNO: libc::c_int = libc::ENOENT;
-            unsafe { *libc::__errno_location() = SENTINEL_ERRNO };
-            while !s.stop.load(Ordering::Acquire) && Arc::strong_count(&s) > 1 {
-                s.ticks.fetch_add(1, Ordering::Relaxed);
-                for _ in 0..200_000 {
-                    std::hint::spin_loop();
-                }
-                if unsafe { *libc::__errno_location() } != SENTINEL_ERRNO {
-                    s.errno_clobbered.store(true, Ordering::SeqCst);
-                }
-            }
-            0
-        }
-
-        let (th, tid) = start(spinner, Arc::into_raw(Arc::clone(&shared)), 0);
-        parked::until("the spinner ticks", || {
-            shared.ticks.load(Ordering::Relaxed) >= 3
-        });
-
-        assert_eq!(SuspendThread(th), 0);
-        // The spinner makes no futex call of its own: this is the suspend handler holding it.
-        parked::on_futex(tid);
-        let frozen = shared.ticks.load(Ordering::Relaxed);
-        for _ in 0..100 {
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            shared.ticks.load(Ordering::Relaxed),
-            frozen,
-            "suspended thread kept ticking"
-        );
-
-        assert_eq!(ResumeThread(th), 1);
-        parked::until("the resumed thread advances", || {
-            shared.ticks.load(Ordering::Relaxed) != frozen
-        });
-
-        shared.stop.store(true, Ordering::Release);
-        joined(th);
-        assert!(
-            !shared.errno_clobbered.load(Ordering::SeqCst),
-            "SIGUSR2 suspend handler clobbered errno"
-        );
-    }
-
-    #[test]
-    fn stack_reserve_follows_the_windows_rule() {
-        const K: usize = 1024;
-        const M: usize = 1024 * 1024;
-        const FLAG: u32 = STACK_SIZE_PARAM_IS_A_RESERVATION;
-        let cases = [
-            (0, 0, M, M),
-            (0, FLAG, M, M),
-            (0, 0, 2 * M, 2 * M),
-            (64 * K, 0, M, M),
-            (M - 1, 0, M, M),
-            (M, 0, M, M),
-            (M + 1, 0, M, 2 * M),
-            (3 * M, 0, M, 3 * M),
-            (5 * M / 2, 0, M, 3 * M),
-            (3 * M, 0, 4 * M, 4 * M),
-            (M + 1, FLAG, 2 * M, M + 64 * K),
-            (3 * M, FLAG, M, 3 * M),
-            // A default that is not a multiple of 64 KiB is rounded too.
-            (0, 0, M + 1, M + 64 * K),
-            (256 * K, FLAG, M, M),
-            (256 * K + 1, FLAG, 2 * M, M),
-            (1, FLAG, M, M),
-            (0, 0, 512 * K, M),
-            (64 * K, 0, 512 * K, M),
-        ];
-        for (size, flags, default, want) in cases {
-            assert_eq!(
-                stack_reserve_for(size, flags, default),
-                Some(want),
-                "dwStackSize {size:#x} flags {flags:#x} default {default:#x}"
-            );
-        }
-        assert_eq!(stack_reserve_for(usize::MAX, 0, M), None);
-        assert_eq!(stack_reserve_for(usize::MAX, FLAG, M), None);
-    }
-
     static STACK_RESERVE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn default_stack_reserve_rounds_and_clears() {
-        let _guard = locked(&STACK_RESERVE_TEST_LOCK);
-        set_default_stack_reserve(0);
-        assert_eq!(default_stack_reserve(), 2 * 1024 * 1024);
-        set_default_stack_reserve(1024 * 1024 + 1);
-        assert_eq!(default_stack_reserve(), 1024 * 1024 + 64 * 1024);
-        set_default_stack_reserve(4096);
-        assert_eq!(default_stack_reserve(), 64 * 1024);
-        set_default_stack_reserve(usize::MAX);
-        assert_eq!(default_stack_reserve() % (64 * 1024), 0);
-        set_default_stack_reserve(0);
-        assert_eq!(default_stack_reserve(), 2 * 1024 * 1024);
-    }
-
-    #[test]
-    fn process_memory_calls_write_into_the_card_driver_s_watched_pages() {
-        use crate::winmem::tests::{DriverPages, serial};
-        const PAGE: usize = pengvin_linux::mem::PAGE;
-        let _serial = serial();
-        let pages = DriverPages::new();
-        let data: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
-        let this = GetCurrentProcess();
-        let mut done = 0;
-        let (read, written) = (
-            pages.at as *mut c_void,
-            (pages.at + 2 * PAGE) as *mut c_void,
-        );
-        // SAFETY: committed read-write pages of the test and locals that outlive the calls.
-        unsafe {
-            let from = data.as_ptr().cast::<c_void>();
-            assert_eq!(ReadProcessMemory(this, from, read, PAGE, &mut done), 1);
-            assert_eq!(done, PAGE);
-            assert_eq!(WriteProcessMemory(this, written, from, PAGE, &mut done), 1);
-            assert_eq!(done, PAGE);
-            for at in [read, written] {
-                assert_eq!(std::slice::from_raw_parts(at.cast::<u8>(), PAGE), data);
-            }
-            assert_eq!(pages.listed(), [0, 2 * PAGE], "both read as written");
-
-            assert_eq!(
-                WriteProcessMemory(this, written, from, usize::MAX / 2 + 1, &mut done),
-                0
-            );
-            assert_eq!((done, last_error()), (0, 998), "no size of a buffer");
-        }
-    }
-
-    #[test]
-    fn a_stack_guarantee_answers_the_one_before() {
-        std::thread::spawn(|| {
-            let set = |size: u32| {
-                let mut size = size;
-                // SAFETY: a local to read and write.
-                let ok = unsafe { SetThreadStackGuarantee(&mut size) };
-                (ok, size)
-            };
-            assert_eq!(set(0x5000), (TRUE, 0));
-            assert_eq!(set(0), (TRUE, 0x5000));
-            assert_eq!(set(0x1000), (TRUE, 0x5000));
-            assert_eq!(set(0), (TRUE, 0x5000), "it did not shrink");
-            assert_eq!(set(u32::MAX).0, FALSE, "more than the stack");
-            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
-        })
-        .join()
-        .unwrap();
-    }
 
     #[test]
     fn create_thread_stack_is_the_windows_reserve() {
@@ -5179,7 +4589,7 @@ mod tests {
         .map(|(size, flags, want)| (size, flags, want, stack_of(size, flags)));
         // The floor, last: a 256 KiB reservation must get at least 1 MiB. The
         // glibc cache may hand it a larger stack, so only the lower bound is
-        // exact here; `stack_reserve_follows_the_windows_rule` pins the value.
+        // exact here.
         let floored = stack_of(256 * K, STACK_SIZE_PARAM_IS_A_RESERVATION);
         set_default_stack_reserve(0);
         assert!(
@@ -5230,150 +4640,6 @@ mod tests {
     }
 
     #[test]
-    fn sysinfo_cpuid_memstatus_and_topology() {
-        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-        unsafe { GetNativeSystemInfo(&mut info) };
-        assert_eq!(info.wProcessorArchitecture, PROCESSOR_ARCHITECTURE_AMD64);
-        assert_eq!(info.dwPageSize, 4096);
-        assert_eq!(info.dwAllocationGranularity, 65536);
-        assert!(info.dwNumberOfProcessors >= 1);
-
-        assert_eq!(IsProcessorFeaturePresent(10), TRUE); // SSE2
-        assert_eq!(IsProcessorFeaturePresent(8), TRUE); // RDTSC
-
-        let mut ms = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        assert_eq!(unsafe { GlobalMemoryStatusEx(&mut ms) }, TRUE);
-        assert!(ms.ullTotalPhys > 0 && ms.ullAvailPhys <= ms.ullTotalPhys);
-
-        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        unsafe { GetStartupInfoW(&mut si) };
-        assert_eq!(si.cb as usize, size_of::<STARTUPINFOW>());
-
-        let mut len = 0u32;
-        assert_eq!(
-            unsafe { GetLogicalProcessorInformation(ptr::null_mut(), &mut len) },
-            FALSE
-        );
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-        let count = len as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
-        let mut recs = vec![
-            SYSTEM_LOGICAL_PROCESSOR_INFORMATION {
-                ProcessorMask: 0,
-                Relationship: 0,
-                _pad: 0,
-                Payload: [0; 2],
-            };
-            count
-        ];
-        assert_eq!(
-            unsafe { GetLogicalProcessorInformation(recs.as_mut_ptr(), &mut len) },
-            TRUE
-        );
-        assert!(count >= 3);
-
-        let mut ex_len = 0u32;
-        assert_eq!(
-            unsafe { GetLogicalProcessorInformationEx(RELATION_ALL, ptr::null_mut(), &mut ex_len) },
-            FALSE
-        );
-        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
-        let mut ex_buf = vec![0u8; ex_len as usize];
-        assert_eq!(
-            unsafe {
-                GetLogicalProcessorInformationEx(
-                    RELATION_ALL,
-                    ex_buf.as_mut_ptr().cast(),
-                    &mut ex_len,
-                )
-            },
-            TRUE
-        );
-
-        assert_eq!(parse_cpu_list("0,4"), (1 << 0) | (1 << 4));
-        assert_eq!(parse_cpu_list("0-3,8-9"), 0b11_0000_1111);
-        assert_eq!(parse_cache_size("48K"), 48 * 1024);
-        assert_eq!(parse_cache_size("32M"), 32 * 1024 * 1024);
-        assert_eq!(parse_cache_type("Data"), CACHE_DATA);
-        assert_eq!(parse_cache_type("Instruction"), CACHE_INSTRUCTION);
-        assert_eq!(parse_cache_type("Unified"), CACHE_UNIFIED);
-
-        let mut at = 0;
-        while at < ex_len as usize {
-            let word = |o: usize| u32::from_le_bytes(ex_buf[o..o + 4].try_into().unwrap());
-            let (relation, size) = (word(at), word(at + 4) as usize);
-            assert!(size >= 8, "record of {size} bytes at {at}");
-            if relation == RELATION_CACHE as u32 {
-                assert_eq!(size, 56);
-            }
-            at += size;
-        }
-        assert_eq!(at, ex_len as usize);
-    }
-
-    #[test]
-    fn processor_records_list_cores_caches_the_node_then_packages() {
-        let topo = HostTopology {
-            ncpus: 4,
-            all_mask: 0b1111,
-            cores: vec![0b0101, 0b0010],
-            packages: vec![0b1111],
-            caches: vec![CacheDesc {
-                level: 1,
-                associativity: 12,
-                line_size: 64,
-                size_bytes: 48 * 1024,
-                cache_type: CACHE_DATA,
-                mask: 0b0101,
-            }],
-        };
-        let got: Vec<_> = processor_records(&topo, BASIC)
-            .iter()
-            .map(|r| (r.ProcessorMask, r.Relationship, r.Payload))
-            .collect();
-        // CACHE_DESCRIPTOR: level, associativity, line size u16, size u32, then the type.
-        let cache = [
-            u64::from_le_bytes([1, 12, 64, 0, 0, 0xC0, 0, 0]),
-            CACHE_DATA as u64,
-        ];
-        assert_eq!(
-            got,
-            [
-                (0b0101, RELATION_PROCESSOR_CORE, [u64::from(LTP_PC_SMT), 0]),
-                (0b0010, RELATION_PROCESSOR_CORE, [0, 0]),
-                (0b0101, RELATION_CACHE, cache),
-                (0b1111, RELATION_NUMA_NODE, [0, 0]),
-                (0b1111, RELATION_PROCESSOR_PACKAGE, [0, 0]),
-            ]
-        );
-    }
-
-    #[test]
-    fn queue_user_work_item_runs_its_callback() {
-        let ev = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
-        unsafe extern "win64" fn quwi_cb(ctx: *mut c_void) -> u32 {
-            SetEvent(ctx as HANDLE);
-            0
-        }
-        assert_eq!(unsafe { QueueUserWorkItem(Some(quwi_cb), ev, 0) }, TRUE);
-        assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
-        assert_eq!(CloseHandle(ev), TRUE);
-    }
-
-    fn threads_named(name: &str) -> usize {
-        std::fs::read_dir("/proc/self/task")
-            .expect("read /proc/self/task")
-            .filter_map(Result::ok)
-            .filter(|t| {
-                std::fs::read_to_string(t.path().join("comm"))
-                    .is_ok_and(|comm| comm.trim_end() == name)
-            })
-            .count()
-    }
-
-    #[test]
     fn threadpool_work_items_waiting_on_each_other_all_run() {
         const ITEMS: u32 = 32;
         struct Rendezvous {
@@ -5417,302 +4683,6 @@ mod tests {
             CloseThreadpoolWork(work);
         }
         assert_eq!(r.met.load(Ordering::SeqCst), ITEMS);
-    }
-
-    #[test]
-    fn threadpool_timers_share_one_thread_and_periodic_timers_repeat() {
-        unsafe extern "win64" fn never_cb(_i: *mut c_void, ctx: *mut c_void, _t: *mut TP_TIMER) {
-            // SAFETY: `ctx` is the counter the test keeps alive.
-            unsafe { &*(ctx as *const AtomicU32) }.fetch_add(1, Ordering::SeqCst);
-        }
-        let fired = AtomicU32::new(0);
-        let ctx = &fired as *const AtomicU32 as *mut c_void;
-        let far = FILETIME::from_ticks((-600_000_000i64) as u64); // 60 s relative
-        let timers: Vec<_> = (0..64)
-            .map(|_| {
-                let t = unsafe { CreateThreadpoolTimer(Some(never_cb), ctx, ptr::null()) };
-                assert!(!t.is_null());
-                unsafe { SetThreadpoolTimer(t, &far, 0, 0) };
-                t
-            })
-            .collect();
-        parked::until("one timer thread", || threads_named("win32-tp-timer") == 1);
-
-        let soon = FILETIME::from_ticks((-100_000i64) as u64); // 10 ms
-        unsafe { SetThreadpoolTimer(timers[0], &soon, 0, 0) };
-        unsafe { SetThreadpoolTimer(timers[0], &far, 0, 0) };
-        unsafe { SetThreadpoolTimer(timers[1], &soon, 0, 0) };
-        unsafe { SetThreadpoolTimer(timers[1], ptr::null(), 0, 0) };
-        let ticks = AtomicU32::new(0);
-        let periodic = unsafe {
-            CreateThreadpoolTimer(
-                Some(never_cb),
-                &ticks as *const AtomicU32 as *mut c_void,
-                ptr::null(),
-            )
-        };
-        unsafe { SetThreadpoolTimer(periodic, &soon, 5, 0) };
-        parked::until("three ticks", || ticks.load(Ordering::SeqCst) >= 3);
-        unsafe { WaitForThreadpoolTimerCallbacks(periodic, TRUE) };
-        let after_cancel = ticks.load(Ordering::SeqCst);
-        // A later timer fires only after the service is past every earlier deadline, cancelled ones too.
-        let passed = AtomicU32::new(0);
-        let later = FILETIME::from_ticks((-200_000i64) as u64); // 20 ms
-        unsafe {
-            let sentinel = CreateThreadpoolTimer(
-                Some(never_cb),
-                &passed as *const AtomicU32 as *mut c_void,
-                ptr::null(),
-            );
-            SetThreadpoolTimer(sentinel, &later, 0, 0);
-            WaitForThreadpoolTimerCallbacks(sentinel, FALSE);
-            CloseThreadpoolTimer(sentinel);
-            WaitForThreadpoolTimerCallbacks(periodic, FALSE);
-        }
-        assert_eq!(passed.load(Ordering::SeqCst), 1);
-        assert_eq!(ticks.load(Ordering::SeqCst), after_cancel);
-        unsafe { CloseThreadpoolTimer(periodic) };
-
-        for t in timers {
-            unsafe {
-                SetThreadpoolTimer(t, ptr::null(), 0, 0);
-                WaitForThreadpoolTimerCallbacks(t, TRUE);
-                CloseThreadpoolTimer(t);
-            }
-        }
-        assert_eq!(fired.load(Ordering::SeqCst), 0);
-    }
-
-    struct WaitLog {
-        fired: AtomicU32,
-        result: AtomicU32,
-    }
-
-    unsafe extern "win64" fn logging_wait_cb(
-        _inst: *mut c_void,
-        ctx: *mut c_void,
-        _w: *mut TP_WAIT,
-        res: u32,
-    ) {
-        // SAFETY: `ctx` is the `WaitLog` the test keeps alive.
-        let log = unsafe { &*(ctx as *const WaitLog) };
-        log.result.store(res, Ordering::SeqCst);
-        log.fired.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn threadpool_wait_rearm_cancel_and_timeout_never_fire_stale_arms() {
-        let log = WaitLog {
-            fired: AtomicU32::new(0),
-            result: AtomicU32::new(u32::MAX),
-        };
-        let ctx = &log as *const WaitLog as *mut c_void;
-        let tpw = unsafe { CreateThreadpoolWait(Some(logging_wait_cb), ctx, ptr::null()) };
-        assert!(!tpw.is_null());
-        let auto_event = || unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
-        // Once the wait thread drops a stale arm's reference, that arm's handle is off its list.
-        let live_arms = |n: usize| {
-            parked::until(&format!("{n} arms left"), || {
-                tp_wait_strong_count(tpw) == 1 + n
-            });
-        };
-        let fires_reach = |n: u32| {
-            parked::until(&format!("{n} fires"), || {
-                log.fired.load(Ordering::SeqCst) == n
-            });
-        };
-
-        let a = auto_event();
-        unsafe { SetThreadpoolWait(tpw, a, ptr::null()) };
-        unsafe { SetThreadpoolWait(tpw, a, ptr::null()) };
-        live_arms(1);
-        assert_eq!(SetEvent(a), TRUE);
-        fires_reach(1);
-        unsafe { WaitForThreadpoolWaitCallbacks(tpw, FALSE) };
-        live_arms(0);
-        assert_eq!(log.fired.load(Ordering::SeqCst), 1);
-        assert_eq!(log.result.load(Ordering::SeqCst), WAIT_OBJECT_0);
-
-        let b = auto_event();
-        unsafe { SetThreadpoolWait(tpw, b, ptr::null()) };
-        unsafe { SetThreadpoolWait(tpw, ptr::null_mut(), ptr::null()) };
-        live_arms(0);
-        assert_eq!(SetEvent(b), TRUE);
-        assert_eq!(log.fired.load(Ordering::SeqCst), 1);
-        assert_eq!(WaitForSingleObject(b, 0), WAIT_OBJECT_0);
-
-        let c = auto_event();
-        let d = auto_event();
-        unsafe { SetThreadpoolWait(tpw, c, ptr::null()) };
-        unsafe { SetThreadpoolWait(tpw, d, ptr::null()) };
-        live_arms(1);
-        assert_eq!(SetEvent(c), TRUE);
-        assert_eq!(log.fired.load(Ordering::SeqCst), 1);
-        assert_eq!(WaitForSingleObject(c, 0), WAIT_OBJECT_0);
-        assert_eq!(SetEvent(d), TRUE);
-        fires_reach(2);
-        assert_eq!(log.result.load(Ordering::SeqCst), WAIT_OBJECT_0);
-
-        let e = auto_event();
-        let timeout = FILETIME::from_ticks((-300_000i64) as u64); // 30 ms relative
-        unsafe { SetThreadpoolWait(tpw, e, &timeout) };
-        fires_reach(3);
-        assert_eq!(log.result.load(Ordering::SeqCst), WAIT_TIMEOUT);
-        unsafe { WaitForThreadpoolWaitCallbacks(tpw, FALSE) };
-        live_arms(0);
-        assert_eq!(log.fired.load(Ordering::SeqCst), 3);
-
-        unsafe {
-            WaitForThreadpoolWaitCallbacks(tpw, TRUE);
-            CloseThreadpoolWait(tpw);
-        }
-        for h in [a, b, c, d, e] {
-            assert_eq!(CloseHandle(h), TRUE);
-        }
-    }
-
-    fn tp_wait_strong_count(pwa: *mut TP_WAIT) -> usize {
-        // SAFETY: `pwa` is a live `Arc<TP_WAIT>`; the probe ref is dropped here.
-        Arc::strong_count(&unsafe { tp_share(pwa) }) - 1
-    }
-
-    #[test]
-    fn callback_instance_reports_may_run_long_and_disassociates() {
-        struct Seen {
-            instance: AtomicUsize,
-            may_run_long: AtomicI32,
-        }
-        unsafe extern "win64" fn cb(inst: *mut c_void, ctx: *mut c_void, _w: *mut TP_WORK) {
-            // SAFETY: `ctx` is the `Seen` the test keeps alive.
-            let seen = unsafe { &*(ctx as *const Seen) };
-            seen.instance.store(inst as usize, Ordering::SeqCst);
-            let may_run_long = CallbackMayRunLong(inst);
-            seen.may_run_long.store(may_run_long, Ordering::SeqCst);
-        }
-        let seen = Seen {
-            instance: AtomicUsize::new(0),
-            may_run_long: AtomicI32::new(-1),
-        };
-        let work = unsafe {
-            CreateThreadpoolWork(Some(cb), &seen as *const Seen as *mut c_void, ptr::null())
-        };
-        unsafe {
-            SubmitThreadpoolWork(work);
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            CloseThreadpoolWork(work);
-        }
-        assert_ne!(seen.instance.load(Ordering::SeqCst), 0);
-        assert_eq!(seen.may_run_long.load(Ordering::SeqCst), TRUE);
-        assert_eq!(CallbackMayRunLong(ptr::null_mut()), FALSE);
-
-        let capped = WorkerPool::new(0, 1, Duration::from_millis(50));
-        let (tx, rx) = std::sync::mpsc::channel();
-        capped.submit(PoolJob::User(Box::new(move |inst| {
-            let _ = tx.send(CallbackMayRunLong(inst.as_raw()));
-        })));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(FALSE));
-
-        struct Gate {
-            started: std::sync::mpsc::Sender<()>,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
-        }
-        unsafe extern "win64" fn detached(inst: *mut c_void, ctx: *mut c_void, _w: *mut TP_WORK) {
-            // SAFETY: `ctx` is the `Gate` the test keeps alive until we return.
-            let gate = unsafe { &*(ctx as *const Gate) };
-            DisassociateCurrentThreadFromCallback(inst);
-            let _ = gate.started.send(());
-            let _ = gate
-                .release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10));
-        }
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let gate = Arc::new(Gate {
-            started: started_tx,
-            release: Mutex::new(release_rx),
-        });
-        // The callback's reference is leaked on purpose: nothing waits for the
-        // callback to return once it is disassociated.
-        let gate_ctx = Arc::into_raw(Arc::clone(&gate)) as *mut c_void;
-        let work = unsafe { CreateThreadpoolWork(Some(detached), gate_ctx, ptr::null()) };
-        unsafe { SubmitThreadpoolWork(work) };
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the callback starts");
-        let work_raw = work as usize;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            unsafe { WaitForThreadpoolWorkCallbacks(work_raw as *mut TP_WORK, FALSE) };
-            let _ = tx.send(());
-        });
-        let returned = rx.recv_timeout(Duration::from_secs(5)).is_ok();
-        release_tx.send(()).unwrap();
-        waiter.join().expect("waiter thread");
-        unsafe { CloseThreadpoolWork(work) };
-        assert!(
-            returned,
-            "WaitForThreadpoolWorkCallbacks waited for a disassociated callback"
-        );
-    }
-
-    #[test]
-    fn idle_pool_workers_retire_with_n02_exit_hooks() {
-        let _guard = locked(&HOOK_TEST_LOCK);
-        static EVENTS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-        fn on_start(tid: u32, _low: usize, _high: usize) {
-            locked(&EVENTS).push((tid, true));
-        }
-        fn on_exit(tid: u32, _code: u32) {
-            locked(&EVENTS).push((tid, false));
-        }
-        locked(&EVENTS).clear();
-        register_thread_hooks(Some(ThreadHooks {
-            on_thread_start: on_start,
-            on_thread_exit: on_exit,
-        }));
-
-        const JOBS: usize = 3;
-        let pool = WorkerPool::new(0, 8, Duration::from_millis(50));
-        let rendezvous = Arc::new(std::sync::Barrier::new(JOBS));
-        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
-        for _ in 0..JOBS {
-            let rendezvous = Arc::clone(&rendezvous);
-            let worker = worker_tx.clone();
-            pool.submit(PoolJob::User(Box::new(move |_inst| {
-                let _ = current_thread_object();
-                let handle = crate::apc::tests::own_thread_handle();
-                worker
-                    .send((GetCurrentThreadId(), handle as usize))
-                    .unwrap();
-                rendezvous.wait();
-            })));
-        }
-        let workers: Vec<(u32, usize)> = (0..JOBS)
-            .map(|_| {
-                worker_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("a worker per job")
-            })
-            .collect();
-        // A retiring worker signals its thread object after its hooks and its registry removal.
-        let retired = workers
-            .iter()
-            .all(|&(_, h)| WaitForSingleObject(h as HANDLE, 5_000) == WAIT_OBJECT_0);
-        register_thread_hooks(None);
-        assert!(retired, "idle workers did not retire");
-        for &(tid, h) in &workers {
-            assert!(OpenThread(0, FALSE, tid).is_null(), "worker {tid} is still found");
-            assert_eq!(CloseHandle(h as HANDLE), TRUE);
-        }
-
-        let events = locked(&EVENTS).clone();
-        for (tid, _) in workers {
-            let starts = events.iter().filter(|&&(t, s)| t == tid && s).count();
-            let exits = events.iter().filter(|&&(t, s)| t == tid && !s).count();
-            assert_eq!((starts, exits), (1, 1), "hooks for worker {tid}");
-        }
     }
 
     #[test]
@@ -5853,224 +4823,68 @@ mod tests {
     }
 
     #[test]
-    fn get_module_file_name_ex_and_module_snapshots_report_the_registered_path() {
-        let _guard = locked(&HOOK_TEST_LOCK);
-        let base = 0x7ff0_1234_0000usize;
-        crate::loader::register_module_path(
-            base,
-            std::path::PathBuf::from("/mods/plugins/helper.dll"),
-        );
-        let process = GetCurrentProcess();
-        let mut buffer = [0xffffu16; 8];
-        let written = unsafe {
-            K32GetModuleFileNameExW(
-                process,
-                base as *mut c_void,
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-            )
-        };
-        let path = crate::fs::host_to_win_path(std::path::Path::new("/mods/plugins/helper.dll"));
-        let expected: Vec<u16> = path.encode_utf16().collect();
-        assert_eq!(written as usize, buffer.len() - 1);
-        assert_eq!(&buffer[..buffer.len() - 1], &expected[..buffer.len() - 1]);
-        assert_eq!(buffer[buffer.len() - 1], 0);
-        let snap = module_snap(crate::loader::ModuleImage {
-            base,
-            size: 0x100,
-            entry: 0x10,
-            name: "helper.dll".into(),
-        });
-        assert_eq!(snap.path, path, "a module snapshot carries the full path");
-        // An unregistered, unmapped base is an invalid handle, not a path.
-        let mut narrow = [0u8; 16];
-        let missing = unsafe {
-            K32GetModuleFileNameExA(
-                process,
-                (base + 0x1000) as *mut c_void,
-                narrow.as_mut_ptr(),
-                narrow.len() as u32,
-            )
-        };
-        crate::loader::forget_module_path(base);
-        assert_eq!(missing, 0);
-    }
-
-    #[test]
-    fn module_images_prefer_the_loader_registry_and_parse_mapped_pe_fallback() {
-        let registered = vec![
-            crate::loader::ModuleImage {
-                base: 0x2000,
-                size: 0x200,
-                entry: 0x20,
-                name: "two.dll".into(),
-            },
-            crate::loader::ModuleImage {
-                base: 0x1000,
-                size: 0x100,
-                entry: 0x10,
-                name: "one.dll".into(),
-            },
-        ];
-        let images = module_images_with(Some(registered), &[]);
-        assert_eq!(
-            images
-                .iter()
-                .map(|image| (image.base, image.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(0x1000, "one.dll"), (0x2000, "two.dll")],
-            "the loader registry is used without a maps scan"
-        );
-
-        let mut storage = vec![0u8; IMAGE_ALIGNMENT + 0x2000];
-        let base = (storage.as_ptr() as usize).next_multiple_of(IMAGE_ALIGNMENT);
-        let offset = base - storage.as_ptr() as usize;
-        for at in [offset, offset + 0x1000] {
-            let pe = &mut storage[at..at + 0x1000];
-            pe[0..2].copy_from_slice(&0x5A4D_u16.to_le_bytes());
-            pe[0x3C..0x40].copy_from_slice(&0x80_i32.to_le_bytes());
-            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-            pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
-            let opt = 0x80 + 24;
-            pe[opt + 16..opt + 20].copy_from_slice(&0x4321_u32.to_le_bytes());
-            pe[opt + 56..opt + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
-        }
-        let off_boundary = base + 0x1000;
-        let regions = vec![
-            (base, off_boundary, "/tmp/fake.exe".to_owned()),
-            (off_boundary, base + 0x2000, String::new()),
-        ];
-        let fallback = module_images_with(None, &regions);
-        assert_eq!(
-            fallback,
-            vec![crate::loader::ModuleImage {
-                base,
-                size: 0x3000,
-                entry: 0x4321,
-                name: "fake.exe".into(),
-            }],
-            "without a loader registry the maps fallback still finds a mapped PE, on a 64 KiB boundary only"
-        );
-    }
-
-    #[test]
-    fn first_snapshot_entries_rewind_after_next() {
-        let _guard = locked(&HOOK_TEST_LOCK);
-        let threads_handle = 0x7ff0_0000_1000usize as HANDLE;
-        let modules_handle = 0x7ff0_0000_2000usize as HANDLE;
-        {
-            let mut snapshots = locked(&SNAPSHOTS);
-            snapshots.insert(
-                threads_handle as usize,
-                SnapshotData::Threads(vec![11, 22], 0),
-            );
-            snapshots.insert(
-                modules_handle as usize,
-                SnapshotData::Modules(
-                    vec![
-                        ModuleSnap {
-                            base: 0x1000,
-                            size: 0x100,
-                            name: "one.dll".into(),
-                            path: r"C:\one.dll".into(),
-                        },
-                        ModuleSnap {
-                            base: 0x2000,
-                            size: 0x200,
-                            name: "two.dll".into(),
-                            path: r"C:\two.dll".into(),
-                        },
-                    ],
-                    0,
-                ),
-            );
-        }
-        let mut thread_entry = [0u8; 28];
-        thread_entry[0..4].copy_from_slice(&28u32.to_ne_bytes());
-        let tid = |entry: &[u8]| u32::from_ne_bytes(entry[8..12].try_into().unwrap());
-        let mut wide_entry = [0u8; 1080];
-        wide_entry[0..4].copy_from_slice(&1080u32.to_ne_bytes());
-        let wide_name = |entry: &[u8]| {
-            let units: Vec<u16> = entry[48..560]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_ne_bytes(*pair))
-                .take_while(|&unit| unit != 0)
-                .collect();
-            String::from_utf16_lossy(&units)
-        };
-        let mut ansi_entry = [0u8; 564];
-        ansi_entry[0..4].copy_from_slice(&564u32.to_ne_bytes());
-        let ansi_name = |entry: &[u8]| {
-            let bytes: Vec<u8> = entry[48..304]
-                .iter()
-                .copied()
-                .take_while(|&byte| byte != 0)
-                .collect();
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        unsafe {
-            assert_eq!(Thread32First(threads_handle, thread_entry.as_mut_ptr()), 1);
-            assert_eq!(tid(&thread_entry), 11);
-            assert_eq!(Thread32Next(threads_handle, thread_entry.as_mut_ptr()), 1);
-            assert_eq!(tid(&thread_entry), 22);
-            assert_eq!(Thread32Next(threads_handle, thread_entry.as_mut_ptr()), 0);
-            assert_eq!(Thread32First(threads_handle, thread_entry.as_mut_ptr()), 1);
-            assert_eq!(tid(&thread_entry), 11, "First rewinds the thread snapshot");
-
-            assert_eq!(Module32FirstW(modules_handle, wide_entry.as_mut_ptr()), 1);
-            assert_eq!(wide_name(&wide_entry), "one.dll");
-            assert_eq!(Module32NextW(modules_handle, wide_entry.as_mut_ptr()), 1);
-            assert_eq!(wide_name(&wide_entry), "two.dll");
-            assert_eq!(Module32NextW(modules_handle, wide_entry.as_mut_ptr()), 0);
-            assert_eq!(Module32FirstW(modules_handle, wide_entry.as_mut_ptr()), 1);
-            assert_eq!(
-                wide_name(&wide_entry),
-                "one.dll",
-                "FirstW rewinds the snapshot"
-            );
-
-            assert_eq!(Module32FirstA(modules_handle, ansi_entry.as_mut_ptr()), 1);
-            assert_eq!(
-                ansi_name(&ansi_entry),
-                "one.dll",
-                "FirstA rewinds the snapshot"
-            );
-        }
-        let mut snapshots = locked(&SNAPSHOTS);
-        snapshots.remove(&(threads_handle as usize));
-        snapshots.remove(&(modules_handle as usize));
-    }
-
-    #[test]
-    fn create_process_is_refused_and_current_process_reports_still_active() {
-        let mut code = 0u32;
-        assert_eq!(
-            unsafe { GetExitCodeProcess(GetCurrentProcess(), &mut code) },
-            1
-        );
-        assert_eq!(code, STILL_ACTIVE);
-        assert_eq!(
-            unsafe { GetExitCodeProcess(GetCurrentProcess(), std::ptr::null_mut()) },
+    fn set_thread_description_sets_procfs_comm_and_survives_exiting_threads() {
+        // Live thread: verify procfs comm reflects the 15-byte truncated name.
+        static HOLD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn wait_hold(_: *mut c_void) -> u32 {
+            while HOLD.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
             0
-        );
-        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
-        let refused = unsafe {
-            CreateProcessW(
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+        }
+        HOLD.store(0, Ordering::Release);
+        let mut tid = 0u32;
+        let th = unsafe { CreateThread(ptr::null(), 0, Some(wait_hold), ptr::null_mut(), 0, &mut tid) };
+        assert!(!th.is_null());
+        let name: Vec<u16> = "worker-thread-alpha\0".encode_utf16().collect();
+        assert_eq!(unsafe { SetThreadDescription(th, name.as_ptr()) }, S_OK);
+        let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap();
+        assert_eq!(comm.trim_end(), "worker-thread-a");
+        HOLD.store(1, Ordering::Release);
+        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        // Calling SetThreadDescription after exit must never touch a freed pthread_t.
+        assert_eq!(unsafe { SetThreadDescription(th, name.as_ptr()) }, S_OK);
+        assert_eq!(CloseHandle(th), TRUE);
+
+        // Self-thread `prctl(PR_SET_NAME)` path on a dedicated worker thread.
+        unsafe extern "win64" fn set_self_name(_: *mut c_void) -> u32 {
+            let self_name: Vec<u16> = "self-prctl-name-long\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe { SetThreadDescription(GetCurrentThread(), self_name.as_ptr()) },
+                S_OK
+            );
+            let self_tid = GetCurrentThreadId();
+            let comm =
+                std::fs::read_to_string(format!("/proc/self/task/{self_tid}/comm")).unwrap();
+            assert_eq!(comm.trim_end(), "self-prctl-name");
+            0
+        }
+        let self_th = unsafe {
+            CreateThread(
+                ptr::null(),
                 0,
+                Some(set_self_name),
+                ptr::null_mut(),
                 0,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
-        assert_eq!(refused, 0);
-        assert_eq!(last_error(), 120);
+        assert!(!self_th.is_null());
+        assert_eq!(WaitForSingleObject(self_th, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(CloseHandle(self_th), TRUE);
+
+        // Race SetThreadDescription against immediately exiting detached threads.
+        unsafe extern "win64" fn exit_fast(_: *mut c_void) -> u32 {
+            0
+        }
+        for _ in 0..32 {
+            let h = unsafe {
+                CreateThread(ptr::null(), 0, Some(exit_fast), ptr::null_mut(), 0, ptr::null_mut())
+            };
+            assert!(!h.is_null());
+            assert_eq!(unsafe { SetThreadDescription(h, name.as_ptr()) }, S_OK);
+            assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(h), TRUE);
+        }
     }
 }

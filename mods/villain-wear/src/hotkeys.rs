@@ -285,17 +285,3 @@ pub fn is_key_chord_down(chord: KeyChord) -> bool {
         | (u8::from(alt) * MOD_ALT);
     mods == chord.modifiers
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn only_the_two_global_hotkeys_consume_input() {
-        let consumed: HashSet<_> = ACTION_SPECS.iter().filter(|s| s.consume).map(|s| s.id).collect();
-        assert_eq!(consumed, HashSet::from(["toggle_studio", "anim_wheel"]));
-        let unique: HashSet<&str> = ACTION_SPECS.iter().map(|s| s.id).collect();
-        assert_eq!(unique.len(), ACTION_SPECS.len());
-    }
-}

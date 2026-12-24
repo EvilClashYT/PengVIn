@@ -25,9 +25,9 @@ void main() {
     vec3 encoded = texelFetch(specularMaterial, p, 0).rgb;
     vec3 squared = encoded * encoded;
     vec3 reflectance = squared * (2.0 - squared);
-    vec3 n = worldNormal(surface.gba);
-    if (all(equal(surface, vec4(0.0))) && all(equal(reflectance, vec3(0.0)))) n = vec3(0.0);
-    imageStore(normals, p, vec4(n, 1.0 - surface.r));
-    imageStore(diffuse, p, vec4(albedo, 1.0));
+    // DLSS-RR Integration Guide 3.4: the sky has no normal, no roughness, no reflectance and a grey albedo.
+    bool sky = all(equal(surface, vec4(0.0))) && all(equal(reflectance, vec3(0.0)));
+    imageStore(normals, p, sky ? vec4(0.0) : vec4(worldNormal(surface.gba), 1.0 - surface.r));
+    imageStore(diffuse, p, vec4(sky ? vec3(0.5) : albedo, 1.0));
     imageStore(specular, p, vec4(reflectance, 1.0));
 }

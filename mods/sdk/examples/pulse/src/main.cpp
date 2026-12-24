@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0
 // Pulse: a greeting when the title starts, then a log line every 30 seconds.
 #include <pengvin_mod.hpp>
 

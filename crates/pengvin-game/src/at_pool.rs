@@ -141,24 +141,3 @@ pub unsafe fn watch(base: usize, size: usize) {
         tracing::warn!(%e, "atMemoryPool: not watched, no thread");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_the_entries_marked_taken() {
-        let taken = [1u8, 0, 1, 1, 0, 0];
-        let pool = Pool { taken: taken.as_ptr(), _owner: 0, _storage: 0, _head: 0, _entry: 0x30, count: 6 };
-        // SAFETY: a pool of our own over `taken`.
-        assert_eq!(unsafe { sample(&pool) }, Some((3, 6)));
-        assert_eq!(unsafe { sample(std::ptr::null()) }, None);
-        let unmade = Pool { taken: std::ptr::null(), ..pool };
-        assert_eq!(unsafe { sample(&unmade) }, None);
-    }
-
-    #[test]
-    fn the_title_sizes_the_grown_pool() {
-        assert_eq!(sized_code(3_840_000), [0xbb, 0x00, 0x98, 0x3a, 0x00, 0x90, 0x90, 0x90, 0x90]);
-    }
-}

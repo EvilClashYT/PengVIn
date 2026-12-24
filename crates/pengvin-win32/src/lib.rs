@@ -136,6 +136,7 @@ pub mod crt;
 pub mod d2d1;
 pub mod dwrite;
 pub mod file_hooks;
+pub mod file_overlay;
 pub mod fs;
 pub mod keys;
 mod keyboard_layout;

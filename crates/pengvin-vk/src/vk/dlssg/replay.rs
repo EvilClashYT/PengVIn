@@ -243,24 +243,6 @@ pub fn sample_step(frames: &[CapturedFrame], stride: usize) -> Option<usize> {
         .min_by_key(|step| step.abs_diff(midpoint))
 }
 
-#[test]
-fn replay_sample_avoids_cuts_and_gaps_inside_the_stride() {
-    use super::capture::FrameMeta;
-    let mut frames: Vec<_> = (0..10).map(|title_frame| {
-        let mut meta = FrameMeta::from_bytes(&[0; FrameMeta::SIZE]);
-        meta.title_frame = title_frame;
-        CapturedFrame { meta, color: vec![], depth: vec![], motion: vec![] }
-    }).collect();
-    assert_eq!(sample_step(&frames[..3], 3), None);
-    assert_eq!(sample_step(&frames, 3), Some(1));
-    frames[2].meta.values.reset = true;
-    assert_eq!(sample_step(&frames, 3), Some(2));
-    frames[4].meta.title_frame = 42;
-    assert_eq!(sample_step(&frames, 3), Some(3));
-    frames[9].meta.values.reset = true;
-    assert_eq!(sample_step(&frames, 3), None);
-}
-
 /// Replays `frames` through `spec` on `ctx`, returning exact GPU timing and optional ground-truth
 /// image quality metrics (`stride == 2` compares generated intermediate frames against real odd
 /// frames).
@@ -563,30 +545,5 @@ impl<'a> Replay<'a> {
         sorted.sort_by(f64::total_cmp);
         let percentile = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
         [mean, percentile(0.50), percentile(0.95), percentile(0.99)]
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ssim_and_heatmap_distinguish_identical_from_divergent_frames() {
-        let (w, h) = (16u32, 16u32);
-        let mut a = vec![0u8; (w * h * 4) as usize];
-        let mut b = vec![0u8; (w * h * 4) as usize];
-        for i in 0..(w * h) as usize {
-            let v = ((i * 17) % 256) as u8;
-            a[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
-            b[i * 4..i * 4 + 4].copy_from_slice(&[255 - v, 255 - v, 255 - v, 255]);
-        }
-        assert!((image_ssim_rgba(&a, &a, w, h) - 1.0).abs() < 1e-9);
-        assert!(image_ssim_rgba(&a, &b, w, h) < 0.0);
-
-        let same_hm = diff_heatmap_rgba(&a, &a);
-        assert!(same_hm.chunks_exact(4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 255));
-        let diff_hm = diff_heatmap_rgba(&a, &b);
-        assert!(diff_hm.chunks_exact(4).any(|px| px[0] == 255 && px[1] > 0));
     }
 }

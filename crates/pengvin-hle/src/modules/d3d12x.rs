@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pengvin_gpu::device::{self, EventResolver};
 use pengvin_gpu::object::{HRESULT, Iid, Object};
@@ -40,8 +40,17 @@ unsafe extern "win64" fn create_device(
     unsafe { device::create_with_event_resolver(resolver, adapter, parameters, iid, out) }
 }
 
+static FAILED: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn on_host_failure(told: fn(&str)) {
+    let _ = FAILED.set(told);
+}
+
 fn host_gpu_failed(what: &str) -> ! {
     pengvin_loader::log_crash(&format!("PengVIn: host GPU failure: {what}"));
+    if let Some(told) = FAILED.get() {
+        told(what);
+    }
     pengvin_linux::sys::exit_now(1);
 }
 

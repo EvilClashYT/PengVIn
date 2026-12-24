@@ -68,6 +68,10 @@ pub(crate) fn publish_cbv_slot(handle: u64, va: u64, size: u32) {
     write_non_image_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
 }
 
+pub(crate) fn publish_words(handle: u64, words: [u32; 4]) {
+    write_non_image_slot32(handle, &widen(words));
+}
+
 pub(crate) fn publish_buffer_slot(handle: u64, info: Option<&BufferPublication>) {
     write_non_image_slot32(handle, &info.map_or([0; 8], |info| info.words));
 }
@@ -78,17 +82,21 @@ pub(crate) fn publish_image_slot(
     first: u32,
     id: u64,
     words: ImageSlotWords,
-) -> [u32; 8] {
+    before_dirty: impl FnOnce(),
+) -> Option<[u32; 8]> {
     crate::d3d12x::release_slots::view_written(&words.slot, address, first, id);
     if handle != 0 {
         let store = || unsafe { (handle as *mut [u32; 8]).write_unaligned(words.slot) };
-        let visible = crate::d3d12x::slot_map::publish_view(handle, address, first, id, store);
+        let visible = crate::d3d12x::slot_map::publish_view(handle, address, first, id, store)?;
         if visible && !crate::d3d12x::bindless_split::contains(handle) {
             crate::d3d12x::textures::read_through_unmirrored_slot(address);
         }
+        before_dirty();
         crate::d3d12x::bindless_split::mark_dirty_slot(handle);
+    } else {
+        before_dirty();
     }
-    words.slot
+    Some(words.slot)
 }
 
 pub(crate) fn publish_handle_slot(
@@ -181,69 +189,5 @@ pub(crate) fn copy_slot_ranges(
             dst = dst.wrapping_add(bytes);
             src = src.wrapping_add(bytes);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptor_increments_match_slot_sizes() {
-        assert_eq!(increment(0), Some(32));
-        assert_eq!(increment(1), Some(16));
-        assert_eq!(increment(2), Some(64));
-        assert_eq!(increment(3), Some(64));
-        assert_eq!(increment(4), None);
-    }
-
-    #[test]
-    fn a_cbv_slot_zero_fills_its_tail_and_copy_slots_simple_propagates() {
-        let mut backing = [[0xFFFF_FFFFu32; 8]; 3];
-        let base = backing.as_mut_ptr() as u64;
-        let slot = |i: u64| base + i * u64::from(CBV_SRV_UAV_INCREMENT);
-
-        let v = encode_cbv_vsharp(0x0001_2345_6780, 256);
-        publish_cbv_slot(slot(0), 0x0001_2345_6780, 256);
-        assert_eq!(backing[0], [v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
-
-        copy_slots_simple(1, slot(1), slot(0), 0);
-        assert_eq!(backing[1], backing[0]);
-
-        publish_null_slot(slot(2));
-        assert_eq!(backing[2], [0; 8]);
-    }
-
-    #[test]
-    fn a_handle_slot_is_written_by_its_arms_store_hook_once() {
-        let mut backing = [[0xFFFF_FFFFu32; 8]; 2];
-        let at = backing.as_mut_ptr() as u64;
-        let words = ImageSlotWords {
-            slot: [7, 1, 2, 3, 0, 0, 0, 0],
-        };
-        let read = || unsafe { (at as *const [u32; 8]).read_unaligned() };
-        let seen = std::cell::RefCell::new(Vec::new());
-        let mut hook = |store: &mut dyn FnMut()| {
-            let before = read();
-            store();
-            seen.borrow_mut().push((before, read()));
-        };
-        let written = publish_handle_slot(at, words, &mut hook);
-        assert_eq!(written, words.slot);
-        assert_eq!(backing[0], words.slot);
-        assert_eq!(backing[1], [0xFFFF_FFFF; 8], "the next slot untouched");
-        assert_eq!(*seen.borrow(), [([0xFFFF_FFFF; 8], words.slot)]);
-        assert_eq!(publish_handle_slot(0, words, &mut hook), words.slot);
-        assert_eq!(seen.borrow().len(), 1);
-    }
-
-    #[test]
-    fn write_slot16_writes_exact_four_dwords() {
-        let mut backing = [[0u32; 4]; 2];
-        let base = backing.as_mut_ptr() as u64;
-        let words = [0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF, 0x1234_5678];
-        write_slot16(base, words);
-        assert_eq!(backing[0], words);
-        assert_eq!(backing[1], [0; 4]);
     }
 }

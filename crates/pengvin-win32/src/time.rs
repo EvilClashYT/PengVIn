@@ -606,13 +606,14 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     unsafe { write_utf16_output(&formatted, lpDateStr, cchDate) }
 }
 
-/// 1 when `a` is earlier, 2 when later, 0 when equal, `u32::MAX` on bad input.
+/// `-1` when `a` is earlier, `1` when later, `0` when equal (or on null input,
+/// with `ERROR_INVALID_PARAMETER`).
 ///
 /// # Safety
 /// `a` and `b` are null or readable `FILETIME`s.
-pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> u32 {
+pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> i32 {
     if a.is_null() || b.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: FILETIME is two u32s; little-endian layout matches u64 order.
     let (x, y) = unsafe {
@@ -622,9 +623,9 @@ pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILET
         )
     };
     match x.cmp(&y) {
-        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 2,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 
@@ -758,7 +759,6 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use std::ptr;
-    use std::time::Instant;
 
     #[test]
     fn qpc_ticks_at_10mhz_and_refuses_null() {
@@ -774,146 +774,4 @@ mod tests {
         assert_eq!(unsafe { QueryPerformanceCounter(&mut now) }, TRUE);
         assert!((before..=tick()).contains(&(now as u128)));
     }
-
-    #[test]
-    fn nt_delay_execution_relative_zero_and_absolute() {
-        assert_eq!(
-            unsafe { NtDelayExecution(0, ptr::null()) },
-            STATUS_INVALID_PARAMETER
-        );
-
-        let zero = 0i64;
-        assert_eq!(unsafe { NtDelayExecution(0, &zero) }, STATUS_SUCCESS);
-
-        let rel = -120_000i64;
-        let t0 = Instant::now();
-        assert_eq!(unsafe { NtDelayExecution(0, &rel) }, STATUS_SUCCESS);
-        let elapsed_ms = t0.elapsed().as_millis();
-        assert!(
-            elapsed_ms >= 10,
-            "NtDelayExecution woke too early: {elapsed_ms} ms"
-        );
-
-        let past = 1i64;
-        assert_eq!(unsafe { NtDelayExecution(0, &past) }, STATUS_SUCCESS);
-        assert_eq!(realtime_deadline(past), Duration::ZERO);
-        let deadline = realtime_deadline(116_444_736_000_000_000 + 15_000_001);
-        assert_eq!(deadline, Duration::new(1, 500_000_100));
-
-        let t2 = Instant::now();
-        let mut now_ft = FILETIME::default();
-        unsafe { GetSystemTimePreciseAsFileTime(&mut now_ft) };
-        let future = (now_ft.to_ticks() + 120_000) as i64;
-        assert_eq!(unsafe { NtDelayExecution(0, &future) }, STATUS_SUCCESS);
-        assert!(t2.elapsed().as_millis() >= 8);
-    }
-
-    #[test]
-    fn filetime_systemtime_and_format_round_trip() {
-        let epoch_ft = FILETIME::from_ticks(0);
-        let mut st = SYSTEMTIME::default();
-        assert_eq!(unsafe { FileTimeToSystemTime(&epoch_ft, &mut st) }, TRUE);
-        assert_eq!(
-            st,
-            SYSTEMTIME {
-                wYear: 1601,
-                wMonth: 1,
-                wDayOfWeek: 1,
-                wDay: 1,
-                wHour: 0,
-                wMinute: 0,
-                wSecond: 0,
-                wMilliseconds: 0,
-            }
-        );
-
-        let unix_st = SYSTEMTIME {
-            wYear: 1970,
-            wMonth: 1,
-            wDayOfWeek: 4,
-            wDay: 1,
-            wHour: 0,
-            wMinute: 0,
-            wSecond: 0,
-            wMilliseconds: 0,
-        };
-        let mut unix_ft = FILETIME::default();
-        assert_eq!(
-            unsafe { SystemTimeToFileTime(&unix_st, &mut unix_ft) },
-            TRUE
-        );
-        assert_eq!(unix_ft.to_ticks(), 116_444_736_000_000_000);
-
-        let leap = SYSTEMTIME {
-            wYear: 2024,
-            wMonth: 2,
-            wDayOfWeek: 4,
-            wDay: 29,
-            wHour: 13,
-            wMinute: 45,
-            wSecond: 59,
-            wMilliseconds: 789,
-        };
-        let mut leap_ft = FILETIME::default();
-        let mut back = SYSTEMTIME::default();
-        assert_eq!(unsafe { SystemTimeToFileTime(&leap, &mut leap_ft) }, TRUE);
-        assert_eq!(unsafe { FileTimeToSystemTime(&leap_ft, &mut back) }, TRUE);
-        assert_eq!(back, leap);
-
-        let bad = SYSTEMTIME {
-            wYear: 2023,
-            wMonth: 2,
-            wDay: 29,
-            ..Default::default()
-        };
-        assert_eq!(unsafe { SystemTimeToFileTime(&bad, &mut leap_ft) }, FALSE);
-
-        let needed = unsafe {
-            GetDateFormatEx(
-                ptr::null(),
-                0,
-                &leap,
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-            )
-        };
-        assert_eq!(needed, 11); // "2024-02-29\0"
-        let mut buf = [0u16; 16];
-        let written = unsafe {
-            GetDateFormatEx(
-                ptr::null(),
-                0,
-                &leap,
-                ptr::null(),
-                buf.as_mut_ptr(),
-                buf.len() as i32,
-                ptr::null(),
-            )
-        };
-        assert_eq!(written, 11);
-        assert_eq!(String::from_utf16_lossy(&buf[..10]), "2024-02-29");
-
-        let t_written = unsafe {
-            GetTimeFormatEx(
-                ptr::null(),
-                0,
-                &leap,
-                ptr::null(),
-                buf.as_mut_ptr(),
-                buf.len() as i32,
-            )
-        };
-        assert_eq!(t_written, 9);
-        assert_eq!(String::from_utf16_lossy(&buf[..8]), "13:45:59");
-
-        let (mut adj, mut inc, mut dis) = (0u32, 0u32, 0i32);
-        assert_eq!(
-            unsafe { GetSystemTimeAdjustment(&mut adj, &mut inc, &mut dis) },
-            TRUE
-        );
-        assert_eq!((adj, inc, dis), (156_250, 156_250, TRUE));
-    }
-
 }

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub const ADDRESSES: usize = 8;
 pub const OVERLAPS: usize = 32;
-pub const BINDS: usize = 32;
+pub const BINDS: usize = 64;
 pub const LANES: usize = 16;
 pub const KERNEL_EVENTS: usize = 8;
 

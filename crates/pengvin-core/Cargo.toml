@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+pengvin-probe.workspace = true
 schemars = "1"
 serde.workspace = true
 serde_json.workspace = true

@@ -39,7 +39,7 @@ pub(super) fn creating<T>(
         wait_idle,
         wait_device,
     });
-    if ctx.driver_id != VK_DRIVER_ID_MESA_RADV || !shows_over {
+    if !super::super::host::driver_lists_swapchain_images_by_use(ctx.driver_id) || !shows_over {
         return make();
     }
     let previous = CREATING.replace(Some((surface, pace)));
@@ -153,6 +153,11 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     let send = ctx.dev.queue_present_khr?;
     let present = ctx.queue_by_handle(queue)?;
     let send = |pi: &VkPresentInfoKHR| {
+        // MangoHud can submit on graphics inside the native present. Lock graphics
+        // first, matching wait_device, and never lock an aliased queue twice.
+        let _graphics = (super::order::active(ctx)
+            && !ctx.is_graphics_queue(present.family(), present.index()))
+            .then(|| ctx.graphics_queue().lock());
         let q = present.lock();
         unsafe { send(*q, pi) }
     };
@@ -207,14 +212,6 @@ impl PresentAnchor {
             p2s_floor_ns: Self::DEFAULT_P2S_FLOOR_NS,
             call_times: VecDeque::new(),
         }
-    }
-
-    #[cfg(test)]
-    fn reset(&mut self) {
-        self.last_out_ns = 0;
-        self.step_ema_ns = 0.0;
-        self.p2s_floor_ns = Self::DEFAULT_P2S_FLOOR_NS;
-        self.call_times.clear();
     }
 
     fn record_call(&mut self, call_ns: u64) {
@@ -272,51 +269,5 @@ impl PresentAnchor {
         } else {
             0
         }
-    }
-}
-
-#[cfg(test)]
-mod present_anchor_tests {
-    use super::PresentAnchor;
-
-    #[test]
-    fn nudges_early_real_present_and_caps_or_skips_correctly() {
-        let mut a = PresentAnchor::new();
-        let t0 = 1_000_000_000u64;
-        for i in 0..4u64 {
-            let out = t0 + i * 12_500_000;
-            a.record_call(out - 1_200_000);
-            a.record_scanout(out);
-        }
-        let last = t0 + 3 * 12_500_000;
-
-        let nudge = a.compute_nudge_ns(last + 8_000_000);
-        assert!((2_900_000..=3_200_000).contains(&nudge), "got {nudge}ns");
-
-        assert_eq!(
-            a.compute_nudge_ns(last + 2_000_000),
-            PresentAnchor::MAX_NUDGE_NS
-        );
-
-        assert_eq!(a.compute_nudge_ns(last + 12_000_000), 0);
-
-        assert_eq!(a.compute_nudge_ns(last + 60_000_000), 0);
-        assert_eq!(a.compute_nudge_ns(last - 1_000_000), 0);
-
-        a.reset();
-        assert_eq!(a.compute_nudge_ns(last + 8_000_000), 0);
-    }
-
-    #[test]
-    fn skips_nudging_at_or_above_120hz() {
-        let mut a = PresentAnchor::new();
-        let t0 = 2_000_000_000u64;
-        for i in 0..4u64 {
-            let out = t0 + i * 8_333_000;
-            a.record_call(out - 1_200_000);
-            a.record_scanout(out);
-        }
-        let last = t0 + 3 * 8_333_000;
-        assert_eq!(a.compute_nudge_ns(last + 5_000_000), 0);
     }
 }

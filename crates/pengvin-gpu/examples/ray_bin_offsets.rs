@@ -520,7 +520,7 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
         ("addresses", |o| {
             o.target.addresses = match o.target.addresses {
                 Addresses::Identity => Addresses::Rebased,
-                Addresses::Rebased => Addresses::Identity,
+                Addresses::Rebased | Addresses::Direct => Addresses::Identity,
             }
         }),
         ("wave implementation", |o| {

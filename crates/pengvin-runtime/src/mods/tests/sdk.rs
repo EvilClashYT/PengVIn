@@ -150,6 +150,16 @@ fn declare_mod_catches_panics_without_unwinding() {
         assert_eq!(errno, Some(38), "{version}");
     }
 
+    let mut v1_7 = host;
+    v1_7.size = offset_of!(HostApi, files) as u32;
+    v1_7.phone.ctx = 7;
+    // A v1.7 host has nothing after its table.
+    unsafe { (&raw mut v1_7.files).cast::<u8>().write_bytes(0xFF, size_of_val(&host.files)) };
+    let older = unsafe { Host::from_raw(&v1_7) }.unwrap();
+    assert_eq!(older.raw().phone.ctx, 7, "the last table of v1.7 is the host's");
+    assert_eq!(older.files().overlay("a", "b"), None);
+    assert!(!older.files().remove(1));
+
     let mut small_cb = ModCallbacks {
         size: size_of::<ModCallbacks>() as u32 - 1,
         ..ModCallbacks::default()

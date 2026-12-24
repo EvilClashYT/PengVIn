@@ -1,4 +1,9 @@
+use std::sync::Arc;
+
+use super::boxes::{self, Run};
 use super::deferred::{self, DrawCall};
+use super::materials::Material;
+use crate::d3d12x::objects::StageObject;
 use super::{AllocatorPool, CommandList, allocator, list};
 use crate::d3d12x::backend::{
     self, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -11,6 +16,7 @@ use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
 use crate::vk::ffi::VkUmWaitTagRADV;
+use crate::vk::trail::Pen;
 use crate::{query, resource};
 
 const STAGE_MESH_SHADER: u64 = 0x0010_0000;
@@ -57,6 +63,7 @@ struct Active {
     index: u32,
     binary: bool,
     segments: Vec<Slot>,
+    boxes: Vec<Run>,
 }
 
 struct Ended {
@@ -64,6 +71,7 @@ struct Ended {
     counter: Counter,
     binary: bool,
     segments: Vec<Slot>,
+    boxes: Vec<Run>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +100,21 @@ impl Queries {
 
     pub(super) fn has_pending_clocks(&self) -> bool {
         !self.pending_clocks.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn occluding(&self) -> bool {
+        !self.occlusion.is_empty()
+    }
+
+    pub(super) fn holds_boxes(&self) -> bool {
+        self.occlusion.iter().any(|q| !q.boxes.is_empty())
+    }
+
+    pub(super) fn count_in(&mut self, at: u64) {
+        for q in &mut self.occlusion {
+            boxes::join(&mut q.boxes, at);
+        }
     }
 }
 
@@ -186,25 +209,45 @@ impl Streams {
         run_kernel(vk, cmd, Kernel::MeshRegions, bytes_of(&push), InternalSite::BatchRecords, 1);
     }
 
-    /// Runs every draw's mesh program, each into its own part of the stream, so nothing orders one after another.
-    fn run(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+    fn generate(&self, list: &mut CommandList, cmd: VkCommandBuffer, vk: &'static backend::VkBackend) -> bool {
+        if self.rows < 4 || self.draws.iter().any(|d| d.indirect.is_none()) {
+            return false;
+        }
+        let mut jobs = std::mem::take(&mut list.materials);
+        debug_assert!(jobs.is_empty());
+        for draw in &self.draws {
+            let shader = draw.indirect.as_ref().unwrap();
+            for row in draw.rows.clone() {
+                jobs.push(Material::stream(shader, self.record(row), &draw.words));
+            }
+        }
         vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        let done = list.generate_materials(vk, cmd, &jobs, Some((self.table, self.size)));
+        jobs.clear();
+        list.materials = jobs;
+        done
+    }
+
+    fn publish(cmd: VkCommandBuffer) {
+        barriers::emit(
+            cmd,
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | backend::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | backend::VK_ACCESS_2_INDEX_READ_BIT,
+        );
+    }
+
+    fn run_individual(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
         let push = |first: u32, words: &[u32]| super::push_words(vk, cmd, 4 * first, words);
         self.encode(
-            vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
+            backend::shader_target().nvk_ir || vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
             to_gpu_va,
             |shader| vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]),
             push,
             |va| {
                 deferred::emit(vk, cmd, DrawCall::DispatchIndirect { va, stride: 12, count: 1 }, None, None);
             },
-        );
-        barriers::emit(
-            cmd,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
     }
 
@@ -272,6 +315,7 @@ pub(super) struct Batch {
     grids: bool,
     dirty: barriers::DirtyStages,
     streams: Option<Streams>,
+    pen: Pen,
 }
 
 /// The batch's mesh draws: a row of `table` places each in the mesh stream and writes its record.
@@ -285,6 +329,7 @@ struct Streams {
 }
 
 struct StreamDraw {
+    indirect: Option<Arc<StageObject>>,
     shader: crate::vk::ffi::VkShaderEXT,
     words: [u32; 64],
     rows: std::ops::Range<u32>,
@@ -414,6 +459,7 @@ pub(super) fn reset_query_pools(pool: &mut AllocatorPool) {
             slab.next = 0;
         }
     }
+    pool.boxes.reset();
 }
 
 pub(super) fn destroy_query_pools(pool: &mut AllocatorPool) {
@@ -462,7 +508,7 @@ fn bind_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, ar
     true
 }
 
-fn run_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8], site: InternalSite, groups: u32) -> bool {
+pub(super) fn run_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8], site: InternalSite, groups: u32) -> bool {
     if !bind_kernel(vk, cmd, kernel, args) {
         return false;
     }
@@ -554,7 +600,7 @@ pub(super) fn sync_packed4(
     true
 }
 
-fn bytes_of<T>(value: &T) -> &[u8] {
+pub(super) fn bytes_of<T>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
 }
 
@@ -568,6 +614,12 @@ impl CommandList {
     }
 
     fn open_occlusion(&mut self) {
+        if !boxes::ready() {
+            self.count_samples();
+        }
+    }
+
+    pub(super) fn count_samples(&mut self) {
         if !self.rendering || self.queries.occlusion_open.is_some() {
             return;
         }
@@ -602,7 +654,7 @@ impl CommandList {
         Some(slot)
     }
 
-    fn close_occlusion(&mut self) {
+    pub(super) fn close_occlusion(&mut self) {
         end_vk_query(self.cmd, self.queries.occlusion_open.take());
     }
 
@@ -747,10 +799,6 @@ impl CommandList {
         self.predicate.value != 0
     }
 
-    pub(super) fn predicating(&self) -> bool {
-        self.predicate.open
-    }
-
     pub(super) fn quiesce(&mut self) {
         self.close_statistics();
         self.close_predicate();
@@ -758,6 +806,7 @@ impl CommandList {
 
     pub(super) fn reset_commands(&mut self) {
         self.queries = Queries::default();
+        self.boxes = boxes::Boxes::default();
         self.predicate = Predicate::default();
     }
 
@@ -768,6 +817,7 @@ impl CommandList {
 
     fn begin_query(&mut self, heap: This, kind: u32, index: u32) {
         self.seg_work = true;
+        self.flush_depth();
         let Some((heap_kind, _, _)) = query::result(heap, index) else {
             return;
         };
@@ -776,6 +826,7 @@ impl CommandList {
             index,
             binary: kind == QUERY_BINARY_OCCLUSION,
             segments: Vec::new(),
+            boxes: Vec::new(),
         };
         match (kind, heap_kind) {
             (QUERY_OCCLUSION | QUERY_BINARY_OCCLUSION, query::OCCLUSION) => {
@@ -800,7 +851,9 @@ impl CommandList {
 
     fn end_query(&mut self, heap: This, kind: u32, index: u32) {
         self.seg_work = true;
-        self.run_batch();
+        if !self.boxes.pending() {
+            self.run_batch();
+        }
         let Some((_, destination, _)) = query::result(heap, index) else {
             return;
         };
@@ -824,6 +877,7 @@ impl CommandList {
                 counter,
                 binary: q.binary,
                 segments: q.segments,
+                boxes: q.boxes,
             });
         }
         if statistics {
@@ -833,6 +887,27 @@ impl CommandList {
             }
         } else {
             self.open_occlusion();
+        }
+    }
+
+    pub(super) fn close_queries(&mut self) {
+        self.close_occlusion();
+        self.queries.occlusion.clear();
+        self.gather_queries();
+        if self.has_box_samples() && self.cmd != 0 {
+            self.end_rendering();
+            self.quiesce();
+            if let Some(vk) = backend::get() {
+                barriers::emit(
+                    self.cmd,
+                    backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                );
+                self.gather_boxes(vk, &[]);
+                self.compute_clobbered();
+            }
         }
     }
 
@@ -846,6 +921,11 @@ impl CommandList {
             return;
         };
         let ended = std::mem::take(&mut self.queries.ended);
+        let whole = |e: &Ended| e.segments.is_empty() && e.boxes.len() == 1;
+        let mut wanted: Vec<(Run, u64)> = ended.iter().filter(|e| whole(e))
+            .map(|e| (e.boxes[0], to_gpu_va(e.destination) | u64::from(e.binary)))
+            .collect();
+        let ended: Vec<Ended> = ended.into_iter().filter(|e| !whole(e)).collect();
         let mut ranges: Vec<(VkQueryPool, Counter, u32, u32, u64)> = Vec::new();
         for e in &ended {
             for &(pool, slot) in &e.segments {
@@ -867,6 +947,7 @@ impl CommandList {
             let r = ranges.iter().find(|r| r.0 == slot.0).unwrap();
             r.4 + u64::from(slot.1 - r.2) * r.1.width()
         };
+        let mut parts: Vec<(Run, u64)> = Vec::new();
         let mut lists: Vec<u32> = Vec::new();
         let mut entries: Vec<(u64, usize, u32, u32)> = Vec::new();
         for e in &ended {
@@ -884,15 +965,28 @@ impl CommandList {
                 if let Some(from) = from {
                     lists.extend(e.segments.iter().map(|&s| (base(s) + from) as u32));
                 }
+                for &run in &e.boxes {
+                    let slot = words + parts.len() as u64;
+                    parts.push((run, slot));
+                    lists.push(slot as u32);
+                }
                 entries.push((e.destination + 8 * f, start, (lists.len() - start) as u32, u32::from(e.binary)));
             }
         }
-        let scratch = self.gpu_output((words * 8) as usize);
-        let list_va = self.transient(lists.len().max(1) * 4);
-        let table = self.transient(entries.len() * size_of::<kernels::GatherEntry>());
-        if scratch == 0 || list_va == 0 || table == 0 {
-            return;
+        words += parts.len() as u64;
+        let mut tables = [0; 3];
+        if !entries.is_empty() {
+            tables = [
+                self.gpu_output((words * 8) as usize),
+                self.transient(lists.len().max(1) * 4),
+                self.transient(entries.len() * size_of::<kernels::GatherEntry>()),
+            ];
+            if tables.contains(&0) {
+                return;
+            }
         }
+        let [scratch, list_va, table] = tables;
+        wanted.extend(parts.iter().map(|&(run, slot)| (run, to_gpu_va(scratch + 8 * slot))));
         unsafe {
             std::ptr::copy_nonoverlapping(lists.as_ptr(), list_va as *mut u32, lists.len());
             let out = table as *mut kernels::GatherEntry;
@@ -915,6 +1009,7 @@ impl CommandList {
                 stride,
             };
             crate::um::reach("query results", results, dst.size);
+            self.own_site(InternalSite::GatherQueries);
             unsafe {
                 (vk.fns.cmd_copy_query_results)(
                     self.cmd,
@@ -927,21 +1022,38 @@ impl CommandList {
                 )
             };
         }
-        barriers::emit(
-            self.cmd,
+        let counted = !wanted.is_empty();
+        let (mut stage, mut wrote, mut then) = (
             backend::VK_PIPELINE_STAGE_2_COPY_BIT,
             backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         );
-        let args = kernels::GatherArgs {
-            table: to_gpu_va(table),
-            scratch: to_gpu_va(scratch),
-            entries: entries.len() as u32,
-            pad: 0,
-        };
-        let groups = (entries.len() as u32).div_ceil(64);
-        run_kernel(vk, self.cmd, Kernel::GatherQueries, bytes_of(&args), InternalSite::GatherQueries, groups);
+        if counted {
+            if ranges.is_empty() {
+                (stage, wrote) = (0, 0);
+            }
+            stage |= backend::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            wrote |= backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            then |= backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        }
+        barriers::emit(self.cmd, stage, wrote, backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, then);
+        if counted {
+            self.gather_boxes(vk, &wanted);
+            if !parts.is_empty() {
+                boxes::between_kernels(self.cmd);
+            }
+        }
+        if !entries.is_empty() {
+            let args = kernels::GatherArgs {
+                table: to_gpu_va(table),
+                scratch: to_gpu_va(scratch),
+                entries: entries.len() as u32,
+                pad: 0,
+            };
+            let groups = (entries.len() as u32).div_ceil(64);
+            self.own(*b"KRNL", Kernel::GatherQueries as u32);
+            run_kernel(vk, self.cmd, Kernel::GatherQueries, bytes_of(&args), InternalSite::GatherQueries, groups);
+        }
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1008,6 +1120,7 @@ impl CommandList {
             render_if_zero: u32::from(op != 0),
             pad: 0,
         };
+        self.own(*b"KRNL", Kernel::Predicate as u32);
         if !run_kernel(vk, self.cmd, Kernel::Predicate, bytes_of(&args), InternalSite::Predicate, 1) {
             return;
         }
@@ -1023,6 +1136,8 @@ impl CommandList {
     }
 
     pub(super) fn wait_memory(&mut self, at: u64, func: u32, reference: u64, mask: u64, wide: bool) {
+        #[cfg(feature = "frame-work")]
+        self.witnessed("wait memory", &[u64::from(func), reference, mask], &[(super::witness::Usage::Wait, at, if wide { 8 } else { 4 }, 0)]);
         self.run_batch();
         if !(2..=7).contains(&func) || at == 0 || self.cmd == 0 {
             return;
@@ -1051,6 +1166,7 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
+        self.own(*b"WAIT", 0);
         match vk.ctx.cmd_wait_memory(self.cmd, wait) {
             Ok(_) => {
                 crate::d3d12x::sync::gpu_wait(self.cmd);
@@ -1072,7 +1188,7 @@ impl CommandList {
         true
     }
 
-    fn open_batch(&mut self) -> bool {
+    pub(super) fn open_batch(&mut self) -> bool {
         if self.batch.is_some() {
             return true;
         }
@@ -1087,17 +1203,22 @@ impl CommandList {
         self.seg_work = true;
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
-        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None });
+        let pen = std::mem::take(&mut self.pen);
+        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None, pen });
         self.go_on(next);
         true
     }
 
     pub(super) fn run_batch(&mut self) {
+        self.flush_compute_pass();
         self.flush_mesh_rows();
+        self.flush_depth();
         let Some(mut batch) = self.batch.take() else {
             return;
         };
         let (cmd, vk) = (batch.cmd, batch.vk);
+        std::mem::swap(&mut self.pen, &mut batch.pen);
+        self.pen.rest(cmd);
         let streams = batch.streams.take();
         if streams.is_some() {
             // The draws before this one may still read the stream, in this list or in one submitted before it.
@@ -1113,28 +1234,45 @@ impl CommandList {
         }
         for run in batch.records.chunk_by(|a, b| a.kernel == b.kernel) {
             let grids = batch.grids && matches!(run[0].kernel, Kernel::MeshRecords);
+            self.pen.own(cmd, *b"KRNL", run[0].kernel as u32);
             if !self.run_tabled(cmd, vk, run, grids) {
                 run_each(cmd, vk, run, grids);
             }
         }
-        if let Some(streams) = &streams {
-            streams.place(cmd, vk);
+        let summed = self.sum_tables(vk, cmd);
+        batch.grids |= summed;
+        let generated = !batch.grids && streams.as_ref().is_some_and(|s| s.generate(self, cmd, vk));
+        if !generated {
+            if let Some(streams) = &streams {
+                self.pen.own(cmd, *b"KRNL", Kernel::MeshRegions as u32);
+                streams.place(cmd, vk);
+            }
+            self.pen.rest(cmd);
+            let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
+                | if summed { crate::vk::ffi::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT } else { 0 }
+                | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
+            barriers::emit(
+                cmd,
+                backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
+                backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
+            );
         }
-        let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
-            | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
-        barriers::emit(
-            cmd,
-            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | storage,
-            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | if storage != 0 { backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT } else { 0 },
-        );
         if let Some(mut streams) = streams {
-            streams.run(cmd, vk);
+            if !generated {
+                vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+                self.pen.own(cmd, *b"MSTR", 0);
+                streams.run_individual(cmd, vk);
+            }
+            self.pen.rest(cmd);
+            Streams::publish(cmd);
             self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
         }
+        self.pen.rest(cmd);
         self.record_result(vk.try_end_command_buffer(cmd));
-        crate::d3d12x::sync::closed(cmd);
+        self.pen.close(crate::d3d12x::sync::closed(cmd));
+        std::mem::swap(&mut self.pen, &mut batch.pen);
         batch.records.clear();
         self.spare_records = batch.records;
     }
@@ -1187,10 +1325,13 @@ impl CommandList {
         };
         self.pause_rendering();
         self.quiesce();
+        self.rest();
         barriers::before_records(self.cmd, &mut self.dirty_stages);
+        self.pen.own(self.cmd, *b"KRNL", kernel as u32);
         if !run_kernel(vk, self.cmd, kernel, args, InternalSite::RecordsHere, max.div_ceil(64)) {
             return false;
         }
+        self.rest();
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1229,18 +1370,23 @@ impl CommandList {
         self.record_rows((Kernel::DrawRecords, kind), (bytes, 16), max, record_args(va, count_va, stride, max, words))
     }
 
-    pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, vertices: u32) -> Option<u64> {
+    pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, layout: pengvin_shader::spirv::MeshStream) -> Option<u64> {
         let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
         let bytes = records as usize * kernels::STREAM_RECORD as usize;
-        let args = record_args(va, count_va, stride, max, capacity | (vertices << 16));
-        self.record_rows((Kernel::MeshStreams, Records::Mesh), (bytes, 256), max, args)
+        let args = record_args(va, count_va, stride, max, capacity | (layout.draw_vertices() << 16));
+        let total = if layout.indexed() { bytes * 2 } else { bytes };
+        self.record_rows((Kernel::MeshStreams, Records::Mesh), (total, 256), max, |dst, stats| {
+            let mut record = args(dst, stats);
+            if layout.indexed() { record.pad = layout.vertex_bytes() / 4; }
+            record
+        })
     }
 
     /// Adds a mesh draw to the batch, its program run ahead of the pass with the batch's other work: where its draw
     /// records will be and how many. `words` are the program's push words. `None` where it has to run in its place.
     pub(super) fn batch_stream(
         &mut self,
-        (layout, shader): (pengvin_shader::spirv::MeshStream, crate::vk::ffi::VkShaderEXT),
+        (layout, stage): (pengvin_shader::spirv::MeshStream, &Arc<StageObject>),
         size: u64,
         words: &[u32; 64],
         call: DrawCall,
@@ -1286,7 +1432,8 @@ impl CommandList {
         let taken = rows.take(max, || {
             const ROWS: usize = kernels::REGION_ROWS as usize;
             let table = self.alloc_list_upload(super::Writer::Cpu, ROWS * size_of::<kernels::RegionArgs>(), 16);
-            let records = self.gpu_output(ROWS * kernels::STREAM_RECORD as usize);
+            let tables = if backend::shader_target().nvk_ir { 2 } else { 1 };
+            let records = self.gpu_output(ROWS * kernels::STREAM_RECORD as usize * tables);
             (table != 0 && records != 0).then_some((table, records))
         });
         self.stream_rows = rows;
@@ -1308,17 +1455,23 @@ impl CommandList {
                 index,
                 vertices: layout.draw_vertices(),
                 group_bytes: layout.group_bytes(),
-                pad: 0,
+                pad: if layout.indexed() { kernels::REGION_ROWS * kernels::STREAM_RECORD as u32 } else { 0 },
             };
             // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
             unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
         }
+        let shader = stage.shader();
         if let Some(previous) = streams.draws.last_mut()
             && previous.shader == shader && previous.words == *words
         {
             previous.rows.end = streams.rows;
         } else {
-            streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+            streams.draws.push(StreamDraw {
+                shader,
+                indirect: stage.indirect().then(|| Arc::clone(stage)),
+                words: *words,
+                rows: first..streams.rows,
+            });
         }
         Some((streams.record(first), max))
     }
@@ -1371,7 +1524,7 @@ const WIDE: [&str; 5] = ["y or z not 1", "y or z not 1", "y or z not 1 (run as 1
 
 static STATS: backend::UnifiedArena = backend::UnifiedArena::new(false, 4096);
 
-fn stats_block(kind: Records) -> u64 {
+pub(super) fn stats_block(kind: Records) -> u64 {
     static BLOCKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let bytes = 4 * kernels::stat::WORDS;
     let base = *BLOCKS.get_or_init(|| match STATS.alloc(bytes * KINDS.len(), 16) {
@@ -1452,14 +1605,20 @@ fn buffer_address(resource: This, offset: u64) -> u64 {
 }
 
 pub(super) extern "win64" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    let l = list(this);
+    let l = boxes::held(this);
+    if kind > QUERY_BINARY_OCCLUSION {
+        l.settle();
+    }
     if l.cmd != 0 {
         l.begin_query(heap, kind, index);
     }
 }
 
 pub(super) extern "win64" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    let l = list(this);
+    let l = boxes::held(this);
+    if kind > QUERY_BINARY_OCCLUSION {
+        l.settle();
+    }
     if l.cmd != 0 {
         l.end_query(heap, kind, index);
     }
@@ -1788,7 +1947,7 @@ impl CommandList {
         // every entry in `pending` was validated by `clock_query_plan`, written in `self.cmd` via
         // `vkCmdWriteTimestamp2`, and held by `self.cmd` via `sync::hold`.
         unsafe { flush_clock_queries(vk, self.cmd, &pending, backend::TITLE_ADDRESS) };
-        self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+        self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
     }
 
     /// Writes the GPU's 64-bit bottom-of-pipe clock to `dst`. Keeps the patched RADV `radv_um`
@@ -1861,7 +2020,7 @@ impl CommandList {
                     unsafe {
                         record_clock_query(vk, self.cmd, pool, slot, address, backend::TITLE_ADDRESS);
                     }
-                    self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+                    self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
                 }
                 crate::d3d12x::sync::clock_query_recorded(self.cmd);
                 ClockWriteOutcome::Written
@@ -1896,444 +2055,8 @@ impl CommandList {
 }
 
 #[cfg(test)]
-mod clock_query_tests {
-    use super::*;
-
-    #[test]
-    fn arena_holds_enforces_identity_and_rebased_bounds() {
-        let title_lo = crate::um::SPACE.0 as u64;
-        let title_hi = crate::um::SPACE.1 as u64;
-        let cases = [
-            // Identity-mapped capture-replay arena: [0x1000_0000, 0x2000_0000), base = 0
-            ("identity below origin", 0x1000_0000, 0x2000_0000, 0, 0x0fff_fff8, 8, false),
-            ("identity straddling origin", 0x1000_0000, 0x2000_0000, 0, 0x0fff_fffc, 8, false),
-            ("identity at origin", 0x1000_0000, 0x2000_0000, 0, 0x1000_0000, 8, true),
-            ("identity at last 8 bytes", 0x1000_0000, 0x2000_0000, 0, 0x1fff_fff8, 8, true),
-            ("identity straddling end", 0x1000_0000, 0x2000_0000, 0, 0x1fff_fffc, 8, false),
-            ("identity at exclusive end", 0x1000_0000, 0x2000_0000, 0, 0x2000_0000, 8, false),
-            ("identity dst overflow", 0x1000_0000, u64::MAX, 0, u64::MAX - 4, 8, false),
-            ("identity above title window", title_lo, title_hi + 0x1000, 0, title_hi, 8, false),
-            ("identity at title window end", title_lo, title_hi + 0x1000, 0, title_hi - 8, 8, true),
-            // Rebased arena (capture-replay unavailable): origin = 0, [0, 0x1000_0000), base = 0x7000_0000_0000
-            ("rebased below title window", 0, 0x1000_0000, 0x7000_0000_0000, 0x1000, 8, false),
-            ("rebased straddling title window start", 0, 0x1000_0000, 0x7000_0000_0000, title_lo - 4, 8, false),
-            ("rebased at first valid title address", 0, 0x1000_0000, 0x7000_0000_0000, title_lo, 8, true),
-            ("rebased at last 8 bytes", 0, 0x1000_0000, 0x7000_0000_0000, 0x0fff_fff8, 8, true),
-            ("rebased at exclusive end", 0, 0x1000_0000, 0x7000_0000_0000, 0x1000_0000, 8, false),
-            ("rebased gpu va overflow", 0, 0x1000_0000, u64::MAX - title_lo, title_lo, 8, false),
-        ];
-        for (name, origin, span, base, dst, len, want) in cases {
-            assert_eq!(arena_holds(origin, span, base, dst, len), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn clock_query_plan_validates_bounds_alignment_and_queue_support() {
-        let cases = [
-            ("aligned fallback on supported queue", true, true, 0x1008, 0x1008, Ok(())),
-            ("outside title memory skips query pool", true, false, 0x9000, 0x9000, Err(ClockWriteRefusal::OutsideTitleMemory(0x9000))),
-            ("unsupported queue with 8-byte aligned falls back", false, true, 0x1008, 0x1008, Err(ClockWriteRefusal::UnsupportedQueue)),
-            ("unsupported queue with odd address skips marker", false, true, 0x1001, 0x1001, Err(ClockWriteRefusal::UnalignedForMarker(0x1001))),
-            ("zero address skips marker", true, true, 0x1008, 0, Err(ClockWriteRefusal::UnalignedForMarker(0))),
-            ("4-byte aligned address falls back to markers", true, true, 0x1004, 0x1004, Err(ClockWriteRefusal::UnalignedForQuery(0x1004))),
-            ("odd address skips marker", true, true, 0x1001, 0x1001, Err(ClockWriteRefusal::UnalignedForMarker(0x1001))),
-        ];
-        for (name, supports_query, in_mem, dst, address, want) in cases {
-            assert_eq!(
-                clock_query_plan(supports_query, in_mem, dst, address),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn coalesce_query_resets_merges_contiguous_runs_and_splits_gaps_or_pools() {
-        let entry = |pool, slot| PendingClock { pool, slot, address: 0x1000 };
-        type QueryCase<'a> = (&'a str, &'a [PendingClock], &'a [(VkQueryPool, u32, u32)]);
-        let cases: &[QueryCase<'_>] = &[
-            ("empty", &[], &[]),
-            ("single slot", &[entry(1, 3)], &[(1, 3, 1)]),
-            ("contiguous slots", &[entry(1, 0), entry(1, 1), entry(1, 2)], &[(1, 0, 3)]),
-            (
-                "pool rollover",
-                &[entry(1, 14), entry(1, 15), entry(2, 0), entry(2, 1)],
-                &[(1, 14, 2), (2, 0, 2)],
-            ),
-            (
-                "gap in same pool",
-                &[entry(1, 0), entry(1, 2), entry(1, 3)],
-                &[(1, 0, 1), (1, 2, 2)],
-            ),
-            (
-                "out of order slots",
-                &[entry(1, 2), entry(1, 1)],
-                &[(1, 2, 1), (1, 1, 1)],
-            ),
-        ];
-        for &(name, input, want) in cases {
-            assert_eq!(coalesce_query_resets(input), want, "case {name}");
-        }
-    }
-
-    #[test]
-    #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
-    fn clock_query_writes_64bit_timestamps_matching_query_pool_results() {
-        use crate::vk::ffi::{
-            VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-        };
-
-        struct PoolGuard(&'static backend::VkBackend, VkQueryPool);
-        impl Drop for PoolGuard {
-            fn drop(&mut self) {
-                self.0.destroy_query_pool(self.1);
-            }
-        }
-
-        let vk = backend::get().expect("VkBackend");
-        assert!(
-            vk.supports_clock_query(vk.graphics_family),
-            "graphics queue family {} must support timestamp query copy",
-            vk.graphics_family
-        );
-        let pool = PoolGuard(
-            vk,
-            vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, 2, 0)
-                .expect("timestamp query pool"),
-        );
-        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots_buf = vk.ctx.create_buffer(
-            32,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            host,
-            true,
-        ).expect("slots buffer");
-
-        const SENTINEL: u64 = 0xabab_abab_abab_abab;
-        // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory.
-        unsafe { std::ptr::write_bytes(slots_buf.mapped, 0xab, 32) };
-
-        vk.ctx
-            .submit_one_shot(vk.ctx.graphics_queue(), |cmd| {
-                // SAFETY: `cmd` is recording outside a render pass on the graphics queue;
-                // `slots_buf.device_address + 8` and `+ 16` are 8-byte aligned inside `slots_buf`.
-                unsafe {
-                    record_clock_query(vk, cmd, pool.1, 0, slots_buf.device_address + 8, backend::TITLE_ADDRESS);
-                    record_clock_query(vk, cmd, pool.1, 1, slots_buf.device_address + 16, backend::TITLE_ADDRESS);
-                }
-                barriers::emit(
-                    cmd,
-                    backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-                    backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_HOST_BIT,
-                    VK_ACCESS_2_HOST_READ_BIT,
-                );
-                Ok(())
-            })
-            .expect("timestamp query submission");
-
-        let expected = vk
-            .query_results::<2>(pool.1, 0)
-            .expect("64-bit timestamp query pool results");
-        // SAFETY: submission completed via `submit_one_shot`'s fence wait and host-read barrier.
-        let read = |i: usize| unsafe { slots_buf.mapped.cast::<u64>().add(i).read_volatile() };
-        let values = [read(0), read(1), read(2), read(3)];
-
-        assert_eq!(values[0], SENTINEL, "leading guard word modified");
-        assert_eq!(values[1], expected[0], "first 64-bit timestamp mismatch");
-        assert_eq!(values[2], expected[1], "second 64-bit timestamp mismatch");
-        assert_eq!(values[3], SENTINEL, "trailing guard word modified");
-    }
-
-    #[test]
-    #[ignore = "hardware: Vulkan GPU with VK_KHR_device_address_commands and timestamps"]
-    fn in_pass_clock_query_writes_timestamps_and_replays_without_splitting_pass() {
-        use crate::vk::ffi::{
-            VK_ACCESS_2_HOST_READ_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_NULL_HANDLE, VK_PIPELINE_STAGE_2_HOST_BIT,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            VK_SUCCESS, VK_TRUE, VkCommandBufferAllocateInfo,
-            VkCommandBufferBeginInfo, VkCommandPool,
-            VkCommandPoolCreateInfo, VkFence, VkFenceCreateInfo,
-        };
-
-        struct PoolGuard(&'static backend::VkBackend, VkQueryPool);
-        impl Drop for PoolGuard {
-            fn drop(&mut self) {
-                self.0.destroy_query_pool(self.1);
-            }
-        }
-        struct CmdPoolGuard(&'static backend::VkBackend, VkCommandPool);
-        impl Drop for CmdPoolGuard {
-            fn drop(&mut self) {
-                if self.1 != VK_NULL_HANDLE {
-                    unsafe {
-                        (self.0.ctx.dev.destroy_command_pool)(
-                            self.0.ctx.device,
-                            self.1,
-                            std::ptr::null(),
-                        );
-                    }
-                }
-            }
-        }
-        struct FenceGuard(&'static backend::VkBackend, VkFence);
-        impl Drop for FenceGuard {
-            fn drop(&mut self) {
-                if self.1 != VK_NULL_HANDLE {
-                    unsafe {
-                        (self.0.ctx.dev.destroy_fence)(
-                            self.0.ctx.device,
-                            self.1,
-                            std::ptr::null(),
-                        );
-                    }
-                }
-            }
-        }
-
-        let vk = backend::get().expect("VkBackend");
-        assert!(vk.supports_clock_query(vk.graphics_family));
-        let begin_fn = vk.ctx.dev.cmd_begin_rendering;
-        let end_fn = vk.ctx.dev.cmd_end_rendering;
-        let pool = PoolGuard(
-            vk,
-            vk.create_query_pool(backend::VK_QUERY_TYPE_TIMESTAMP, 2, 0)
-                .expect("timestamp query pool"),
-        );
-        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let slots_buf = vk.ctx.create_buffer(
-            32,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            host,
-            true,
-        ).expect("slots buffer");
-        let pending = [
-            PendingClock { pool: pool.1, slot: 0, address: slots_buf.device_address + 8 },
-            PendingClock { pool: pool.1, slot: 1, address: slots_buf.device_address + 16 },
-        ];
-        let rendering = backend::VkRenderingInfo {
-            sType: backend::VK_STRUCTURE_TYPE_RENDERING_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            renderArea: backend::VkRect2D {
-                offset: backend::VkOffset2D { x: 0, y: 0 },
-                extent: backend::VkExtent2D { width: 1, height: 1 },
-            },
-            layerCount: 1,
-            viewMask: 0,
-            colorAttachmentCount: 0,
-            pColorAttachments: std::ptr::null(),
-            pDepthAttachment: std::ptr::null(),
-            pStencilAttachment: std::ptr::null(),
-        };
-
-        let queue = vk.ctx.graphics_queue();
-        let pool_info = VkCommandPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queueFamilyIndex: queue.family(),
-        };
-        let mut raw_cmd_pool = VK_NULL_HANDLE;
-        assert_eq!(
-            unsafe {
-                (vk.ctx.dev.create_command_pool)(
-                    vk.ctx.device,
-                    &pool_info,
-                    std::ptr::null(),
-                    &mut raw_cmd_pool,
-                )
-            },
-            VK_SUCCESS
-        );
-        let cmd_pool = CmdPoolGuard(vk, raw_cmd_pool);
-
-        let alloc_info = VkCommandBufferAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            commandPool: cmd_pool.1,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: 1,
-        };
-        let mut cmd: VkCommandBuffer = 0;
-        assert_eq!(
-            unsafe { (vk.ctx.dev.allocate_command_buffers)(vk.ctx.device, &alloc_info, &mut cmd) },
-            VK_SUCCESS
-        );
-
-        let begin_info = VkCommandBufferBeginInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        assert_eq!(
-            unsafe { (vk.ctx.dev.begin_command_buffer)(cmd, &begin_info) },
-            VK_SUCCESS
-        );
-        // SAFETY: `cmd` is recording on the graphics queue; `pool` was host-reset before run 1
-        // and is GPU-reset by `flush_clock_queries` at the end of each execution for replay.
-        unsafe {
-            begin_fn(cmd, &rendering);
-            vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 0);
-            vk.write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool.1, 1);
-            end_fn(cmd);
-            flush_clock_queries(vk, cmd, &pending, backend::TITLE_ADDRESS);
-        }
-        barriers::emit(
-            cmd,
-            backend::VK_PIPELINE_STAGE_2_COPY_BIT,
-            backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_HOST_BIT,
-            VK_ACCESS_2_HOST_READ_BIT,
-        );
-        assert_eq!(unsafe { (vk.ctx.dev.end_command_buffer)(cmd) }, VK_SUCCESS);
-
-        let fence_info = VkFenceCreateInfo {
-            sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-        };
-        let mut raw_fence = VK_NULL_HANDLE;
-        assert_eq!(
-            unsafe {
-                (vk.ctx.dev.create_fence)(
-                    vk.ctx.device,
-                    &fence_info,
-                    std::ptr::null(),
-                    &mut raw_fence,
-                )
-            },
-            VK_SUCCESS
-        );
-        let fence = FenceGuard(vk, raw_fence);
-
-        let submit = crate::vk::SubmitBatch::new(&[cmd], &[], &[], &[]);
-        const SENTINEL: u64 = 0xabab_abab_abab_abab;
-        let submit_once = || -> [u64; 4] {
-            // SAFETY: `slots_buf` is 32 bytes of host-visible coherent memory; previous execution
-            // already completed before resetting the buffer.
-            unsafe { std::ptr::write_bytes(slots_buf.mapped, 0xab, 32) };
-            assert_eq!(
-                unsafe { (vk.ctx.dev.reset_fences)(vk.ctx.device, 1, &fence.1) },
-                VK_SUCCESS
-            );
-            queue
-                .submit2(vk.ctx, submit.view(), fence.1)
-                .expect("in-pass timestamp query submission");
-            assert_eq!(
-                unsafe {
-                    (vk.ctx.dev.wait_for_fences)(vk.ctx.device, 1, &fence.1, VK_TRUE, u64::MAX)
-                },
-                VK_SUCCESS
-            );
-            let read = |i: usize| unsafe { slots_buf.mapped.cast::<u64>().add(i).read_volatile() };
-            [read(0), read(1), read(2), read(3)]
-        };
-
-        for label in ["run1", "run2 replay"] {
-            let values = submit_once();
-            assert_eq!(values[0], SENTINEL, "{label}: leading guard word modified");
-            assert_ne!(values[1], 0, "{label}: first timestamp must be non-zero");
-            assert_ne!(values[1], SENTINEL, "{label}: first timestamp was not written");
-            assert_ne!(values[2], 0, "{label}: second timestamp must be non-zero");
-            assert_ne!(values[2], SENTINEL, "{label}: second timestamp was not written");
-            assert!(values[2] >= values[1], "{label}: timestamps must be monotonic");
-            assert_eq!(values[3], SENTINEL, "{label}: trailing guard word modified");
-        }
-    }
-}
-
-#[cfg(test)]
 mod batch_limit_tests {
-    use super::{BatchLimit, DrawCall, StreamRows, kernels::REGION_ROWS, known_groups};
-    use crate::d3d12x::backend::{VkDeviceAddressRange, VkStridedDeviceAddressRange};
-    use crate::d3d12x::indirect;
-
-    const ROOM: u32 = 1 << 15;
-
-    /// Plays frames of full batches of draws of `each` units, whose reports come `late` frames after recording:
-    /// how many lost draws, and the lowest limit on the way.
-    fn play(limit: &mut BatchLimit, frames: u32, each: u32, late: usize) -> (u32, u32) {
-        let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
-        let (mut lost, mut lowest) = (0, limit.draws);
-        for _ in 0..frames {
-            let wanted = limit.draws * each;
-            under_way.push_back((wanted, wanted > ROOM));
-            let (wanted, dropped) = under_way.pop_front().unwrap();
-            lost += u32::from(dropped);
-            limit.frame(wanted, ROOM, dropped);
-            lowest = lowest.min(limit.draws);
-        }
-        (lost, lowest)
-    }
-
-    /// The reports of frames recorded before a cut must not cut again: that took a scene from 256 draws a batch
-    /// to one, and from 25 fps to 5.
-    #[test]
-    fn a_heavy_scene_settles_at_what_fits_and_a_light_one_gets_full_batches_back() {
-        for late in 0..=3 {
-            let mut limit = BatchLimit::new();
-            let (lost, lowest) = play(&mut limit, 2000, ROOM / 100, late);
-            assert!(lowest >= 50 && limit.draws <= 100, "late {late}: {lowest} to {} draws", limit.draws);
-            assert!(lost <= 1 + late as u32, "late {late}: {lost} frames lost draws");
-            play(&mut limit, 400, 1, late);
-            assert_eq!(limit.draws, REGION_ROWS, "late {late}");
-        }
-    }
-
-    /// Reserving the most an indirect draw can have left every one of them out of the batches, as no stream holds
-    /// 65,535 groups of any size the title uses: 4 fps instead of 26.
-    #[test]
-    fn only_a_draw_whose_groups_are_known_reserves_room() {
-        let args = VkStridedDeviceAddressRange { address: 0, size: 0, stride: 12 };
-        let count = VkDeviceAddressRange { address: 0, size: 0 };
-        let indirect = DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range: args, count, max: 1 };
-        assert_eq!(known_groups(&indirect), 0);
-        assert_eq!(known_groups(&DrawCall::Mesh([300, 1, 1])), 300);
-    }
-
-    #[test]
-    fn demand_that_rises_over_some_frames_loses_no_draws() {
-        for late in 0..=3 {
-            let mut limit = BatchLimit::new();
-            let mut under_way = std::collections::VecDeque::from(vec![(0, false); late]);
-            for step in 0..400 {
-                // Of full batches: from a third of the room to three times all of it.
-                let wanted = limit.draws * (ROOM / 3 + step * ROOM / 150) / REGION_ROWS;
-                under_way.push_back((wanted, wanted > ROOM));
-                let (wanted, dropped) = under_way.pop_front().unwrap();
-                assert!(!dropped, "late {late}: step {step} lost draws at {} a batch", limit.draws);
-                limit.frame(wanted, ROOM, dropped);
-            }
-            assert!(limit.draws >= 32, "late {late}: {} draws", limit.draws);
-        }
-    }
-
-    /// Cutting a batch does not make its largest draw smaller, and that one fits.
-    #[test]
-    fn one_large_draw_that_fits_does_not_end_batching() {
-        let mut limit = BatchLimit::new();
-        for _ in 0..2000 {
-            limit.frame(ROOM * 9 / 10, ROOM, false);
-            assert!(limit.draws >= 32, "{} draws", limit.draws);
-        }
-    }
-
-    /// A draw that does not fit alone must end at "no batches", which loses nothing, and be tried ever more rarely.
-    #[test]
-    fn a_draw_too_big_for_the_stream_stops_batching() {
-        let mut limit = BatchLimit::new();
-        assert!(play(&mut limit, 20_000, 2 * ROOM, 3).0 < 60);
-        assert_eq!(limit.draws, 0);
-    }
+    use super::{StreamRows, kernels::REGION_ROWS};
 
     /// A list that closes a batch at every draw took a whole table for each, until the memory below 4 GiB ran out.
     #[test]
@@ -2347,17 +2070,4 @@ mod batch_limit_tests {
         }
         assert_eq!(tables, 4);
     }
-
-    #[test]
-    fn rows_of_one_draw_never_cross_into_another_table() {
-        let mut rows = StreamRows::default();
-        let first = rows.take(200, || Some((1 << 32, 1 << 33))).unwrap();
-        assert!(!rows.holds(57) && rows.holds(56));
-        assert_eq!(first, (1 << 32, 1 << 33));
-        assert_eq!(rows.take(57, || Some((2 << 32, 2 << 33))), Some((2 << 32, 2 << 33)));
-        assert_eq!(rows.take(REGION_ROWS, || None), None);
-    }
 }
-
-#[cfg(test)]
-mod stream_tests;

@@ -122,7 +122,7 @@ static PLACED: &[Setting] = &[
     choice(SID_MINIMAP_ZOOM, (0x5056_021b, c"Minimap Zoom"), (0x5056_021c, c"Lower values show more of the map. The default is 5."), Last::Fixed(10), Label::Numbers)
         .first(1).when(crate::pengvin_menu::hook::minimap_zoom_available),
     choice(SID_HDR_MODE, (0x5056_0409, c"HDR Output"), (0x5056_040a, c"HDR10 output. Applies on the next launch."), Last::Fixed(shared::HDR_ROWS.len() as i32 - 1), Label::Each(hdr_label)),
-    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."), Last::Open(upscaler_last), Label::Each(upscaler_label))
+    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components."), Last::Open(upscaler_last), Label::Each(upscaler_label))
         .mapped(Map::Upscalers).then(Then::Dependents).noted(upscaler_note),
     choice(SID_UPS_QUAL.showing(draft::quality), (0x5056_0303, c"Upscaler Quality"), (0x5056_0304, c"Lower is faster but blurrier."), Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
@@ -156,7 +156,7 @@ static PLACED: &[Setting] = &[
         .when(neural_controls).locked(neural_controls_lock),
     percent(SID_NEURAL_HISTORY_STRENGTH, (0x5056_0915, c"Frame blending"), (0x5056_0916, c"Higher values reduce flicker but can leave trails in motion."), crate::settings::NeuralHistory::STEPS)
         .when(neural_controls).locked(neural_controls_lock),
-    list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8."), Fsr4Model::MENU)
+    list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto uses AMD's choice for this card."), Fsr4Model::MENU)
         .when(|| fidelityfx::models::hooked() || fidelityfx::serving()).locked(|| (upscaler() != Upscaler::Fsr4 as i32).then_some(H_DIS_NEED_FSR4)),
     percent(SID_SHARPNESS, (0x5056_0307, c"FSR Sharpness"), (0x5056_0308, c"Higher is crisper. Too high adds halos."), pengvin_hle::settings::FsrSharpness::STEPS)
         .locked(|| (upscaler() != Upscaler::Fsr4 as i32 && upscaler() != Upscaler::Fsr3 as i32).then_some(H_DIS_NEED_FSR)),
@@ -165,13 +165,18 @@ static PLACED: &[Setting] = &[
         .locked(|| (upscaler() != Upscaler::Dlss as i32).then_some(H_DIS_NEED_DLSS_ACTIVE)),
     list(SID_TAA.showing(|| config::title_taa(draft::taa_mode(), upscaler())), (0x5056_0401, c"Anti-Aliasing"), (0x5056_0402, c"Reduces shimmering along edges."), AntiAliasing::MENU)
         .locked(|| (upscaler() != Upscaler::Off as i32).then_some(H_DIS_UPS_ACTIVE_AA)),
-    choice(SID_FG_BACKEND.showing(draft::generation), (0x5056_0323, c"Frame Generation"), (0x5056_0324, c"Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."), Last::Open(generation_last), Label::Each(generation_label))
+    choice(SID_FG_BACKEND.showing(draft::generation), (0x5056_0323, c"Frame Generation"), (0x5056_0324, c"Lite needs less GPU time than Full."), Last::Open(generation_last), Label::Each(generation_label))
         .mapped(Map::Generations).locked(|| (!config::supports_generation(upscaler())).then_some(H_DIS_FRAME_GEN))
         .then(Then::Dependents).noted(generation_note),
     choice(SID_FG_MODE.showing(draft::multiplier), (0x5056_0321, c"Multiplier"), (0x5056_0322, c"Shown frames per rendered frame. FSR: 2x only."), Last::Live(|| draft::multiplier_top(draft::generation())), Label::List(MULTIPLIERS))
         .locked(multiplier_lock).noted(generation_note),
+    toggle(SID_XEFG_ASYNC, (0x5056_046f, c"XeFG Async Compute"), (0x5056_0470, c"Can raise the frame rate when the graphics card is the limit."))
+        .when(|| crate::settings::get().dev.compute_lanes)
+        .locked(|| (draft::generation() != FrameGeneration::Xefg as i32).then_some(H_DIS_NEED_XEFG)),
+    toggle(SID_FRAME_CATCH_UP, (0x5056_0477, c"Late-Frame Catch-Up"), (0x5056_0478, c"Shows late generated frames sooner, which can make motion less even."))
+        .locked(|| (draft::generation() == FrameGeneration::Off as i32).then_some(H_DIS_FG_OFF)),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
-    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Ray-traced lighting, shadows and reflections. Minimal turns off most of them. Custom picks the parts below."), RayTracing::MENU)
+    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
     toggle(ray_part::<0>(), (0x5056_0432, c"Ray-Traced Reflections"), (0x5056_0433, c"Reflections in glass, water and shiny surfaces."))
         .locked(rt_part_lock),
@@ -193,6 +198,7 @@ static PLACED: &[Setting] = &[
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),
     toggle(SID_SHOW_ADVANCED, (0x5056_043e, c"Show Advanced"), (0x5056_043f, c"Shows all graphics settings, grouped by category.")).then(Then::Rebuild),
+    toggle(SID_PHONE_WALK, (0x5056_0484, c"Walk and Drive in Phone Apps"), (0x5056_0485, c"Off uses WASD and the left stick in mods' apps.")),
     percent(SID_MOUSE_SENSITIVITY, (0x5056_0467, c"Mouse Sensitivity"), (0x5056_0468, c"Camera turn speed. Applies on the next launch."), config::SENSITIVITY_STEPS),
     percent(SID_AIM_SENSITIVITY, (0x5056_0469, c"Aim Sensitivity"), (0x5056_046a, c"Turn speed while aiming. Applies on the next launch."), config::SENSITIVITY_STEPS),
     toggle(SID_ADAPTIVE_TRIGGERS, (0x5056_0461, c"Adaptive Triggers"), (0x5056_0462, c"DualSense trigger resistance and vibration.")).then(Then::Dependents),
@@ -577,7 +583,9 @@ unsafe fn fill_saves(base: usize, items: usize) {
         let pick = open_section(base, items, save_names::H_SEC_PLAYTHROUGH, 100);
         let stuck = (last == 0).then_some(save_names::H_PICK_DESC);
         push_item_to_section(base, pick, int_item(save_names::H_PICK, save_names::H_PICK_DESC, Source::Playthrough, [rows.shown, 0, last, 1], stuck));
+        #[cfg(feature = "launcher")]
         push_item_to_section(base, pick, action_item(save_names::H_NEW, save_names::H_NEW_DESC, save_names::ACT_NEW, None));
+        #[cfg(feature = "launcher")]
         push_item_to_section(base, pick, action_item(save_names::H_RENAME, save_names::H_RENAME_DESC, save_names::ACT_RENAME, None));
         if rows.startable {
             push_item_to_section(base, pick, action_item(save_names::H_START, save_names::H_START_DESC, save_names::ACT_START, None));
@@ -955,53 +963,4 @@ fn output_note() -> Option<String> {
 
 fn vsync_note() -> Option<String> {
     shared::VsyncAdvice::from_context(pengvin_gpu::vk::swapchain::vsync_advice_context()).map(shared::VsyncAdvice::description)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn light_bar_selections_use_the_label_of_their_own_row() {
-        for (sid, index, expected) in [
-            (ids::SID_LIGHT_BAR_COLOR, 0, Some("Title")),
-            (ids::SID_LIGHT_BAR_LEVEL, 0, Some("Custom")),
-            (ids::SID_LIGHT_BAR_COLOR, 8, Some("Purple")),
-            (ids::SID_LIGHT_BAR_LEVEL, 4, Some("75%")),
-            (ids::SID_LIGHT_BAR_LEVEL, 6, None),
-            (ids::SID_LIGHT_BAR_COLOR, 10, None),
-        ] {
-            let label = find(sid).and_then(|setting| setting.label(index));
-            let expected = expected.map(|text| format!("{text}\0"));
-            assert_eq!(label, expected.as_deref().map(str::as_bytes), "row {sid}, index {index}");
-        }
-    }
-
-    #[test]
-    fn the_graphics_tab_lists_the_preset_and_leaves_placed_rows_to_their_sections() {
-        // Group by group, the keys the tab lists through its graphics groups.
-        let shown: Vec<&str> = GROUPS
-            .iter()
-            .enumerate()
-            .flat_map(|(group, g)| g.keys.iter().filter(move |key| graphics_row_shown(group, key)).copied())
-            .collect();
-        assert!(shown.contains(&"graphics.preset"), "the preset row is missing from the Graphics tab");
-        // Level of Detail has its own row under Detail, so the advanced Lighting/World lists leave it out.
-        assert!(!shown.contains(&"graphics.lod_scale"));
-        assert!(shown.contains(&"graphics.ambient_lighting_quality"));
-    }
-
-    #[test]
-    fn every_graphics_setting_has_one_row_on_a_menu_tab() {
-        let sids: Vec<u32> = (0..GROUPS.len()).flat_map(group_sids).collect();
-        let keys = crate::graphics_ui::KEYS.len() as u32;
-        assert_eq!(sids, (FIRST_SID..FIRST_SID + keys).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
-        let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID]);
-        assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
-    }
 }

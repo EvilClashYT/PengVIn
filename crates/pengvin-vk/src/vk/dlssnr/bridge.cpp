@@ -33,6 +33,8 @@ extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_cr
         config.height = height;
         config.colour_format = format;
         config.network = network;
+        // As NVIDIA's DLL reads a title's vectors; estimated ones are not read through it.
+        config.motion_point = true;
         nr::TemporalConfig temporal{};
         temporal.enable = true;
         return new nr::Runtime(host, config, {}, temporal);
@@ -51,10 +53,20 @@ struct PengvinControls {
 };
 static_assert(sizeof(PengvinControls) == 32);
 
-extern "C" __attribute__((visibility("default"))) int pengvin_dlssnr_record_v2(
+// Matches dlssnr::Motion. The image is in GENERAL; scale takes a vector to a fraction of the picture.
+struct PengvinMotion {
+    VkImage image;
+    VkFormat format;
+    uint32_t width, height;
+    float scale_x, scale_y;
+};
+static_assert(sizeof(PengvinMotion) == 32);
+
+// Without motion the runtime estimates it from the picture.
+extern "C" __attribute__((visibility("default"))) int pengvin_dlssnr_record_v3(
     nr::Runtime* runtime, VkCommandBuffer cmd, VkImage image, VkFormat format,
     uint32_t width, uint32_t height, bool reset, const PengvinControls* input,
-    char* error, size_t capacity) noexcept {
+    const PengvinMotion* motion, char* error, size_t capacity) noexcept {
     try {
         nr::ColourFrame frame{};
         frame.image = image;
@@ -78,14 +90,32 @@ extern "C" __attribute__((visibility("default"))) int pengvin_dlssnr_record_v2(
             controls.pre_history = input->pre_history;
             controls.history_strength = input->history_strength;
         }
-        return runtime->record_temporal(cmd, frame, controls, {reset, 0}).frame.applied;
+        if (!motion) return runtime->record_temporal(cmd, frame, controls, {reset, 0}).frame.applied;
+        nr::EngineFrame engine{};
+        engine.colour = frame;
+        engine.motion.image = motion->image;
+        engine.motion.format = motion->format;
+        engine.motion.width = motion->width;
+        engine.motion.height = motion->height;
+        engine.motion.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        engine.motion_scale_x = motion->scale_x;
+        engine.motion_scale_y = motion->scale_y;
+        engine.reset = reset;
+        return runtime->record_engine(cmd, engine, controls).frame.applied;
     } catch (const std::exception& cause) {
         report(error, capacity, cause);
         return -1;
     }
 }
 
-// Older PengVIn builds can still use the same installation with upstream defaults.
+// Older PengVIn builds can still use the same installation.
+extern "C" __attribute__((visibility("default"))) int pengvin_dlssnr_record_v2(
+    nr::Runtime* runtime, VkCommandBuffer cmd, VkImage image, VkFormat format,
+    uint32_t width, uint32_t height, bool reset, const PengvinControls* input,
+    char* error, size_t capacity) noexcept {
+    return pengvin_dlssnr_record_v3(runtime, cmd, image, format, width, height, reset, input, nullptr, error, capacity);
+}
+
 extern "C" __attribute__((visibility("default"))) int pengvin_dlssnr_record_v1(
     nr::Runtime* runtime, VkCommandBuffer cmd, VkImage image, VkFormat format,
     uint32_t width, uint32_t height, bool reset, char* error, size_t capacity) noexcept {

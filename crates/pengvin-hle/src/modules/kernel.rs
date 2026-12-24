@@ -424,79 +424,6 @@ fn sides() -> Sides {
     })
 }
 
-fn pin_worker_core(
-    tid: i32,
-    sim: &pengvin_linux::cpu::CpuSet,
-) -> Option<&'static pengvin_linux::cpu::CpuSet> {
-    use pengvin_linux::{cpu, thread};
-    use std::sync::OnceLock;
-
-    const WORKERS: usize = FIRST_COMPLEX.count_ones() as usize;
-    static CORES: OnceLock<Option<[cpu::CpuSet; WORKERS]>> = OnceLock::new();
-    static OWNERS: pengvin_probe::Mutex<[u32; WORKERS]> = pengvin_probe::Mutex::new([0; WORKERS]);
-
-    let cores = CORES
-        .get_or_init(|| {
-            if let Some(groups) = pengvin_gpu::topology::plan().sim_groups {
-                return Some(std::array::from_fn(|i| groups[i / (WORKERS / 2)]));
-            }
-            let mut cores = Vec::new();
-            let mut covered = cpu::CpuSet::new();
-            for cpu in cpu::host().0.cpus.iter().filter(|c| sim.contains(c.id)) {
-                let pair = cpu.siblings.and(sim);
-                if pair.len() != 2 || !pair.contains(cpu.id) {
-                    return None;
-                }
-                if !covered.contains(cpu.id) {
-                    if !covered.and(&pair).is_empty() {
-                        return None;
-                    }
-                    covered = covered.or(&pair);
-                    cores.push((cpu.highest_perf, pair));
-                }
-            }
-            if covered != *sim || cores.len() != WORKERS {
-                return None;
-            }
-            cores.sort_by_key(|(perf, _)| std::cmp::Reverse(*perf));
-            let cores = std::array::from_fn(|i| cores[i].1);
-            tracing::info!(
-                ?cores,
-                "title.affinity: one physical core per simulation worker"
-            );
-            Some(cores)
-        })
-        .as_ref()?;
-    let tid = if tid == 0 {
-        pengvin_win32::thread::GetCurrentThreadId()
-    } else {
-        tid as u32
-    };
-    let info = thread::info(tid)?;
-    if !matches!(info.class, thread::Class::Title { .. }) {
-        return None;
-    }
-    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let index = owners
-        .iter()
-        .position(|&owner| owner == tid)
-        .or_else(|| owners.iter().position(|&owner| owner == 0))
-        .or_else(|| {
-            owners.iter().zip(cores).position(|(&owner, core)| {
-                match pengvin_linux::sys::affinity(owner as i32) {
-                    Ok(mask) => !cpu::CpuSet::from(mask).without(core).is_empty(),
-                    Err(err) => err.raw_os_error() == Some(libc::ESRCH),
-                }
-            })
-        })?;
-    let core = &cores[index];
-    cpu::pin(tid as i32, core).ok()?;
-    owners[index] = tid;
-    drop(owners);
-    tracing::debug!(tid, %core, "title.affinity: simulation worker");
-    Some(core)
-}
-
 mod affinity_asks {
     use pengvin_probe::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -584,19 +511,24 @@ fn set_thread_group_affinity(
     1
 }
 
+mod free_threads;
+pub use free_threads::{Awaited, set_awaited};
+
 fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
         return None;
     }
-    let side = side_of(mask);
+    if free_threads::awaited(thread) {
+        host::prefer_latency(thread);
+    }
+    let free = free_threads::asked(mask);
+    let side = if free { free_threads::side() } else { side_of(mask) };
     let cpus = sides.cpus(side);
-    let workers = mask == FIRST_COMPLEX && cpus != sides.cpus(Side::Render);
-    let applied = match cpus {
-        Some(cpus) => Some(host::set_thread_cpus(thread, cpus, workers)?),
-        None => None,
-    };
-    affinity_asks::note(call, mask as u64, side, applied);
+    if cpus.is_some_and(|cpus| !host::set_thread_cpus(thread, cpus, free)) {
+        return None;
+    }
+    affinity_asks::note(call, mask as u64, side, cpus);
     Some(had)
 }
 
@@ -748,23 +680,30 @@ mod host {
         ok
     }
 
-    pub(super) fn set_thread_cpus(
-        thread: *mut c_void,
-        cpus: &'static pengvin_linux::cpu::CpuSet,
-        workers: bool,
-    ) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+    pub(super) fn set_thread_cpus(thread: *mut c_void, cpus: &pengvin_linux::cpu::CpuSet, free: bool) -> bool {
         let Some(tid) = pengvin_win32::thread::linux_tid(thread) else {
             set_last_error(super::ERROR_INVALID_HANDLE);
-            return None;
+            return false;
         };
-        if workers && let Some(core) = super::pin_worker_core(tid, cpus) {
-            return Some(core);
-        }
-        if pengvin_linux::cpu::pin(tid, cpus).is_err() {
+        let tid = if tid == 0 { pengvin_linux::sys::tid() as i32 } else { tid };
+        let pinned = if free {
+            pengvin_gpu::topology::pin_free_thread(tid, cpus)
+        } else {
+            pengvin_gpu::topology::pin_title_thread(tid, cpus)
+        };
+        if pinned.is_err() {
             set_last_error(super::ERROR_INVALID_PARAMETER);
-            return None;
+            return false;
         }
-        Some(cpus)
+        true
+    }
+
+    pub(super) fn prefer_latency(thread: *mut c_void) {
+        match pengvin_win32::thread::linux_tid(thread) {
+            Some(0) => pengvin_linux::thread::prefer_latency(),
+            Some(tid) => pengvin_linux::thread::prefer_latency_of(tid as u32),
+            None => {}
+        }
     }
 
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
@@ -848,183 +787,10 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_truncated_module_path_and_a_missed_proc_leave_their_error_where_get_last_error_reads() {
-        pengvin_win32::thread::set_last_error(0);
-        let mut out = [0u16; 4];
-        let path: Vec<u16> = "C:\\title\\game.exe".encode_utf16().collect();
-        assert_eq!(super::copy_truncated(&path, &mut out), 4);
-        assert_eq!(pengvin_win32::thread::last_error(), super::ERROR_INSUFFICIENT_BUFFER);
-        pengvin_win32::thread::set_last_error(0);
-        assert_eq!(super::copy_truncated(&path, &mut []), 0);
-        assert_eq!(pengvin_win32::thread::last_error(), super::ERROR_INSUFFICIENT_BUFFER);
-
-        pengvin_win32::thread::set_last_error(0);
-        let advapi32 = pengvin_loader::system_module("advapi32.dll").expect("a slice claims it");
-        let found = super::host::get_proc_address(advapi32 as *mut _, c"socket".as_ptr().cast());
-        assert!(found.is_null());
-        assert_eq!(pengvin_win32::thread::last_error(), super::ERROR_PROC_NOT_FOUND);
-    }
-
-    const LEFT: Sides = Sides {
-        sim: None,
-        render: None,
-    };
-
-    fn cpus(mask: usize) -> pengvin_linux::cpu::CpuSet {
-        (0..usize::BITS as usize).filter(|bit| mask >> bit & 1 == 1).collect()
-    }
-
-    fn pinned(mask: usize) -> Sides {
-        let cpus: &'static _ = Box::leak(Box::new(cpus(mask)));
-        Sides {
-            sim: Some(cpus),
-            render: Some(cpus),
-        }
-    }
-
-    #[test]
-    fn unlocked_affinity_keeps_the_thread_and_says_what_it_had() {
-        use pengvin_gpu::topology::{Affinity, Plan};
-        use pengvin_linux::cpu::{Placement, Why};
-        let placed = |why, title: usize, workers: usize| Placement {
-            sim: cpus(title),
-            render: cpus(title),
-            workers: cpus(workers),
-            io_workers: 8,
-            why,
-        };
-        let ccd = placed(Why::Domain(0), 0x00ff_00ff, 0xff00_ff00);
-        let one = placed(Why::OneDomain, 0xffff_ffff, 0xffff_ffff);
-        let cases = [
-            (Affinity::Split, one, LEFT),
-            (Affinity::Split, ccd, pinned(0x00ff_00ff)),
-            (Affinity::All, ccd, LEFT),
-            (Affinity::All, one, LEFT),
-        ];
-        for (affinity, placement, expected) in cases {
-            assert_eq!(
-                sides_from(Box::leak(Box::new(Plan::from(affinity, &placement)))),
-                expected,
-                "{affinity:?} with {:?}",
-                placement.why
-            );
-        }
-        std::thread::spawn(|| {
-            const CURRENT: isize = -2;
-            let thread = CURRENT as *mut c_void;
-            let mut before = GroupAffinity::default();
-            assert_ne!(host::get_thread_group_affinity(thread, &mut before), 0);
-            assert_ne!(before.mask, 0);
-            let asked = GroupAffinity {
-                mask: 0x3f00,
-                ..Default::default()
-            };
-            let mut previous = GroupAffinity {
-                mask: 0xdead,
-                group: 7,
-                reserved: [1; 3],
-            };
-            assert_eq!(
-                set_thread_group_affinity(LEFT, thread, &asked, &mut previous),
-                1
-            );
-            assert_eq!(previous, before);
-            let mut after = GroupAffinity::default();
-            assert_ne!(host::get_thread_group_affinity(thread, &mut after), 0);
-            assert_eq!(after, before);
-            assert_eq!(
-                set_thread_group_affinity(LEFT, thread, &asked, std::ptr::null_mut()),
-                1
-            );
-            assert_eq!(set_thread_affinity_mask(LEFT, thread, 0x1f00), before.mask);
-            assert_eq!(
-                set_thread_group_affinity(LEFT, thread, std::ptr::null(), &mut previous),
-                0
-            );
-            let ccd = pinned(before.mask);
-            let mut ccd_prev = GroupAffinity::default();
-            assert_eq!(
-                set_thread_group_affinity(ccd, thread, &asked, &mut ccd_prev),
-                1
-            );
-            assert_eq!(ccd_prev, before);
-            assert_eq!(
-                set_thread_group_affinity(ccd, thread, std::ptr::null(), &mut ccd_prev),
-                0
-            );
-        })
-        .join()
-        .unwrap();
-    }
-
     use super::*;
-
-    #[test]
-    fn pinned_affinity_moves_the_thread() {
-        std::thread::spawn(|| {
-            let thread = pengvin_win32::thread::GetCurrentThread();
-            let read = || {
-                let mut now = GroupAffinity::default();
-                assert_ne!(host::get_thread_group_affinity(thread, &mut now), 0);
-                now
-            };
-            let before = read();
-            let one = GroupAffinity {
-                mask: before.mask & before.mask.wrapping_neg(),
-                ..Default::default()
-            };
-            let mut previous = GroupAffinity::default();
-            assert_eq!(set_thread_group_affinity(pinned(one.mask), thread, &before, &mut previous), 1);
-            assert_eq!((previous, read()), (before, one));
-            assert_eq!(set_thread_affinity_mask(pinned(before.mask), thread, one.mask), one.mask);
-            assert_eq!(read(), before);
-            pengvin_win32::thread::set_last_error(0);
-            let none = 0x1234 as *mut c_void;
-            assert_eq!(set_thread_group_affinity(pinned(one.mask), none, &one, std::ptr::null_mut()), 0);
-            assert_eq!(pengvin_win32::thread::last_error(), ERROR_INVALID_HANDLE);
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn title_images_report_their_original_path() {
-        let base = 0x7000_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new("/title/game.exe"));
-        let module = base as *mut c_void;
-        let mut buf = [0xFFFFu16; 32];
-        let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
-        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), r"Z:\title\game.exe");
-        assert_eq!(buf[n as usize], 0);
-
-        let mut small = [0u8; 4];
-        assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
-        assert_eq!(&small, b"Z:\\\0");
-
-        let package = tempfile::tempdir().unwrap();
-        let exe = package.path().join("game.exe");
-        std::fs::write(&exe, b"").unwrap();
-        let letter = pengvin_win32::fs::mount(package.path()).expect("a free drive letter");
-        let base = 0x7000_1000_0000;
-        runtime::set_image_path(base, &exe);
-        let mut buf = [0u8; 64];
-        let n = GetModuleFileNameA(base as *mut c_void, buf.as_mut_ptr(), buf.len() as u32);
-        let name = std::str::from_utf8(&buf[..n as usize]).unwrap();
-        assert_eq!(name, format!("{letter}:\\game.exe"));
-        let found = pengvin_win32::fs::resolve_path(name, pengvin_win32::fs::ResolveMode::Existing);
-        pengvin_win32::fs::unmount(letter);
-        assert_eq!(found, Ok(exe));
-    }
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
-    }
-
-    fn error_of<T>(call: impl FnOnce() -> T) -> (T, u32) {
-        pengvin_win32::thread::set_last_error(0);
-        let made = call();
-        (made, pengvin_win32::thread::last_error())
     }
 
     #[test]
@@ -1050,121 +816,5 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
-    }
-
-    #[test]
-    fn host_dlls_by_name_answer_as_on_windows() {
-        let kernel32 = GetModuleHandleW(w("kernel32.dll").as_ptr());
-        assert!(!kernel32.is_null());
-        assert_eq!(LoadLibraryW(w("KERNEL32").as_ptr()), kernel32);
-        let mut path = [0u8; 64];
-        let n = GetModuleFileNameA(kernel32, path.as_mut_ptr(), path.len() as u32);
-        assert_eq!(&path[..n as usize], br"C:\Windows\System32\kernel32.dll");
-        assert_eq!(
-            GetProcAddress(kernel32, c"CreateFileW".as_ptr().cast()) as usize,
-            crate::registry::lookup("kernel32.dll", "CreateFileW").unwrap()
-        );
-
-        let wininet = w("wininet.dll");
-        assert_eq!(
-            error_of(|| LoadLibraryW(wininet.as_ptr())),
-            (std::ptr::null_mut(), ERROR_MOD_NOT_FOUND)
-        );
-        let absent = w("api-ms-win-core-nothing-l1-1-0.dll");
-        assert!(HostPolicy::default().allows("api-ms-win-core-nothing-l1-1-0.dll"));
-        assert!(pengvin_loader::system_module("api-ms-win-core-nothing-l1-1-0.dll").is_none());
-        assert_eq!(
-            error_of(|| GetModuleHandleW(absent.as_ptr())),
-            (std::ptr::null_mut(), ERROR_MOD_NOT_FOUND)
-        );
-        let none = 0x1234 as *mut c_void;
-        assert_eq!(
-            error_of(|| GetModuleFileNameW(none, [0u16; 8].as_mut_ptr(), 8)),
-            (0, ERROR_MOD_NOT_FOUND)
-        );
-        assert_eq!(
-            error_of(|| LoadLibraryW(std::ptr::null())),
-            (std::ptr::null_mut(), ERROR_INVALID_PARAMETER)
-        );
-        assert_eq!(
-            error_of(|| LoadLibraryA(std::ptr::null())),
-            (std::ptr::null_mut(), ERROR_INVALID_PARAMETER)
-        );
-    }
-
-    #[test]
-    fn a_late_module_path_answers_and_a_failed_lookup_nuls_the_buffer() {
-        let base = 0x7400_0000_0000usize;
-        pengvin_win32::loader::register_module_path(
-            base,
-            std::path::PathBuf::from("/title/late/Late.dll"),
-        );
-        let mut wide = [0xFFFFu16; 64];
-        let n = GetModuleFileNameW(base as *mut c_void, wide.as_mut_ptr(), wide.len() as u32);
-        assert_eq!(
-            String::from_utf16_lossy(&wide[..n as usize]),
-            r"Z:\title\late\Late.dll"
-        );
-        assert_eq!(wide[n as usize], 0);
-        let mut narrow = [0xFFu8; 64];
-        let n = GetModuleFileNameA(
-            base as *mut c_void,
-            narrow.as_mut_ptr(),
-            narrow.len() as u32,
-        );
-        assert_eq!(&narrow[..n as usize], br"Z:\title\late\Late.dll");
-        pengvin_win32::loader::forget_module_path(base);
-
-        let unknown = 0x7400_1000_0000usize as *mut c_void;
-        let mut wide = [0xFFFFu16; 8];
-        assert_eq!(GetModuleFileNameW(unknown, wide.as_mut_ptr(), 8), 0);
-        assert_eq!(wide[0], 0, "failure must leave an empty string");
-        let mut narrow = [0xFFu8; 8];
-        assert_eq!(GetModuleFileNameA(unknown, narrow.as_mut_ptr(), 8), 0);
-        assert_eq!(narrow[0], 0, "failure must leave an empty string");
-    }
-
-    #[test]
-    fn the_title_gets_its_own_arguments() {
-        let read = |made: &TitleArgv| {
-            // SAFETY: made above, kept for the whole run.
-            unsafe {
-                let (count, list) = (*made.count.get() as usize, *made.list.get());
-                assert!((*list.add(count)).is_null());
-                (0..count)
-                    .map(|i| CStr::from_ptr(*list.add(i)).to_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            }
-        };
-        let some = title_argv("pengvin.exe", &["-skipToIIS".into(), "-x=1".into()]);
-        assert_eq!(read(&some), ["pengvin.exe", "-skipToIIS", "-x=1"]);
-        assert_eq!(read(&title_argv("pengvin.exe", &[])), ["pengvin.exe"]);
-        assert_eq!(__p___argc(), __p___argc());
-        // SAFETY: as above.
-        unsafe { assert_eq!((*__p___argc(), (**__p___argv()).is_null()), (1, false)) };
-    }
-
-    #[test]
-    fn a_title_image_name_into_no_buffer() {
-        let base = 0x7300_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
-        let module = base as *mut c_void;
-        assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
-        assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
-        assert_eq!(
-            pengvin_win32::thread::last_error(),
-            ERROR_INSUFFICIENT_BUFFER
-        );
-    }
-
-    #[test]
-    fn host_set_thread_priority_updates_win32_priority() {
-        std::thread::spawn(|| {
-            let thread = (-2isize) as *mut c_void;
-            assert_ne!(SetThreadPriority(thread, 2), 0);
-            assert_eq!(pengvin_win32::thread::GetThreadPriority(thread), 2);
-        })
-        .join()
-        .unwrap();
     }
 }

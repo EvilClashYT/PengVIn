@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "build/digests.rs"]
+mod digests;
 #[path = "../../crates/pengvin-shader/build/source.rs"]
 mod source;
 
@@ -39,7 +41,7 @@ fn dirty(root: &Path) -> Option<bool> {
     output.status.success().then_some(!output.stdout.is_empty())
 }
 
-fn shader_inputs(root: &Path) -> blake3::Hash {
+fn shader_inputs(root: &Path, digests: &mut digests::Digests) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     let lock: toml::Table =
         toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
@@ -105,11 +107,11 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
                 hash.update(blake3::hash(&std::fs::read(item.path()).unwrap()).as_bytes());
             }
         }
-        for file in source::rust(&root.join(path)) {
-            let relative = file.path.strip_prefix(root).unwrap();
+        for (file, code) in digests.rust(&root.join(path)) {
+            let relative = file.strip_prefix(root).unwrap();
             if !skipped(relative) {
                 hash.update(relative.as_os_str().as_encoded_bytes());
-                hash.update(blake3::hash(source::code(&file.text).as_bytes()).as_bytes());
+                hash.update(code.as_bytes());
             }
         }
     }
@@ -163,11 +165,10 @@ fn main() {
             (hash, commit, branch, count, commit_date, dirty)
         };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(
-        out.join("shader_inputs"),
-        shader_inputs(&root).to_hex().as_str(),
-    )
-    .unwrap();
+    let mut digests = digests::Digests::open(out.join("digests"));
+    let inputs = shader_inputs(&root, &mut digests);
+    digests.save();
+    std::fs::write(out.join("shader_inputs"), inputs.to_hex().as_str()).unwrap();
     std::fs::write(
         out.join("git.rs"),
         format!(

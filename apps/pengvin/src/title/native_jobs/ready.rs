@@ -1,18 +1,25 @@
+mod calls;
+mod crew;
 mod worker;
 
-pub(super) use worker::{identify, objects};
+pub(super) use worker::{
+    Origin, adopt, batch, due, home_rests, identify, level, objects, origin, pressing, resting,
+    resting_at_home, runs,
+};
 
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, Ordering};
 
+use pengvin_gpu::topology::{RENDER_WORKERS, SIM_WORKERS};
 use pengvin_loader::replace::{Entry, ReplaceError, replace_all};
 
 const SLOTS: usize = 2048;
 const GROUP: usize = 1024;
 const BATCH: usize = 16;
-const SIM_WORKERS: u32 = 8;
-const RENDER_WORKERS: u32 = 5;
+const QUEUES: usize = 0x71b_fd00;
+const DRIVER_TICKS: u32 = 13_600_000;
+const WORKER_TICKS: u32 = 10_200_000;
 
 #[repr(C)]
 struct Ring {
@@ -23,7 +30,7 @@ struct Ring {
 }
 
 #[repr(C)]
-struct Job {
+pub(super) struct Job {
     run: usize,
     pending: AtomicU16,
     successors: u8,
@@ -33,7 +40,7 @@ struct Job {
 }
 
 #[repr(C)]
-struct Queue {
+pub(super) struct Queue {
     workers: usize,
     rings: *mut Ring,
     index: u32,
@@ -55,7 +62,47 @@ const _: () = {
     assert!(std::mem::offset_of!(Job, priority) == 0xc);
 };
 
+type Run = unsafe extern "win64" fn(*mut Job) -> u8;
+
+impl Job {
+    pub(super) fn ticket(run: Run, queue: u8, priority: u8, weight: u8) -> Self {
+        Self {
+            run: run as usize,
+            pending: AtomicU16::new(0),
+            successors: 0,
+            queue,
+            priority,
+            weight,
+        }
+    }
+}
+
+impl Queue {
+    pub(super) unsafe fn weigh(queue: *mut Self, weight: u8) {
+        unsafe {
+            (*queue)
+                .weight
+                .fetch_add(u32::from(weight), Ordering::SeqCst)
+        };
+    }
+}
+
 impl Ring {
+    const fn empty() -> Self {
+        let mut turns = [const { AtomicU32::new(0) }; SLOTS];
+        let mut i = 0;
+        while i < SLOTS {
+            turns[i] = AtomicU32::new(i as u32);
+            i += 1;
+        }
+        Self {
+            tail: AtomicU32::new(0),
+            head: AtomicU32::new(0),
+            turns,
+            jobs: [std::ptr::null_mut(); SLOTS],
+        }
+    }
+
     #[inline(always)]
     unsafe fn push(ring: *mut Self, mut jobs: *const *mut Job, mut count: usize) {
         unsafe {
@@ -102,24 +149,17 @@ struct Signals {
     base: usize,
     split: bool,
     queue: Wake,
-    workers: Wake,
 }
 
 static SIGNALS: OnceLock<Signals> = OnceLock::new();
 
-fn split_workers() -> bool {
-    use pengvin_linux::cpu::{self, Why};
-    let plan = pengvin_gpu::topology::plan();
-    let (Why::Domains { .. }, Some(sim), Some(render)) = (plan.why, plan.sim, plan.render) else {
-        return false;
-    };
-    let host = &cpu::host().0;
-    sim.and(&render).is_empty() && host.cores_in(&sim) == 8 && host.cores_in(&render) >= 8
-}
-
 unsafe fn backlog(queue: *mut Queue, limit: u32) -> u32 {
     unsafe {
-        let mut ready = 0;
+        let mut ready = if (*queue).index == 1 {
+            worker::guests()
+        } else {
+            0
+        };
         for priority in (0..=(*queue).highest as i32).rev() {
             let ring = (*queue).rings.add(priority as usize);
             let tail = (*ring).tail.load(Ordering::Relaxed);
@@ -138,14 +178,40 @@ unsafe fn backlog(queue: *mut Queue, limit: u32) -> u32 {
 }
 
 unsafe extern "win64" fn wake(queue: *mut Queue, weight: u32) {
+    unsafe { wake_beside(queue, weight, 0) }
+}
+
+unsafe fn notify(queue: *mut Queue, weight: u32, hands: u32) {
+    let signals = SIGNALS.get().unwrap();
     unsafe {
-        let signal = SIGNALS.get().unwrap().workers;
+        if signals.split {
+            wake_beside(queue, weight, hands);
+        } else {
+            (signals.queue)(queue, weight);
+        }
+    }
+}
+
+unsafe fn wake_beside(queue: *mut Queue, weight: u32, hands: u32) {
+    unsafe {
+        let signals = SIGNALS.get().unwrap();
         let wanted = weight.wrapping_add(15) >> 4;
+        let sim = (*queue).index == 0 && (*queue).count == SIM_WORKERS;
         let count = (*queue).count;
-        let sim = (*queue).index == 0 && count == SIM_WORKERS;
+        if (*queue).helpers.load(Ordering::Acquire).is_null()
+            && !crew::rests(queue, count)
+            && ((*queue).index != 1 || worker::guests() == 0)
+        {
+            return;
+        }
         let queued = (sim && wanted < count).then(|| backlog(queue, count + RENDER_WORKERS));
         let active = wanted.max(queued.unwrap_or(0).min(count));
-        signal(queue, active);
+        crew::rouse(queue, active, count);
+        crew::call(queue, count, |limit| backlog(queue, limit), hands);
+        if (*queue).index == 1 && worker::guests() != 0 && crew::full(queue) {
+            let sim = (signals.base + QUEUES) as *mut Queue;
+            crew::call(sim, SIM_WORKERS, |limit| worker::guests().min(limit), 0);
+        }
         if active < count {
             return;
         }
@@ -155,13 +221,13 @@ unsafe extern "win64" fn wake(queue: *mut Queue, weight: u32) {
         }
         let mut overflow = active - count;
         if sim
-            && overflow < (*helpers).count
+            && overflow < RENDER_WORKERS
             && (*helpers).index == 1
             && (*helpers).count == RENDER_WORKERS
             && (*helpers).source.load(Ordering::Acquire) == queue
             && (*helpers).weight.load(Ordering::Acquire) == 0
         {
-            let pending = queued.unwrap_or_else(|| backlog(queue, count + (*helpers).count));
+            let pending = queued.unwrap_or_else(|| backlog(queue, count + RENDER_WORKERS));
             let spare = pending.saturating_sub(count);
             let extra = if wanted >= count {
                 pending.min(2).max(spare)
@@ -171,9 +237,33 @@ unsafe extern "win64" fn wake(queue: *mut Queue, weight: u32) {
             overflow = overflow.max(extra);
         }
         if overflow != 0 {
-            signal(helpers, overflow);
+            crew::rouse(helpers, overflow, RENDER_WORKERS);
         }
     }
+}
+
+pub(super) fn summon(helpers: u32) {
+    let signals = SIGNALS.get().unwrap();
+    let queue = (signals.base + QUEUES) as *mut Queue;
+    unsafe {
+        if signals.split {
+            crew::summon(queue, helpers);
+        } else {
+            let weight = (*queue).weight.load(Ordering::Acquire);
+            (signals.queue)(queue, weight.wrapping_add(helpers.min(SIM_WORKERS) * 16));
+        }
+    }
+}
+
+pub(super) fn invite(index: usize, helpers: u32) {
+    if helpers != 0 {
+        unsafe { crew::invite(crew_queue(index), helpers) };
+    }
+}
+
+pub(super) fn crew_queue(index: usize) -> *mut Queue {
+    let first = (SIGNALS.get().unwrap().base + QUEUES) as *mut Queue;
+    first.cast::<u8>().wrapping_add(index * 64).cast()
 }
 
 unsafe extern "win64" fn publish(queue: *mut Queue, jobs: *const *mut Job, count: u32) {
@@ -192,24 +282,33 @@ unsafe extern "win64" fn publish(queue: *mut Queue, jobs: *const *mut Job, count
             return;
         }
         let mut first = 0;
+        let mut known = None;
+        let mut early = count as usize > BATCH;
         loop {
             let end = (first + GROUP).min(count as usize);
             let mut weight = 0;
             while first < end {
                 let job = jobs.add(first).read();
-                let priority = (*job).priority;
-                let ring = (*queue).rings.add(priority as usize);
+                let place = known.take().unwrap_or_else(|| worker::place(queue, job));
+                let ring = worker::ring(queue, place);
                 weight += (*job).weight as u32;
-                if first + 1 == end || (*jobs.add(first + 1).read()).priority != priority {
+                known = (first + 1 < end).then(|| worker::place(queue, jobs.add(first + 1).read()));
+                if known != Some(place) {
                     Ring::push(ring, &raw const job, 1);
                     first += 1;
+                    if std::mem::take(&mut early) {
+                        crew::beckon(queue, count);
+                    }
                     continue;
                 }
+                known = None;
                 weight += (*jobs.add(first + 1).read()).weight as u32;
                 let mut next = first + 2;
                 while next < end.min(first + BATCH) {
                     let other = jobs.add(next).read();
-                    if (*other).priority != priority {
+                    let after = worker::place(queue, other);
+                    if after != place {
+                        known = Some(after);
                         break;
                     }
                     if next + 4 < end {
@@ -220,6 +319,9 @@ unsafe extern "win64" fn publish(queue: *mut Queue, jobs: *const *mut Job, count
                 }
                 Ring::push(ring, jobs.add(first), next - first);
                 first = next;
+                if std::mem::take(&mut early) {
+                    crew::beckon(queue, count);
+                }
             }
             let old = (*queue).weight.fetch_add(weight, Ordering::SeqCst);
             (SIGNALS.get().unwrap().queue)(queue, old.wrapping_add(weight));
@@ -235,7 +337,7 @@ unsafe extern "win64" fn issue(rings: *mut Ring, job: *mut Job) {
         if pengvin_probe::attached() && !pengvin_probe::bare() {
             worker::ready(job);
         }
-        Ring::push(rings.add((*job).priority as usize), &raw const job, 1);
+        worker::issue(rings, job);
     }
 }
 
@@ -245,33 +347,40 @@ unsafe extern "win64" fn publish_rows(queue: *mut Queue, rows: *mut u8, count: u
             let job = rows.cast::<Job>();
             return publish(queue, &raw const job, 1);
         }
+        let trace = pengvin_probe::attached() && !pengvin_probe::bare();
         let mut first = 0;
         let mut jobs = [std::ptr::null_mut::<Job>(); BATCH];
-        let trace = pengvin_probe::attached() && !pengvin_probe::bare();
         let signals = SIGNALS.get().unwrap();
+        let mut known = None;
+        let mut early = count as usize > BATCH;
         loop {
             let end = (first + GROUP).min(count as usize);
             let mut weight = 0u32;
             while first < end {
                 let mut n = 0;
-                let mut priority = 0;
+                let mut place = 0;
                 while n < BATCH && first < end {
                     let job = rows
                         .add((first as u32).wrapping_mul(stride) as usize)
                         .cast::<Job>();
-                    if n != 0 && priority != (*job).priority {
+                    let next = known.take().unwrap_or_else(|| worker::place(queue, job));
+                    if n != 0 && place != next {
+                        known = Some(next);
                         break;
                     }
                     if trace {
                         worker::ready(job);
                     }
-                    priority = (*job).priority;
+                    place = next;
                     weight += (*job).weight as u32;
                     jobs[n] = job;
                     first += 1;
                     n += 1;
                 }
-                Ring::push((*queue).rings.add(priority as usize), jobs.as_ptr(), n);
+                Ring::push(worker::ring(queue, place), jobs.as_ptr(), n);
+                if std::mem::take(&mut early) {
+                    crew::beckon(queue, count);
+                }
             }
             let old = (*queue).weight.fetch_add(weight, Ordering::SeqCst);
             (signals.queue)(queue, old.wrapping_add(weight));
@@ -280,6 +389,55 @@ unsafe extern "win64" fn publish_rows(queue: *mut Queue, rows: *mut u8, count: u
             }
         }
     }
+}
+
+unsafe fn queues(first: u32, second: u32) -> [*mut Queue; 2] {
+    let base = (SIGNALS.get().unwrap().base + QUEUES) as *mut Queue;
+    [first, second].map(|index| base.cast::<u8>().wrapping_add(index as usize * 64).cast())
+}
+
+unsafe extern "win64" fn lend(helper: u32, owner: u32) {
+    unsafe {
+        pengvin_linux::wait::enable_driver_handoffs();
+        pengvin_linux::wait::set_handoff_windows(WORKER_TICKS, DRIVER_TICKS);
+        crew::seat_driver();
+        let [helper, owner] = queues(helper, owner);
+        (*helper).source.store(owner, Ordering::Release);
+        (*owner).helpers.store(helper, Ordering::Release);
+    }
+}
+
+unsafe fn install_lending(base: usize) -> Result<(), ReplaceError> {
+    let code = |at: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, 0x26) };
+    let link = 0x221_c4c0;
+    if blake3::hash(code(link)).to_hex().as_str()
+        != "e01c949901a019589de74e2fea0a9c30b1d2864009f962f28284d53d66105a0c"
+    {
+        tracing::warn!("job queue: keeping the title's helper windows, instructions differ");
+        return Ok(());
+    }
+    let entry = Entry {
+        name: "lend_workers",
+        at: base + link,
+        expected: &code(link)[..11],
+        with: lend as *const () as usize,
+    };
+    match unsafe { replace_all(&[entry], &[]) } {
+        Ok(_) => {}
+        Err(error @ ReplaceError::NotPutBack { .. }) => return Err(error),
+        Err(error) => tracing::warn!(%error, "job queue: keeping the title's helper windows"),
+    }
+    Ok(())
+}
+
+unsafe fn extend(base: usize) -> Result<(), ReplaceError> {
+    if !unsafe { super::identity::install(base) }? {
+        return Ok(());
+    }
+    unsafe { install_lending(base) }?;
+    unsafe { calls::install(base) }?;
+    pengvin_linux::wait::on_driver_stall(crew::rescue);
+    Ok(())
 }
 
 pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
@@ -295,7 +453,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         return Ok(());
     }
     let signal = base + 0x4da_4200;
-    let split = split_workers();
+    let split = pengvin_gpu::topology::plan().shares_render_workers();
     let publisher = body[..16].to_vec();
     let dispatcher = body[0xf0..0x101].to_vec();
     let rows = unsafe { std::slice::from_raw_parts((base + 0x527_18e0) as *const u8, 0x92) };
@@ -340,7 +498,6 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         } else {
             unsafe { std::mem::transmute::<usize, Wake>(signal) }
         },
-        workers: unsafe { std::mem::transmute::<usize, Wake>(base + 0x4da_4240) },
     };
     if SIGNALS.set(signals).is_err() {
         return Ok(());
@@ -348,7 +505,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
     match unsafe { replace_all(&entries[..3 + usize::from(split)], &[]) } {
         Ok(_) => {
             tracing::info!(split, "job queue: publishing ready jobs by priority");
-            unsafe { worker::install(base) }?;
+            if unsafe { worker::install(base) }? && split {
+                unsafe { extend(base) }?;
+            }
         }
         Err(error @ ReplaceError::NotPutBack { .. }) => return Err(error),
         Err(error) => tracing::warn!(%error, "job queue: keeping the title's publisher"),

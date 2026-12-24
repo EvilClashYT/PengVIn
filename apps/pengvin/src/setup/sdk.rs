@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use pengvin_core::config::en;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -197,12 +198,14 @@ pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Resul
         "3",
         "--connect-timeout",
         "30",
-        if reporter.terminal() { "-#" } else { "-sS" },
+        // A terminal gets curl's bar; a window its meter, read for the step's ring; anything else stays quiet.
+        if reporter.terminal() { "-#" } else if reporter.listens() { "-S" } else { "-sS" },
         "-o",
     ])
     .arg(path)
     .arg(url);
-    tool::shows(&mut curl, reporter).map_err(|error| {
+    let what = path.file_name().map_or_else(|| url.to_owned(), |name| name.to_string_lossy().into_owned());
+    tool::downloaded(&mut curl, &what, reporter).map_err(|error| {
         let folder = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
         Failure::Fetch(match folder {
             Some(folder) => format!(
@@ -316,7 +319,7 @@ impl Sdk {
         }
         std::fs::create_dir_all(&self.dir).at(self.dir.display())?;
         let staging = tempfile::tempdir_in(&self.dir).at(self.dir.display())?;
-        reporter.installing(&format!("Downloading {}…", self.name));
+        reporter.installing_named(en("Downloading {name}…"), &self.name);
         for p in &missing {
             if p.name == xefg::ARCHIVE {
                 reporter.note("XeFG: downloading Vulkan shaders");
@@ -383,7 +386,7 @@ pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
     let staging = tempfile::tempdir_in(parent).at(parent.display())?;
     let zip = staging.path().join("addon.zip");
     let package = staging.path().join("package");
-    reporter.installing("Downloading Apex NR FG Beta from Apex Compute…");
+    reporter.installing(en("Downloading Apex NR FG Beta from Apex Compute…"));
     fetch(ADDON, ADDON_SHA, &zip, reporter)?;
     tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
     let dir = package.join(apex::PROVIDER);

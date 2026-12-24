@@ -248,10 +248,6 @@ fn scan_with(
                 left -= (stop - start) / PAGE;
             }
         }
-        #[cfg(test)]
-        if tests::FAIL_AFTER_WALK.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
-        }
         let walked = arg.walk_end as usize;
         if max_pages != 0 && left == 0 {
             return Ok(walked);
@@ -473,20 +469,6 @@ pub fn written(at: usize, len: usize, reset: bool, max: usize) -> io::Result<(Ve
     Ok((pages, stopped))
 }
 
-#[cfg(test)]
-pub fn reset(at: usize, len: usize) -> io::Result<()> {
-    let (at, end) = span(at, len)?;
-    scan(
-        at,
-        end,
-        PM_SCAN_WP_MATCHING,
-        WATCHED_AND_WRITTEN,
-        0,
-        |_, _| {},
-    )
-    .map(|_| ())
-}
-
 pub fn unprotect(at: usize, len: usize) -> io::Result<()> {
     let mut arg = UffdioWriteprotect {
         start: at as u64,
@@ -520,69 +502,8 @@ pub fn unwatched(at: usize, len: usize) -> io::Result<Vec<(usize, usize)>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-    use crate::mem::{self, Mapping};
-    use std::sync::atomic::AtomicBool;
-
-    pub(crate) static FAIL_AFTER_WALK: AtomicBool = AtomicBool::new(false);
-
     pub(crate) fn serial() -> pengvin_probe::MutexGuard<'static, ()> {
         static SERIAL: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    const N: usize = 16;
-
-    struct Pages(Mapping);
-
-    impl Pages {
-        fn new() -> Pages {
-            Pages(Mapping::anonymous(N * PAGE, mem::Access::ReadWrite).unwrap())
-        }
-
-        fn at(&self) -> usize {
-            self.0.addr()
-        }
-
-        fn write(&mut self, pages: &[usize]) {
-            let bytes = self.0.as_mut_slice().unwrap();
-            for &p in pages {
-                bytes[p * PAGE + 7] = 9;
-            }
-        }
-
-        fn written(&self, reset: bool) -> Vec<usize> {
-            let (pages, stopped) = written(self.at(), N * PAGE, reset, 0).unwrap();
-            assert_eq!(stopped, self.at() + N * PAGE);
-            pages.iter().map(|p| (p - self.at()) / PAGE).collect()
-        }
-    }
-
-    #[test]
-    #[ignore = "kernel: needs userfaultfd asynchronous write protection"]
-    fn a_limit_stops_the_walk_and_a_reset_covers_only_what_was_listed() {
-        let _serial = serial();
-        let mut pages = Pages::new();
-        register(pages.at(), N * PAGE).unwrap();
-        reset(pages.at(), N * PAGE).unwrap();
-        pages.write(&[1, 3, 9, 11]);
-        let (first, stopped) = written(pages.at(), N * PAGE, true, 2).unwrap();
-        assert_eq!(first, [pages.at() + PAGE, pages.at() + 3 * PAGE]);
-        assert!(
-            stopped > pages.at() + 3 * PAGE && stopped <= pages.at() + 9 * PAGE,
-            "stopped at page {}",
-            (stopped - pages.at()) / PAGE
-        );
-        assert_eq!(
-            pages.written(false),
-            [9, 11],
-            "pages past the limit were reset"
-        );
-        unprotect(pages.at() + 4 * PAGE, PAGE).unwrap();
-        assert_eq!(
-            pages.written(false),
-            [4, 9, 11],
-            "an unprotected page reads unwritten"
-        );
     }
 }

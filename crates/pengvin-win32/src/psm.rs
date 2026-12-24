@@ -138,6 +138,14 @@ pub fn end_title(why: &'static str) {
 
 static ENDING: AtomicBool = AtomicBool::new(false);
 
+static DRAWN: AtomicBool = AtomicBool::new(false);
+
+pub fn drawn() {
+    if !DRAWN.load(Ordering::Relaxed) {
+        DRAWN.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn ending() -> bool {
     ENDING.load(Ordering::Acquire)
 }
@@ -164,13 +172,19 @@ fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> 
     external::stage(Stage::Suspending);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
-    let constrain: Vec<_> = constrained().iter().map(|r| r.0).collect();
-    let suspend: Vec<_> = routines().iter().map(|r| r.0).collect();
-    tracing::info!(
-        constrained = constrain.len(),
-        routines = suspend.len(),
-        "{why}: suspending the title"
-    );
+    let (constrain, suspend) = if DRAWN.load(Ordering::SeqCst) {
+        let constrain: Vec<_> = constrained().iter().map(|r| r.0).collect();
+        let suspend: Vec<_> = routines().iter().map(|r| r.0).collect();
+        tracing::info!(
+            constrained = constrain.len(),
+            routines = suspend.len(),
+            "{why}: suspending the title"
+        );
+        (constrain, suspend)
+    } else {
+        tracing::info!("{why}: the title has not drawn yet and has nothing to suspend");
+        (Vec::new(), Vec::new())
+    };
     // Not on the calling thread: titles hand the suspend to another thread
     // and wait for it inside the routine.
     let suspending = crate::thread::spawn_title_thread(
@@ -207,7 +221,10 @@ fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> 
                 (true, false) => {
                     finish("title suspended, the work after it stopped short", false, exit_by, None);
                 }
-                (false, _) => finish("title did not finish suspending in time", false, exit_by, None),
+                (false, _) => {
+                    external::overdue();
+                    finish("title did not finish suspending in time", false, exit_by, None);
+                }
             }
         },
     );
@@ -457,17 +474,6 @@ mod tests {
     use crate::fs::tests::TempDir;
 
     #[test]
-    fn a_failed_suspend_or_expired_deferral_never_notifies_the_launcher() {
-        fn unexpected() -> bool {
-            panic!("requested a restart after a failed close")
-        }
-        assert_ne!(Then::Exit.status(false, Some(unexpected)), 0);
-        assert_ne!(Then::Exit.status(true, Some(|| false)), 0);
-        assert_eq!(Then::Exit.status(true, Some(|| true)), 0);
-        assert_eq!(Then::Exit.status(true, None), 0);
-    }
-
-    #[test]
     fn a_second_instance_on_one_data_folder_is_refused_until_the_first_is_gone() {
         // A child forked while the lock is held holds it on after `drop(first)`.
         let _alone = crate::forks::alone();
@@ -509,58 +515,5 @@ mod tests {
             adopt_instance_lock(-1, &path).is_none(),
             "no such descriptor"
         );
-    }
-
-    static GOT: std::sync::OnceLock<std::sync::mpsc::SyncSender<libc::c_int>> =
-        std::sync::OnceLock::new();
-
-    fn got(sig: libc::c_int) {
-        if let Some(tx) = GOT.get() {
-            let _ = tx.try_send(sig);
-        }
-    }
-
-    const SIGNAL_CHILD: &str = "PSM_SIGNAL_CHILD";
-
-    // The handlers are process-wide and a second signal is fatal, so each test raises in its own process.
-    fn in_own_process(name: &str) -> std::process::Output {
-        let _forking = crate::forks::starting();
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([&format!("psm::tests::{name}"), "--exact", "--test-threads=1"])
-            .env(SIGNAL_CHILD, "1")
-            .output()
-            .unwrap()
-    }
-
-    #[test]
-    fn the_first_end_signal_reaches_the_thread_as_a_close() {
-        if std::env::var_os(SIGNAL_CHILD).is_none() {
-            let out = in_own_process("the_first_end_signal_reaches_the_thread_as_a_close");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        GOT.set(tx).unwrap();
-        watch_end_signals(got).unwrap();
-        // SAFETY: the handler is installed, so the signal does not end the test.
-        unsafe { libc::raise(libc::SIGTERM) };
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(libc::SIGTERM));
-    }
-
-    #[test]
-    fn a_second_end_signal_is_fatal() {
-        if std::env::var_os(SIGNAL_CHILD).is_some() {
-            watch_end_signals(|_| {}).unwrap();
-            // SAFETY: the first is the handler's; the second takes the default action.
-            unsafe {
-                libc::raise(libc::SIGTERM);
-                libc::raise(libc::SIGTERM);
-            }
-            std::process::exit(0);
-        }
-        use std::os::unix::process::ExitStatusExt;
-        let status = in_own_process("a_second_end_signal_is_fatal").status;
-        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
     }
 }

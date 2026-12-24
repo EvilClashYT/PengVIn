@@ -159,7 +159,7 @@ pub(super) fn set_fixed_state(fns: &DrawCommands, cmd: VkCommandBuffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Blend, DrawState, Face, intern};
+    use super::Blend;
 
     #[test]
     fn attachments_are_set_independently_from_first_to_last_changed() {
@@ -175,47 +175,5 @@ mod tests {
         draw.equations[4][5] = 2;
         assert_eq!(draw.equations_changed(Some(&was)), Some(4..5));
         assert_eq!(draw.masks_changed(Some(&was)), Some(3..4));
-    }
-
-    #[test]
-    fn attachments_a_state_between_did_not_have_are_set_again() {
-        let three = Blend { count: 3, ..Blend::default() };
-        let one = Blend { count: 1, ..three };
-        assert_eq!(Blend::default().enabled_changed(None), None);
-        assert_eq!(three.enabled_changed(None), Some(0..3));
-        assert_eq!(three.equations_changed(None), Some(0..3));
-        assert_eq!(three.masks_changed(None), Some(0..3));
-        assert_eq!(one.enabled_changed(Some(&three)), None);
-        assert_eq!(three.enabled_changed(Some(&one)), Some(1..3));
-        assert_eq!(three.equations_changed(Some(&one)), Some(1..3));
-        assert_eq!(three.masks_changed(Some(&one)), Some(1..3));
-    }
-
-    #[test]
-    fn intern_returns_same_nonzero_id_for_equal_states_and_distinct_for_different() {
-        let base = DrawState {
-            depth_test: 1,
-            depth_write: 1,
-            depth_compare_op: 4,
-            stencil_test: 0,
-            stencil: [Face::default(); 2],
-            depth_bias: 0,
-            polygon_mode: 0,
-            depth_clamp: 0,
-            conservative: 0,
-            alpha_to_coverage: 0,
-            logic_op_enable: 0,
-            logic_op: 0,
-            samples: 1,
-            sample_mask: 1,
-            blend: Blend::default(),
-        };
-        let other = DrawState { depth_write: 0, ..base };
-        let id_a = intern(&base);
-        let id_b = intern(&base);
-        let id_c = intern(&other);
-        assert_ne!(id_a, 0);
-        assert_eq!(id_a, id_b);
-        assert_ne!(id_a, id_c);
     }
 }

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{ComponentHandle, TimerMode};
 use pengvin_gui::{App as Ui, UpdateProgress, UpdateStage};
 
@@ -12,24 +13,20 @@ impl App {
     pub(super) fn start_update(&self, restore: Option<&str>) {
         let app = self.app();
         app.set_update_progress(UpdateProgress {
-            detail: s("Checking the signed release"),
+            detail: s(en("Checking the signed release")),
             target: s(restore.map_or("", crate::install::short)),
             ..Default::default()
         });
         app.set_update_message(s(""));
         app.set_update_error(s(""));
-        app.set_update_elapsed(s("0:00 elapsed"));
+        app.set_update_elapsed(s("0:00"));
         let start = Instant::now();
         let window = self.ui.as_weak();
         self.update_timer
             .start(TimerMode::Repeated, Duration::from_secs(1), move || {
                 if let Some(window) = window.upgrade() {
                     let seconds = start.elapsed().as_secs();
-                    window.global::<Ui>().set_update_elapsed(s(format!(
-                        "{}:{:02} elapsed",
-                        seconds / 60,
-                        seconds % 60
-                    )));
+                    window.global::<Ui>().set_update_elapsed(s(format!("{}:{:02}", seconds / 60, seconds % 60)));
                 }
             });
     }
@@ -51,31 +48,31 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
         let (stage, job, detail) = match event {
             "sync" => (
                 UpdateStage::Sync,
-                "Syncing with Radicle",
-                "Fetching the latest signed release",
+                en("Syncing with Radicle"),
+                en("Fetching the latest signed release"),
             ),
             "verify" => {
                 progress.target = s(value);
                 (
                     UpdateStage::Verify,
-                    "Verifying the release",
-                    "Checking the signed source and local changes",
+                    en("Verifying the release"),
+                    en("Checking the signed source and local changes"),
                 )
             }
             "build" => (
                 UpdateStage::Build,
-                "Building PengVIn",
-                "Preparing the local build",
+                en("Building PengVIn"),
+                en("Preparing the local build"),
             ),
             "install" => (
                 UpdateStage::Install,
-                "Installing PengVIn",
-                "Switching to the new build",
+                en("Installing PengVIn"),
+                en("Switching to the new build"),
             ),
             "confirm" => (
                 UpdateStage::Install,
-                "Checking the installation",
-                "Matching the installed build to the signed release",
+                en("Checking the installation"),
+                en("Matching the installed build to the signed release"),
             ),
             _ => return false,
         };
@@ -83,6 +80,7 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
         app.set_job_progress(0.0);
         progress.stage = stage;
         progress.detail = s(detail);
+        progress.detail_value = s("");
         progress.count = s("");
         app.set_update_progress(progress);
         return false;
@@ -92,11 +90,13 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
     }
     if let Some((done, total, tasks)) = build_tasks(line) {
         app.set_job_progress(done as f32 / total as f32);
-        progress.count = s(format!("{done} of {total} tasks"));
-        progress.detail = match tasks {
-            "pengvin(bin)" => s("Compiling the launcher"),
-            "" => s("Finishing the build"),
-            _ => s(format!("Compiling {tasks}")),
+        progress.count = s(en("{done} of {total} tasks"));
+        progress.done = s(done.to_string());
+        progress.total = s(total.to_string());
+        (progress.detail, progress.detail_value) = match tasks {
+            "pengvin(bin)" => (s(en("Compiling the launcher")), s("")),
+            "" => (s(en("Finishing the build")), s("")),
+            _ => (s(en("Compiling {crates}")), s(tasks)),
         };
         app.set_update_progress(progress);
         return false;
@@ -105,12 +105,15 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
         .strip_prefix("Compiling ")
         .and_then(|rest| rest.split_whitespace().next())
     {
-        progress.detail = s(format!("Compiling {task}"));
+        progress.detail = s(en("Compiling {crates}"));
+        progress.detail_value = s(task);
     } else if line.starts_with("Downloading ")
         || line.starts_with("Updating ")
         || line.starts_with("Blocking ")
     {
+        // Cargo's own words, as it prints them.
         progress.detail = s(line);
+        progress.detail_value = s("");
     } else {
         return !line.is_empty();
     }
@@ -120,18 +123,18 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
 
 pub(super) fn failure(app: &Ui<'_>, output: &Output, failure: &Failure) {
     let (title, detail) = match failure {
-        Failure::Requirement(_) => ("Missing update requirements", None),
-        Failure::Fetch(_) => ("Couldn’t fetch the release", None),
-        Failure::Source(_) => ("Couldn’t update the source", None),
+        Failure::Requirement(_) => (en("Missing update requirements"), None),
+        Failure::Fetch(_) => (en("Couldn’t fetch the release"), None),
+        Failure::Source(_) => (en("Couldn’t update the source"), None),
         Failure::Build(_) if app.get_update_progress().stage == UpdateStage::Build => {
             let error = output
                 .lines()
                 .map(|line| line.text.trim())
                 .find(|line| line.starts_with("error:") || line.starts_with("error["));
-            ("Build failed", error)
+            (en("Build failed"), error)
         }
-        Failure::Build(_) => ("Installation failed", None),
-        _ => ("Update failed", Some(failure.message())),
+        Failure::Build(_) => (en("Installation failed"), None),
+        _ => (en("Update failed"), Some(failure.message())),
     };
     let detail = detail
         .or_else(|| output.lines().next_back().map(|line| line.text.trim()))

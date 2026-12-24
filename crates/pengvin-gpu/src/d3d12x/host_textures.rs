@@ -244,6 +244,10 @@ impl HostTextures {
         self.ctx
     }
 
+    pub fn stage_ahead(&self) {
+        self.staging.make_ahead();
+    }
+
     pub fn staging(&self) -> StagingStats {
         self.staging.stats()
     }

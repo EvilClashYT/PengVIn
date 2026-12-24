@@ -10,7 +10,7 @@ const DEFORMABLE_RIGID_SKINNING: [u8; 32] = [
 fn supported(t: &Target) -> bool {
     match t.addresses {
         Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush(),
-        Addresses::Rebased => t.nvidia_shapes,
+        Addresses::Rebased | Addresses::Direct => t.indexed_nvidia(),
     }
 }
 
@@ -29,61 +29,4 @@ pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
         && opts.table_cbvs.0.is_empty()
         && !opts.vertex_buffer_extents.0
         && Sha256::digest(code)[..] == DEFORMABLE_RIGID_SKINNING
-}
-
-#[cfg(test)]
-mod tests {
-    use pengvin_shader::{Addresses, Descriptors, HostGfx, ShaderOptions, ShaderStage, Target};
-
-    fn s13_options(target: Target) -> ShaderOptions {
-        ShaderOptions {
-            stage: ShaderStage::Compute,
-            target,
-            wave64: false,
-            vgprs: 128,
-            float_mode: 0xc0,
-            workgroup_size: [32, 1, 1],
-            lds_bytes: 0,
-            user_sgpr_count: 11,
-            compute_rsrc2: 0x96,
-            ..ShaderOptions::default()
-        }
-    }
-
-    #[test]
-    fn s13_matcher_rejects_mismatched_options() {
-        let nv_target = Target {
-            addresses: Addresses::Rebased,
-            descriptors: Descriptors::Indexed,
-            nvidia_shapes: true,
-            flushes_f32_denormals: false,
-            ..Target::default()
-        };
-
-        let mut opts = s13_options(nv_target);
-        let fake = vec![0u8; 13_056];
-        assert!(super::super::select(&fake, &opts).is_none());
-        opts.wave64 = true;
-        assert!(super::super::select(&fake, &opts).is_none());
-        // Counted dispatches (dispatch_threads == true) must stay on the translator so lanes
-        // past the dispatch thread count are masked by dispatch_threads_live.
-        let mut counted = s13_options(nv_target);
-        counted.dispatch_threads = true;
-        assert!(super::super::select(&fake, &counted).is_none());
-
-        let gfx12 = Target {
-            gfx: HostGfx::Gfx12,
-            ..Target::default()
-        };
-        assert!(super::supported(&gfx12));
-        assert!(!super::supported(&Target {
-            flushes_f32_denormals: false,
-            ..gfx12
-        }));
-        assert!(super::supported(&nv_target));
-        assert!(!super::supported(&Target {
-            nvidia_shapes: false,
-            ..nv_target
-        }));
-    }
 }

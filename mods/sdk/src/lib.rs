@@ -376,12 +376,14 @@ pub fn port(
 
     let main = match kind {
         Kind::Script => format!(
-            "// Starts the original's loop as a script. It must call pengvin::wait once per\n\
+            "// SPDX-License-Identifier: MIT-0\n\
+             // Starts the original's loop as a script. It must call pengvin::wait once per\n\
              // iteration, where it called WAIT.\n\
              #include <pengvin_mod.hpp>\n\nvoid {entry}();\n\nPENGVIN_SCRIPT({entry})\n"
         ),
         Kind::Tick => format!(
-            "// Calls the original's {entry} on the script thread every {interval} ms \
+            "// SPDX-License-Identifier: MIT-0\n\
+             // Calls the original's {entry} on the script thread every {interval} ms \
              (0: every frame).\n\
              #include <pengvin_mod.hpp>\n\nvoid {entry}();\n\n\
              static uint32_t pengvin_port_tick() {{\n    {entry}();\n    return {interval};\n}}\n\n\

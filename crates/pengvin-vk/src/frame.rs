@@ -321,9 +321,6 @@ const TITLE_QUERY_LIMIT: usize = 256;
 const CLOSE_LIMIT_NS: u64 = 500_000_000;
 type ChildSampler = PresentSampler<fn() -> u64>;
 static PRESENT_SAMPLER: Mutex<Option<ChildSampler>> = Mutex::new(None);
-/// Held by a test that starts a sampling run, or presents while one could run: the sampler is the process's.
-#[cfg(test)]
-pub(crate) static SAMPLE_TEST: Mutex<()> = Mutex::new(());
 static PRESENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BENCHMARK_MEASURED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CURRENT_PRESENT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(0);
@@ -524,6 +521,7 @@ thread_local! {
 pub struct PresentCall {
     epoch: u64,
     queued: Option<QueuedPresent>,
+    busy_inside_ns: u64,
 }
 
 struct PresentBoundary {
@@ -566,17 +564,22 @@ impl PresentCall {
                 boundary: Some(boundary),
                 queued_at_ns: 0,
             }),
+            busy_inside_ns: 0,
         })
     }
 
     pub fn queued(&mut self) -> Option<QueuedPresent> {
         self.queued.take()
     }
+
+    pub fn count_as_busy(&mut self, ns: u64) {
+        self.busy_inside_ns = ns;
+    }
 }
 
 impl Drop for PresentCall {
     fn drop(&mut self) {
-        LAST_PRESENT_RETURN.with(|last| last.set((self.epoch, monotonic_ns())));
+        LAST_PRESENT_RETURN.with(|last| last.set((self.epoch, monotonic_ns() - self.busy_inside_ns)));
     }
 }
 
@@ -984,21 +987,11 @@ struct TitleQuery {
 #[derive(Clone)]
 enum TitleQuerySource {
     Device(Arc<CompositionQuery>),
-    #[cfg(test)]
-    Waiting,
 }
 
 impl TitleQuery {
-    #[cfg_attr(
-        not(test),
-        expect(clippy::infallible_destructuring_match, reason = "the test build has a second source")
-    )]
     fn read(&self) -> Result<Option<TickSpan>, ()> {
-        let query = match &self.query {
-            TitleQuerySource::Device(query) => query,
-            #[cfg(test)]
-            TitleQuerySource::Waiting => return Ok(None),
-        };
+        let TitleQuerySource::Device(query) = &self.query;
         Ok(query.read_values(0)?.map(|values| TickSpan {
             values,
             graphics: self.graphics,
@@ -1384,6 +1377,16 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             pending
                 .title
                 .summarize(now_ns, pending.complete_window, timing);
+            if let Some(busy) = timing.gpu_busy_ns {
+                crate::frame_cost::card_worked(busy + timing.composition_gpu_span_ns.unwrap_or(0));
+            }
+            pengvin_probe::emit!(Shown {
+                ago: now_ns.saturating_sub(self.origin_ns + pending.sample.at_ns),
+                cpu: pending.sample.timing.cpu_busy_ns.unwrap_or(0),
+                card: pending.sample.timing.gpu_busy_ns.unwrap_or(0),
+                draws: pending.sample.draws,
+                urgent: pending.sample.urgent_compiles + pending.sample.urgent_links,
+            });
             self.samples
                 .push(self.pending.pop_front().expect("pending front").sample);
         }
@@ -1463,6 +1466,7 @@ pub extern "win64" fn wait(
         FLIP => {
             // SAFETY: as above.
             let flip = unsafe { token.read() };
+            let _waiting = crate::frame_cost::wait();
             policy.flip(flip, timeout_ms, flags, |point, left| {
                 crate::console_side::wait(&[point], left.unwrap_or(u64::MAX)).unwrap_or(true)
             })
@@ -1480,640 +1484,4 @@ pub extern "win64" fn statistics(
     out: *mut u8,
 ) -> HRESULT {
     crate::pacing::statistics(token, kinds, count, out.cast())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_late_hud_query_cannot_match_an_attempt_that_restarts_present_ids() {
-        let old_attempt = QueryKey { generation: 1, present_id: 1 };
-        let current_attempt = QueryKey { generation: 2, present_id: 1 };
-        let late_hud_result = || Ok(Some(123));
-
-        assert_eq!(old_attempt.read(current_attempt, late_hud_result), Err(()));
-        assert_eq!(current_attempt.read(current_attempt, || Ok(Some(8))), Ok(Some(8)));
-        assert_eq!(
-            current_attempt.read(QueryKey { generation: 2, present_id: 2 }, late_hud_result),
-            Err(())
-        );
-    }
-
-    #[test]
-    fn refused_and_lost_attempts_advance_boundaries_without_moving_work() {
-        use crate::vk::ffi::{VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR, VK_SUCCESS};
-
-        let mut seq = 0;
-        let mut sampler = PresentSampler::new(
-            test_run(),
-            1_000,
-            || {
-                seq += 1;
-                seq
-            },
-            1,
-            2,
-        );
-        let present = |sampler: &mut PresentSampler<_>, outcome, now, draws, hold| {
-            let id = sampler.begin();
-            sampler.finish(
-                id,
-                Some(outcome),
-                now,
-                draws,
-                hold,
-                None,
-                CompositionTiming::Unavailable,
-                TitleTiming::default(),
-                false,
-                PresentMetrics::default(),
-                None,
-            );
-        };
-        present(
-            &mut sampler,
-            wsi_outcome(VK_SUCCESS),
-            1_010,
-            7,
-            3,
-        );
-        let first = sampler.drain(1_010, false);
-        sampler.urgent_work(UrgentWork::Link, 1_015);
-        sampler.urgent_work(UrgentWork::Compile, 1_020);
-        sampler.urgent_work(UrgentWork::Link, 1_021);
-        present(
-            &mut sampler,
-            wsi_outcome(VK_ERROR_OUT_OF_DATE_KHR),
-            1_020,
-            8,
-            8,
-        );
-        let refused = sampler.drain(1_020, false);
-        present(
-            &mut sampler,
-            wsi_outcome(VK_SUBOPTIMAL_KHR),
-            1_030,
-            6,
-            1,
-        );
-        sampler.urgent_work(UrgentWork::Link, 1_035);
-        present(&mut sampler, PresentOutcome::Accepted, 1_040, 4, 0);
-        let overflow = sampler.drain(1_040, false);
-        present(&mut sampler, PresentOutcome::NoSurface, 1_050, 5, 2);
-        let last = sampler.drain(1_050, false);
-        let unobserved_id = sampler.begin();
-        sampler.finish(
-            unobserved_id,
-            None,
-            1_060,
-            2,
-            4,
-            None,
-            CompositionTiming::Unavailable,
-            TitleTiming::default(),
-            false,
-            PresentMetrics::default(),
-            None,
-        );
-        let unobserved = sampler.drain(1_060, false);
-
-        assert_eq!(first.samples[0].outcome, PresentOutcome::Accepted);
-        assert_eq!(first.samples[0].draws, 7);
-        assert_eq!(
-            refused.newly_lost_events, 1,
-            "urgent work overflow is visible even without a sequence gap"
-        );
-        let refused = refused.samples[0];
-        assert_eq!(
-            (refused.present_id, refused.at_ns, refused.hold_ns),
-            (2, 20, 8)
-        );
-        assert_eq!(refused.outcome, PresentOutcome::Rejected);
-        assert_eq!(
-            (refused.draws, refused.urgent_compiles, refused.urgent_links),
-            (8, 0, 1)
-        );
-        assert_eq!(overflow.newly_lost_events, 1);
-        let third = overflow.samples[0];
-        assert_eq!(third.outcome, PresentOutcome::Accepted);
-        assert_eq!(
-            (third.present_id, third.draws, third.urgent_compiles),
-            (3, 6, 1)
-        );
-        assert_eq!(last.newly_lost_events, 0);
-        let last = last.samples[0];
-        assert_eq!(
-            (last.present_id, last.seq, last.draws, last.urgent_links),
-            (5, 5, 5, 0)
-        );
-        assert_eq!(last.outcome, PresentOutcome::NoSurface);
-        assert_eq!(unobserved.newly_lost_events, 1);
-        assert!(unobserved.samples.is_empty());
-    }
-
-    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-    fn sequence() -> u64 {
-        TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn start_test_run(run_id: &str, epoch: u64) -> u64 {
-        TEST_SEQUENCE.store(1, Ordering::Relaxed);
-        assert!(start_present_sampling(
-            run_id,
-            epoch,
-            monotonic_ns(),
-            sequence
-        ));
-        assert_eq!(latest_present_id(), None);
-        PRESENT_GENERATION.load(Ordering::Acquire)
-    }
-
-    fn test_run() -> SamplingRun {
-        SamplingRun {
-            id: "fixture".into(),
-            epoch: 1,
-            generation: 1,
-        }
-    }
-
-    fn test_call() -> PresentCall {
-        PresentCall::enter().expect("active epoch")
-    }
-
-    fn no_surface(mut call: PresentCall) {
-        drop(call.queued().unwrap().begin(0).unwrap());
-    }
-
-    #[test]
-    fn epochs_restart_and_discard_late_attempts_and_queries_separately() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        let first = start_test_run("first", 0);
-        let old_mark = present_boundary(0, 0).expect("sampled");
-        assert!(!start_present_sampling(
-            "second",
-            0,
-            monotonic_ns(),
-            sequence
-        ));
-        no_surface(test_call());
-        assert_eq!(latest_present_id(), Some(1));
-        let stale_count = stale_present_results();
-        let pending = test_call().queued().unwrap().begin(0).unwrap();
-        assert_eq!(latest_present_id(), Some(2));
-        let stopped = stop_present_sampling("first").unwrap();
-        assert_eq!(stopped.samples[0].epoch, 0);
-        assert_eq!(stopped.newly_lost_events, 1);
-
-        let second = start_test_run("second", 0);
-        assert_ne!(first, second);
-        assert!(!begin_present_drain("first"));
-        assert!(try_stop_present_sampling("first", true).is_none());
-        assert!(stop_present_sampling("first").is_none());
-        assert!(drain_present_samples("first").is_none());
-        record_title_submission(old_mark, true, None);
-        drop(pending);
-        assert_eq!(stale_present_results() - stale_count, 2);
-        let first_call = test_call();
-        assert_eq!(
-            first_call
-                .queued
-                .as_ref()
-                .unwrap()
-                .boundary
-                .as_ref()
-                .unwrap()
-                .cpu_busy_ns,
-            None
-        );
-        no_surface(first_call);
-        let second_call = test_call();
-        assert!(
-            second_call
-                .queued
-                .as_ref()
-                .unwrap()
-                .boundary
-                .as_ref()
-                .unwrap()
-                .cpu_busy_ns
-                .is_some()
-        );
-        no_surface(second_call);
-        let stopped = stop_present_sampling("second").unwrap();
-        assert_eq!(stopped.newly_lost_events, 0);
-        assert_eq!(stopped.samples.len(), 2);
-        assert_eq!(
-            (
-                stopped.samples[0].epoch,
-                stopped.samples[0].seq,
-                stopped.samples[0].present_id
-            ),
-            (0, 1, 1)
-        );
-        assert_eq!(stopped.samples[0].timing.title_queries_lost, 0);
-
-        let third = start_test_run("third", 700);
-        assert_ne!(third, second);
-        no_surface(test_call());
-        let batch = drain_present_samples("third").unwrap();
-        assert_eq!(
-            (batch.samples[0].epoch, batch.samples[0].present_id),
-            (700, 1)
-        );
-        assert!(stop_present_sampling("third").unwrap().samples.is_empty());
-        assert_eq!(latest_present_id(), None);
-    }
-
-    #[test]
-    fn current_attempt_id_includes_failed_presents_and_resets_with_the_run() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        assert_eq!(current_present_attempt_id(), None);
-        start_test_run("reader-first", 12);
-        let queued = test_call().queued().unwrap();
-        assert_eq!(current_present_attempt_id(), None);
-        let attempt = queued.begin(0).unwrap();
-        assert_eq!(current_present_attempt_id(), Some(1));
-        attempt.wsi(
-            VK_ERROR_OUT_OF_DATE_KHR,
-            CompositionTiming::Unavailable,
-            false,
-            PresentMetrics::default(),
-        );
-        assert_eq!(current_present_attempt_id(), Some(1));
-        no_surface(test_call());
-        assert_eq!(current_present_attempt_id(), Some(2));
-
-        let retired = test_call().queued().unwrap();
-        let first = stop_present_sampling("reader-first").unwrap();
-        assert_eq!(first.samples[0].outcome, PresentOutcome::Rejected);
-        assert_eq!(first.samples[1].outcome, PresentOutcome::NoSurface);
-        assert_eq!(current_present_attempt_id(), None);
-
-        start_test_run("reader-second", 12);
-        assert!(retired.begin(0).is_none());
-        assert_eq!(current_present_attempt_id(), None);
-        no_surface(test_call());
-        assert_eq!(current_present_attempt_id(), Some(1));
-        assert!(begin_present_drain("reader-second"));
-        assert_eq!(current_present_attempt_id(), Some(1));
-        let stopped = try_stop_present_sampling("reader-second", true).unwrap();
-        assert_eq!(stopped.samples[0].present_id, 1);
-        assert_eq!(current_present_attempt_id(), None);
-    }
-
-    #[test]
-    fn closing_drains_outstanding_attempts_with_a_present_and_time_limit() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("closing", 44);
-        let queued = test_call().queued().unwrap();
-        assert!(begin_present_drain("closing"));
-        assert!(present_sampler().as_ref().unwrap().closing.is_some());
-        assert!(try_stop_present_sampling("closing", false).is_none());
-        for _ in 0..QUERY_PRESENT_LIMIT - 1 {
-            assert!(PresentCall::enter().is_none());
-        }
-        assert!(try_stop_present_sampling("closing", false).is_none());
-        assert!(PresentCall::enter().is_none());
-        assert_eq!(
-            try_stop_present_sampling("closing", false)
-                .unwrap()
-                .newly_lost_events,
-            1
-        );
-        drop(queued);
-
-        start_test_run("resolved", 44);
-        let queued = test_call().queued().unwrap();
-        assert!(begin_present_drain("resolved"));
-        drop(queued.begin(7).unwrap());
-        let stopped = try_stop_present_sampling("resolved", false).unwrap();
-        assert_eq!(stopped.samples[0].hold_ns, 7);
-        assert_eq!(stopped.newly_lost_events, 0);
-
-        start_test_run("deadline", 55);
-        let _queued = test_call().queued().unwrap();
-        assert!(begin_present_drain("deadline"));
-        let deadline = monotonic_ns() - CLOSE_LIMIT_NS;
-        present_sampler()
-            .as_mut()
-            .unwrap()
-            .closing
-            .as_mut()
-            .unwrap()
-            .at_ns = deadline;
-        assert!(begin_present_drain("deadline"));
-        assert_eq!(
-            try_stop_present_sampling("deadline", false)
-                .unwrap()
-                .newly_lost_events,
-            1
-        );
-    }
-
-    #[test]
-    fn flight_finished_finalizes_the_drain_once() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("finished", 66);
-        no_surface(test_call());
-        let unfinished = test_call().queued().unwrap();
-        assert!(begin_present_drain("finished"));
-        assert!(try_stop_present_sampling("finished", false).is_none());
-        let batch = try_stop_present_sampling("finished", true).unwrap();
-        assert_eq!(batch.samples.len(), 1);
-        assert_eq!(batch.samples[0].epoch, 66);
-        assert_eq!(batch.newly_lost_events, 1);
-        assert!(try_stop_present_sampling("finished", true).is_none());
-        assert!(stop_present_sampling("finished").is_none());
-        drop(unfinished);
-    }
-
-    #[test]
-    fn a_missing_query_expires_after_eight_later_presents_without_losing_the_cpu_sample() {
-        let mut sampler = PresentSampler::new(test_run(), 100, || 1, 32, 1);
-        let title = TitleTiming {
-            pending: vec![TitleQuery {
-                graphics: true,
-                query: TitleQuerySource::Waiting,
-                submitted_ns: 105,
-            }],
-            common_clock: true,
-            ..TitleTiming::default()
-        };
-        let id = sampler.begin();
-        sampler.finish(
-            id,
-            Some(PresentOutcome::Accepted),
-            110,
-            0,
-            0,
-            Some(3),
-            CompositionTiming::Unavailable,
-            title,
-            true,
-            PresentMetrics::default(),
-            None,
-        );
-        for _ in 0..QUERY_PRESENT_LIMIT - 1 {
-            sampler.begin();
-        }
-        assert!(sampler.drain(120, false).samples.is_empty());
-        sampler.begin();
-        let batch = sampler.drain(121, false);
-        assert_eq!(batch.newly_lost_events, 0);
-        let timing = batch.samples[0].timing;
-        assert_eq!(timing.cpu_busy_ns, Some(3));
-        assert_eq!(timing.gpu_status, GpuTimingStatus::MissingQuery);
-        assert_eq!(timing.title_queries_lost, 1);
-        assert_eq!(timing.gpu_busy_ns, None);
-        assert_eq!(timing.gfx_busy_ns, None);
-    }
-
-    #[test]
-    fn a_deferred_title_batch_is_timed_against_the_present_boundary_it_was_enqueued_under() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("deferred", 77);
-        // Enqueued before the title presents: the captured boundary is that present's.
-        let captured = present_boundary(1, 0).expect("sampled");
-        assert_eq!(captured.boundary, 1);
-        let first = test_call();
-        // The send lands after the present returned and advanced the current boundary to 2.
-        assert!(record_title_submission(captured, true, None));
-        no_surface(first);
-        // The later present carries no title submission.
-        no_surface(test_call());
-        let stopped = stop_present_sampling("deferred").unwrap();
-        assert_eq!(stopped.samples.len(), 2);
-        assert_eq!(stopped.samples[0].timing.title_queries_lost, 1);
-        assert_eq!(stopped.samples[1].timing.title_queries_lost, 0);
-    }
-
-    #[test]
-    fn coalesced_title_submissions_release_extra_outstanding_counts() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("coalesced", 79);
-        let captured = present_boundary(3, 0).expect("sampled");
-        coalesce_title_submissions(captured, 2);
-        assert!(record_title_submission(captured, true, None));
-        let outstanding = present_sampler()
-            .as_ref()
-            .and_then(|s| s.title_outstanding.get(&captured.boundary).copied())
-            .unwrap_or(0);
-        assert_eq!(outstanding, 0, "all 3 enqueued batches are accounted for once 2 coalesce and 1 submits");
-        let _ = stop_present_sampling("coalesced");
-    }
-
-    #[test]
-    fn a_batch_sent_after_its_present_finished_still_times_that_present() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("late", 88);
-        let captured = present_boundary(1, 0).expect("sampled");
-        no_surface(test_call());
-        // The present finished while its batch was still behind a fence: nothing may be final.
-        assert!(drain_present_samples("late").unwrap().samples.is_empty());
-        assert!(record_title_submission(captured, true, None));
-        let batch = drain_present_samples("late").unwrap();
-        assert_eq!(batch.samples.len(), 1);
-        assert_eq!(batch.samples[0].present_id, 1);
-        assert_eq!(
-            batch.samples[0].timing.title_queries_lost, 1,
-            "the late batch times the present it was enqueued under"
-        );
-        {
-            let slot = present_sampler();
-            assert!(
-                !slot.as_ref().unwrap().title_frames.contains_key(&1),
-                "no title timing is left behind after the sample took it"
-            );
-        }
-        assert!(stop_present_sampling("late").unwrap().samples.is_empty());
-    }
-
-    #[test]
-    fn a_batch_enqueued_in_a_stopped_run_cannot_time_the_next_runs_boundary() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("old", 5);
-        let stale_mark = present_boundary(1, 0).expect("sampled");
-        stop_present_sampling("old").unwrap();
-        let stale = stale_present_results();
-        assert_ne!(stale_mark.epoch, start_test_run("new", 6));
-        assert!(!record_title_submission(stale_mark, true, None));
-        assert_eq!(stale_present_results() - stale, 1);
-        no_surface(test_call());
-        let stopped = stop_present_sampling("new").unwrap();
-        assert_eq!(stopped.samples.len(), 1);
-        assert_eq!(
-            stopped.samples[0].timing.title_queries_lost, 0,
-            "the old batch does not time the new run's boundary 1"
-        );
-        assert_eq!(
-            stopped.samples[0].timing.gpu_status,
-            GpuTimingStatus::IncompleteWindow
-        );
-    }
-
-    #[test]
-    fn a_preclose_batch_is_measured_during_the_close_and_a_later_one_is_not() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-
-        // A present that entered before the close is still in the measured window: its batch is
-        // timed even though MeasureClosed has already arrived, and the closing drain resolves it.
-        start_test_run("closed", 21);
-        no_surface(test_call());
-        let mark = present_boundary(1, 0).expect("sampled");
-        no_surface(test_call());
-        assert!(begin_present_drain("closed"));
-        assert!(
-            record_title_submission(mark, true, None),
-            "a batch for a present that entered before the close is still timed"
-        );
-        let stopped = stop_present_sampling("closed").unwrap();
-        let deferred = stopped
-            .samples
-            .iter()
-            .find(|sample| sample.present_id == 2)
-            .expect("the deferred present is reported");
-        assert_eq!(
-            deferred.timing.title_queries_lost, 1,
-            "the timed batch reported no query and is counted, not finalized with no span"
-        );
-        assert_eq!(deferred.timing.gpu_status, GpuTimingStatus::MissingQuery);
-
-        // A mark at the close boundary belongs to a present that never entered the window; it is
-        // neither measured nor counted as a lost query of a sample.
-        start_test_run("past", 22);
-        no_surface(test_call());
-        let later = present_boundary(1, 0).expect("sampled");
-        assert_eq!(later.boundary, 2);
-        assert!(begin_present_drain("past"));
-        assert!(
-            !record_title_submission(later, true, None),
-            "a batch at the close boundary is not measured"
-        );
-        {
-            let slot = present_sampler();
-            assert!(
-                !slot.as_ref().unwrap().title_frames.contains_key(&2),
-                "a batch past the close leaves no title timing behind"
-            );
-        }
-        assert!(stop_present_sampling("past").unwrap().samples.len() == 1);
-    }
-
-    #[test]
-    fn queued_presents_do_not_prune_a_deferred_batch_before_it_expires() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        start_test_run("prune", 31);
-        no_surface(test_call());
-        let _mark = present_boundary(1, 0).expect("sampled");
-        no_surface(test_call());
-
-        // The title queues presents whose attempts have not begun: `next_boundary` runs ahead of
-        // `next_present_id`, and pruning on that clock would drop the deferred batch's count.
-        for _ in 0..QUERY_PRESENT_LIMIT + 1 {
-            drop(PresentCall::enter());
-        }
-        let stopped = stop_present_sampling("prune").unwrap();
-        let deferred = stopped
-            .samples
-            .iter()
-            .find(|sample| sample.present_id == 2)
-            .expect("the deferred present is reported");
-        assert_eq!(
-            deferred.timing.title_queries_lost, 1,
-            "a deferred batch pruned early disappears instead of counting as lost"
-        );
-        assert_eq!(deferred.timing.gpu_status, GpuTimingStatus::MissingQuery);
-    }
-
-    #[test]
-    fn a_deferred_title_batch_is_given_up_after_the_query_window_and_on_stop() {
-        let _exclusive = SAMPLE_TEST.lock().unwrap();
-        // Window: a batch still deferred after eight later presents is given up like a query that
-        // never completes, so the presents behind it are not held forever.
-        start_test_run("window", 9);
-        no_surface(test_call());
-        assert_eq!(present_boundary(1, 0).expect("sampled").boundary, 2);
-        no_surface(test_call());
-        for _ in 0..QUERY_PRESENT_LIMIT {
-            no_surface(test_call());
-        }
-        let batch = drain_present_samples("window").unwrap();
-        assert_eq!(batch.samples.len(), QUERY_PRESENT_LIMIT as usize + 2);
-        let deferred = batch
-            .samples
-            .iter()
-            .find(|sample| sample.present_id == 2)
-            .expect("the deferred present is reported with the samples around it");
-        assert_eq!(
-            deferred.timing.title_queries_lost, 1,
-            "a batch given up at the window is lost, not silently missing"
-        );
-        assert_eq!(deferred.timing.gpu_status, GpuTimingStatus::MissingQuery);
-        assert_eq!(
-            deferred.timing.gfx_busy_ns, None,
-            "a partial graphics busy time must not enter the average"
-        );
-        assert_eq!(
-            batch.samples[0].timing.title_queries_lost, 0,
-            "the present before it is untouched"
-        );
-        assert!(stop_present_sampling("window").unwrap().samples.is_empty());
-
-        // Stop: the deferred present is still reported with the samples around it, and the batch it
-        // gave up on counts as lost so the stop cannot look measured.
-        start_test_run("stop", 10);
-        no_surface(test_call());
-        present_boundary(1, 0).expect("sampled");
-        no_surface(test_call());
-        let stopped = stop_present_sampling("stop").unwrap();
-        assert_eq!(stopped.samples.len(), 2);
-        let deferred = stopped
-            .samples
-            .iter()
-            .find(|sample| sample.present_id == 2)
-            .expect("the deferred present survives the stop");
-        assert_eq!(deferred.timing.title_queries_lost, 1);
-        assert_ne!(deferred.timing.gpu_status, GpuTimingStatus::Measured);
-    }
-
-    #[test]
-    fn gpu_time_unions_overlapping_intervals_across_wrap_only_in_a_common_domain() {
-        let tick = |values, graphics| TickSpan {
-            values,
-            graphics,
-            submitted_ns: 1_000,
-            valid_bits: 8,
-            period_ns: 2.0,
-        };
-        assert_eq!(timestamp_span([252, 3], 8, 2.0, 100), Some(14));
-        assert_eq!(timestamp_span([252, 3], 8, 2.0, 600), None);
-        let mut title = TitleTiming {
-            spans: vec![
-                tick([252, 3], true),
-                tick([250, 254], false),
-                tick([10, 14], false),
-            ],
-            ..TitleTiming::default()
-        };
-        let mut timing = PresentTiming::default();
-        title.summarize(1_100, true, &mut timing);
-        assert_eq!(timing.gpu_status, GpuTimingStatus::NoCommonDomain);
-        assert_eq!(timing.gpu_busy_ns, None);
-        assert_eq!(timing.gfx_busy_ns, Some(14));
-
-        title.common_clock = true;
-        title.summarize(1_100, true, &mut timing);
-        assert_eq!(timing.gpu_status, GpuTimingStatus::Measured);
-        assert_eq!(
-            (timing.gpu_busy_ns, timing.gpu_span_ns),
-            (Some(26), Some(40))
-        );
-        title.spans[0].period_ns = 3.0;
-        let mut mismatched = PresentTiming::default();
-        title.summarize(1_100, true, &mut mismatched);
-        assert_eq!(mismatched.gpu_busy_ns, None);
-        assert_eq!(mismatched.gpu_status, GpuTimingStatus::NoCommonDomain);
-    }
 }

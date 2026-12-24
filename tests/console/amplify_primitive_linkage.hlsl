@@ -1,4 +1,3 @@
-// Based on PedroRBC's amplification linkage fixture in issue #7.
 #include "draw.hlsli"
 #define COMPILE -enable-16bit-types -D__XBOX_ENABLE_SIGNATURE_PACKING=1
 #define TARGETS R32G32B32A32_UINT

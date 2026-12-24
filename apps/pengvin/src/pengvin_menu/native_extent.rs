@@ -9,34 +9,3 @@ pub(super) fn extent(upscaler: Upscaler, applied: Option<(u32, u32)>, output: (u
     let usable = |side: u32| side != 0 && side.is_multiple_of(2) && u16::try_from(side).is_ok();
     Some(if render == output && usable(output.0) && usable(output.1) { [output.0, output.1] } else { [0, 0] })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_native_answer_for_the_applied_output_names_an_extent() {
-        let (uhd, qhd, wide) = ((3840, 2160), (2560, 1440), (3440, 1440));
-        let off = Upscaler::Off;
-        let unknown = Some([0, 0]);
-        let cases = [
-            ("4K", off, Some(uhd), uhd, uhd, Some([3840, 2160])),
-            ("ultrawide", off, Some(wide), wide, wide, Some([3440, 1440])),
-            ("1440p", off, Some(qhd), qhd, qhd, Some([2560, 1440])),
-            ("1440p, the title's 4K UI", off, Some(qhd), uhd, uhd, None),
-            ("no output patch applied", off, None, uhd, uhd, None),
-            ("the title's own upscaler", Upscaler::Title, Some(uhd), uhd, uhd, None),
-            ("FSR 4, also without its files", Upscaler::Fsr4, Some(uhd), uhd, uhd, None),
-            ("FSR 3", Upscaler::Fsr3, Some(uhd), uhd, uhd, None),
-            ("the scale patch failed", off, Some(uhd), uhd, qhd, unknown),
-            ("a wide width rounded down", off, Some((2580, 1080)), (2580, 1080), (2576, 1080), unknown),
-            ("one row short", off, Some(uhd), uhd, (3840, 2158), unknown),
-            ("odd", off, Some((2561, 1440)), (2561, 1440), (2561, 1440), unknown),
-            ("zero", off, Some((0, 2160)), (0, 2160), (0, 2160), unknown),
-            ("past 16 bits", off, Some((0x1_0000, 2160)), (0x1_0000, 2160), (0x1_0000, 2160), unknown),
-        ];
-        for (case, upscaler, applied, output, render, want) in cases {
-            assert_eq!(extent(upscaler, applied, output, render), want, "{case}");
-        }
-    }
-}

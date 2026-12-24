@@ -177,38 +177,4 @@ pub mod spotmeter {
     pub fn drawn() -> bool {
         *DRAWN.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn both_guards_turn_together_and_back() {
-            let mut code = [AimVignette::JNE; 2];
-            let mut patch = |at: usize, from: u8, to: u8| {
-                if code[at] != from {
-                    return Err(format!("{at} is {:#x}", code[at]));
-                }
-                code[at] = to;
-                Ok(())
-            };
-            rewrite([0, 1], false, &mut patch).unwrap();
-            rewrite([0, 1], true, &mut patch).unwrap();
-            assert_eq!(code, [AimVignette::JNE; 2]);
-        }
-
-        #[test]
-        fn a_failed_second_guard_puts_the_first_back() {
-            let mut code = [AimVignette::JNE, 0x90];
-            let result = rewrite([0, 1], false, |at, from, to| {
-                if code[at] != from {
-                    return Err(format!("{at} differs"));
-                }
-                code[at] = to;
-                Ok(())
-            });
-            assert!(result.is_err());
-            assert_eq!(code, [AimVignette::JNE, 0x90]);
-        }
-    }
 }

@@ -338,8 +338,8 @@ void glyph_item(uint at, ivec2 p, uvec4 c) {
 }
 
 // The texel an icon shows at `p`: `col * iw / w`, `row * ih / h`. The CPU takes the products in 64 bits; here they
-// fit 32: `col` is below the side (at most 32768, `px`) and an image's side is at most 4096 (decoded) or 2048 (a
-// canvas), so each product is below 2^27.
+// fit 32: `col` is below the side (at most 32768, `px`) and an image's side is at most 4096 (decoded) or 8192 (a
+// canvas), so each product is at most 2^28.
 uvec4 icon_texel(uint at, ivec2 p) {
     uint col = uint(p.x - word_i(at + 6u));
     uint row = uint(p.y - word_i(at + 7u));

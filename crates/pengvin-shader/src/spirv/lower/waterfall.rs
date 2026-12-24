@@ -21,9 +21,9 @@ pub(super) struct BufferWaterfall<'a> {
 
 impl<'a> LoweringCtx<'a> {
     pub(super) fn buffer_waterfall(&self, body: &Region) -> Option<BufferWaterfall<'a>> {
-        if !self.nvidia_shapes
+        let rebased = self.nvidia_shapes && self.opts.target.addresses == Addresses::Rebased;
+        if !(rebased || self.opts.nvk_ir())
             || self.opts.stage != ShaderStage::Compute
-            || self.opts.target.addresses != Addresses::Rebased
             || self.opts.wave64
             || self.cfg.uses_dynamic_vgprs
             || self.rq.is_active()
@@ -41,7 +41,7 @@ impl<'a> LoweringCtx<'a> {
         let mut ops = insts
             .iter()
             .enumerate()
-            .filter(|(_, i)| !matches!(i.name(), Some("s_waitcnt" | "s_nop")));
+            .filter(|(_, i)| !matches!(i.name(), Some("s_waitcnt" | "s_nop" | "s_clause")));
         let (_, first) = ops.next()?;
         let (start, compare) = ops.next()?;
         let (end, advance) = ops.next_back()?;
@@ -84,6 +84,7 @@ impl<'a> LoweringCtx<'a> {
         let body = &insts[start + 1..end];
         let live = self.sgpr_live_out.get(block)?;
         let mut reads = effects::Sgprs::NONE;
+        let mut external = effects::Sgprs::NONE;
         let mut writes = effects::Sgprs::pair(key, false);
         let mut scc = false;
         let mut fetch = false;
@@ -92,14 +93,15 @@ impl<'a> LoweringCtx<'a> {
             let name = i.name()?;
             let fields = i.fields(false);
             match (name, &fields) {
-                ("s_waitcnt" | "s_nop", _) => continue,
+                ("s_waitcnt" | "s_nop" | "s_clause", _) => continue,
                 (
                     "s_add_u32" | "s_bfe_u32" | "s_and_b32" | "s_or_b32" | "s_mul_i32"
-                    | "s_max_u32",
+                    | "s_max_u32" | "s_mov_b32" | "s_lshl_b32",
                     Fields::Sop { .. },
                 ) => {}
                 (
-                    "s_load_dwordx4" | "s_buffer_load_dword" | "s_buffer_load_dwordx2",
+                    "s_load_dwordx4" | "s_buffer_load_dword" | "s_buffer_load_dwordx2"
+                    | "s_buffer_load_dwordx4",
                     Fields::Smem { cache, .. },
                 ) if *cache == Default::default() && self.plain_scalar_load(i.offset) => {
                     fetch |= name == "s_load_dwordx4"
@@ -107,6 +109,8 @@ impl<'a> LoweringCtx<'a> {
                 (
                     "buffer_load_dword"
                     | "buffer_load_dwordx2"
+                    | "buffer_load_dwordx3"
+                    | "buffer_load_dwordx4"
                     | "buffer_load_format_x"
                     | "tbuffer_load_format_xy",
                     Fields::Buffer {
@@ -130,11 +134,13 @@ impl<'a> LoweringCtx<'a> {
             }
             scc |= effects::writes_scc(name);
             let regs = effects::sgprs(&fields, name, false);
+            external = external.or(regs.read.minus(writes));
             reads = reads.or(regs.read);
             writes = writes.or(regs.write);
         }
         if !fetch
             || !output
+            || external.and(writes).any()
             || reads.or(writes).has(usize::from(remaining))
             || reads.has(126) || reads.has(127)
             || writes.minus(effects::Sgprs::ALLOCATABLE.minus(live.regs)).any()
@@ -165,9 +171,16 @@ impl<'a> LoweringCtx<'a> {
         let offset = self.read_vgpr(plan.offset);
         self.write_sgpr(plan.key, offset);
         self.exec_all = true;
+        let loads = self.nvk_loads;
         for inst in plan.body {
+            self.nvk_loads = if self.opts.nvk_vectors() && inst.encoding == Encoding::Mubuf {
+                loads
+            } else {
+                crate::spirv::nvk::Loads::Portable
+            };
             self.lower_inst(inst)?;
         }
+        self.nvk_loads = loads;
         self.exec_all = false;
         self.b.branch(merge);
         self.b.label(merge);

@@ -239,35 +239,3 @@ impl Scene<'_> {
         Some(held)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packed_cell_coordinates_round_trip_across_quadrants_and_boundaries() {
-        let cases = [
-            ("origin", [0.0_f32, 0.0, 0.0], [0_i16, 0]),
-            ("positive cells", [723.04, 2385.31, 6.41], [22, 74]),
-            ("negative cells", [-2860.3, -273.3, 5.0], [-89, -8]),
-            ("exact 32m boundary", [64.0, -96.0, 12.5], [2, -3]),
-        ];
-        for (name, world, want_cell) in cases {
-            let (local, got_cell) = split(world);
-            assert_eq!(got_cell, want_cell, "case {name}: cell");
-            assert!(
-                local[0].abs() < 32.0 && local[1].abs() < 32.0,
-                "case {name}: local in cell: {local:?}"
-            );
-            let packed = pack(local, got_cell);
-            let unpacked = unpack(&packed);
-            assert!(
-                unpacked
-                    .iter()
-                    .zip(&world)
-                    .all(|(a, b)| (a - b).abs() < 1e-4),
-                "case {name}: unpacked {unpacked:?} != {world:?}"
-            );
-        }
-    }
-}

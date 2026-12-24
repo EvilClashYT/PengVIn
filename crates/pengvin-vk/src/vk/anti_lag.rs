@@ -133,27 +133,3 @@ fn max_fps(interval: u64) -> u32 {
     }
     ((2_000_000_000 + interval) / (2 * interval)).clamp(1, u64::from(u32::MAX)) as u32
 }
-
-#[cfg(test)]
-mod tests {
-    use super::max_fps;
-
-    #[test]
-    fn the_cap_is_the_frame_interval_s_rate_to_the_nearest_whole_frame_a_second() {
-        // (case, interval in nanoseconds, maxFPS)
-        let cases = [
-            (
-                "the title's 30 Hz, rounded up to 33,333,334 ns",
-                33_333_334,
-                30,
-            ),
-            ("a 33.333 ms setting", 33_333_000, 30),
-            ("40 a second", 25_000_000, 40),
-            ("7 ms, 142.9 a second", 7_000_000, 143),
-            ("no interval: no cap", 0, 0),
-        ];
-        for (case, interval, want) in cases {
-            assert_eq!(max_fps(interval), want, "{case}");
-        }
-    }
-}

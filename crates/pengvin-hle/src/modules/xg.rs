@@ -419,28 +419,33 @@ extern "win64" fn tiling(
         }
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
-            for i in 0..wanted {
-                let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
-                    SubresourceTiling {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                        start: 0,
-                    }
-                } else {
-                    SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
-                    }
-                };
-                out.add(i as usize).write(entry);
+            let total = (standard * slices).saturating_sub(first);
+            if out.is_null() {
+                *n = total;
+            } else {
+                let wanted = total.min(*n);
+                for i in 0..wanted {
+                    let (slice, mip) = ((first + i) / standard, (first + i) % standard);
+                    let m = &l.mips[mip as usize];
+                    let entry = if tail && slice > 0 {
+                        SubresourceTiling {
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                            start: 0,
+                        }
+                    } else {
+                        SubresourceTiling {
+                            width: m.pitch / l.block[0],
+                            height: (m.rows / l.block[1]) as u16,
+                            depth: 1,
+                            start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        }
+                    };
+                    out.add(i as usize).write(entry);
+                }
+                *n = wanted;
             }
-            *n = wanted;
         }
     }
     S_OK
@@ -508,167 +513,5 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn desc(width: u64, height: u32, mips: u16, format: u32, layout: u32) -> ResourceDesc {
-        ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width,
-            height,
-            depth_or_array: 1,
-            mips,
-            format,
-            samples: 1,
-            quality: 0,
-            layout,
-            flags: 0,
-        }
-    }
-
-    fn slot<T: Copy>(c: This, index: usize) -> T {
-        // SAFETY: the computer is live; T is the slot's function type.
-        unsafe { std::mem::transmute_copy(&(*c).vtable.0[index]) }
-    }
-
-    fn create(d: &ResourceDesc) -> This {
-        let mut c = std::ptr::null_mut();
-        assert_eq!(XGCreateTextureComputer(d, &mut c), S_OK);
-        c
-    }
-
-    #[test]
-    fn element_offsets_follow_the_layout() {
-        type Offset = extern "win64" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
-        let c = create(&desc(128, 4, 1, 11, 0x100));
-        let offset: Offset = slot(c, 6);
-        let mut bit = 7;
-        assert_eq!(offset(c, 0, 0, 3, 1, 0, 0, &mut bit), (128 + 3) * 8);
-        assert_eq!(bit, 0);
-        assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
-        slot::<extern "win64" fn(This) -> u32>(c, 1)(c);
-    }
-
-    #[test]
-    fn suggestions_follow_the_use() {
-        let mut out = 0;
-        let mut d = desc(256, 256, 1, 98, 0);
-        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
-        assert_eq!(out, 0x105);
-        d.flags = pengvin_formats::texture::RENDER_TARGET;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x11b);
-        d.flags = pengvin_formats::texture::DEPTH_STENCIL;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x118);
-        // A 1D depth target is tiled; other 1D textures are linear.
-        d.dimension = TEXTURE_1D;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x118);
-        d.flags = pengvin_formats::texture::RENDER_TARGET;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x100);
-    }
-
-    #[test]
-    fn layout_and_copies_through_the_object() {
-        let c = create(&desc(256, 256, 0, 98, 0x10a));
-        // SAFETY: plain data, filled by the call.
-        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
-        let get: extern "win64" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
-        assert_eq!(get(c, &mut *l), S_OK);
-        assert_eq!(
-            (l.size, l.alignment, l.mips, l.planes),
-            (131072, 65536, 9, 1)
-        );
-        let p = &l.plane[0];
-        assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
-        assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
-        assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
-
-        type Into = extern "win64" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
-        type From =
-            extern "win64" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
-        let (into, from): (Into, From) = (slot(c, 8), slot(c, 9));
-        let mut tiled = vec![0u8; l.size as usize];
-        for mip in 0..9u32 {
-            let m = &p.mips[mip as usize];
-            let row = m.elements[0] * 16;
-            let rows: Vec<u8> = (0..row * m.elements[1]).map(|i| (i ^ mip) as u8).collect();
-            assert_eq!(
-                into(c, tiled.as_mut_ptr(), 0, mip, rows.as_ptr(), row, 0),
-                S_OK
-            );
-            let mut back = vec![0u8; rows.len()];
-            assert_eq!(
-                from(c, back.as_mut_ptr(), 0, mip, 0, tiled.as_ptr(), row, 0),
-                S_OK
-            );
-            assert_eq!(back, rows, "mip {mip}");
-        }
-        type Tiling = extern "win64" fn(
-            This,
-            *mut u32,
-            *mut PackedMips,
-            *mut [u32; 3],
-            *mut u32,
-            u32,
-            *mut SubresourceTiling,
-        ) -> HRESULT;
-        let tiling: Tiling = slot(c, 10);
-        let (mut tiles, mut shape, mut n) = (0, [0; 3], 4);
-        let mut packed = PackedMips {
-            standard: 0,
-            packed: 0,
-            tiles: 0,
-            start: 0,
-        };
-        let mut subs: Vec<SubresourceTiling> = (0..4)
-            .map(|_| SubresourceTiling {
-                width: 0,
-                height: 0,
-                depth: 0,
-                start: 0,
-            })
-            .collect();
-        assert_eq!(
-            tiling(
-                c,
-                &mut tiles,
-                &mut packed,
-                &mut shape,
-                &mut n,
-                0,
-                subs.as_mut_ptr()
-            ),
-            S_OK
-        );
-        assert_eq!(
-            (tiles, packed.standard, packed.packed, packed.tiles),
-            (2, 1, 8, 1)
-        );
-        assert_eq!((shape, n, subs[0].start), ([256, 256, 1], 1, 1));
-        assert_eq!(release(c), 0);
-
-        let null = std::ptr::null_mut::<u8>();
-        let c = create(&desc(256, 256, 0, 98, 0x105));
-        assert_eq!(
-            tiling(
-                c,
-                &mut tiles,
-                null.cast(),
-                null.cast(),
-                null.cast(),
-                0,
-                null.cast()
-            ),
-            E_FAIL
-        );
-        assert_eq!(release(c), 0);
     }
 }

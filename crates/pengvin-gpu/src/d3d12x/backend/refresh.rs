@@ -5,11 +5,12 @@ pub(super) fn schedule(at: Instant) {
     static WAKE: OnceLock<Option<mpsc::SyncSender<Instant>>> = OnceLock::new();
     let sender = WAKE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("camera-refresh".into())
-            .spawn(move || run(rx))
-            .inspect_err(|why| tracing::warn!(%why, "Frame Warp: refreshing only on title frames"))
-            .ok()?;
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Present, "camera-refresh", 0, move || {
+            crate::topology::pin_background_worker();
+            run(rx)
+        })
+        .inspect_err(|why| tracing::warn!(%why, "Frame Warp: refreshing only on title frames"))
+        .ok()?;
         Some(tx)
     });
     if let Some(sender) = sender {

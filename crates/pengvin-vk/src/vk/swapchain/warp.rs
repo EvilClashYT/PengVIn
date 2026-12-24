@@ -1,5 +1,5 @@
 use super::*;
-use crate::vk::{compose::warp::Warp, context::VkQueueHandle, dlssg, shown};
+use crate::vk::{compose::warp::Warp, dlssg, shown};
 use std::time::{Duration, Instant};
 
 pub(super) struct Refresh {
@@ -88,7 +88,7 @@ impl Refresh {
         })?;
         VkError::check(
             "vkQueueSubmit2(warp)",
-            VkQueueHandle::deliver(ctx, &queue, &[batch.view()], fence, None),
+            graphics.deliver(ctx, &queue, &[batch.view()], fence, None),
         )?;
         slot.pending = Some(Vec::new());
         slot.depth = warp.depth();

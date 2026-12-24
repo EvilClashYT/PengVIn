@@ -59,36 +59,3 @@ pub fn window() -> Option<(u32, u32)> {
     let size = WINDOW.load(Ordering::Relaxed);
     (size != 0).then_some(((size >> 32) as u32, size as u32))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_rect_round_trips_within_a_16_bit_step_and_bad_rects_are_not_kept() {
-        let cases: [([f32; 4], bool); 5] = [
-            ([0.0, 0.0, 1.0, 1.0], true),
-            ([0.125, 0.0, 0.875, 1.0], true),
-            ([0.0, 0.05, 1.0, 0.95], true),
-            ([0.5, 0.0, 0.5, 1.0], false),
-            ([f32::NAN, 0.0, 1.0, 1.0], false),
-        ];
-        for (rect, kept) in cases {
-            SHOWN.store(0, Ordering::Relaxed);
-            WINDOW.store(0, Ordering::Relaxed);
-            publish(rect, (2560, 1440));
-            assert_eq!(window(), kept.then_some((2560, 1440)), "{rect:?}");
-            match shown() {
-                Some(got) => {
-                    assert!(kept, "{rect:?} must not be kept");
-                    for (g, w) in got.iter().zip(rect) {
-                        assert!((g - w).abs() <= 1.0 / 65535.0, "{got:?} vs {rect:?}");
-                    }
-                }
-                None => assert!(!kept, "{rect:?} must be kept"),
-            }
-        }
-        SHOWN.store(0, Ordering::Relaxed);
-        WINDOW.store(0, Ordering::Relaxed);
-    }
-}

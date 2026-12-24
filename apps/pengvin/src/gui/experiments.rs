@@ -13,6 +13,7 @@ use pengvin_experiments::{
     },
     studio::{Action, Change, Subscription},
 };
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{ComponentHandle, Model, ModelRc, SharedString, TimerMode};
 use pengvin_gui::{
     ActivityRow, AdminExperiment, AdminRun, Dashboard, Destination, ExperimentGraph,
@@ -23,7 +24,7 @@ use pengvin_link::Access;
 use serde_json::Value;
 
 use super::{
-    App, post,
+    App, post, said,
     view::{model, s},
 };
 
@@ -129,7 +130,7 @@ fn title_case(mut words: String) -> String {
 }
 fn readable(name: &str) -> String {
     if name == "citysweep" {
-        return "City sweep".into();
+        return en("City sweep").into();
     }
     title_case(name.replace(['-', '_'], " "))
 }
@@ -166,51 +167,55 @@ fn category(v: &Value) -> &'static str {
         v
     };
     match settings["scenario"].as_str() {
-        Some("device") => "Device initialization",
+        Some("device") => en("Device initialization"),
         Some("shader_replay") if collects(settings, "gpu") => {
-            "Compute dispatch"
+            en("Compute dispatch")
         }
-        Some("shader_replay") => "Compute compilation",
-        Some("compilation") => "Shader compilation",
-        Some("startup") => "First launch",
-        Some("visual") => "Scene comparison",
-        Some("stability") => "Stability",
-        _ => "Performance",
+        Some("shader_replay") => en("Compute compilation"),
+        Some("compilation") => en("Shader compilation"),
+        Some("startup") => en("First launch"),
+        Some("visual") => en("Scene comparison"),
+        Some("stability") => en("Stability"),
+        _ => en("Performance"),
     }
 }
 fn name(v: &impl clap::ValueEnum) -> String {
     readable(v.to_possible_value().unwrap().get_name())
 }
-fn collectors(settings: &Value) -> String {
-    list(&settings["collect"])
+/// Values one to a line, each translated, as the page could not find them joined.
+fn lines(values: &[String]) -> String {
+    values.iter().map(|value| said(value, &[])).collect::<Vec<_>>().join("\n")
+}
+pub(super) fn collectors(settings: &Value) -> String {
+    let collected = list(&settings["collect"])
         .map(|v| match text(v) {
             "cpu" | "gpu" => text(v).to_uppercase(),
-            "frames" => "Frame times".into(),
-            "memory" => "RAM and VRAM usage".into(),
-            "visual" => "Scene screenshots".into(),
-            "allocations" => "Memory use by category".into(),
+            "frames" => en("Frame times").into(),
+            "memory" => en("RAM and VRAM usage").into(),
+            "visual" => en("Scene screenshots").into(),
+            "allocations" => en("Memory use by category").into(),
             _ => capitalized(v),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect::<Vec<_>>();
+    lines(&collected)
 }
 fn purpose(settings: &Value, variants: usize, passes: usize) -> &'static str {
     match text(&settings["scenario"]) {
-        "device" => "Vulkan startup time",
-        "compilation" if settings["cache"] == "incremental" => "Shader cache update time",
-        "compilation" => "Shader preparation time",
-        "shader_replay" if collects(settings, "gpu") => "Compute shader GPU time",
-        "shader_replay" => "Compute pipeline compilation time",
-        "startup" => "Time to first launch",
-        "visual" => "Scene image comparison",
-        "stability" => "Route completion and crashes",
-        _ if list(&settings["metrics"]).any(|m| m["name"] == "fg.low") => "Frame generation with and without a frame cap",
-        _ if list(&settings["metrics"]).any(|m| m["name"] == "gpu.draw_ms") => "GPU time per draw",
-        _ if collects(settings, "frames") && variants > 1 => "Frame rates across setups",
-        _ if collects(settings, "frames") && passes > 1 => "Frame rate variation between passes",
-        _ if collects(settings, "frames") => "Frame times and frame rates",
-        _ if collects(settings, "memory") => "Peak RAM and VRAM usage",
-        _ => "Route performance",
+        "device" => en("Vulkan startup time"),
+        "compilation" if settings["cache"] == "incremental" => en("Shader cache update time"),
+        "compilation" => en("Shader preparation time"),
+        "shader_replay" if collects(settings, "gpu") => en("Compute shader GPU time"),
+        "shader_replay" => en("Compute pipeline compilation time"),
+        "startup" => en("Time to first launch"),
+        "visual" => en("Scene image comparison"),
+        "stability" => en("Route completion and crashes"),
+        _ if list(&settings["metrics"]).any(|m| m["name"] == "fg.low") => en("Frame generation with and without a frame cap"),
+        _ if list(&settings["metrics"]).any(|m| m["name"] == "gpu.draw_ms") => en("GPU time per draw"),
+        _ if collects(settings, "frames") && variants > 1 => en("Frame rates across setups"),
+        _ if collects(settings, "frames") && passes > 1 => en("Frame rate variation between passes"),
+        _ if collects(settings, "frames") => en("Frame times and frame rates"),
+        _ if collects(settings, "memory") => en("Peak RAM and VRAM usage"),
+        _ => en("Route performance"),
     }
 }
 fn matches_search(haystack: &str, query: &str) -> bool {
@@ -221,9 +226,6 @@ fn matches_search(haystack: &str, query: &str) -> bool {
             haystack.contains(word)
         }
     })
-}
-fn quantity(n: i32, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 fn index(
     experiments: ModelRc<AdminExperiment>,
@@ -299,32 +301,33 @@ fn index(
         rows.into_iter()
             .map(|e| {
                 let spots = e.target - e.done - e.running - e.reserved;
-                let state = if results {
-                    let completed = e.runs.iter().filter(|r| r.counted).count();
+                let completed = e.runs.iter().filter(|r| r.counted).count() as i32;
+                let earlier = e.earlier.iter().filter(|r| r.counted).count() as i32;
+                let (state, state_count) = if results {
                     if completed > 0 {
-                        s(format!("{completed} completed"))
+                        (s(en("{count} completed")), completed)
                     } else if e.runs.iter().any(|r| !r.failed) {
-                        s("Outside sample")
-                    } else if e.earlier.iter().any(|r| r.counted) {
-                        s(format!("{} completed earlier", e.earlier.iter().filter(|r| r.counted).count()))
+                        (s(en("Outside sample")), 0)
+                    } else if earlier > 0 {
+                        (s(en("{count} completed earlier")), earlier)
                     } else if e.failed == 0 {
-                        s("Earlier runs")
+                        (s(en("Earlier runs")), 0)
                     } else {
-                        s("")
+                        (s(""), 0)
                     }
                 } else if e.running > 0 {
-                    s(format!("{} running", e.running))
+                    (s(en("{count} running")), e.running)
                 } else {
-                    e.state
+                    (e.state, 0)
                 };
-                let note = if results {
-                    e.runs.row_data(0).map(|r| r.at).unwrap_or_default()
+                let (note, note_count) = if results {
+                    (e.runs.row_data(0).map(|r| r.at).unwrap_or_default(), 0)
                 } else if e.done > 0 {
-                    s(quantity(e.done, "result"))
+                    (s(if e.done == 1 { en("1 result") } else { en("{count} results") }), e.done)
                 } else if e.open && spots > 0 {
-                    s(quantity(spots, "open spot"))
+                    (s(if spots == 1 { en("1 open spot") } else { en("{count} open spots") }), spots)
                 } else {
-                    s("")
+                    (s(""), 0)
                 };
                 IndexRow {
                     destination: Destination {
@@ -334,13 +337,13 @@ fn index(
                     },
                     active: !results && e.running > 0,
                     priority: !results && e.open && e.priority == "High",
-                    failures: if results && e.failed > 0 {
-                        s(format!("{} failed", e.failed))
-                    } else {
-                        s("")
-                    },
+                    failures: s(if results && e.failed > 0 { en("{count} failed") } else { "" }),
+                    failure_count: e.failed,
                     state,
+                    state_count,
                     note,
+                    note_count,
+
                 }
             })
             .collect(),
@@ -376,7 +379,7 @@ fn offer(
         &serde_json::json!(experiment.plan.names()),
     );
     if settings.launches_title() {
-        facts.push(fact("Route", name(&settings.scenario)));
+        facts.push(fact(en("Route"), name(&settings.scenario)));
     }
     facts.extend(plan_order(&configs.names, &experiment.plan.order));
     facts.extend(configs.facts);
@@ -385,8 +388,8 @@ fn offer(
     {
         use pengvin_game::frame_rate::{Interval, title_rate};
         let limit = match display.frame_interval {
-            Interval::Title => "Title default".into(),
-            Interval::Ms(0.) => "Uncapped".into(),
+            Interval::Title => en("Title default").into(),
+            Interval::Ms(0.) => en("Uncapped").into(),
             Interval::Ms(ms) => format!("{} FPS", title_rate(ms)),
         };
         let inherits = |key: &str| {
@@ -397,38 +400,38 @@ fn offer(
                 .all(|v| !v.config.defaults && !v.config.set.contains_key(key))
         };
         if inherits("display.frame_interval") {
-            facts.push(fact("Frame limit", limit));
+            facts.push(fact(en("Frame limit"), limit));
         }
         if inherits("display.vsync") {
-            facts.push(fact("VSync", if display.vsync { "On" } else { "Off" }));
+            facts.push(fact("VSync", if display.vsync { en("On") } else { en("Off") }));
         }
     }
     if !settings.probe() {
         let cache = if row.preparing {
-            "Prepared before timing".into()
+            en("Prepared before timing").into()
         } else {
             name(&settings.cache)
         };
-        facts.push(fact("Shader cache", cache));
+        facts.push(fact(en("Shader cache"), cache));
     }
     if row.completed > 0 {
-        facts.push(fact("Passes saved", format!("{} of {n}", row.completed)));
+        facts.push(fact(en("Passes saved"), part(row.completed, n)));
     }
     if settings.timed() {
         if serde_json::json!(settings.scenario) == "shader_replay" {
-            facts.push(fact("Route segment", "Downtown"));
+            facts.push(fact(en("Route segment"), en("Downtown")));
         }
         if let Some(plan) = &settings.dispatch {
-            facts.push(fact("Samples per shader", plan.samples.to_string()));
+            facts.push(fact(en("Samples per shader"), plan.samples.to_string()));
             if plan.stride > 1 {
                 facts.push(fact(
-                    "Sample interval",
-                    format!("{} dispatches", plan.stride),
+                    en("Sample interval"),
+                    said(en("{count} dispatches"), &[("count", &plan.stride.to_string())]),
                 ));
             }
         }
         facts.push(fact(
-            "Compute shaders",
+            en("Compute shaders"),
             settings
                 .shaders
                 .iter()
@@ -437,9 +440,9 @@ fn offer(
                 .join(", "),
         ));
     }
-    facts.push(fact("Profile", profile));
+    facts.push(fact(en("Profile"), profile));
     if bytes > 0 {
-        facts.push(fact("Download", disk_size(bytes as u64)));
+        facts.push(fact(en("Download"), disk_size(bytes as u64)));
     }
     let key = row.offer.id.to_string();
     let plan = plan_label(
@@ -450,15 +453,15 @@ fn offer(
             settings.probe(),
             settings.shaders.is_empty(),
         ) {
-            (true, _, _) => "Performance run",
-            (_, true, true) => "Device check",
-            _ => "Shader compilation",
+            (true, _, _) => en("Performance run"),
+            (_, true, true) => en("Device check"),
+            _ => en("Shader compilation"),
         },
     );
     let data = serde_json::to_value(settings).unwrap_or_default();
     let purpose = purpose(&data, variants, n);
     if !settings.collect.is_empty() {
-        facts.push(fact("Shares", collectors(&data)));
+        facts.push(fact(en("Shares"), collectors(&data)));
     }
     if let Some(plan) = &settings.radv {
         let count = plan
@@ -469,9 +472,9 @@ fn offer(
         facts.push(fact(
             "RADV",
             if count == 1 {
-                "One experimental driver".to_owned()
+                en("One experimental driver").to_owned()
             } else {
-                format!("{count} experimental drivers")
+                said(en("{count} experimental drivers"), &[("count", &count.to_string())])
             },
         ));
     }
@@ -479,7 +482,7 @@ fn offer(
         let label = point
             .name
             .clone()
-            .unwrap_or_else(|| format!("Stop {}", index + 1));
+            .unwrap_or_else(|| said(en("Stop {number}"), &[("number", &(index + 1).to_string())]));
         facts.push(fact(
             &label,
             reading_value(point.wait_ms as f64 / 1000., "s"),
@@ -489,24 +492,19 @@ fn offer(
         let label = shot
             .name
             .clone()
-            .unwrap_or_else(|| format!("Capture {}", index + 1));
+            .unwrap_or_else(|| said(en("Capture {number}"), &[("number", &(index + 1).to_string())]));
         facts.push(fact(
             &label,
             shot.crop.map_or_else(
-                || "Full frame".into(),
-                |[x, y, w, h]| format!("{w} × {h} at {x}, {y}"),
+                || en("Full frame").into(),
+                |[x, y, w, h]| said(en("{size} at {position}"), &[("size", &format!("{w} × {h}")), ("position", &format!("{x}, {y}"))]),
             ),
         ));
     }
     if !settings.metrics.is_empty() {
         facts.push(fact(
-            "Additional metrics",
-            settings
-                .metrics
-                .iter()
-                .map(|m| extra_label(&m.name))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            en("Additional metrics"),
+            lines(&settings.metrics.iter().map(|m| extra_label(&m.name)).collect::<Vec<_>>()),
         ));
     }
     RunOffer {
@@ -560,8 +558,8 @@ fn control_label(key: &str) -> String {
     static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     let controls = CATALOG.get_or_init(crate::settings::measurement::catalog);
     match key {
-        "experiments.kept_mb" => "Texture cache (MiB)".into(),
-        "display.frame_interval" => "Frame interval (ms)".into(),
+        "experiments.kept_mb" => en("Texture cache (MiB)").into(),
+        "display.frame_interval" => en("Frame interval (ms)").into(),
         _ => controls
             .get(key)
             .and_then(|c| c["title"].as_str())
@@ -580,15 +578,15 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
     let mut facts = Vec::new();
     let mut differences = Vec::new();
     for (key, title) in [
-        ("build", "Source"),
-        ("resolution", "Output"),
-        ("preset", "Preset"),
-        ("precompile", "Precompile"),
-        ("defaults", "Default settings"),
-        ("upscaler", "Upscaler"),
-        ("quality", "Quality"),
-        ("rt", "Ray tracing"),
-        ("fg", "Frame generation"),
+        ("build", en("Source")),
+        ("resolution", en("Output")),
+        ("preset", en("Preset")),
+        ("precompile", en("Precompile")),
+        ("defaults", en("Default settings")),
+        ("upscaler", en("Upscaler")),
+        ("quality", en("Quality")),
+        ("rt", en("Ray tracing")),
+        ("fg", en("Frame generation")),
     ] {
         if key == "fg" && !launches
             || key == "build" && builds.windows(2).all(|p| p[0] == p[1])
@@ -602,15 +600,15 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
             .iter()
             .enumerate()
             .map(|(i, config)| match (key, &config[key]) {
-                ("build", _) => format!(
-                    "Build {}",
-                    builds.get(i).and_then(Value::as_u64).unwrap_or(i as u64) + 1
-                ),
-                ("fg", Value::Null) => "Off".into(),
-                (_, Value::Null) => "Profile default".into(),
+                ("build", _) => {
+                    let build = builds.get(i).and_then(Value::as_u64).unwrap_or(i as u64) + 1;
+                    said(en("Build {build}"), &[("build", &build.to_string())])
+                }
+                ("fg", Value::Null) => en("Off").into(),
+                (_, Value::Null) => en("Profile default").into(),
                 (_, Value::Array(_)) => dimensions(&config[key]).unwrap_or_default(),
-                (_, Value::Bool(true)) => "On".into(),
-                (_, Value::Bool(false)) => "Off".into(),
+                (_, Value::Bool(true)) => en("On").into(),
+                (_, Value::Bool(false)) => en("Off").into(),
                 ("upscaler", v) if matches!(text(v), "fsr" | "xess" | "dlss" | "taa") => {
                     text(v).to_ascii_uppercase()
                 }
@@ -639,9 +637,9 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
                 .iter()
                 .map(|v| match &v[section][key] {
                     Value::String(t) => t.clone(),
-                    Value::Null if section == "parameters" => "Not set".into(),
-                    Value::Null if v["defaults"] == true => "Default".into(),
-                    Value::Null => "Profile default".into(),
+                    Value::Null if section == "parameters" => en("Not set").into(),
+                    Value::Null if v["defaults"] == true => en("Default").into(),
+                    Value::Null => en("Profile default").into(),
                     other => other.to_string(),
                 })
                 .collect::<Vec<_>>();
@@ -663,17 +661,17 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
             .len()
             == count
     {
-        facts.insert(0, fact(title, values.join("\n")));
+        facts.insert(0, fact(title, lines(values)));
         values
             .iter()
             .map(|v| match title.as_str() {
                 "Source" if count == 2 => if v == &values[0] {
-                    "Reference".into()
+                    en("Reference").into()
                 } else {
-                    "Experiment".into()
+                    en("Experiment").into()
                 },
-                "Ray tracing" => format!("RT {}", v.to_lowercase()),
-                "Frame generation" => format!("FG {}", v.to_lowercase()),
+                "Ray tracing" => said(en("RT {state}"), &[("state", &said(v, &[]).to_lowercase())]),
+                "Frame generation" => said(en("FG {state}"), &[("state", &said(v, &[]).to_lowercase())]),
                 _ => v.clone(),
             })
             .collect()
@@ -684,18 +682,18 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
                     .get(i)
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Setup {}", i + 1))
+                    .unwrap_or_else(|| said(en("Setup {number}"), &[("number", &(i + 1).to_string())]))
             })
             .collect();
         if let [(title, values)] = differences.as_slice()
             && values == &names
         {
-            facts.insert(0, fact(title, values.join("\n")));
+            facts.insert(0, fact(title, lines(values)));
         } else if !differences.is_empty() {
             for (i, name) in names.iter().enumerate() {
                 let changes = differences
                     .iter()
-                    .map(|(title, values)| format!("{title}: {}", values[i]))
+                    .map(|(title, values)| format!("{}: {}", said(title, &[]), said(&values[i], &[])))
                     .collect::<Vec<_>>();
                 facts.push(fact(name, changes.join("\n")));
             }
@@ -707,7 +705,7 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
 
 fn plan_order(names: &[String], order: &[usize]) -> Option<RunFact> {
     if names.len() <= 1 {
-        return (order.len() > 1).then(|| fact("Passes", order.len().to_string()));
+        return (order.len() > 1).then(|| fact(en("Passes"), order.len().to_string()));
     }
     if order.iter().copied().eq(0..names.len()) {
         return None;
@@ -715,15 +713,15 @@ fn plan_order(names: &[String], order: &[usize]) -> Option<RunFact> {
     let values = order
         .iter()
         .enumerate()
-        .filter_map(|(n, i)| names.get(*i).map(|name| format!("{}. {name}", n + 1)))
+        .filter_map(|(n, i)| names.get(*i).map(|name| format!("{}. {}", n + 1, said(name, &[]))))
         .collect::<Vec<_>>();
-    Some(fact("Pass order", values.join("\n")))
+    Some(fact(en("Pass order"), values.join("\n")))
 }
 fn setup(names: &[String], i: usize) -> String {
     names
         .get(i)
         .filter(|name| !name.is_empty())
-        .map_or_else(String::new, |name| format!("{name} "))
+        .map_or_else(String::new, |name| format!("{} ", said(name, &[])))
 }
 fn pass_label(names: &[String], pass: &Value, index: usize, count: usize) -> String {
     let name = setup(names, number(pass, "variant") as usize);
@@ -732,7 +730,7 @@ fn pass_label(names: &[String], pass: &Value, index: usize, count: usize) -> Str
     } else if names.len() == count {
         name.trim().into()
     } else {
-        format!("{name}Pass {}", index + 1)
+        format!("{name}{}", said(en("Pass {number}"), &[("number", &(index + 1).to_string())]))
     }
 }
 fn timestamp(row: &Value) -> String {
@@ -795,21 +793,21 @@ fn reading(row: &Value) -> String {
 }
 fn extra_label(key: &str) -> String {
     let words = match key {
-        "gpu.draw_ms" => "GPU time per draw".into(),
-        "fg.base" => "Base frames".into(),
-        "fg.paused" => "Base frames with generation paused".into(),
-        "fg.before" => "Generated frames before the cap".into(),
-        "fg.low" => "Generated frames while capped".into(),
-        "fg.low_base" => "Base frames while capped".into(),
-        "fg.after" => "Generated frames after the cap".into(),
-        "fg.after_base" => "Base frames after the cap".into(),
-        "cpu.frame_ms" => "CPU per frame".into(),
+        "gpu.draw_ms" => en("GPU time per draw").into(),
+        "fg.base" => en("Base frames").into(),
+        "fg.paused" => en("Base frames with generation paused").into(),
+        "fg.before" => en("Generated frames before the cap").into(),
+        "fg.low" => en("Generated frames while capped").into(),
+        "fg.low_base" => en("Base frames while capped").into(),
+        "fg.after" => en("Generated frames after the cap").into(),
+        "fg.after_base" => en("Base frames after the cap").into(),
+        "cpu.frame_ms" => en("CPU per frame").into(),
         "cpu.thread.io" => "CPU I/O".into(),
-        "prep.schedule_us" => "Scheduling and sizing".into(),
-        "prep.size_us" => "Sizing".into(),
-        "stream.record_us" => "Record uploads and copies".into(),
-        "stream.views_us" => "View creation time".into(),
-        "stream.views" => "Views created".into(),
+        "prep.schedule_us" => en("Scheduling and sizing").into(),
+        "prep.size_us" => en("Sizing").into(),
+        "stream.record_us" => en("Record uploads and copies").into(),
+        "stream.views_us" => en("View creation time").into(),
+        "stream.views" => en("Views created").into(),
         _ => key
             .trim_end_matches("_ns")
             .trim_end_matches("_us")
@@ -827,17 +825,24 @@ fn reading_value(value: f64, unit: &str) -> String {
         "s" if value >= 60. => elapsed(value.round() as u64),
         "count" if value.fract() == 0. => format!("{value:.0}"),
         "count" => format!("{value:.2}"),
-        "ms/draw" => format!("{value:.6} ms/draw"),
+        "ms/draw" => said(en("{time} ms/draw"), &[("time", &format!("{value:.6}"))]),
         "ms" | "s" if value < 0.1 => format!("{value:.3} {unit}"),
         _ => format!("{value:.2} {unit}"),
     }
+}
+fn mismatch(want: &str, actual: &str) -> String {
+    said(en("Requested {requested} but recorded {recorded}."), &[("requested", want), ("recorded", actual)])
+}
+/// How many of a whole, in words.
+fn part(some: impl ToString, whole: impl ToString) -> String {
+    said(en("{part} of {total}"), &[("part", &some.to_string()), ("total", &whole.to_string())])
 }
 fn output_mismatch(row: &Value) -> String {
     if let Some(pair) = row["output_mismatch"].as_array()
         && let [requested, recorded] = pair.as_slice()
         && let (Some(want), Some(actual)) = (dimensions(requested), dimensions(recorded))
     {
-        return format!("Requested {want} but recorded {actual}.");
+        return mismatch(&want, &actual);
     }
     if row["failure"].is_string() {
         return String::new();
@@ -861,7 +866,7 @@ fn output_mismatch(row: &Value) -> String {
                 )
             };
             let (want, actual) = (dimensions(want)?, dimensions(actual)?);
-            (want != actual).then(|| format!("Requested {want} but recorded {actual}."))
+            (want != actual).then(|| mismatch(&want, &actual))
         })
         .unwrap_or_default()
 }
@@ -923,7 +928,7 @@ fn pictures(row: &Value, names: &[String]) -> Vec<pengvin_gui::StudyShot> {
                     &spec["name"]
                         .as_str()
                         .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Capture {}", index + 1)),
+                        .unwrap_or_else(|| said(en("Capture {number}"), &[("number", &(index + 1).to_string())])),
                 );
             }
             shots.push(pengvin_gui::StudyShot {
@@ -1005,11 +1010,11 @@ fn result(row: &Value) -> RunResult {
         _ if row["supplemental"] == true
             || (outcome == "completed" && row["quality_issue"].is_string()) =>
         {
-            "Outside sample"
+            en("Outside sample")
         }
-        "completed" => "Completed",
-        "cancelled" => "Cancelled",
-        _ => "Failed",
+        "completed" => en("Completed"),
+        "cancelled" => en("Cancelled"),
+        _ => en("Failed"),
     };
     let hardware = &row["hardware"];
     let gpu = text(&hardware["gpu"]);
@@ -1021,27 +1026,27 @@ fn result(row: &Value) -> RunResult {
     let setup_name = |v: &Value| {
         names
             .get(number(v, "variant") as usize)
-            .map_or("", String::as_str)
+            .map_or_else(String::new, |name| said(name, &[]))
     };
     let shader_study = row["settings"]["scenario"] == "compilation";
     let incremental = row["settings"]["cache"] == "incremental";
     let mut conditions = Vec::new();
     if shader_study {
         conditions.push(fact("CPU", text(&hardware["cpu"])));
-        conditions.push(fact("Cache", capitalized(&row["settings"]["cache"])));
+        conditions.push(fact(en("Cache"), capitalized(&row["settings"]["cache"])));
     }
-    conditions.push(fact("Driver", text(&hardware["driver"])));
+    conditions.push(fact(en("Driver"), text(&hardware["driver"])));
     let mut facts = Vec::new();
     let stop = &row["stopped"];
     if stop.is_object() {
         let index = number(stop, "variant") as usize;
         if let Some(name) = names.get(index).filter(|s| !s.is_empty()) {
-            conditions.push(fact("Setup", name));
+            conditions.push(fact(en("Setup"), name));
         }
         if stop["stage"] == "benchmarking" {
-            conditions.push(fact("Pass", stop["step"].to_string()));
+            conditions.push(fact(en("Pass"), stop["step"].to_string()));
             if stop["diagnostic"] == true {
-                conditions.push(fact("Run", "Memory diagnostics"));
+                conditions.push(fact(en("Run"), en("Memory diagnostics")));
             }
             let compact = list(&row["traces"]).next().is_none();
             if let Ok(d) =
@@ -1054,38 +1059,38 @@ fn result(row: &Value) -> RunResult {
                     .filter(|label| *label != text(&row["failure"]))
                     .collect::<Vec<_>>();
                 if !issues.is_empty() {
-                    facts.push(fact("Other issues", issues.join("\n")));
+                    facts.push(fact(en("Other issues"), issues.join("\n")));
                 }
                 if d.last_segment.is_some() {
                     facts.push(fact(
-                        "Last segment",
+                        en("Last segment"),
                         capitalized(&stop["diagnosis"]["last_segment"]),
                     ));
                 }
                 facts.push(fact(
-                    "Time in pass",
+                    en("Time in pass"),
                     reading_value(d.elapsed_ms as f64 / 1000., "s"),
                 ));
-                facts.push(fact("Recorded frames", d.frames.to_string()));
+                facts.push(fact(en("Recorded frames"), d.frames.to_string()));
                 if compact && d.rejected > 0 {
-                    facts.push(fact("Rejected presents", d.rejected.to_string()));
+                    facts.push(fact(en("Rejected presents"), d.rejected.to_string()));
                 }
                 if compact && d.lost > 0 {
-                    facts.push(fact("Lost samples", d.lost.to_string()));
+                    facts.push(fact(en("Lost samples"), d.lost.to_string()));
                 }
             }
             if compact && let Some(end) = stop["end"].as_str().filter(|&v| v != "unknown") {
-                facts.push(fact("Route", capitalized(&Value::from(end))));
+                facts.push(fact(en("Route"), capitalized(&Value::from(end))));
             }
         }
         if let Some(code) = stop["exit_code"].as_i64() {
-            facts.push(fact("Exit code", code.to_string()));
+            facts.push(fact(en("Exit code"), code.to_string()));
         }
         let log = &row["build_log"];
         if let Some(signal) = log["signal"].as_i64() {
-            facts.push(fact("Signal", signal.to_string()));
+            facts.push(fact(en("Signal"), signal.to_string()));
         }
-        for (key, label) in [("stdout", "Compiler output"), ("stderr", "Build messages")] {
+        for (key, label) in [("stdout", en("Compiler output")), ("stderr", en("Build messages"))] {
             let output = text(&log[key]);
             let latest = output
                 .lines()
@@ -1119,22 +1124,22 @@ fn result(row: &Value) -> RunResult {
         let id = prefix(pass);
         if observed.insert(pass["variant"].as_u64()) {
             let settings = &pass["settings"];
-            for (key, title) in [("output", "Output"), ("render", "Render")] {
+            for (key, title) in [("output", en("Output")), ("render", en("Render"))] {
                 if let Some(d) = dimensions(&settings[key]) {
                     if key == "output" && id.trim() == d {
                         continue;
                     }
-                    conditions.push(fact(&format!("{id}{title}"), d));
+                    conditions.push(fact(&format!("{id}{}", said(title, &[])), d));
                 }
             }
             for (key, title) in [
-                ("upscaler", "Upscaler"),
-                ("preset", "Graphics preset"),
-                ("fg", "Frame generation"),
+                ("upscaler", en("Upscaler")),
+                ("preset", en("Graphics preset")),
+                ("fg", en("Frame generation")),
             ] {
                 let name = label(&settings[key]);
                 if !name.is_empty() && name != id.trim() {
-                    conditions.push(fact(&format!("{id}{title}"), name));
+                    conditions.push(fact(&format!("{id}{}", said(title, &[])), name));
                 }
             }
         }
@@ -1156,14 +1161,14 @@ fn result(row: &Value) -> RunResult {
             let reading = if draws {
                 timeline.and_then(|t| t["draw_ms"].as_f64())
                     .map(|n| reading_value(n, "ms/draw"))
-                    .unwrap_or_else(|| "No samples".into())
+                    .unwrap_or_else(|| en("No samples").into())
             } else if pass["complete"] == false || pass["ready"] == false {
-                "Incomplete".into()
+                en("Incomplete").into()
             } else if kind == "Device initialization" {
                 pass["probes"][0]["micros"]
                     .as_f64()
                     .map(|n| reading_value(n / 1000., "ms"))
-                    .unwrap_or_else(|| "Not completed".into())
+                    .unwrap_or_else(|| en("Not completed").into())
             } else if passes == 0 {
                 ms(&pass["millis"]).unwrap_or_default()
             } else if kind == "First launch" {
@@ -1189,8 +1194,8 @@ fn result(row: &Value) -> RunResult {
                 graph_index,
                 setup: s(id.trim()),
                 role: s(match (configs.len().max(names.len()), pass["variant"].as_u64()) {
-                    (2.., Some(0)) => "Reference",
-                    (2.., Some(_)) => "Experiment",
+                    (2.., Some(0)) => en("Reference"),
+                    (2.., Some(_)) => en("Experiment"),
                     _ => "",
                 }),
                 initial: incremental && i == 0,
@@ -1211,7 +1216,7 @@ fn result(row: &Value) -> RunResult {
                 duration: s(duration),
             });
         } else if !duration.is_empty() {
-            conditions.push(fact("Measured", duration));
+            conditions.push(fact(en("Measured"), duration));
         }
     }
     for (i, t) in list(&row["traces"]).enumerate() {
@@ -1219,47 +1224,45 @@ fn result(row: &Value) -> RunResult {
         if t["diagnostic"] == true || t["end"] != "completed" {
             facts.push(fact(
                 &format!(
-                    "{id}{} {}",
-                    if t["diagnostic"] == true {
-                        "Diagnostic"
-                    } else {
-                        "Route"
-                    },
-                    i + 1
+                    "{id}{}",
+                    said(
+                        if t["diagnostic"] == true { en("Diagnostic {number}") } else { en("Route {number}") },
+                        &[("number", &(i + 1).to_string())]
+                    )
                 ),
                 capitalized(&t["end"]),
             ));
         }
         if let Some(n) = t["camera_checks"].as_u64().filter(|n| *n > 0) {
-            facts.push(fact(&format!("{id}Camera checks"), n.to_string()));
+            facts.push(fact(&format!("{id}{}", said(en("Camera checks"), &[])), n.to_string()));
         }
         if let Some(n) = t["dispatch_deciles"].as_u64() {
             facts.push(fact(
-                &format!("{id}Route sections with shader samples"),
-                format!("{n} of 10"),
+                &format!("{id}{}", said(en("Route sections with shader samples"), &[])),
+                part(n, 10),
             ));
         }
         for change in list(&t["output_changes"]) {
             if let (Some(us), Some(size)) = (change[0].as_u64(), dimensions(&change[1])) {
                 facts.push(fact(
-                    &format!("{id}Output at {:.2} s", us as f64 / 1e6),
+                    &format!("{id}{}", said(en("Output at {seconds} s"), &[("seconds", &format!("{:.2}", us as f64 / 1e6))])),
                     size,
                 ));
             }
         }
         if let Some(n) = t["driver_writes_bytes"].as_u64() {
-            facts.push(fact(&format!("{id}Driver cache writes"), disk_size(n)));
+            facts.push(fact(&format!("{id}{}", said(en("Driver cache writes"), &[])), disk_size(n)));
         }
         for (k, name) in [
-            ("lost", "Lost samples"),
-            ("missing_gpu", "Missing queries"),
-            ("omitted", "Omitted samples"),
-            ("urgent", "Urgent compiles"),
-            ("rejected", "Rejected presents"),
-            ("changed_pixels", "Pixels vs first setup"),
+            ("lost", en("Lost samples")),
+            ("missing_gpu", en("Missing queries")),
+            ("omitted", en("Omitted samples")),
+            ("urgent", en("Urgent compiles")),
+            ("rejected", en("Rejected presents")),
+            ("changed_pixels", en("Pixels vs first setup")),
         ] {
             if let Some(n) = t[k].as_u64().filter(|n| *n > 0 || k == "changed_pixels") {
-                facts.push(fact(&format!("{id}{name}"), n.to_string()));
+                facts.push(fact(&format!("{id}{}", said(name, &[])), n.to_string()));
             }
         }
     }
@@ -1267,62 +1270,59 @@ fn result(row: &Value) -> RunResult {
         let id = prefix(pass);
         for (idx, capture) in list(&pass["pictures"]).enumerate() {
             let description = if capture["area"].is_null() {
-                format!(
-                    "Crop outside {}",
-                    dimensions(&capture["source"]).unwrap_or_default()
-                )
+                said(en("Crop outside {size}"), &[("size", &dimensions(&capture["source"]).unwrap_or_default())])
             } else if capture["rgb"].is_null() {
-                "Exceeded the capture size limit".to_owned()
+                en("Exceeded the capture size limit").to_owned()
             } else {
                 format!("{} × {}", capture["area"][2], capture["area"][3])
             };
-            facts.push(fact(&format!("{id}Capture {}", idx + 1), description));
+            facts.push(fact(&format!("{id}{}", said(en("Capture {number}"), &[("number", &(idx + 1).to_string())])), description));
         }
         if pass["driver_changed"] == true {
             facts.push(fact(
-                &format!("{id}Driver changed"),
+                &format!("{id}{}", said(en("Driver changed"), &[])),
                 text(&pass["settings"]["driver"]),
             ));
         }
         if pass["retained"].is_number() && pass["retained"] != pass["samples"] {
             facts.push(fact(
-                &format!("{id}Frames in inspector"),
-                format!("{} of {}", pass["retained"], pass["samples"]),
+                &format!("{id}{}", said(en("Frames in inspector"), &[])),
+                part(&pass["retained"], &pass["samples"]),
             ));
         }
         if number(pass, "samples") > 0 && passes == 1 {
-            conditions.push(fact("Frame times", pass["samples"].to_string()));
+            conditions.push(fact(en("Frame times"), pass["samples"].to_string()));
         } else if pass["samples"] == 0 && collects(&row["settings"], "frames") {
-            facts.push(fact(&format!("{id}Frames"), "No samples"));
+            facts.push(fact(&format!("{id}{}", said(en("Frames"), &[])), en("No samples")));
         }
     }
     for m in list(metrics) {
         let id = prefix(m);
         for shader in list(&m["programs"]) {
-            let key = format!("{id}Compute {}", shader["index"]);
+            let key = format!("{id}{}", said(en("Compute {number}"), &[("number", &shader["index"].to_string())]));
             if let Some(paths) = shader["paths"].as_object() {
                 for (kind, n) in paths {
                     facts.push(fact(&format!("{key} {kind}"), n.to_string()));
                 }
             }
             if let Some(us) = shader["median_us"].as_f64() {
-                facts.push(fact(&format!("{key} median"), format!("{us:.3} µs")));
+                facts.push(fact(&said(en("{shader} median"), &[("shader", &key)]), format!("{us:.3} µs")));
                 facts.push(fact(&format!("{key} P95"), value(&shader["p95_us"], "µs")));
                 facts.push(fact(
-                    &format!("{key} dispatches"),
+                    &said(en("{shader} dispatches"), &[("shader", &key)]),
                     shader["samples"].to_string(),
                 ));
             } else {
-                facts.push(fact(&key, "No GPU samples"));
+                facts.push(fact(&key, en("No GPU samples")));
             }
         }
-        for (key, measure, unit) in [("startup", "Startup", "s"), ("fps", "Average", "FPS")] {
+        for (key, measure, unit) in [("startup", en("Startup"), "s"), ("fps", en("Average"), "FPS")] {
             if list(&m[format!("{key}_values")]).count() <= 1 {
                 continue;
             }
             let mad = &m[format!("{key}_mad")];
             if mad.is_number() {
-                facts.push(fact(&format!("{id}{measure} MAD"), value(mad, unit)));
+                facts.push(fact(&format!("{id}{}", said(en("{measure} MAD"), &[("measure", &said(measure, &[]))])), value(mad, unit)));
             }
         }
     }
@@ -1334,18 +1334,18 @@ fn result(row: &Value) -> RunResult {
             prefix(prep)
         };
         if passes > 0 && prep["reused"] == true {
-            facts.push(fact(&format!("{id}Shader cache"), "Reused"));
+            facts.push(fact(&format!("{id}{}", said(en("Shader cache"), &[])), en("Reused")));
         }
         if let Some(n) = prep["driver_base_bytes"].as_u64() {
-            facts.push(fact(&format!("{id}Driver cache before"), disk_size(n)));
+            facts.push(fact(&format!("{id}{}", said(en("Driver cache before"), &[])), disk_size(n)));
         }
         if let Some(n) = prep["driver_result_bytes"].as_u64() {
             let phase = if prep["overlay"] == true {
-                "overlay"
+                en("Driver cache overlay")
             } else {
-                "after"
+                en("Driver cache after")
             };
-            facts.push(fact(&format!("{id}Driver cache {phase}"), disk_size(n)));
+            facts.push(fact(&format!("{id}{}", said(phase, &[])), disk_size(n)));
         }
         for probe in list(&prep["probes"]) {
             if probe["index"].is_null()
@@ -1356,11 +1356,11 @@ fn result(row: &Value) -> RunResult {
             }
             let key = probe["index"]
                 .as_u64()
-                .map_or_else(|| "Device".to_owned(), |n| format!("Compute {n}"));
+                .map_or_else(|| said(en("Device"), &[]), |n| said(en("Compute {number}"), &[("number", &n.to_string())]));
             facts.push(fact(
                 &format!("{id}{key}"),
                 probe["micros"].as_u64().map_or_else(
-                    || "Not completed".into(),
+                    || en("Not completed").into(),
                     |n| format!("{:.2} ms", n as f64 / 1000.),
                 ),
             ));
@@ -1369,18 +1369,18 @@ fn result(row: &Value) -> RunResult {
     for sample in list(&row["owners"]) {
         let v = prefix(sample);
         for (pair, name) in list(&sample["peak"]).zip([
-            "Title committed",
-            "Title pages",
-            "Title resources",
-            "Images",
+            en("Title committed"),
+            en("Title pages"),
+            en("Title resources"),
+            en("Images"),
             "PengVIn",
-            "Driver",
-            "Image allocations",
-            "Image reserve",
+            en("Driver"),
+            en("Image allocations"),
+            en("Image reserve"),
         ]) {
             for (i, place) in ["VRAM", "RAM"].iter().enumerate() {
                 if pair[i].as_u64().is_some_and(|n| n > 0) {
-                    facts.push(fact(&format!("{v}{name} {place}"), memory(&pair[i])));
+                    facts.push(fact(&format!("{v}{} {place}", said(name, &[])), memory(&pair[i])));
                 }
             }
         }
@@ -1402,7 +1402,7 @@ fn result(row: &Value) -> RunResult {
                     .any(|t| t["configuration"].get(key).is_some_and(|v| v != value));
                 if (requested.is_some() || differs) && printed.insert((index, key, text(value))) {
                     conditions.push(fact(
-                        &format!("{}{}", prefix(pass), control_label(key)),
+                        &format!("{}{}", prefix(pass), said(&control_label(key), &[])),
                         text(value),
                     ));
                 }
@@ -1411,8 +1411,8 @@ fn result(row: &Value) -> RunResult {
         let total = number(pass, "metric_samples");
         if total > 0 {
             facts.push(fact(
-                &format!("{}Metric samples retained", prefix(pass)),
-                format!("{} of {total}", number(pass, "metric_retained")),
+                &format!("{}{}", prefix(pass), said(en("Metric samples retained"), &[])),
+                part(number(pass, "metric_retained"), total),
             ));
         }
         let dropped = pass["dropped"]
@@ -1421,7 +1421,7 @@ fn result(row: &Value) -> RunResult {
             .unwrap_or(0);
         if dropped > 0 {
             facts.push(fact(
-                &format!("{}Samples omitted", prefix(pass)),
+                &format!("{}{}", prefix(pass), said(en("Samples omitted"), &[])),
                 dropped.to_string(),
             ));
         }
@@ -1448,13 +1448,13 @@ fn result(row: &Value) -> RunResult {
     row_view.trial_tail = s(if trials.iter().all(|t| t.tail.is_empty()) {
         ""
     } else if draws {
-        "P95 GPU time"
+        en("P95 GPU time")
     } else if frame_times {
         "P99"
     } else {
-        "1% low"
+        en("1% low")
     });
-    row_view.trial_title = s(if draws { "Median GPU time" } else if shader_study { "Preparation" } else if kind == "First launch" { "First launch" } else if frame_times { "Median frame" } else if !row_view.trial_tail.is_empty() { "Average" } else { "Result" });
+    row_view.trial_title = s(if draws { en("Median GPU time") } else if shader_study { en("Preparation") } else if kind == "First launch" { en("First launch") } else if frame_times { en("Median frame") } else if !row_view.trial_tail.is_empty() { en("Average") } else { en("Result") });
     row_view.repeated = planned > configs.len().max(variants).max(1);
     row_view.draws = draws;
     row_view.trial_duration = trials.iter().any(|t| !t.duration.is_empty());
@@ -1472,11 +1472,11 @@ fn result(row: &Value) -> RunResult {
     }
     row_view.review = row["upload"] == 4;
     row_view.note = s(match row["upload"].as_i64() {
-        Some(4) => "Screenshots waiting for review",
+        Some(4) => en("Screenshots waiting for review"),
         upload => row["failure"].as_str().unwrap_or(match upload {
-            Some(1) => "Waiting to send result",
-            Some(2) => "Reservation expired. Result kept here.",
-            Some(5) => "Not sent",
+            Some(1) => en("Waiting to send result"),
+            Some(2) => en("Reservation expired. Result kept here."),
+            Some(5) => en("Not sent"),
             _ => "",
         }),
     });
@@ -1553,11 +1553,11 @@ fn result(row: &Value) -> RunResult {
     row_view
 }
 fn phases(compile: bool, device: bool, startup: bool) -> ModelRc<SharedString> {
-    let mut steps = vec![s("Build"), s(if device { "Vulkan" } else { "Shaders" })];
+    let mut steps = vec![s(en("Build")), s(if device { "Vulkan" } else { en("Shaders") })];
     if !compile && !device {
-        steps.push(s(if startup { "Launch" } else { "Benchmark" }));
+        steps.push(s(if startup { en("Launch") } else { en("Benchmark") }));
     }
-    steps.push(s("Results"));
+    steps.push(s(en("Results")));
     model(steps)
 }
 fn step(stage: Stage, short: bool) -> i32 {
@@ -1577,16 +1577,16 @@ fn versions(stage: Stage, mode: Mode, device: bool) -> bool {
 }
 fn status(stage: Stage, device: bool) -> &'static str {
     if device && stage == Stage::PreparingShaders {
-        "Initializing Vulkan"
+        en("Initializing Vulkan")
     } else {
         stage.label()
     }
 }
 fn shader_stats(compiled: u64, cached: u64, failed: u64) -> ModelRc<RunFact> {
     model(vec![
-        fact("Compiled", compiled.to_string()),
-        fact("Cached", cached.to_string()),
-        fact("Failed", failed.to_string()),
+        fact(en("Compiled"), compiled.to_string()),
+        fact(en("Cached"), cached.to_string()),
+        fact(en("Failed"), failed.to_string()),
     ])
 }
 fn frame_status(frames: Option<FrameProgress>) -> FrameStatus {
@@ -1613,15 +1613,6 @@ fn elapsed(seconds: u64) -> String {
         )
     } else {
         format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-fn age(seconds: i32) -> String {
-    match seconds {
-        0 => "just now".into(),
-        1..60 => format!("{seconds}s ago"),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86400 => format!("{}h {}m ago", seconds / 3600, seconds / 60 % 60),
-        _ => format!("{}d ago", seconds / 86400),
     }
 }
 impl App {
@@ -1695,7 +1686,6 @@ impl App {
             });
         let ui = self.ui.global::<ExperimentViews>();
         ui.on_clock(|seconds| s(elapsed(seconds.max(0) as u64)));
-        ui.on_age(|seconds| s(age(seconds.max(0))));
         ui.on_estimate(|seconds| s(estimate(seconds.max(0) as u64)));
         ui.on_index(index);
         ui.on_pick(|rows, key| {
@@ -1786,31 +1776,31 @@ impl App {
         let per_version = versions(progress.stage, progress.mode, device);
         session.held = false;
         session.can_pause = per_version && step == 1;
-        let unit = if per_version {
-            "Version"
-        } else {
-            "Pass"
-        };
-        steps.pass = s(if total > 1 && pass > 0 {
-            format!("{unit} {pass} of {total}")
-        } else {
-            String::new()
+        steps.pass = s(match (total > 1 && pass > 0, per_version) {
+            (false, _) => "",
+            (true, true) => en("Version {pass} of {total}"),
+            (true, false) => en("Pass {pass} of {total}"),
         });
+        steps.pass_number = pass as i32;
+        steps.pass_total = total as i32;
         steps.eta = s("");
         steps.count = s("");
         steps.fraction = steps.frames.permille.max(0) as f32 / 1000.;
         steps.shader_stats = Default::default();
         if let Some(Tasks::Shaders(p)) = tasks {
             steps.shader_stats = shader_stats(p.compiled, p.cached, p.failed);
-            steps.count = s(format!("{} of {} shaders", p.done, p.total));
+            steps.count = s(en("{done} of {total} shaders"));
+            (steps.count_done, steps.count_total) = (p.done as i32, p.total as i32);
             steps.fraction = p.done as f32 / p.total as f32;
             if let Some(view) = self.experiment_shaders.borrow_mut().update(p) {
                 steps.eta = s(view.time);
+                steps.eta_time = s(view.clock);
             }
         } else {
             *self.experiment_shaders.borrow_mut() = Default::default();
             if let Some(Tasks::Build(done)) = tasks {
-                steps.count = s(format!("{done} build artifacts"));
+                steps.count = s(en("{done} build artifacts"));
+                steps.count_done = done as i32;
             }
         }
         session.running = true;
@@ -1847,7 +1837,7 @@ impl App {
                     .map(|loaded| &loaded.resolved.settings.display);
                 let rows: Vec<_> = offers
                     .iter()
-                    .map(|row| offer(row, &gpu, profile.as_deref().unwrap_or("Default"), display))
+                    .map(|row| offer(row, &gpu, profile.as_deref().unwrap_or(en("Default")), display))
                     .collect();
                 ui.set_experiments(model(rows));
                 ui.set_ready(true);
@@ -1881,7 +1871,7 @@ impl App {
                 ui.set_session(RunStatus {
                     held: true,
                     stopping: false,
-                    status: s("Paused"),
+                    status: s(en("Paused")),
                     ..ui.get_session()
                 });
                 ui.set_steps(RunSteps {
@@ -1898,7 +1888,7 @@ impl App {
                     automatic: session.automatic,
                     until: session.until,
                     status: s(if matches!(event, Event::Paused) {
-                        "Paused while you play"
+                        en("Paused while you play")
                     } else {
                         ""
                     }),
@@ -1947,7 +1937,7 @@ impl App {
             [one] => state.gpus.iter().position(|card| (card.vendor, card.device) == *one).map_or(0, |i| i + 1),
             _ => 0,
         };
-        ui.set_cards(model(std::iter::once("All cards".to_string()).chain(labels.iter().cloned()).map(s).collect()));
+        ui.set_cards(model(std::iter::once(en("All cards").to_string()).chain(labels.iter().cloned()).map(s).collect()));
         ui.set_card(i32::try_from(index).unwrap_or(0));
     }
     /// After another card is picked: lists the experiments again for that card, unless a run is under way.
@@ -1978,7 +1968,7 @@ impl App {
                 || (clear && !ui.get_cache_present()) { return; }
             ui.set_cache_busy(true);
             ui.set_cache_present(false);
-            ui.set_cache_status(s(if clear { "Clearing cache…" } else { "Measuring cache…" }));
+            ui.set_cache_status(s(if clear { en("Clearing cache…") } else { en("Measuring cache…") }));
             std::thread::spawn(move || {
                 let result = if clear {
                     pengvin_experiments::clear_cache().and_then(|_| pengvin_experiments::cache_size())
@@ -1990,8 +1980,8 @@ impl App {
                     ui.set_cache_busy(false);
                     ui.set_cache_present(matches!(result, Ok(n) if n > 0));
                     ui.set_cache_status(s(match result {
-                        Ok(0) if clear => "Cache cleared".to_string(),
-                        Ok(0) => "Cache is empty".to_string(),
+                        Ok(0) if clear => en("Cache cleared").to_string(),
+                        Ok(0) => en("Cache is empty").to_string(),
                         Ok(n) => disk_size(n),
                         Err(error) => error.to_string(),
                     }));
@@ -2238,25 +2228,25 @@ fn number(row: &Value, key: &str) -> i64 {
 }
 
 const METRICS: &[(&str, &str, &str)] = &[
-    ("device_ms", "Device time", "ms"),
-    ("dispatch_us", "Dispatch time", "µs"),
-    ("median_ms", "Median frame", "ms"),
-    ("p99", "P99 frame time", "ms"),
-    ("p999", "P99.9 frame time", "ms"),
-    ("max_ms", "Longest frame", "ms"),
-    ("fps", "Average FPS", "FPS"),
-    ("low1", "1% low", "FPS"),
-    ("low01", "0.1% low", "FPS"),
-    ("vram", "Peak VRAM", "GiB"),
-    ("ram", "Peak RAM", "GiB"),
-    ("startup", "Startup time", "s"),
-    ("preparation", "Shader preparation", "s"),
-    ("preparation_mad", "Preparation MAD", "s"),
-    ("shader_ram", "Peak shader RAM", "GiB"),
-    ("compiled", "Compiled", "count"),
-    ("cached", "Cached", "count"),
-    ("failed", "Failed", "count"),
-    ("urgent", "Urgent compiles", "count"),
+    ("device_ms", en("Device time"), "ms"),
+    ("dispatch_us", en("Dispatch time"), "µs"),
+    ("median_ms", en("Median frame"), "ms"),
+    ("p99", en("P99 frame time"), "ms"),
+    ("p999", en("P99.9 frame time"), "ms"),
+    ("max_ms", en("Longest frame"), "ms"),
+    ("fps", en("Average FPS"), "FPS"),
+    ("low1", en("1% low"), "FPS"),
+    ("low01", en("0.1% low"), "FPS"),
+    ("vram", en("Peak VRAM"), "GiB"),
+    ("ram", en("Peak RAM"), "GiB"),
+    ("startup", en("Startup time"), "s"),
+    ("preparation", en("Shader preparation"), "s"),
+    ("preparation_mad", en("Preparation MAD"), "s"),
+    ("shader_ram", en("Peak shader RAM"), "GiB"),
+    ("compiled", en("Compiled"), "count"),
+    ("cached", en("Cached"), "count"),
+    ("failed", en("Failed"), "count"),
+    ("urgent", en("Urgent compiles"), "count"),
 ];
 fn metric_name(
     key: &str,
@@ -2265,14 +2255,14 @@ fn metric_name(
     incremental: bool,
 ) -> &'static str {
     match key {
-        "preparation_mad" if incremental => "Update MAD",
-        "preparation" if repeated && incremental => "Median update",
-        "preparation" if incremental => "Cache update",
-        "preparation" if repeated => "Median preparation",
-        "compiled" if repeated => "Compiled per pass",
-        "cached" if repeated => "Cached per pass",
-        "failed" if repeated => "Failures per pass",
-        "fps" if repeated => "Median FPS",
+        "preparation_mad" if incremental => en("Update MAD"),
+        "preparation" if repeated && incremental => en("Median update"),
+        "preparation" if incremental => en("Cache update"),
+        "preparation" if repeated => en("Median preparation"),
+        "compiled" if repeated => en("Compiled per pass"),
+        "cached" if repeated => en("Cached per pass"),
+        "failed" if repeated => en("Failures per pass"),
+        "fps" if repeated => en("Median FPS"),
         _ => default,
     }
 }
@@ -2424,7 +2414,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
                             reading: s(display(v)),
                             absolute: s(absolute),
                             change: s(if i == reference && base != MISSING {
-                                "Reference".to_owned()
+                                en("Reference").to_owned()
                             } else {
                                 delta
                             }),
@@ -2434,7 +2424,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
             );
         } else if row.counted {
             row.detail = if base == MISSING {
-                s("Not recorded")
+                s(en("Not recorded"))
             } else {
                 s(display(base))
             };
@@ -2456,12 +2446,8 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
                     .map(|r| selected(r, k, i))
                     .filter(|v| *v != MISSING);
                 let n = values.clone().count();
-                let label = if count > 1 { name.as_str() } else { "Median" };
-                let label = if n != sample.len() {
-                    format!("{label} ({n})")
-                } else {
-                    label.to_owned()
-                };
+                let label = if count > 1 { name.to_string() } else { said(en("Median"), &[]) };
+                let label = if n != sample.len() { format!("{label} ({n})") } else { label };
                 fact(&label, display(middle(values)))
             })
             .collect(),
@@ -2480,10 +2466,10 @@ fn admin_run(row: &Value) -> AdminRun {
     let gpu = text(&row["gpu"]);
     let outcome = text(&row["outcome"]);
     let detail: String = match outcome {
-        "supplemental" => "Outside sample".into(),
-        "completed" => "Completed".into(),
-        "cancelled" => "Cancelled".into(),
-        _ => row["failure"].as_str().unwrap_or("Failed").into(),
+        "supplemental" => en("Outside sample").into(),
+        "completed" => en("Completed").into(),
+        "cancelled" => en("Cancelled").into(),
+        _ => row["failure"].as_str().unwrap_or(en("Failed")).into(),
     };
     let at = timestamp(row);
     let search = format!(
@@ -2532,9 +2518,9 @@ fn admin_run(row: &Value) -> AdminRun {
 fn plan_label(variants: usize, passes: usize, single: &str) -> String {
     match (variants, passes) {
         (1, 1) => single.into(),
-        (1, n) => format!("{n} passes"),
-        (v, n) if v == n => format!("{v} setups"),
-        (v, n) => format!("{v} setups over {n} passes"),
+        (1, n) => said(en("{count} passes"), &[("count", &n.to_string())]),
+        (v, n) if v == n => said(en("{count} setups"), &[("count", &v.to_string())]),
+        (v, n) => said(en("{setups} setups over {passes} passes"), &[("setups", &v.to_string()), ("passes", &n.to_string())]),
     }
 }
 
@@ -2542,24 +2528,24 @@ fn plan_facts(row: &Value) -> Vec<RunFact> {
     let mut facts = Vec::new();
     let filter = &row["filter"];
     for (key, title, unit) in [
-        ("min_vram_gb", "Min VRAM", " GB"),
-        ("min_ram_gb", "Min RAM", " GB"),
-        ("min_cores", "Min cores", ""),
-        ("min_threads", "Min threads", ""),
-        ("min_pcie_lanes", "PCIe lanes", ""),
-        ("min_pcie_gt", "PCIe speed", " GT/s"),
-        ("sockets", "Sockets", ""),
+        ("min_vram_gb", en("Min VRAM"), " GB"),
+        ("min_ram_gb", en("Min RAM"), " GB"),
+        ("min_cores", en("Min cores"), ""),
+        ("min_threads", en("Min threads"), ""),
+        ("min_pcie_lanes", en("PCIe lanes"), ""),
+        ("min_pcie_gt", en("PCIe speed"), " GT/s"),
+        ("sockets", en("Sockets"), ""),
     ] {
         if let Some(n) = filter[key].as_u64().filter(|n| *n > 0) {
             facts.push(fact(title, format!("{n}{unit}")));
         }
     }
     if let Some(vendor) = filter["vendor"].as_str().filter(|v| !v.is_empty()) {
-        facts.push(fact("Vendor", vendor.to_uppercase()));
+        facts.push(fact(en("Vendor"), vendor.to_uppercase()));
     }
     for (key, title) in [
-        ("gpu_model", "GPU model"),
-        ("driver", "Driver"),
+        ("gpu_model", en("GPU model")),
+        ("driver", en("Driver")),
         ("cpu", "CPU"),
     ] {
         if !text(&filter[key]).is_empty() {
@@ -2567,14 +2553,14 @@ fn plan_facts(row: &Value) -> Vec<RunFact> {
         }
     }
     if let Some(enabled) = filter["rebar"].as_bool() {
-        facts.push(fact("Resizable BAR", if enabled { "On" } else { "Off" }));
+        facts.push(fact(en("Resizable BAR"), if enabled { en("On") } else { en("Off") }));
     }
     for (key, title) in [
-        ("architectures", "Architecture"),
-        ("devices", "Device IDs"),
-        ("extensions", "Extensions"),
-        ("machines", "Machines"),
-        ("distribution", "Distribution"),
+        ("architectures", en("Architecture")),
+        ("devices", en("Device IDs")),
+        ("extensions", en("Extensions")),
+        ("machines", en("Machines")),
+        ("distribution", en("Distribution")),
     ] {
         let value = &filter[key];
         if value.as_array().is_some_and(|a| !a.is_empty())
@@ -2596,15 +2582,15 @@ fn plan_facts(row: &Value) -> Vec<RunFact> {
         }
     }
     if let Some(limit) = row["per_gpu"].as_u64() {
-        facts.push(fact("Per GPU", limit.to_string()));
+        facts.push(fact(en("Per GPU"), limit.to_string()));
     }
     let settings = &row["settings"];
     if settings["scenario"] != "device" {
-        facts.push(fact("Cache", capitalized(&settings["cache"])));
+        facts.push(fact(en("Cache"), capitalized(&settings["cache"])));
     }
     if list(&settings["shaders"]).next().is_some() {
         facts.push(fact(
-            "Shaders",
+            en("Shaders"),
             list(&settings["shaders"])
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -2625,18 +2611,18 @@ fn admin_experiment(
     let running = activity.iter().filter(|a| a.running).count() as i32;
     let reserved = (number(row, "running") as i32 - running).max(0);
     let state = match text(&row["state"]) {
-        "completed" => "Completed",
-        "closed" => "Closed",
-        "expired" => "Expired",
-        "unsigned" => "Unsigned",
-        _ if running > 0 => "Running",
-        _ if reserved > 0 => "Reserved",
-        _ => "Waiting",
+        "completed" => en("Completed"),
+        "closed" => en("Closed"),
+        "expired" => en("Expired"),
+        "unsigned" => en("Unsigned"),
+        _ if running > 0 => en("Running"),
+        _ if reserved > 0 => en("Reserved"),
+        _ => en("Waiting"),
     };
     let priority = match number(row, "priority").cmp(&0) {
-        std::cmp::Ordering::Greater => "High",
-        std::cmp::Ordering::Less => "Low",
-        _ => "Normal",
+        std::cmp::Ordering::Greater => en("High"),
+        std::cmp::Ordering::Less => en("Low"),
+        _ => en("Normal"),
     };
     let done = number(row, "done") as i32;
     let target = number(row, "target") as i32;
@@ -2646,15 +2632,15 @@ fn admin_experiment(
         String::new()
     } else if eligible.is_empty() {
         if running + reserved > 0 {
-            "No other compatible machines online.".into()
+            en("No other compatible machines online.").into()
         } else {
-            "No compatible machines online.".into()
+            en("No compatible machines online.").into()
         }
     } else if eligible.iter().all(|m| !m.experiment.is_empty()) {
         if eligible.len() == 1 {
-            "The only compatible machine is busy.".into()
+            en("The only compatible machine is busy.").into()
         } else {
-            "All compatible machines are busy.".into()
+            en("All compatible machines are busy.").into()
         }
     } else {
         String::new()
@@ -2711,20 +2697,20 @@ fn admin_experiment(
     let mut facts = plan_facts(row);
     facts.extend(config);
     if !open {
-        facts.push(fact("Requested", quantity(target, "machine")));
+        facts.push(fact(en("Requested"), if target == 1 { said(en("1 machine"), &[]) } else { said(en("{count} machines"), &[("count", &target.to_string())]) }));
     }
     if incremental
         && let Some(seed) = row["order"][0].as_u64().and_then(|v| names.get(v as usize))
         && !seed.is_empty()
     {
-        facts.push(fact("Initial cache", seed));
+        facts.push(fact(en("Initial cache"), seed));
     }
     if !device && !compilation && list(&settings["collect"]).next().is_some() {
-        facts.push(fact("Measures", collectors(settings)));
+        facts.push(fact(en("Measures"), collectors(settings)));
     }
     let protocol = number(row, "min_protocol");
     if protocol > 0 {
-        facts.push(fact("Min protocol", format!("v{protocol}")));
+        facts.push(fact(en("Min protocol"), format!("v{protocol}")));
     }
     let plan = plan_label(variants, number(row, "passes") as usize, category(settings));
     let order = list(&row["order"])
@@ -2737,7 +2723,7 @@ fn admin_experiment(
         facts.insert(0, sequence);
     }
     if !device && !compilation {
-        facts.insert(0, fact("Route", readable(scenario)));
+        facts.insert(0, fact(en("Route"), readable(scenario)));
     }
     let key = row["id"].to_string();
     let title = text(&row["title"]);
@@ -2816,11 +2802,11 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
     let stage = if running {
         status(phase, device)
     } else if id.is_some() {
-        "Reserved"
+        en("Reserved")
     } else if online {
-        "Idle"
+        en("Idle")
     } else {
-        "Offline"
+        en("Offline")
     };
     let pass = number(p, "pass");
     let version = running && versions(phase, mode, device);
@@ -2834,13 +2820,13 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
         dimensions(&c["configs"][i]["resolution"])
     });
     let mut facts = vec![
-        fact("Driver", text(&hw["driver"])),
+        fact(en("Driver"), text(&hw["driver"])),
         fact("RAM", memory(&hw["ram"])),
         fact("VRAM", memory(&hw["vram"])),
     ];
     facts.insert(0, fact("CPU", text(&hw["cpu"])));
     if let Some(d) = dimensions(&hw["output"]) {
-        facts.push(fact("Display", d));
+        facts.push(fact(en("Display"), d));
     }
     let gpu = text(&hw["gpu"]);
     let mut view = StudioMachine {
@@ -2865,10 +2851,11 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
     );
     view.recent = model(cache.recent.get(peer).cloned().unwrap_or_default());
     view.state = s(if !online {
-        "Offline"
+        en("Offline")
     } else if running {
-        "Running"
+        en("Running")
     } else {
+
         stage
     });
     view.cpu = s(text(&hw["cpu"]));
@@ -2881,15 +2868,13 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
         experiment: s(id.map(|v| v.to_string()).unwrap_or_default()),
         title: s(current.map_or("", |c| text(&c["title"]))),
         stage: s(stage),
-        pass: s(if pass > 0 && number(p, "total") > 1 {
-            format!(
-                "{} {pass} of {}",
-                if version { "Version" } else { "Pass" },
-                number(p, "total")
-            )
-        } else {
-            String::new()
+        pass: s(match (pass > 0 && number(p, "total") > 1, version) {
+            (false, _) => "",
+            (true, true) => en("Version {pass} of {total}"),
+            (true, false) => en("Pass {pass} of {total}"),
         }),
+        pass_number: pass as i32,
+        pass_total: number(p, "total") as i32,
         resolution: s(resolution.unwrap_or_default()),
         elapsed: number(p, "elapsed") as i32,
         since: p["stage_started"]
@@ -2909,11 +2894,9 @@ fn admin_machine(row: &Value, cache: &Studio) -> StudioMachine {
             ),
             _ => Default::default(),
         },
-        shaders: s(if total > 0 {
-            format!("{done} of {total} shaders")
-        } else {
-            String::new()
-        }),
+        shaders: s(if total > 0 { en("{done} of {total} shaders") } else { "" }),
+        shaders_done: done as i32,
+        shaders_total: total as i32,
         fraction: if frames.active {
             frames.permille.max(0) as f32 / 1000.
         } else {

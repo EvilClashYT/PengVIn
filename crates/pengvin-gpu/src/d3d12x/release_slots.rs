@@ -31,22 +31,43 @@ static BY_IMAGE_TABLE: OnceLock<Box<ByImage>> = OnceLock::new();
 static BY_HALF: AtomicU64 = AtomicU64::new(0);
 const HALF_LOGGED: u64 = 16;
 /// Bumped when an existing `views`/`halves` mapping is overwritten or removed; keeps thread-local `Some(Slot)` caches valid across unrelated inserts.
-static VIEW_GEN: AtomicU64 = AtomicU64::new(1);
+static VIEW_GEN: [AtomicU64; VIEW_SHARDS] = [const { AtomicU64::new(1) }; VIEW_SHARDS];
 /// Bumped on any `views`/`halves` mutation, so thread-local `None` caches invalidate when a new T# is published.
-static VIEW_ANY_GEN: AtomicU64 = AtomicU64::new(1);
+static VIEW_ANY_GEN: [AtomicU64; VIEW_SHARDS] = [const { AtomicU64::new(1) }; VIEW_SHARDS];
 
-#[inline]
-pub(crate) fn view_gens() -> (u64, u64) {
-    (
-        VIEW_GEN.load(Ordering::Acquire),
-        VIEW_ANY_GEN.load(Ordering::Acquire),
-    )
+pub(crate) struct ViewGens {
+    pub known: [u64; VIEW_SHARDS],
+    pub any: [u64; VIEW_SHARDS],
 }
 
-fn changed(replaced: bool) {
-    VIEW_ANY_GEN.fetch_add(1, Ordering::Release);
+impl ViewGens {
+    pub(crate) const NONE: Self = Self {
+        known: [0; VIEW_SHARDS],
+        any: [0; VIEW_SHARDS],
+    };
+
+    pub(crate) fn read(&mut self) {
+        for (now, shared) in self
+            .known
+            .iter_mut()
+            .zip(&VIEW_GEN)
+            .chain(self.any.iter_mut().zip(&VIEW_ANY_GEN))
+        {
+            *now = shared.load(Ordering::Acquire);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn view_gens() -> (u64, u64) {
+    let sum = |gens: &[AtomicU64]| gens.iter().map(|g| g.load(Ordering::Acquire)).sum();
+    (sum(&VIEW_GEN), sum(&VIEW_ANY_GEN))
+}
+
+fn changed(shard: usize, replaced: bool) {
+    VIEW_ANY_GEN[shard].fetch_add(1, Ordering::Release);
     if replaced {
-        VIEW_GEN.fetch_add(1, Ordering::Release);
+        VIEW_GEN[shard].fetch_add(1, Ordering::Release);
     }
 }
 
@@ -78,15 +99,25 @@ fn image_shard_index(image: u64) -> usize {
 }
 
 #[inline]
-fn view_shard_index(h: &[u32; 4]) -> usize {
+pub(crate) fn view_hash(h: &[u32; 4]) -> u64 {
     let x = u64::from(h[0])
         ^ (u64::from(h[1]) << 32)
         ^ u64::from(h[2]).wrapping_mul(0x9e37_79b9)
         ^ (u64::from(h[3]).wrapping_mul(0x85eb_ca6b) << 17);
-    ((x.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) as usize) & (VIEW_SHARDS - 1)
+    x.wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-fn half(words: &Tsharp) -> [u32; 4] {
+#[inline]
+pub(crate) fn view_shard_of(hash: u64) -> usize {
+    (hash >> 58) as usize & (VIEW_SHARDS - 1)
+}
+
+#[inline]
+fn view_shard_index(h: &[u32; 4]) -> usize {
+    view_shard_of(view_hash(h))
+}
+
+pub(crate) fn half(words: &Tsharp) -> [u32; 4] {
     [words[0], words[1], words[2], words[3]]
 }
 
@@ -149,6 +180,7 @@ pub(crate) fn view_written(words: &Tsharp, address: u64, first: u32, image: u64)
         let partial = shard.halves.insert(h, record);
         if whole != Some(record) || partial != Some(record) {
             changed(
+                view_shard_index(&h),
                 whole.is_some_and(|old| old != record) || partial.is_some_and(|old| old != record),
             );
         }
@@ -178,7 +210,7 @@ pub(crate) fn unrecord(words: &Tsharp) {
         }
     }
     if remove(shard_lock, *words, None) {
-        changed(true);
+        changed(view_shard_index(&h), true);
     }
 }
 
@@ -213,15 +245,13 @@ pub(crate) fn forget(ids: &[u64]) {
             entries.remove(&id).map(|words| (id, words))
         })
         .collect();
-    let mut removed = false;
     for (id, list) in pending {
         for words in list {
-            let shard = &view_shards()[view_shard_index(&half(&words))].0;
-            removed |= remove(shard, words, Some(id));
+            let shard = view_shard_index(&half(&words));
+            if remove(&view_shards()[shard].0, words, Some(id)) {
+                changed(shard, true);
+            }
         }
-    }
-    if removed {
-        changed(true);
     }
 }
 

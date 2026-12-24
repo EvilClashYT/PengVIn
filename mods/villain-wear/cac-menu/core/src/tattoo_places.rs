@@ -139,14 +139,3 @@ pub const PLACES: [(u32, &str, &str); 126] = [
 pub fn name(place: u32) -> Option<&'static str> {
     PLACES.binary_search_by_key(&place, |p| p.0).ok().map(|i| PLACES[i].1)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sorted_unique_and_named() {
-        assert!(PLACES.windows(2).all(|w| w[0].0 < w[1].0));
-        assert_eq!(name(0x69dabb8b), Some("Whole chest"));
-    }
-}

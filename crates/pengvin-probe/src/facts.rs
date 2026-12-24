@@ -278,6 +278,23 @@ names! {
         Writes32 = "32 byte writes",
         Writes128 = "128 byte writes",
         Writes256 = "256 byte writes",
+        WaveTime = "wave cycles in the workgroup processors",
+        WaitCounts = "wave cycles waiting for a result",
+        WaitLoads = "wave cycles waiting for a load",
+        WaitSamples = "wave cycles waiting for a sample",
+        WaitRays = "wave cycles waiting for a ray",
+        WaitConstants = "wave cycles waiting for a constant",
+        WaitShared = "wave cycles waiting for local data share",
+        WaitExports = "wave cycles waiting for an export",
+        WaitStores = "wave cycles waiting for a store",
+        WaitFetch = "wave cycles waiting for instructions",
+        WaitBarrier = "wave cycles waiting at a barrier",
+        WaitExportRoom = "wave cycles waiting for export space",
+        WaitAlu = "wave cycles waiting for an alu result",
+        WaitIssue = "wave cycles waiting to issue",
+        Ready = "wave cycles ready",
+        StallValu = "wave cycles stalled on the vector alu",
+        StallTexture = "wave cycles stalled on the texture unit",
     }
     Binding {
         Descriptors = "descriptor tables",
@@ -288,6 +305,7 @@ names! {
         Vertex = "vertex buffers",
         Image = "images",
         Target = "render targets",
+        Arguments = "indirect arguments",
     }
     Owner {
         Kernel = "the kernel's count for the process",
@@ -325,6 +343,19 @@ names! {
         Cpu = "cpu",
         Card = "card",
         Bytes = "bytes",
+    }
+    TurnKind {
+        Clean = "clean",
+        Pieces = "pieces",
+        Recorded = "recorded",
+        Over = "over",
+    }
+    PieceUse {
+        Turns = "takes turns",
+        Off = "off until it has been compared in the title",
+        Held = "held by dev.cuts",
+        Left = "left on",
+        Unknown = "not in this run",
     }
 }
 
@@ -539,8 +570,24 @@ facts! {
         { task: usize = Handle, family: usize = Number, began: u64 = At, queue: u8 = Count, priority: u8 = Count, done: bool = Count, objects: u32 = Count, reused: u32 = Count };
     62 TaskEdge "task edges" Probe false false "a completed task releases one dependency of another task"
         { parent: usize = Handle, child: usize = Handle };
+    63 Shown "shown frames" Probe false false "a frame handed to the screen that long ago, and what it took; zero when it was not timed"
+        { ago: u64 = Nanos, cpu: u64 = Nanos, card: u64 = Nanos, draws: u64 = Count, urgent: u64 = Count };
+    64 Piece "pieces" Probe false true "a change that can be dropped while the title runs, and what a lap does with it"
+        { id: u64 = Id("pieces"), used: PieceUse = Kind::Enum(PieceUse::NAMES) };
+    65 Turn "turns" Probe false false "what a lap does from this frame on, and the pieces it drops"
+        { kind: TurnKind = Kind::Enum(TurnKind::NAMES), frame: u64 = Number }
+        [off = Id("pieces")];
+    66 Instrument "instruments" Recorder false false "the sampling a lap turns on and off, and how long the turn took"
+        { on: bool = Count, took: u64 = Took };
     45 Syscalls "syscall totals" Recorder false false "a thread's system calls of one kind over a tenth of a second: how many, how long in all"
         { number: u32 = Number, ioctl: u64 = Number, count: u64 = Count, took: u64 = Took };
+}
+
+pub const fn kept(code: u16) -> bool {
+    !matches!(
+        code,
+        Pass::CODE | PassEnd::CODE | Submit::CODE | Call::CODE | Move::CODE | Counter::CODE | Semaphore::CODE | RayBuild::CODE | TaskReady::CODE | TaskRun::CODE | TaskEdge::CODE
+    )
 }
 
 pub fn fact(code: u16) -> Option<&'static Fact> {
@@ -567,52 +614,85 @@ pub struct CardSlot {
     pub name: &'static str,
     pub counted: Counted,
     pub room: u32,
+    pub banks: u32,
+    pub shares: Option<usize>,
 }
 
+pub const BANKS: u32 = 6;
+const EVERY: u32 = !0;
+const WORK: u32 = 1 << 1 | 1 << 2 | 1 << 3;
+const WAITS: u32 = 1 << 4 | 1 << 5 | 1 << 6;
+
 pub const CARD: &[CardSlot] = &[
-    CardSlot { name: "l0 requests", counted: Counted::L0Requests, room: 64 },
-    CardSlot { name: "l0 misses", counted: Counted::L0Misses, room: 64 },
-    CardSlot { name: "l2 requests", counted: Counted::L2Requests, room: 32 },
-    CardSlot { name: "l2 misses", counted: Counted::L2Misses, room: 32 },
-    CardSlot { name: "busy", counted: Counted::Busy, room: 1 },
-    CardSlot { name: "pre-raster busy", counted: Counted::PreRasterBusy, room: 8 },
-    CardSlot { name: "pixel busy 0", counted: Counted::PixelBusy, room: 8 },
-    CardSlot { name: "pixel busy 1", counted: Counted::PixelBusy, room: 8 },
-    CardSlot { name: "pixel busy 2", counted: Counted::PixelBusy, room: 8 },
-    CardSlot { name: "pixel busy 3", counted: Counted::PixelBusy, room: 8 },
-    CardSlot { name: "compute busy", counted: Counted::ComputeBusy, room: 8 },
-    CardSlot { name: "waves", counted: Counted::Waves, room: 8 },
-    CardSlot { name: "valu", counted: Counted::Valu, room: 48 },
-    CardSlot { name: "salu", counted: Counted::Salu, room: 48 },
-    CardSlot { name: "valucycles", counted: Counted::ValuCycles, room: 48 },
-    CardSlot { name: "vmemloads", counted: Counted::VmemLoads, room: 48 },
-    CardSlot { name: "vmemstores", counted: Counted::VmemStores, room: 48 },
-    CardSlot { name: "smem", counted: Counted::Smem, room: 48 },
-    CardSlot { name: "lds", counted: Counted::Lds, room: 48 },
-    CardSlot { name: "reads32", counted: Counted::Reads32, room: 32 },
-    CardSlot { name: "reads64", counted: Counted::Reads64, room: 32 },
-    CardSlot { name: "reads128", counted: Counted::Reads128, room: 32 },
-    CardSlot { name: "reads256", counted: Counted::Reads256, room: 32 },
-    CardSlot { name: "writes", counted: Counted::Writes, room: 32 },
-    CardSlot { name: "writes64", counted: Counted::Writes64, room: 32 },
-    CardSlot { name: "waves32", counted: Counted::Waves32, room: 8 },
-    CardSlot { name: "waves64", counted: Counted::Waves64, room: 8 },
-    CardSlot { name: "items", counted: Counted::Items, room: 8 },
-    CardSlot { name: "wavecycles", counted: Counted::WaveCycles, room: 8 },
-    CardSlot { name: "sqcycles", counted: Counted::SqCycles, room: 8 },
-    CardSlot { name: "sqbusy", counted: Counted::SqBusy, room: 8 },
-    CardSlot { name: "valuitems", counted: Counted::ValuItems, room: 48 },
-    CardSlot { name: "reads", counted: Counted::Reads, room: 32 },
-    CardSlot { name: "writes32", counted: Counted::Writes32, room: 32 },
-    CardSlot { name: "writes128", counted: Counted::Writes128, room: 32 },
-    CardSlot { name: "writes256", counted: Counted::Writes256, room: 32 },
+    CardSlot { name: "l0 requests", counted: Counted::L0Requests, room: 64, banks: EVERY, shares: None },
+    CardSlot { name: "l0 misses", counted: Counted::L0Misses, room: 64, banks: EVERY, shares: None },
+    CardSlot { name: "l2 requests", counted: Counted::L2Requests, room: 32, banks: 1 << 1, shares: None },
+    CardSlot { name: "l2 misses", counted: Counted::L2Misses, room: 32, banks: 1 << 1, shares: None },
+    CardSlot { name: "busy", counted: Counted::Busy, room: 1, banks: EVERY, shares: None },
+    CardSlot { name: "pre-raster busy", counted: Counted::PreRasterBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "pixel busy 0", counted: Counted::PixelBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "pixel busy 1", counted: Counted::PixelBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "pixel busy 2", counted: Counted::PixelBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "pixel busy 3", counted: Counted::PixelBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "compute busy", counted: Counted::ComputeBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "waves", counted: Counted::Waves, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "valu", counted: Counted::Valu, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "salu", counted: Counted::Salu, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "valucycles", counted: Counted::ValuCycles, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "vmemloads", counted: Counted::VmemLoads, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "vmemstores", counted: Counted::VmemStores, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "smem", counted: Counted::Smem, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "lds", counted: Counted::Lds, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "reads32", counted: Counted::Reads32, room: 32, banks: 1 << 2, shares: None },
+    CardSlot { name: "reads64", counted: Counted::Reads64, room: 32, banks: 1 << 2, shares: None },
+    CardSlot { name: "reads128", counted: Counted::Reads128, room: 32, banks: 1 << 2, shares: None },
+    CardSlot { name: "reads256", counted: Counted::Reads256, room: 32, banks: 1 << 2, shares: None },
+    CardSlot { name: "writes", counted: Counted::Writes, room: 32, banks: 1 << 1, shares: None },
+    CardSlot { name: "writes64", counted: Counted::Writes64, room: 32, banks: 1 << 3, shares: None },
+    CardSlot { name: "waves32", counted: Counted::Waves32, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "waves64", counted: Counted::Waves64, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "items", counted: Counted::Items, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "wavecycles", counted: Counted::WaveCycles, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "sqcycles", counted: Counted::SqCycles, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "sqbusy", counted: Counted::SqBusy, room: 8, banks: EVERY, shares: None },
+    CardSlot { name: "valuitems", counted: Counted::ValuItems, room: 48, banks: WORK, shares: None },
+    CardSlot { name: "reads", counted: Counted::Reads, room: 32, banks: 1 << 1, shares: None },
+    CardSlot { name: "writes32", counted: Counted::Writes32, room: 32, banks: 1 << 3, shares: None },
+    CardSlot { name: "writes128", counted: Counted::Writes128, room: 32, banks: 1 << 3, shares: None },
+    CardSlot { name: "writes256", counted: Counted::Writes256, room: 32, banks: 1 << 3, shares: None },
+    CardSlot { name: "wavetime", counted: Counted::WaveTime, room: 48, banks: WAITS, shares: Some(12) },
+    CardSlot { name: "waitcounts", counted: Counted::WaitCounts, room: 48, banks: 1 << 4, shares: Some(13) },
+    CardSlot { name: "waitloads", counted: Counted::WaitLoads, room: 48, banks: 1 << 4, shares: Some(14) },
+    CardSlot { name: "waitsamples", counted: Counted::WaitSamples, room: 48, banks: 1 << 4, shares: Some(15) },
+    CardSlot { name: "waitrays", counted: Counted::WaitRays, room: 48, banks: 1 << 4, shares: Some(16) },
+    CardSlot { name: "waitfetch", counted: Counted::WaitFetch, room: 48, banks: 1 << 4, shares: Some(17) },
+    CardSlot { name: "waitbarrier", counted: Counted::WaitBarrier, room: 48, banks: 1 << 4, shares: Some(18) },
+    CardSlot { name: "waitissue", counted: Counted::WaitIssue, room: 48, banks: 1 << 4, shares: Some(31) },
+    CardSlot { name: "waitconstants", counted: Counted::WaitConstants, room: 48, banks: 1 << 5, shares: Some(13) },
+    CardSlot { name: "waitshared", counted: Counted::WaitShared, room: 48, banks: 1 << 5, shares: Some(14) },
+    CardSlot { name: "waitexports", counted: Counted::WaitExports, room: 48, banks: 1 << 5, shares: Some(15) },
+    CardSlot { name: "waitexportroom", counted: Counted::WaitExportRoom, room: 48, banks: 1 << 5, shares: Some(16) },
+    CardSlot { name: "waitalu", counted: Counted::WaitAlu, room: 48, banks: 1 << 5, shares: Some(17) },
+    CardSlot { name: "ready", counted: Counted::Ready, room: 48, banks: 1 << 5, shares: Some(18) },
+    CardSlot { name: "waitstores", counted: Counted::WaitStores, room: 48, banks: 1 << 5, shares: Some(31) },
+    CardSlot { name: "stallvalu", counted: Counted::StallValu, room: 48, banks: 1 << 6, shares: Some(13) },
+    CardSlot { name: "stalltexture", counted: Counted::StallTexture, room: 48, banks: 1 << 6, shares: Some(14) },
 ];
 
 pub const fn card_at(slot: usize) -> u32 {
+    let slot = match slot < CARD.len() {
+        true => match CARD[slot].shares {
+            Some(owner) => owner,
+            None => slot,
+        },
+        false => slot,
+    };
     let mut at = DEEP_CARD;
     let mut i = 0;
     while i < slot {
-        at += CARD[i].room;
+        if CARD[i].shares.is_none() {
+            at += CARD[i].room;
+        }
         i += 1;
     }
     at
@@ -678,6 +758,7 @@ pub fn digest() -> u64 {
     for slot in CARD {
         eat(slot.name.as_bytes());
         eat(&slot.room.to_le_bytes());
+        eat(&slot.banks.to_le_bytes());
     }
     for fact in FACTS.iter().filter(|fact| matches!(fact.source, Source::Driver)) {
         eat(&fact.code.to_le_bytes());
@@ -734,7 +815,7 @@ pub fn c_header() -> String {
         "#define PV_DETAIL_HEIGHT {DETAIL_HEIGHT}\n#define PV_DETAIL_FORMAT {DETAIL_FORMAT}\n#define PV_DETAIL_FORMAT_MASK 0x{DETAIL_FORMAT_MASK:x}ull\n#define PV_DETAIL_LAYERS {DETAIL_LAYERS}\n#define PV_DETAIL_LAYERS_MASK 0x{DETAIL_LAYERS_MASK:x}ull\n#define PV_DETAIL_LEVELS {DETAIL_LEVELS}\n#define PV_DETAIL_LEVELS_MASK 0x{DETAIL_LEVELS_MASK:x}ull"
     );
     for (at, slot) in CARD.iter().enumerate() {
-        let _ = writeln!(out, "#define PV_CARD_{} {}\n#define PV_CARD_{}_ROOM {}", upper(slot.name), card_at(at), upper(slot.name), slot.room);
+        let _ = writeln!(out, "#define PV_CARD_{0} {1}\n#define PV_CARD_{0}_ROOM {2}\n#define PV_CARD_{0}_BANKS 0x{3:x}u", upper(slot.name), card_at(at), slot.room, slot.banks);
     }
     out.push('\n');
     for (name, _, variants) in ENUMS {

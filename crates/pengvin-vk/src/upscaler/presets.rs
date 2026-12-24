@@ -43,6 +43,25 @@ pengvin_core::choices!(Reconstruction {
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    Fp8,
+    Half,
+    Dot2,
+}
+
+impl Arithmetic {
+    pub const ALL: [Self; 3] = [Self::Fp8, Self::Half, Self::Dot2];
+
+    pub fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Fp8 => None,
+            Self::Half => Some("gfx11"),
+            Self::Dot2 => Some("gfx10"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Active {
     E = 5,
@@ -183,12 +202,29 @@ impl Active {
         matches!(self, Self::RayA | Self::RayB | Self::RayC)
     }
 
-    pub fn variants(self) -> Vec<String> {
+    pub fn runs_on(self, arithmetic: Arithmetic) -> bool {
+        !self.ray() || self == Self::RayF || arithmetic != Arithmetic::Dot2
+    }
+
+    pub fn variant(self, arithmetic: Arithmetic) -> String {
         let base = self.folder();
-        let mut paths = vec![base.to_owned()];
+        match arithmetic.marker() {
+            Some(marker) if self.ray() && !self.legacy_ray() => format!("{base}-{marker}"),
+            _ => base.to_owned(),
+        }
+    }
+
+    pub fn variants(self, cards: &[Arithmetic]) -> Vec<String> {
+        let base = self.folder();
         if self.ray() && !self.legacy_ray() {
-            paths.push(format!("{base}-gfx11"));
-        } else if matches!(self, Self::J | Self::K | Self::L | Self::M) {
+            return cards
+                .iter()
+                .filter(|&&card| self.runs_on(card))
+                .map(|&card| self.variant(card))
+                .collect();
+        }
+        let mut paths = vec![base.to_owned()];
+        if matches!(self, Self::J | Self::K | Self::L | Self::M) {
             paths.push(format!("{base}-ldr"));
         }
         paths

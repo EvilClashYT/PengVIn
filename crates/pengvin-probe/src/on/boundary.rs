@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{Mutex, OnceLock};
 
-use super::thread::{attached, region};
+use super::thread::{region, wired};
 use super::trampoline::{pvprobe_timed_sysv, pvprobe_timed_win64, pvprobe_tls_offset, pvprobe_where_offset};
 use super::{emit, sys};
 use crate::Boundary;
 use crate::layout::{CALL, META, META_BOUNDARY, META_CODE, META_IMAGE, META_NAME, META_THUNKS, TALLIES, TALLY_AT, word};
 
 const POOL: usize = 1 << 20;
-const THUNK: usize = 48;
+const THUNK: usize = 64;
+const HEAD: usize = 8;
 const STEP: usize = 16 << 20;
 const REACH: usize = 1 << 30;
 const NEVER_TIMED: [&str; 22] = [
@@ -49,6 +51,14 @@ struct Pool {
     targets: HashMap<usize, usize>,
     code: Vec<(usize, usize)>,
     data: std::collections::HashSet<usize>,
+    heads: Vec<Head>,
+    quiet: bool,
+}
+
+struct Head {
+    at: usize,
+    counting: u64,
+    straight: u64,
 }
 
 unsafe impl Send for Pool {}
@@ -104,6 +114,8 @@ pub(crate) fn start(expand: Vec<String>) -> Result<(), String> {
             targets: HashMap::new(),
             code: Vec::new(),
             data: std::collections::HashSet::new(),
+            heads: Vec::new(),
+            quiet: false,
         };
         let _ = POOL_STATE.set(Mutex::new(pool));
     }
@@ -157,11 +169,18 @@ fn jump(code: &mut Vec<u8>, from: usize, to: usize) {
     }
 }
 
+fn head(at: usize, to: usize) -> Option<u64> {
+    let [a, b, c, d] = i32::try_from(to as i64 - (at + 5) as i64).ok()?.to_le_bytes();
+    Some(u64::from_le_bytes([0xE9, a, b, c, d, 0xCC, 0xCC, 0xCC]))
+}
+
 fn make(pool: &mut Pool, kind: Boundary, target: usize, slot: u32, timed: bool) -> Option<usize> {
     if pool.used + THUNK > POOL {
         return None;
     }
-    let at = pool.exec + pool.used;
+    let entry = pool.exec + pool.used;
+    let at = entry + HEAD;
+    let mut last = at;
     let mut code = Vec::with_capacity(THUNK);
     match kind {
         Boundary::Vulkan => {
@@ -190,14 +209,37 @@ fn make(pool: &mut Pool, kind: Boundary, target: usize, slot: u32, timed: bool) 
         code.extend_from_slice(&pool.tls.to_le_bytes());
         code.extend_from_slice(&[0x49, 0xFF, 0x83]);
         code.extend_from_slice(&((TALLY_AT + slot as usize * 16) as i32).to_le_bytes());
+        last += code.len();
         jump(&mut code, at, target);
     }
-    if code.len() > THUNK {
+    if code.len() > THUNK - HEAD {
         return None;
     }
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), pool.write.add(pool.used), code.len()) };
+    let counting = head(entry, at)?;
+    let straight = head(entry, target).or_else(|| head(entry, last))?;
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), pool.write.add(pool.used + HEAD), code.len()) };
+    pool.heads.push(Head { at: pool.used, counting, straight });
     pool.used += THUNK;
-    Some(at)
+    pool.set(pool.heads.len() - 1..pool.heads.len());
+    Some(entry)
+}
+
+impl Pool {
+    fn set(&self, which: std::ops::Range<usize>) {
+        for &Head { at, counting, straight } in &self.heads[which] {
+            let word = unsafe { &*self.write.add(at).cast::<AtomicU64>() };
+            word.store(if self.quiet { straight } else { counting }, Release);
+        }
+    }
+}
+
+pub(crate) fn count(loud: bool) {
+    let Some(pool) = POOL_STATE.get() else {
+        return;
+    };
+    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+    pool.quiet = !loud;
+    pool.set(0..pool.heads.len());
 }
 
 pub fn wrap(kind: Boundary, name: &str, target: usize) -> usize {
@@ -284,7 +326,7 @@ pub fn image(base: usize, size: usize, path: &str) {
 }
 
 pub fn code(base: usize, size: usize, site: usize, what: &str) {
-    if !attached() {
+    if !wired() {
         return;
     }
     let mut head = [0u8; 24];
@@ -295,7 +337,7 @@ pub fn code(base: usize, size: usize, site: usize, what: &str) {
 }
 
 pub fn name(space: u32, id: u64, text: &str) {
-    if !attached() {
+    if !wired() {
         return;
     }
     let mut head = [0u8; 16];

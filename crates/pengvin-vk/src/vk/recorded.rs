@@ -5,9 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn enable() {
     ENABLED.store(true, Ordering::Release);
+}
+
+pub fn pause(paused: bool) {
+    PAUSED.store(paused, Ordering::Release);
 }
 
 pub(crate) fn enabled() -> bool {
@@ -59,7 +64,7 @@ pub fn begin(cmd: VkCommandBuffer, tag: u32) -> Cursor {
 }
 
 pub fn converted(cmd: VkCommandBuffer, bytes: u64) {
-    if !enabled() {
+    if !enabled() || PAUSED.load(Ordering::Relaxed) {
         return;
     }
     if let Some(b) = buffers(cmd).get_mut(&cmd) {
@@ -78,7 +83,21 @@ pub fn stream(ctx: &VkContext, cmd: VkCommandBuffer) -> Option<[u64; 259]> {
     (unsafe { read(cmd, result.len() as u32, result.as_mut_ptr()) } != 0).then_some(result)
 }
 
+pub fn image_shape(image: VkImage) -> Option<[u64; 16]> {
+    type Read = unsafe extern "system" fn(VkImage, u32, *mut u64) -> VkBool32;
+    static READ: OnceLock<Option<Read>> = OnceLock::new();
+    let read = (*READ.get_or_init(|| {
+        let ctx = VkContext::global().ok()?;
+        unsafe { load_device_fn(ctx.inst.get_device_proc_addr, ctx.device, c"vkGetImageShapePENGVIN") }
+    }))?;
+    let mut shape = [0; 16];
+    (unsafe { read(image, shape.len() as u32, shape.as_mut_ptr()) } != 0).then_some(shape)
+}
+
 fn call(cmd: VkCommandBuffer, name: &'static str) {
+    if PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(b) = buffers(cmd).get_mut(&cmd) {
         b.calls.push((b.tag.load(Ordering::Relaxed), name));
     }

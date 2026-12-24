@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0
 // Hola: a greeting, then a banner at the top right for 300 frames, from a script.
 #include <pengvin_mod.hpp>
 
