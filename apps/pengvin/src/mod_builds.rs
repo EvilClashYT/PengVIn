@@ -158,7 +158,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: true,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.png"] },
     },
 ];
@@ -239,6 +239,38 @@ impl Spec {
         }
         Ok(())
     }
+}
+
+pub fn retire_christmas_default(mods: &Path) {
+    if let Err(why) = update_christmas_package(mods) {
+        tracing::warn!(root = %mods.display(), %why, "mods: failed to update the lobo claus default");
+    }
+}
+
+fn update_christmas_package(mods: &Path) -> Result<()> {
+    use pengvin_runtime::mods::{save_enabled_override, switch};
+
+    let Some(spec) = spec("lobo-claus") else { return Ok(()) };
+    let folder = mods.join(spec.id);
+    if !folder.join(MARK).is_file() || !spec.ours(mods) {
+        return Ok(());
+    }
+    let path = folder.join("mod.toml");
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(());
+    }
+    let mut manifest = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+    if manifest.get("enabled").and_then(toml_edit::Item::as_bool) != Some(true) {
+        return Ok(());
+    }
+    if switch(mods, spec.id) == Some(true) && ["villain-wear", "cheat-menu"].iter().all(|id| switch(mods, id).is_some()) {
+        save_enabled_override(mods, spec.id, false)?;
+    }
+    manifest["enabled"] = toml_edit::value(false);
+    let file = tempfile::NamedTempFile::new_in(&folder)?;
+    fs::write(file.path(), manifest.to_string())?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// A build: its library, and the folder that holds a package's extras.
@@ -547,6 +579,9 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
 /// build is reported and left out, and the install stands.
 pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
     let Some(store) = &source.store else { return };
+    for mods in folders {
+        retire_christmas_default(mods);
+    }
     for spec in &SPECS {
         if !source.has(spec) {
             continue;

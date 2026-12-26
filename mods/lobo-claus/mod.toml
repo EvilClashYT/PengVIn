@@ -3,4 +3,4 @@ version = "1.0.0"
 abi = "1.7"
 author = "An Xmas Miracle!"
 library = "liblobo_claus.so"
-enabled = true
+enabled = false
