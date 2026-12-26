@@ -1754,7 +1754,7 @@ void main() {
     if (sunny && (soft & 0x4000u) != 0u) seen = seenBySun(pixel, raw, mask);
 #endif
 #ifdef SUN
-    if (0.0 < max(seen, sparkle)) {
+    if (LIT(max(seen, sparkle))) {
 #else
     if (0.0 < sparkle) {
 #endif

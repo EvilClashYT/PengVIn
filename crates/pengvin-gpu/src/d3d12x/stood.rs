@@ -16,7 +16,7 @@ struct Seen {
 }
 
 fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
-    if recording.generator {
+    if recording.generator.is_some() {
         let begun = recording.reached.is_some() || recording.closed.is_some();
         let on = u16::from(begun) << sync::generator_lane();
         return Sent {

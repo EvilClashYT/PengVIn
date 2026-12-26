@@ -27,8 +27,10 @@
 # fast_shaders = true            # "auto" (default) uses selected replacements; true enables all compatible replacements; false disables them
 # heat_haze = true               # keep the title's atmospheric distortion from hot air (default on, changes live)
 # clearer_rain = true            # longer raindrops that stay visible farther away (default off, applies on the next launch)
+# softer_highlights = true       # sunlit sand, walls and clouds less bright (default off, applies on the next launch)
 # water_filter = false           # the title's own water reflections, grainier (default on, changes live)
 # stronger_water_reflections = true # brighter reflections in water, most of all at night; needs water_filter (default off, changes live)
+# planar_car_mirrors = true      # draw car mirrors directly with the world's mirror pass instead of ray-traced reflections (default off, applies on the next launch)
 # fog_smoothing = "full"         # "off": the title's own fog and smoke, blockier where light moves and smeared over edges; "filter" (default) evens them out; "full" also traces every pixel that changes in every frame, slower (changes live)
 # detailed_clouds = true        # finer shapes and edges in clouds, for a little GPU time (default off, applies on the next launch)
 # colour_filter = true           # remove the warm yellow-green tint (default off, changes live)

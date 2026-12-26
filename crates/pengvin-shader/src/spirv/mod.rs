@@ -696,18 +696,6 @@ pub struct ShaderOptions {
     /// address of one then holds the structure's address and row in the list, and rays miss where the two differ.
     pub rq_living_tops: Option<u64>,
     pub loop_cap: Option<LoopCap>,
-    /// Opt-in fast lighting: set compile-time `FORCE_OPAQUE` on ray queries so the driver folds out
-    /// candidate alpha-test callbacks and non-opaque traversal branches.
-    pub rq_force_opaque: bool,
-    /// Opt-in fast lighting: optional maximum ray distance (f32 bits) clamped at ray query init
-    /// while preserving original tmax on miss so distant sky/environment fallbacks trigger cleanly.
-    pub rq_tmax_cap: Option<u32>,
-    /// Opt-in fast lighting: select the lower-cost final gather shader variant (2 probes, 1-tap bent
-    /// normal, single-mip rough probe reflection).
-    pub fast_lighting_gather: bool,
-    /// Opt-in fast lighting: select the lower-cost reflection ray-binning variant (64 m primary cap,
-    /// skip far-TLAS continuation walk, cap alpha-test retries and Walk 7 range).
-    pub fast_lighting_ray_binning: bool,
     /// Set when the code is several compute programs merged into one.
     pub variants: Option<Variants>,
     pub pixel_offsets: Option<PixelOffsets>,
@@ -780,10 +768,6 @@ impl std::hash::Hash for ShaderOptions {
             rq_part_off,
             rq_living_tops,
             loop_cap,
-            rq_force_opaque,
-            rq_tmax_cap,
-            fast_lighting_gather,
-            fast_lighting_ray_binning,
             variants,
             pixel_offsets,
             mesh_offset,
@@ -1189,23 +1173,6 @@ impl std::hash::Hash for ShaderOptions {
             state.write(b"pengvin-loop-cap-v1");
             std::hash::Hash::hash(cap, state);
         }
-        // Only when set: every key made without fast-lighting opaque rays stays as it was.
-        if *rq_force_opaque {
-            state.write(b"pengvin-rq-force-opaque-v1");
-        }
-        // Only when set: every key made without fast-lighting ray distance cap stays as it was.
-        if let Some(cap) = rq_tmax_cap {
-            state.write(b"pengvin-rq-tmax-cap-v1");
-            std::hash::Hash::hash(cap, state);
-        }
-        // Only when set: every key made without fast-lighting gather stays as it was.
-        if *fast_lighting_gather {
-            state.write(b"pengvin-fast-lighting-gather-v1");
-        }
-        // Only when set: every key made without fast-lighting ray binning stays as it was.
-        if *fast_lighting_ray_binning {
-            state.write(b"pengvin-fast-lighting-ray-binning-v1");
-        }
         // Only when set: every key made without dual-source blending stays as it was.
         if *ps_dual_source {
             state.write(b"pengvin-ps-dual-source-v1");
@@ -1302,10 +1269,6 @@ impl Default for ShaderOptions {
             rq_part_off: None,
             rq_living_tops: None,
             loop_cap: None,
-            rq_force_opaque: false,
-            rq_tmax_cap: None,
-            fast_lighting_gather: false,
-            fast_lighting_ray_binning: false,
             variants: None,
             pixel_offsets: None,
             mesh_offset: None,

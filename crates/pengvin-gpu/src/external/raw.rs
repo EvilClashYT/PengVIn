@@ -13,6 +13,7 @@ use crate::vk::{NativeImage, VkContext};
 pub(super) const DEPTH: &[u32] = &[20, 40, 41];
 const DISTANCE: &[u32] = &[34];
 const RAYS: &[u32] = &[42];
+pub(crate) const RAYS_FMTS: &[u32] = RAYS;
 const LAYER: &[u32] = &[17];
 const LIGHT: &[u32] = &[2, 10, 26];
 pub(super) const SURFACE: &[u32] = &[28, 87];
@@ -46,6 +47,10 @@ pengvin_core::switch!(
 );
 
 const LIGHT_PROGRAM: u32 = 0x845c_3237;
+/// Gives each pixel a ray or a rough reflection by chance, the more often a ray the glossier it is.
+const CHOICE: u32 = 0x426a_2d24;
+/// A frame word that takes the chance away. Even, as for Ray Regeneration.
+const HELD: u32 = 2;
 const JITTER_PHASES: i32 = 32;
 
 const RECENT: u32 = 4;
@@ -182,6 +187,8 @@ fn word() -> u32 {
 pub(crate) fn word_for(program: u32) -> u32 {
     match step(program) {
         Some(Step::Rays(Layer::Water)) if cleaned_by(Cleaner::Regeneration) => 0,
+        // Ray Regeneration makes dark patches on skin out of that chance, also where the title cleans its own reflections.
+        None if program == CHOICE && word() == 0 && rr::on() && rr::active(Part::Lighting) => HELD,
         _ => word(),
     }
 }
@@ -343,6 +350,10 @@ fn whole([low, high]: [u32; 2]) -> u64 {
 
 fn scale(global: u32) -> Result<u64, &'static str> {
     address(global, SCALES, 0).map(whole).ok_or("no exposure scale")
+}
+
+pub(crate) fn scale_address(global: u32) -> Option<u64> {
+    scale(global).ok()
 }
 
 /// Where the title keeps the scale of its light, and by what it holds bright rays down.

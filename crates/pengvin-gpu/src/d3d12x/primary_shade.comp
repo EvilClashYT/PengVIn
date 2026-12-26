@@ -149,6 +149,7 @@ uvec4 sbuf_u4(uvec4 d, uint off) { return rawBufLoad4(F_BUF_SCALAR, d, 0u, off, 
 float sbuf_f1(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u1(d, off)); }
 vec2 sbuf_f2(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u2(d, off)); }
 vec4 sbuf_f4(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u4(d, off)); }
+#define sbuf_last3 sbuf_f4
 
 uint buf_u1(uvec4 d, uint voff) { return rawBufLoad1(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
 uvec2 buf_u2(uvec4 d, uint voff) { return rawBufLoad2(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
@@ -2052,7 +2053,7 @@ void eval_atmo_segment(
 
         vec2 sh_p = sbuf_f2(cb_bc0, 0x0444u);
         uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-        vec3 tint_148 = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+        vec3 tint_148 = sbuf_last3(buf_s5_020, 0x0148u).rgb;
         TSharp tex_a60 = table_tsharp(4u, 0x0a60u);
         float lut_u = exp2(0.25 * LOG2(uintBitsToFloat(0x3903126fu) * mid_pos.z));
         vec3 sun_t = sample1D_lz(tex_a60, S_CLAMP_LIN_14, lut_u).rgb;
@@ -3302,13 +3303,13 @@ void main() {
         if (shading_kind == 1u) {
             if (tint_flag) {
                 uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-                vec3 tint_v = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+                vec3 tint_v = sbuf_last3(buf_s5_020, 0x0148u).rgb;
                 float tf = is_interior ? 0.0 : 1.0;
                 out_rgb *= fma(tint_v, vec3(tf), vec3(1.0 - tf));
             }
         } else if (shading_kind == 2u) {
             uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-            vec4 tint_v = sbuf_f4(buf_s5_020, 0x0148u);
+            vec4 tint_v = sbuf_last3(buf_s5_020, 0x0148u);
             float tf = tint_flag ? 1.0 : 0.0;
             float tf_inv = 1.0 - tf;
             vec3 tinted = vec3(

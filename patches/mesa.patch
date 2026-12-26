@@ -49248,10 +49248,18 @@ new file mode 100644
 +
 +#endif
 diff --git a/src/vulkan/runtime/vk_shader.c b/src/vulkan/runtime/vk_shader.c
-index 8feebee..1bfb555 100644
+index 8feebee..499fc2a 100644
 --- a/src/vulkan/runtime/vk_shader.c
 +++ b/src/vulkan/runtime/vk_shader.c
-@@ -37,6 +37,7 @@
+@@ -22,6 +22,7 @@
+  */
+
+ #include "vk_shader.h"
++#include "vk_unified_memory.h"
+
+ #include "vk_alloc.h"
+ #include "vk_command_buffer.h"
+@@ -37,6 +38,7 @@
  #include "util/mesa-blake3.h"
 
  #include "nir.h"
@@ -49259,7 +49267,7 @@ index 8feebee..1bfb555 100644
 
  static void
  vk_shader_init(struct vk_shader *shader,
-@@ -575,12 +576,12 @@ const struct vk_pipeline_robustness_state vk_robustness_disabled = {
+@@ -575,12 +577,12 @@ const struct vk_pipeline_robustness_state vk_robustness_disabled = {
     .null_storage_buffer_descriptor = true,
  };
 
@@ -49278,7 +49286,7 @@ index 8feebee..1bfb555 100644
  {
     VK_FROM_HANDLE(vk_device, device, _device);
     VkResult first_fail_or_success = VK_SUCCESS;
-@@ -737,6 +738,19 @@ vk_common_CreateShadersEXT(VkDevice _device,
+@@ -737,6 +739,19 @@ vk_common_CreateShadersEXT(VkDevice _device,
     return first_fail_or_success;
  }
 
@@ -49298,6 +49306,42 @@ index 8feebee..1bfb555 100644
  VKAPI_ATTR void VKAPI_CALL
  vk_common_DestroyShaderEXT(VkDevice _device,
                             VkShaderEXT _shader,
+@@ -777,3 +792,35 @@ vk_common_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
+
+    ops->cmd_bind_shaders(cmd_buffer, stageCount, stages, shaders);
+ }
++
++VKAPI_ATTR VkBool32 VKAPI_CALL
++vk_shader_statistics_pengvin(VkDevice _device, VkShaderEXT _shader,
++                             uint32_t count, uint64_t *values)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   VK_FROM_HANDLE(vk_shader, shader, _shader);
++   static const char *const names[] = {
++      "Instruction count", "Static cycle count", "Max warps/SM",
++      "Spills to memory", "Fills from memory", "Spills to reg", "Fills from reg",
++      "Code size", "Number of GPRs", "SLM size", "Shared size",
++   };
++   if (device->physical->properties.driverID != VK_DRIVER_ID_MESA_NVK ||
++       !shader || !shader->ops || !shader->ops->get_executable_statistics ||
++       !values || count != ARRAY_SIZE(names))
++      return VK_FALSE;
++
++   VkPipelineExecutableStatisticKHR stats[ARRAY_SIZE(names)] = {0};
++   for (unsigned i = 0; i < count; i++)
++      stats[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
++   if (shader->ops->get_executable_statistics(device, shader, 0,
++                                               &count, stats) != VK_SUCCESS ||
++       count != ARRAY_SIZE(names))
++      return VK_FALSE;
++   for (unsigned i = 0; i < count; i++) {
++      if (stats[i].format != VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR ||
++          strcmp(stats[i].name, names[i]))
++         return VK_FALSE;
++      values[i] = stats[i].value.u64;
++   }
++   return values[0] != 0;
++}
 diff --git a/src/vulkan/runtime/vk_sync.h b/src/vulkan/runtime/vk_sync.h
 --- a/src/vulkan/runtime/vk_sync.h
 +++ b/src/vulkan/runtime/vk_sync.h
@@ -58727,7 +58771,7 @@ index 2261c84..4e5f687 100644
                             const VkCopyImageInfo2 *pCopyImageInfo);
 
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-index beaa59c..9013138 100644
+index beaa59c..e5a5db4 100644
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
 @@ -7,6 +7,8 @@
@@ -58751,7 +58795,7 @@ index beaa59c..9013138 100644
  #include "clcdc0.h"
  #include "nv_push_cl90c0.h"
  #include "nv_push_cl9097.h"
-@@ -28,6 +33,100 @@
+@@ -28,6 +33,101 @@
  #include "nv_push_clc7c0.h"
  #include "nv_push_clc86f.h"
 
@@ -58762,6 +58806,7 @@ index beaa59c..9013138 100644
 +   static const enum nvk_mme macros[] = {
 +      NVK_MME_BEGIN_COND_RENDER,
 +      NVK_MME_ADD_CS_INVOCATIONS,
++      NVK_MME_ADD_INDIRECT_CS_INVOCATIONS,
 +      NVK_MME_WRITE_CS_INVOCATIONS,
 +      NVK_MME_PACK_WARPS,
 +      NVK_MME_LOAD_GRID,
@@ -58852,7 +58897,7 @@ index beaa59c..9013138 100644
  VkResult
  nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
  {
-@@ -43,6 +142,23 @@ nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -43,6 +143,23 @@ nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
     if (pdev->info.cls_compute == MAXWELL_COMPUTE_A)
        P_IMMD(p, NVB0C0, SET_SELECT_MAXWELL_TEXTURE_HEADERS, V_TRUE);
 
@@ -58876,7 +58921,7 @@ index beaa59c..9013138 100644
     if (pdev->info.cls_compute < VOLTA_COMPUTE_A) {
        uint64_t shader_base_addr =
           nvk_heap_contiguous_base_address(&dev->shader_heap);
-@@ -53,30 +169,15 @@ nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
+@@ -53,30 +170,15 @@ nvk_push_dispatch_state_init(struct nvk_queue *queue, struct nv_push *p)
     }
 
     if (pdev->info.cls_compute >= VOLTA_COMPUTE_A) {
@@ -58913,7 +58958,7 @@ index beaa59c..9013138 100644
     } else {
        P_MTHD(p, NVA0C0, SET_SHADER_LOCAL_MEMORY_WINDOW);
        P_NVA0C0_SET_SHADER_LOCAL_MEMORY_WINDOW(p, 0xffu << 24);
-@@ -97,23 +198,45 @@ nvk_cmd_buffer_compute_cls(struct nvk_cmd_buffer *cmd)
+@@ -97,23 +199,45 @@ nvk_cmd_buffer_compute_cls(struct nvk_cmd_buffer *cmd)
  }
 
  void
@@ -58969,7 +59014,7 @@ index beaa59c..9013138 100644
  void
  nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd)
  {
-@@ -127,11 +250,246 @@ nvk_cmd_bind_compute_shader(struct nvk_cmd_buffer *cmd,
+@@ -127,11 +251,246 @@ nvk_cmd_bind_compute_shader(struct nvk_cmd_buffer *cmd,
     cmd->state.cs.shader = shader;
  }
 
@@ -59216,7 +59261,7 @@ index beaa59c..9013138 100644
     return shader->info.cs.local_size[0] *
            shader->info.cs.local_size[1] *
            shader->info.cs.local_size[2];
-@@ -162,9 +520,11 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -162,9 +521,11 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
                     const void *root,
                     size_t root_size,
                     uint32_t global_size[3],
@@ -59228,7 +59273,7 @@ index beaa59c..9013138 100644
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
-@@ -184,7 +544,44 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -184,7 +545,44 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
     if (unlikely(result != VK_SUCCESS))
        return result;
 
@@ -59274,7 +59319,7 @@ index beaa59c..9013138 100644
 
     uint64_t qmd_addr = 0;
     if (shader != NULL) {
-@@ -192,16 +589,22 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -192,16 +590,22 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
           .addr = shader->hdr_addr,
           .smem_size = shader->info.cs.smem_size,
           .global_size = {
@@ -59301,7 +59346,7 @@ index beaa59c..9013138 100644
           const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
 
           struct nvk_buffer_address ba;
-@@ -231,15 +634,35 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -231,15 +635,35 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
 
        uint32_t qmd[NAK_MAX_QMD_DWORDS];
        assert(qmd_size_B <= sizeof(qmd));
@@ -59340,7 +59385,7 @@ index beaa59c..9013138 100644
     }
 
     *qmd_addr_out = qmd_addr;
-@@ -252,19 +675,48 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -252,22 +676,58 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
  VkResult
  nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                       const struct nvk_cmd_state *state,
@@ -59360,13 +59405,15 @@ index beaa59c..9013138 100644
                               qmd_addr_out, root_desc_addr_out);
  }
 
+-void
+-nvk_mme_add_cs_invocations(struct mme_builder *b)
 +static VkResult
 +nvk_cmd_upload_job(struct nvk_cmd_buffer *cmd,
 +                   uint32_t global_size[3],
 +                   struct nvk_job *job,
 +                   uint64_t *qmd_addr_out,
 +                   uint64_t *root_desc_addr_out)
-+{
+ {
 +   const struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
 +
 +   VkResult result = nvk_cmd_upload_qmd(cmd, cmd->state.cs.shader, desc,
@@ -59388,13 +59435,49 @@ index beaa59c..9013138 100644
 +           VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
 +}
 +
- void
- nvk_mme_add_cs_invocations(struct mme_builder *b)
- {
-@@ -297,6 +749,23 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
++static void
++add_cs_invocations(struct mme_builder *b, bool indirect)
++{
++   struct mme_value local_size;
++   if (indirect) {
++      struct mme_value64 src = mme_load_addr64(b);
++      local_size = mme_load(b);
++      mme_tu104_read_fifoed(b, src, mme_imm(3));
++      mme_free_reg64(b, src);
++   }
+    struct mme_value group_count_x = mme_load(b);
+    struct mme_value group_count_y = mme_load(b);
+    struct mme_value group_count_z = mme_load(b);
+@@ -277,7 +737,8 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
+       mme_mul_32x32_32_free_srcs(b, group_count_y, group_count_z);
+    struct mme_value64 cs2 =
+       mme_umul_32x32_64_free_srcs(b, group_count_x, cs1);
+-   struct mme_value local_size = mme_load(b);
++   if (!indirect)
++      local_size = mme_load(b);
+    struct mme_value64 count =
+       mme_umul_32x64_64_free_srcs(b, local_size, cs2);
+
+@@ -297,6 +758,39 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
     mme_free_reg64(b, accum);
  }
 
++void
++nvk_mme_add_cs_invocations(struct mme_builder *b)
++{
++   add_cs_invocations(b, false);
++}
++
++void
++nvk_mme_add_indirect_cs_invocations(struct mme_builder *b)
++{
++   if (b->devinfo->sm != 89 && b->devinfo->sm != 120) {
++      mme_free_reg(b, mme_load(b));
++      return;
++   }
++   add_cs_invocations(b, true);
++}
++
 +static bool
 +nvk_dispatch_fits(struct nvk_shader *shader, const uint32_t groups[3])
 +{
@@ -59415,7 +59498,7 @@ index beaa59c..9013138 100644
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
                      uint32_t baseGroupX,
-@@ -310,20 +779,29 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -310,20 +804,29 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
 
     uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
     uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
@@ -59450,7 +59533,7 @@ index beaa59c..9013138 100644
        const uint32_t local_size = nvk_compute_local_size(cmd);
 
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
-@@ -337,6 +815,17 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -337,6 +840,17 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_INLINE_DATA(p, local_size);
     }
 
@@ -59468,7 +59551,7 @@ index beaa59c..9013138 100644
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
-@@ -350,6 +839,8 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -350,6 +864,8 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -59477,7 +59560,7 @@ index beaa59c..9013138 100644
  }
 
  void
-@@ -365,10 +856,14 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -365,10 +881,14 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
 
     uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
 
@@ -59493,7 +59576,7 @@ index beaa59c..9013138 100644
                                          &qmd_addr, NULL);
     if (result != VK_SUCCESS) {
        vk_command_buffer_set_error(&cmd->vk, result);
-@@ -376,15 +871,31 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -376,15 +896,31 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
     }
 
     if (shader != NULL) {
@@ -59504,14 +59587,14 @@ index beaa59c..9013138 100644
 +         vk_command_buffer_set_error(&cmd->vk, result);
 +         return;
 +      }
-    }
-
--   struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
++   }
++
 +   if (job.held) {
 +      nvk_cmd_finish_job(cmd, &job);
 +      return;
-+   }
-+
+    }
+
+-   struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
 +   struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
 
     /* Internal shaders don't want conditional rendering */
@@ -59528,7 +59611,7 @@ index beaa59c..9013138 100644
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
 
-@@ -397,8 +908,10 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -397,8 +933,10 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -59539,7 +59622,7 @@ index beaa59c..9013138 100644
  }
 
  void
-@@ -460,25 +973,58 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -460,26 +998,69 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
@@ -59551,7 +59634,9 @@ index beaa59c..9013138 100644
 +       pdev->info.cls_compute == AMPERE_COMPUTE_B));
 +   const bool count_invocations = nvk_cmd_counts_invocations(cmd);
 +   uint8_t readers = fifo ? NVK_INDIRECT_COMPUTE_MME : NVK_INDIRECT_HOST;
-+   if (count_invocations)
++   const bool count_fifo = fifo && (pdev->info.sm == 89 ||
++      (pdev->info.sm == 120 && p_atomic_read(&dev->um_graphics_window)));
++   if (count_invocations && !count_fifo)
 +      readers |= NVK_INDIRECT_HOST;
 +   if (packs || !shader->cbuf_map.skip_group_count)
 +      readers |= NVK_INDIRECT_CONSTANT;
@@ -59582,6 +59667,10 @@ index beaa59c..9013138 100644
        return;
     }
 
+-   /* First, only emit this if we have a compute shader invocations query */
+-   if (cmd->state.cs.active_compute_invocations_query ||
+-       cmd->state.inherited_pipeline_statistics &
+-          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
 +   if (job.held) {
 +      const struct nvk_cbuf_map *map = &shader->cbuf_map;
 +      const bool packed = nvk_packs_warps(shader);
@@ -59594,16 +59683,22 @@ index beaa59c..9013138 100644
 +      nvk_cmd_finish_job(cmd, &job);
 +      return;
 +   }
-+
-    /* First, only emit this if we have a compute shader invocations query */
--   if (cmd->state.cs.active_compute_invocations_query ||
--       cmd->state.inherited_pipeline_statistics &
--          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
-+   if (count_invocations) {
 
++   /* First, only emit this if we have a compute shader invocations query */
++   if (count_invocations && count_fifo) {
++      /* Keep nvk_CmdDispatchIndirect2KHR on the same FIFO reads as
++       * NVK_MME_PACK_WARPS. An indirect push lost the AD103 channel (#337).
++       */
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
++      P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_INDIRECT_CS_INVOCATIONS));
++      P_INLINE_DATA(p, dispatch_addr >> 32);
++      P_INLINE_DATA(p, dispatch_addr);
++      P_INLINE_DATA(p, nvk_compute_local_size(cmd));
++   } else if (count_invocations) {
        /* We split the command buffer, first to load the indirect values and then
         * the local size is pushed on the new command buffer.
-@@ -493,19 +1039,31 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+        * This is required for pre-Turing as we do not have enough registers to
+@@ -493,19 +1074,31 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        nv_push_update_count(p, 4);
        nvk_cmd_buffer_push_indirect(cmd, dispatch_addr,
                                     sizeof(VkDispatchIndirectCommand));
@@ -59642,7 +59737,7 @@ index beaa59c..9013138 100644
 
     /* Now we are update the QMD */
     struct nak_qmd_dispatch_size_layout qmd_layout =
-@@ -522,7 +1080,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -522,7 +1115,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
            qmd_layout.z_start % 8 == 0 &&
            qmd_layout.z_end % 8 == 0);
 
@@ -59668,7 +59763,7 @@ index beaa59c..9013138 100644
        /* In case the layout is aligned to 32-bit we can do it in one copy (Turing+) */
        nvk_cmd_compute_indirect_copy(cmd, qmd_addr + qmd_layout.x_start / 8,
                                      dispatch_addr,
-@@ -558,4 +1133,100 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -558,4 +1168,100 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -59805,7 +59900,7 @@ index 3fbd54f..102968c 100644
 +static bool
 +nvk_has_tiled_cache(const struct nvk_physical_device *pdev)
 +{
-+   return pdev->info.cls_eng3d >= TURING_A &&
++   return pdev->info.cls_eng3d >= AMPERE_B &&
 +          !(pdev->debug_flags & NVK_DEBUG_NO_TILED_CACHE);
 +}
 +
@@ -63614,10 +63709,10 @@ index 00b1f30..6617bea 100644
 +   return pass_lower_ubo || pass_lower_descriptors || pass_lower_ssbo || pass_heap_window;
  }
 diff --git a/src/nouveau/vulkan/nvk_mme.c b/src/nouveau/vulkan/nvk_mme.c
-index 5070bec..f7c9c19 100644
+index 5070bec..5ccca1f 100644
 --- a/src/nouveau/vulkan/nvk_mme.c
 +++ b/src/nouveau/vulkan/nvk_mme.c
-@@ -27,6 +27,9 @@ static const nvk_mme_builder_func mme_builders[NVK_MME_COUNT] = {
+@@ -27,7 +27,11 @@ static const nvk_mme_builder_func mme_builders[NVK_MME_COUNT] = {
     [NVK_MME_DRAW_INDIRECT_COUNT]           = nvk_mme_draw_indirect_count,
     [NVK_MME_DRAW_INDEXED_INDIRECT_COUNT]   = nvk_mme_draw_indexed_indirect_count,
     [NVK_MME_BEGIN_COND_RENDER]             = nvk_mme_begin_cond_render,
@@ -63625,9 +63720,11 @@ index 5070bec..f7c9c19 100644
 +   [NVK_MME_LOAD_GRID]                     = nvk_mme_load_grid,
 +   [NVK_MME_SET_SLM_TPC]                   = nvk_mme_set_slm_tpc,
     [NVK_MME_ADD_CS_INVOCATIONS]            = nvk_mme_add_cs_invocations,
++   [NVK_MME_ADD_INDIRECT_CS_INVOCATIONS]   = nvk_mme_add_indirect_cs_invocations,
     [NVK_MME_WRITE_CS_INVOCATIONS]          = nvk_mme_write_cs_invocations,
     [NVK_MME_XFB_COUNTER_LOAD]              = nvk_mme_xfb_counter_load,
-@@ -40,6 +43,10 @@ static const nvk_mme_builder_func mme_builders[NVK_MME_COUNT] = {
+    [NVK_MME_XFB_DRAW_INDIRECT]             = nvk_mme_xfb_draw_indirect,
+@@ -40,6 +44,10 @@ static const nvk_mme_builder_func mme_builders[NVK_MME_COUNT] = {
     [NVK_MME_DRAW_MESH]                     = nvk_mme_draw_mesh,
     [NVK_MME_DRAW_MESH_INDIRECT]            = nvk_mme_draw_mesh_indirect,
     [NVK_MME_DRAW_MESH_INDIRECT_COUNT]      = nvk_mme_draw_mesh_indirect_count,
@@ -63639,10 +63736,10 @@ index 5070bec..f7c9c19 100644
 
  static const struct nvk_mme_test_case *mme_tests[NVK_MME_COUNT] = {
 diff --git a/src/nouveau/vulkan/nvk_mme.h b/src/nouveau/vulkan/nvk_mme.h
-index c419fe2..482b40d 100644
+index c419fe2..e508d5d 100644
 --- a/src/nouveau/vulkan/nvk_mme.h
 +++ b/src/nouveau/vulkan/nvk_mme.h
-@@ -44,7 +44,14 @@ enum nvk_mme {
+@@ -44,7 +44,15 @@ enum nvk_mme {
     NVK_MME_DRAW_MESH,
     NVK_MME_DRAW_MESH_INDIRECT,
     NVK_MME_DRAW_MESH_INDIRECT_COUNT,
@@ -63655,10 +63752,11 @@ index c419fe2..482b40d 100644
 +   NVK_MME_PACK_WARPS,
 +   NVK_MME_LOAD_GRID,
 +   NVK_MME_SET_SLM_TPC,
++   NVK_MME_ADD_INDIRECT_CS_INVOCATIONS,
     NVK_MME_COUNT,
  };
 
-@@ -123,6 +130,13 @@ enum nvk_mme_scratch {
+@@ -123,6 +131,13 @@ enum nvk_mme_scratch {
 
  #define NVK_SET_MME_SCRATCH(S) (0x3400 + (NVK_MME_SCRATCH_##S) * 4)
 
@@ -63672,17 +63770,18 @@ index c419fe2..482b40d 100644
  static inline void
  _nvk_mme_load_scratch_to(struct mme_builder *b, struct mme_value val,
                           enum nvk_mme_scratch scratch)
-@@ -247,6 +261,9 @@ void nvk_mme_draw_indirect_count(struct mme_builder *b);
+@@ -247,6 +262,10 @@ void nvk_mme_draw_indirect_count(struct mme_builder *b);
  void nvk_mme_draw_indexed_indirect_count(struct mme_builder *b);
  void nvk_mme_begin_cond_render(struct mme_builder *b);
  void nvk_mme_add_cs_invocations(struct mme_builder *b);
 +void nvk_mme_pack_warps(struct mme_builder *b);
 +void nvk_mme_load_grid(struct mme_builder *b);
 +void nvk_mme_set_slm_tpc(struct mme_builder *b);
++void nvk_mme_add_indirect_cs_invocations(struct mme_builder *b);
  void nvk_mme_write_cs_invocations(struct mme_builder *b);
  void nvk_mme_xfb_counter_load(struct mme_builder *b);
  void nvk_mme_xfb_draw_indirect(struct mme_builder *b);
-@@ -259,6 +276,10 @@ void nvk_mme_set_statistics_counters(struct mme_builder *b);
+@@ -259,6 +278,10 @@ void nvk_mme_set_statistics_counters(struct mme_builder *b);
  void nvk_mme_draw_mesh(struct mme_builder *b);
  void nvk_mme_draw_mesh_indirect(struct mme_builder *b);
  void nvk_mme_draw_mesh_indirect_count(struct mme_builder *b);
@@ -65291,10 +65390,10 @@ index 782a788..e1b0462 100644
 
 diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
-index 0000000..bfbd4b0
+index 0000000..90b2873
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2283 @@
+@@ -0,0 +1,2295 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_buffer.h"
 +#include "nvk_shader.h"
@@ -67469,6 +67568,16 @@ index 0000000..bfbd4b0
 +   return nvk_device_stuck_passes(dev, count, out);
 +}
 +
++static VKAPI_ATTR VkBool32 VKAPI_CALL
++nvk_fifo_invocations(VkDevice device)
++{
++   VK_FROM_HANDLE(nvk_device, dev, device);
++   if (!dev || (nvk_device_physical(dev)->debug_flags & NVK_DEBUG_HOST_INDIRECT))
++      return false;
++   const uint8_t sm = nvk_device_physical(dev)->info.sm;
++   return sm == 89 || (sm == 120 && p_atomic_read(&dev->um_graphics_window));
++}
++
 +VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 +nvk_GetDeviceProcAddr(VkDevice device, const char *name)
 +{
@@ -67485,6 +67594,8 @@ index 0000000..bfbd4b0
 +      return (PFN_vkVoidFunction)nvk_page_work;
 +   if (name && !strcmp(name, "vkGetNvkShaderScratchPENGVIN"))
 +      return (PFN_vkVoidFunction)nvk_shader_scratch;
++   if (name && !strcmp(name, "vkGetNvkFifoInvocationsPENGVIN"))
++      return (PFN_vkVoidFunction)nvk_fifo_invocations;
 +   if (name && !strcmp(name, "vkGetNvkShaderVersionPENGVIN"))
 +      return (PFN_vkVoidFunction)nvk_shader_version;
 +   if (name && !strcmp(name, "vkGetNvkTopologyPENGVIN"))
@@ -67615,9 +67726,10 @@ diff --git a/src/nouveau/winsys/nouveau_bo.h b/src/nouveau/winsys/nouveau_bo.h
  enum nouveau_ws_bo_map_flags {
 diff --git a/src/vulkan/runtime/vk_unified_memory.h b/src/vulkan/runtime/vk_unified_memory.h
 new file mode 100644
+index 0000000..844f159
 --- /dev/null
 +++ b/src/vulkan/runtime/vk_unified_memory.h
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,183 @@
 +#ifndef VK_UNIFIED_MEMORY_H
 +#define VK_UNIFIED_MEMORY_H
 +
@@ -67776,9 +67888,15 @@ new file mode 100644
 +   PFN_vkGetUnifiedMemoryControlPENGVIN control;
 +};
 +
++VKAPI_ATTR VkBool32 VKAPI_CALL
++vk_shader_statistics_pengvin(VkDevice device, VkShaderEXT shader,
++                             uint32_t count, uint64_t *values);
++
 +static inline PFN_vkVoidFunction
 +vk_unified_memory_proc(const struct vk_unified_memory_ops *ops, const char *name)
 +{
++   if (!strcmp(name, "vkGetNvkShaderStatisticsPENGVIN"))
++      return (PFN_vkVoidFunction)vk_shader_statistics_pengvin;
 +   if (!strcmp(name, "vkGetUnifiedMemoryFactsPENGVIN"))
 +      return (PFN_vkVoidFunction)ops->facts;
 +   if (!strcmp(name, "vkMakeUnifiedMemoryPagesPENGVIN"))

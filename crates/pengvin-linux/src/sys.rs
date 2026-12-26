@@ -100,6 +100,18 @@ pub fn rlimit(resource: libc::__rlimit_resource_t) -> io::Result<(u64, u64)> {
     Ok((limit.rlim_cur, limit.rlim_max))
 }
 
+pub fn allow_open_files(wanted: u64) -> io::Result<(u64, u64)> {
+    let (before, hard) = rlimit(libc::RLIMIT_NOFILE)?;
+    let after = before.max(wanted.min(hard));
+    if after > before {
+        let limit = libc::rlimit { rlim_cur: after, rlim_max: hard };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((before, after))
+}
+
 pub fn timer_slack() -> io::Result<u64> {
     // SAFETY: integer arguments only.
     let slack = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };

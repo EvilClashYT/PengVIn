@@ -502,7 +502,7 @@ impl ObjectStore {
 
     pub(super) fn peer_has_spirv(&self, spirv: &[u8; 32]) -> bool {
         self.peers.iter().any(|peer| {
-            peer.nvk_compatible && Self::entry_path_in(&peer.path, spirv).is_file()
+            peer.nvk_compatible && has_entry(&Self::entry_path_in(&peer.path, spirv))
         })
     }
 
@@ -594,8 +594,8 @@ impl ObjectStore {
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
         !SET_ASIDE.load(Ordering::Relaxed)
             && (self.kept.has(spirv_key)
-                || Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
-                || Self::entry_path_in(&self.root, spirv_key).is_file())
+                || has_entry(&Self::entry_path_in(&self.spirv_root, spirv_key))
+                || has_entry(&Self::entry_path_in(&self.root, spirv_key)))
     }
 
     pub(crate) fn save_spirv(&self, spirv_key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -709,7 +709,7 @@ impl ObjectStore {
             return false;
         }
         let content = self.content(key);
-        self.kept.has(&content) || Self::entry_path_in(&self.root, &content).is_file()
+        self.kept.has(&content) || has_entry(&Self::entry_path_in(&self.root, &content))
     }
 
     pub(crate) fn keeps() -> bool {
@@ -891,7 +891,7 @@ impl ObjectStore {
         if Self::holds_entry(&spirv_path, &header, binary) {
             return self.adopt_spirv_entry(key, &spirv_path, &header, binary, link);
         }
-        if replace_spirv || !spirv_path.is_file() {
+        if replace_spirv || !has_entry(&spirv_path) {
             return self.store_pair(key, spirv_key, &header, binary, link);
         }
         self.store_plain(&self.root, &self.content(key), &header, binary).map(drop)
@@ -1016,6 +1016,11 @@ fn entry_header(payload: &[u8]) -> [u8; HEADER_LEN] {
     header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
     header[20..].copy_from_slice(&blake3::hash(payload).as_bytes()[..CHECKSUM_LEN]);
     header
+}
+
+/// Whether an entry's file is there with something in it: after a hard stop it can have its name and none of its bytes.
+fn has_entry(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > HEADER_LEN as u64)
 }
 
 fn check_entry(raw: &[u8]) -> Result<blake3::Hash, &'static str> {

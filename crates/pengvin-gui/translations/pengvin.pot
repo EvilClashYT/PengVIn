@@ -4514,6 +4514,14 @@ msgid "Takes a little GPU time in daylight."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Sharper rear and side car mirrors in motion."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lowers frame rate while driving in first person; no cost on foot."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Reuses light in shade and rough reflections, which can lag behind changes."
 msgstr ""
 
@@ -4595,6 +4603,14 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Takes a little GPU time in heavy rain."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Costs almost no GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5283,6 +5299,14 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "The option itself costs little, though the new view can change GPU load."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Replaces the title's own rain, which varies from place to place, with the same rain everywhere."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The option itself costs little, though more rain on screen can change GPU load."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -8554,6 +8578,18 @@ msgid "From another PengVIn version."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Damaged or incomplete. Restore it from the original files."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Title files"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{count} files are damaged or incomplete. Restore them from the original files."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Not the original file. The title may not start."
 msgstr ""
 
@@ -8755,10 +8791,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9230,6 +9262,14 @@ msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Instal
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
+msgid "This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
 msgid "On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR."
 msgstr ""
 
@@ -9275,6 +9315,14 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The switch did not start."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The previous driver didn’t come back. Restart your PC."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your previous driver didn’t start, so NVIDIA’s is running."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -9558,11 +9606,11 @@ msgid "Fast Simulation"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
+msgid "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
+msgid "Free Roam Rain"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10042,6 +10090,14 @@ msgid "Longer raindrops that stay visible farther away."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Softer Highlights"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less glare on sunlit sand, walls and clouds."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Water Filter"
 msgstr ""
 
@@ -10183,6 +10239,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Sharper shadows in reflections, at a slightly lower frame rate."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Planar Car Mirrors"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Sharper rear and side car mirrors in motion, at a lower driving frame rate."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

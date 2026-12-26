@@ -634,7 +634,8 @@ impl Mesa {
 
     fn module(&self, name: &str) -> Command {
         let mut command = self.interpreter();
-        command.args(["-m", name]);
+        // Meson takes the newest LLVM it finds, while the check for what is missing asks this one.
+        command.env("LLVM_CONFIG", "llvm-config").args(["-m", name]);
         command
     }
 

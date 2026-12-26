@@ -64,6 +64,9 @@ const DRM: &[(u64, &str)] = &[
     (0xcc, "DRM_SYNCOBJ_TRANSFER"),
     (0xcd, "DRM_SYNCOBJ_TIMELINE_SIGNAL"),
     (0xcf, "DRM_SYNCOBJ_EVENTFD"),
+];
+
+const AMDGPU: &[(u64, &str)] = &[
     (0x40, "AMDGPU_GEM_CREATE"),
     (0x41, "AMDGPU_GEM_MMAP"),
     (0x42, "AMDGPU_CTX"),
@@ -82,10 +85,71 @@ const DRM: &[(u64, &str)] = &[
     (0x55, "AMDGPU_SCHED"),
 ];
 
-pub fn ioctl_name(request: u64) -> String {
+// nouveau_drm.h and amdgpu_drm.h share DRM command numbers. In particular NOUVEAU_EXEC
+// and AMDGPU_WAIT_FENCES are both 0x52, with 40 and 24 byte arguments respectively (#337).
+pub(super) fn nouveau_layout(request: u64) -> Option<&'static str> {
+    let size = (request >> 16) & 0x3fff;
+    Some(match (request as u16, size) {
+        (0x6440, 16) => "NOUVEAU_GETPARAM",
+        (0x6442, 88) => "NOUVEAU_CHANNEL_ALLOC",
+        (0x6443, 4) => "NOUVEAU_CHANNEL_FREE",
+        (0x6447, 24 | 56 | 72 | 136 | 160) => "NOUVEAU_NVIF",
+        (0x6448, 16) => "NOUVEAU_SVM_INIT",
+        (0x6449, 64) => "NOUVEAU_SVM_BIND",
+        (0x6450, 16) => "NOUVEAU_VM_INIT",
+        (0x6451, 40) => "NOUVEAU_VM_BIND",
+        (0x6452, 40) => "NOUVEAU_EXEC",
+        (0x6453, 48) => "NOUVEAU_GET_ZCULL_INFO",
+        (0x6480, 48) => "NOUVEAU_GEM_NEW",
+        (0x6481, 64) => "NOUVEAU_GEM_PUSHBUF",
+        (0x6482, 8) => "NOUVEAU_GEM_CPU_PREP",
+        (0x6483, 4) => "NOUVEAU_GEM_CPU_FINI",
+        (0x6484, 40) => "NOUVEAU_GEM_INFO",
+        (0x649f, 392) => "NOUVEAU_GEM_PLACE",
+        _ => return None,
+    })
+}
+
+fn vendor(recording: &Recording) -> Option<u64> {
+    *recording.drm_vendor.get_or_init(|| {
+        if let Some(rows) = recording.table_unsorted("query support")
+            && let Some(&vendor) = recording.column("query support", &rows, "vendor").first()
+        {
+            return Some(vendor);
+        }
+        // Native stamps bypass query support. Only radv_SetProbeHooksPENGVIN emits Silicon (#392).
+        (recording.rows_in(pengvin_probe::facts::Silicon::CODE) != 0).then_some(0x1002)
+    })
+}
+
+pub(super) fn nouveau_ioctl(recording: &Recording, request: u64) -> Option<&'static str> {
+    let name = nouveau_layout(request)?;
+    match vendor(recording) {
+        Some(0x10de) => Some(name),
+        // Older captures lack device identity. GEM_OP and VM_INIT have identical encodings (#392).
+        None if name != "NOUVEAU_VM_INIT" => Some(name),
+        _ => None,
+    }
+}
+
+pub(super) fn ioctl_name(recording: &Recording, request: u64) -> String {
+    if let Some(name) = nouveau_ioctl(recording, request) {
+        return name.to_owned();
+    }
     let (kind, number) = ((request >> 8) & 0xff, request & 0xff);
     let found = match kind as u8 {
-        b'd' => DRM.iter().find(|(known, _)| *known == number).map(|(_, name)| *name),
+        b'd' => {
+            let table = if !(0x40..=0x55).contains(&number) {
+                DRM
+            } else {
+                match vendor(recording) {
+                    Some(0x1002) => AMDGPU,
+                    None if nouveau_layout(request).is_none() => AMDGPU,
+                    _ => &[][..],
+                }
+            };
+            table.iter().find(|(known, _)| *known == number).map(|(_, name)| *name)
+        },
         b'b' => match number {
             0 => Some("DMA_BUF_SYNC"),
             2 => Some("DMA_BUF_EXPORT_SYNC_FILE"),
@@ -102,9 +166,9 @@ pub fn ioctl_name(request: u64) -> String {
     found.map_or_else(|| format!("{:?} {number:#x}", char::from(kind as u8)), str::to_owned)
 }
 
-fn call_label(number: u64, ioctl: u64) -> String {
+fn call_label(recording: &Recording, number: u64, ioctl: u64) -> String {
     let name = syscall_name(number);
-    if ioctl != 0 && name == "ioctl" { format!("ioctl {}", ioctl_name(ioctl)) } else { name }
+    if ioctl != 0 && name == "ioctl" { format!("ioctl {}", ioctl_name(recording, ioctl)) } else { name }
 }
 
 #[derive(Default)]
@@ -159,7 +223,7 @@ pub(crate) fn syscall_time(recording: &Recording, from: u64, to: u64, wanted: &d
     let mut out: HashMap<String, u64> = HashMap::new();
     let _ = totals(recording, from, to, |stream, number, ioctl, _, took| {
         if wanted(stream) {
-            *out.entry(call_label(number, ioctl)).or_default() += took;
+            *out.entry(call_label(recording, number, ioctl)).or_default() += took;
         }
         Ok(())
     });
@@ -181,7 +245,7 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
         }
     };
     let whole = totals(recording, from, to, |stream, number, ioctl, count, took| {
-        let label = call_label(number, ioctl);
+        let label = call_label(recording, number, ioctl);
         if keep(stream, &fields(&label, None))? {
             let row = called.entry(label).or_default();
             row.count += count;
@@ -197,7 +261,7 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
         recording.column("syscalls", &slow, "took"),
     );
     for i in 0..slow.len() {
-        let label = call_label(numbers[i], ioctls[i]);
+        let label = call_label(recording, numbers[i], ioctls[i]);
         if !keep(slow.stream[i], &fields(&label, Some(tooks[i])))? {
             continue;
         }
@@ -210,7 +274,10 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
         }
     }
     if called.is_empty() {
-        return Err("no system calls were recorded: the kernel helper was off, or nothing matched".to_owned());
+        if let Some(why) = recording.summary.get("kernel").and_then(|status| status.strip_prefix("off: ")) {
+            return Err(format!("no system calls recorded ({why})"));
+        }
+        return Err("no recorded system calls matched".to_owned());
     }
     let frames = frames_between(recording, from, to);
     let total: u64 = called.values().map(|row| row.took).sum();
@@ -306,7 +373,7 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     let (numbers, ioctls, tooks) = (recording.column("syscalls", &slow, "number"), recording.column("syscalls", &slow, "ioctl"), recording.column("syscalls", &slow, "took"));
     let mut calls: HashMap<u32, Vec<(u64, u64, String)>> = HashMap::new();
     for i in 0..slow.len() {
-        calls.entry(slow.stream[i]).or_default().push((slow.t[i], slow.t[i] + tooks[i], call_label(numbers[i], ioctls[i])));
+        calls.entry(slow.stream[i]).or_default().push((slow.t[i], slow.t[i] + tooks[i], call_label(recording, numbers[i], ioctls[i])));
     }
     for list in calls.values_mut() {
         list.sort_by_key(|call| call.0);

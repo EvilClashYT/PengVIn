@@ -121,6 +121,7 @@ pub(crate) struct Ended {
     pub done: bool,
     pub why: Option<String>,
     pub device_lost: bool,
+    pub route_lost: bool,
     pub interrupted: bool,
     pub xids: Vec<u32>,
     pub configuration: BTreeMap<String, String>,
@@ -696,7 +697,7 @@ impl<'a> Driver<'a> {
             End::Stopped
         } else if heard.lost.is_some() || ended.device_lost || !ended.xids.is_empty() {
             End::Lost
-        } else if heard.full {
+        } else if heard.full || ended.route_lost {
             End::Broke
         } else if caught && (ended.done || !whole) {
             End::Caught

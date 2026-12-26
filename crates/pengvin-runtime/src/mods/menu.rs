@@ -2,15 +2,16 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::input::{
-    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_ALL_BUTTONS, VK_BACK, VK_DELETE, VK_ESCAPE,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, PAD_ALL_BUTTONS, PAD_B, VK_BACK, VK_DELETE, VK_ESCAPE,
 };
 use pengvin_mod::overlay::Overlay;
 
+use super::HotkeyDevice;
 use super::actions::{ActionRegistry, Rebind, is_modifier_vk};
 
 const MOD_MASK: u8 = MOD_CTRL | MOD_SHIFT | MOD_ALT;
@@ -238,9 +239,27 @@ impl Default for CaptureInner {
     }
 }
 
+fn pack_capture(action_id: ActionId, device: HotkeyDevice) -> u64 {
+    debug_assert!(action_id != 0);
+    (u64::from(action_id) << 1) | u64::from(matches!(device, HotkeyDevice::Controller))
+}
+
+fn unpack_capture(raw: u64) -> Option<(ActionId, HotkeyDevice)> {
+    let id = (raw >> 1) as ActionId;
+    if id == 0 {
+        return None;
+    }
+    let device = if raw & 1 == 0 {
+        HotkeyDevice::Keyboard
+    } else {
+        HotkeyDevice::Controller
+    };
+    Some((id, device))
+}
+
 #[derive(Default)]
 pub(super) struct HotkeyCapture {
-    target: AtomicU32,
+    target: AtomicU64,
     dirty: AtomicBool,
     inner: Mutex<CaptureInner>,
 }
@@ -250,9 +269,8 @@ impl HotkeyCapture {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn target(&self) -> Option<ActionId> {
-        let id = self.target.load(Ordering::Acquire);
-        (id != 0).then_some(id)
+    pub(super) fn target(&self) -> Option<(ActionId, HotkeyDevice)> {
+        unpack_capture(self.target.load(Ordering::Acquire))
     }
 
     pub(super) fn bindings(&self, actions: &ActionRegistry) -> std::collections::HashMap<String, Vec<super::ModHotkeyRow>> {
@@ -260,17 +278,22 @@ impl HotkeyCapture {
             let _guard = self.lock();
             (self.target(), actions.snapshot())
         };
-        ActionRegistry::rows(&entries, active)
+        ActionRegistry::rows(
+            &entries,
+            active,
+            super::active_pad_family(),
+            rico::keyboard_events::switch_labels(),
+        )
     }
 
     pub(super) fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn start(&self, action_id: ActionId) {
+    pub(super) fn start(&self, action_id: ActionId, device: HotkeyDevice) {
         let mut inner = self.lock();
         inner.peak = (inner.pad == 0).then_some(0);
-        self.target.store(action_id, Ordering::Release);
+        self.target.store(pack_capture(action_id, device), Ordering::Release);
     }
 
     pub(super) fn cancel(&self) {
@@ -319,14 +342,22 @@ impl HotkeyCapture {
             return target.is_some() || *key == Key::Consumed;
         }
         let chord = KeyChord::new(vk, modifiers & MOD_MASK);
-        if let Some(id) = target {
+        if let Some((id, device)) = target {
             *key = Key::Consumed;
-            match vk {
-                VK_ESCAPE => (),
-                VK_BACK | VK_DELETE => { actions.rebind(id, Rebind::Clear); }
-                0 => return true,
-                _ if is_modifier_vk(vk) => return true,
-                _ => { actions.rebind(id, Rebind::Key(chord)); }
+            match (device, vk) {
+                (_, VK_ESCAPE) => (),
+                (HotkeyDevice::Keyboard, VK_BACK | VK_DELETE) => {
+                    actions.rebind(id, Rebind::ClearKey);
+                }
+                (HotkeyDevice::Controller, VK_BACK | VK_DELETE) => {
+                    actions.rebind(id, Rebind::ClearPad);
+                }
+                (HotkeyDevice::Controller, _) => return true,
+                (HotkeyDevice::Keyboard, 0) => return true,
+                (HotkeyDevice::Keyboard, _) if is_modifier_vk(vk) => return true,
+                (HotkeyDevice::Keyboard, _) => {
+                    actions.rebind(id, Rebind::Key(chord));
+                }
             }
             self.finish(&mut inner);
             true
@@ -342,14 +373,29 @@ impl HotkeyCapture {
         let mut inner = self.lock();
         inner.pad = buttons;
         inner.suppressed &= buttons;
-        let Some(id) = self.target() else { return Some(inner.suppressed) };
-        match inner.peak {
-            None if buttons != 0 => (),
-            Some(peak) if buttons & peak != peak => {
-                actions.rebind(id, Rebind::Pad(PadChord::new(peak)));
-                self.finish(&mut inner);
-            }
-            _ => inner.peak = Some(buttons),
+        let Some((id, device)) = self.target() else {
+            return Some(inner.suppressed);
+        };
+        match device {
+            HotkeyDevice::Controller => match inner.peak {
+                None if buttons != 0 => (),
+                Some(peak) if buttons & peak != peak => {
+                    actions.rebind(id, Rebind::Pad(PadChord::new(peak)));
+                    self.finish(&mut inner);
+                }
+                _ => inner.peak = Some(buttons),
+            },
+            HotkeyDevice::Keyboard => match inner.peak {
+                None if buttons != 0 => (),
+                Some(peak) if buttons & peak != peak => {
+                    if peak == PAD_B {
+                        self.finish(&mut inner);
+                    } else {
+                        inner.peak = (buttons == 0).then_some(0);
+                    }
+                }
+                _ => inner.peak = Some(buttons),
+            },
         }
         None
     }
@@ -361,6 +407,7 @@ impl HotkeyCapture {
             }
         }
         inner.suppressed = inner.pad;
+        inner.peak = None;
         self.target.store(0, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }

@@ -61,6 +61,12 @@ enum By {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CardBy {
     Shader,
+    /// Separate commands by kind and bound shader variant, even when shader names match.
+    Variant,
+    /// Individual commands, slowest first. Add --deep --where sampled=true to keep only commands with counters.
+    Command,
+    /// Group barriers by stage scope and copies by size or image extent.
+    Detail,
     Pipeline,
     Pass,
     Kind,
@@ -103,7 +109,7 @@ enum MemBy {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    #[command(about = "CPU work, RDNA 4 counters, queue overlap and measurement coverage. Record with run --profiling=full.")]
+    #[command(about = "Inspect CPU work, available GPU counters, queue overlap and recording losses.")]
     Limits {
         #[command(flatten)]
         stretch: Stretch,
@@ -168,7 +174,7 @@ enum Command {
     },
     /// The card's time, command by command, grouped: what ran, how long a frame, its share and its worst frame.
     Gpu {
-        /// Only these frames, like 4211 or 4200..4300: the frame whose lists the title handed over.
+        /// Select frames such as 4211 or 4200..4300 by recording frame in sampled mode or submission frame otherwise.
         #[arg(long, value_name = "N|A..B")]
         frames: Option<String>,
         /// Only this stretch of a scripted route, by its name.
@@ -180,7 +186,7 @@ enum Command {
         /// Only the commands where this holds, like kind=dispatch, shader~Gather, queue~compute or ms>0.5; given again, all hold.
         #[arg(long = "where", value_name = "FIELD=VALUE")]
         filters: Vec<String>,
-        /// Show deep frames, with isolated commands and counters when the driver supports them.
+        /// Show deep frames. On NVK, filter sampled commands with --where 'fragment_invocations>1000000'.
         #[arg(long)]
         deep: bool,
         #[arg(short = 'n', long, default_value_t = 30)]
@@ -195,6 +201,86 @@ enum Command {
         stretch: Stretch,
         #[arg(long, value_name = "RVA")]
         family: Option<String>,
+    },
+    /// Rank changes from nearby typical frames in the same stretch and profiling mode.
+    Hitches {
+        #[command(flatten)]
+        stretch: Stretch,
+        #[arg(long, default_value_t = 25.0)]
+        budget_ms: f64,
+    },
+    /// List automatic hitch windows. Set profiling.hitch_ms to zero to disable capture.
+    Captures {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Follow the CPU path to submission through workers, waits and sampled functions.
+    Critical {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Inspect memory pressure, migrations and residency around slow frames.
+    Residency {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Locate shader cache misses and time spent creating shaders and pipelines.
+    Compilation {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Compare host instrumentation costs and frame times during and after GPU samples.
+    Overhead {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Rank pacing regressions and changes in work across matching route stretches.
+    Regressions {
+        before: String,
+        /// Defaults to --run or the latest recording.
+        after: Option<String>,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 16)]
+        limit: usize,
+    },
+    /// Compare matched shader variants, command intervals, registers and spills.
+    ShaderRegressions {
+        before: String,
+        /// Defaults to --run or the latest recording.
+        after: Option<String>,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 16)]
+        limit: usize,
+    },
+    /// Inspect DRM queue delays, dispatch-to-fence times and gaps in recorded fence sequences.
+    Scheduler {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Trace semaphore waits back to queue submissions and host signals.
+    Dependencies {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Relate Nouveau VM binds to Vulkan resources and sparse ranges.
+    Bindings {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Group deep barrier intervals by scope and preceding command.
+    Barriers {
+        #[command(flatten)]
+        stretch: Stretch,
+    },
+    /// Trace each frame over budget through CPU waits and overlapping GPU work. JSON includes every match.
+    Slow {
+        #[command(flatten)]
+        stretch: Stretch,
+        /// Frame budget in milliseconds.
+        #[arg(long, default_value_t = 25.0)]
+        budget_ms: f64,
     },
     /// What holds the frame time: from each frame's end back through who woke whom, the card included.
     Holds {
@@ -298,6 +384,9 @@ enum Command {
     },
     /// The recording as a Perfetto trace, to look at in ui.perfetto.dev.
     Export {
+        /// Export the recorded history around this trigger frame from profiling captures.
+        #[arg(long, conflicts_with = "frames", value_name = "FRAME")]
+        hitch: Option<u64>,
         /// Only these frames, like 4211 or 4200..4300.
         #[arg(long, value_name = "N|A..B")]
         frames: Option<String>,
@@ -469,6 +558,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
         read::picture::part(&open(run)?, which, &ask).map_err(failed)
     };
+    let analyze = |stretch: &Stretch, report: fn(&Recording, &read::picture::Ask<'_>) -> Result<String, String>| -> Result<String> {
+        let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
+        report(&open(run)?, &ask).map_err(failed)
+    };
     let text = match cli.command {
         None => read::list(&recordings()?, json).map_err(failed)?,
         Some(Command::Limits { stretch }) => {
@@ -496,6 +589,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             let filters = filters.iter().map(|text| read::query::parse(text)).collect::<Result<Vec<_>, _>>().map_err(failed)?;
             let by = match by {
                 CardBy::Shader => read::gpu::By::Shader,
+                CardBy::Variant => read::gpu::By::Variant,
+                CardBy::Command => read::gpu::By::Command,
+                CardBy::Detail => read::gpu::By::Detail,
                 CardBy::Pipeline => read::gpu::By::Pipeline,
                 CardBy::Pass => read::gpu::By::Pass,
                 CardBy::Kind => read::gpu::By::Kind,
@@ -518,6 +614,31 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             let family = family.as_deref().map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16)).transpose()?;
             let frames = within(&recording, &stretch.frames, &stretch.at)?;
             read::tasks::show(&recording, frames, family, stretch.limit, json).map_err(failed)?
+        }
+        Some(Command::Captures { stretch }) => analyze(&stretch, read::captures::report)?,
+        Some(Command::Critical { stretch }) => analyze(&stretch, read::critical::report)?,
+        Some(Command::Compilation { stretch }) => analyze(&stretch, read::compilation::report)?,
+        Some(Command::Residency { stretch }) => analyze(&stretch, read::residency::report)?,
+        Some(Command::Overhead { stretch }) => analyze(&stretch, read::overhead::report)?,
+        Some(Command::Hitches { stretch, budget_ms }) => {
+            let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
+            read::investigation::hitches(&open(run)?, &ask, budget_ms).map_err(failed)?
+        }
+        Some(Command::Regressions { before, after, at, limit }) => {
+            let (before, after) = (open(Some(&before))?, open(after.as_deref().or(run))?);
+            read::investigation::regressions(&before, &after, at.as_deref(), limit, json).map_err(failed)?
+        }
+        Some(Command::ShaderRegressions { before, after, at, limit }) => {
+            let (before, after) = (open(Some(&before))?, open(after.as_deref().or(run))?);
+            read::shader_diff::report(&before, &after, at.as_deref(), limit, json).map_err(failed)?
+        }
+        Some(Command::Scheduler { stretch }) => analyze(&stretch, read::scheduler::report)?,
+        Some(Command::Dependencies { stretch }) => analyze(&stretch, read::dependencies::report)?,
+        Some(Command::Bindings { stretch }) => analyze(&stretch, read::bindings::report)?,
+        Some(Command::Barriers { stretch }) => analyze(&stretch, read::barriers::report)?,
+        Some(Command::Slow { stretch, budget_ms }) => {
+            let ask = read::picture::Ask { frames: frames(&stretch.frames)?, at: stretch.at.as_deref(), limit: stretch.limit, json };
+            read::gpu::slow::report(&open(run)?, &ask, budget_ms).map_err(failed)?
         }
         Some(Command::Holds { frames: only, at }) => read::holds::show(&open(run)?, frames(&only)?, at.as_deref(), json).map_err(failed)?,
         Some(Command::Mem { frames: only, at, by, filters, deep, limit }) => {
@@ -602,9 +723,13 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             };
             read::diff::diff(&before, &after, &ask).map_err(failed)?
         }
-        Some(Command::Export { frames: only, output, open: shown }) => {
+        Some(Command::Export { frames: only, hitch, output, open: shown }) => {
             let recording = open(run)?;
-            let (text, path) = export(&recording, frames(&only)?, output, json, shown)?;
+            let range = match hitch {
+                Some(frame) => Some(read::captures::range(&recording, frame).map_err(failed)?),
+                None => frames(&only)?,
+            };
+            let (text, path) = export(&recording, range, output, json, shown)?;
             print!("{text}");
             return if shown { show(&path) } else { Ok(()) }.map(|()| ExitCode::SUCCESS);
         }

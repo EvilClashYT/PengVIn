@@ -375,7 +375,7 @@ fn bits_read(f: &Func) -> Vec<u32> {
     let live = needed(f, &g.order);
     let mut read = vec![0u32; f.insts.len()];
     let mut work: Vec<V> = Vec::new();
-    let mut whole = |v: V, read: &mut Vec<u32>, work: &mut Vec<V>| {
+    let whole = |v: V, read: &mut Vec<u32>, work: &mut Vec<V>| {
         if std::mem::replace(&mut read[v.0 as usize], u32::MAX) != u32::MAX {
             work.push(v);
         }

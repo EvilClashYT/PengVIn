@@ -315,7 +315,7 @@ impl CommandList {
             scissor: [scissor.offset.x, scissor.offset.y, scissor.extent.width as i32, scissor.extent.height as i32],
             stencil: left.stencil.map(|_| (self.stencil_ref_front, self.stencil_ref_back)),
             quad_mask,
-            rate: self.draw_rate(),
+            rate: self.shading_rate,
             shared: row.shared_read(),
         };
         let tag = self.calls;
@@ -375,9 +375,8 @@ impl CommandList {
         };
         let raster = (self.viewports[0], self.viewport_count, self.scissors[0], self.scissor_count);
         let given = (self.depth_bias, self.graphics.cull, self.graphics.depth_bounds, self.stencil_ref_front, self.stencil_ref_back);
-        let paced = (self.shading_rate, self.graphics.vrs_mode);
+        let paced = self.shading_rate;
         (self.viewport_count, self.scissor_count, self.graphics.depth_bounds) = (1, 1, false);
-        self.graphics.vrs_mode = pipeline::VrsMode::FullRes;
         pengvin_probe::total!("depth tables", depth.tables.len() as u64);
         let Pending { tables, rows, order, .. } = &mut depth;
         order.clear();
@@ -400,7 +399,7 @@ impl CommandList {
         self.depth = depth;
         (self.viewports[0], self.viewport_count, self.scissors[0], self.scissor_count) = raster;
         (self.depth_bias, self.graphics.cull, self.graphics.depth_bounds, self.stencil_ref_front, self.stencil_ref_back) = given;
-        (self.shading_rate, self.graphics.vrs_mode) = paced;
+        self.shading_rate = paced;
         self.graphics.resolved = UNRESOLVED;
         self.dynamic_dirty |= CHANGED;
         self.cmd_pushed_pso = 0;

@@ -14,6 +14,7 @@ use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::external::dlss;
 use sdk::Sdk;
+pub use nvidia::d4r_installed;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -512,6 +513,10 @@ fn install_with_model(
         return Err(Failure::Config(format!(
             "setup under sudo would leave {deps} owned by root: run it as yourself"
         )));
+    }
+    // DLSS brings FSR along, which would be downloaded first. Among other steps it waits for its turn.
+    if steps == [Step::Dlss] && let Some(why) = dlss_refusal(settings) {
+        return Err(Failure::Config(why.into()));
     }
     std::fs::create_dir_all(deps).at(deps)?;
     let holder = Holder {

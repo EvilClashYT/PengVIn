@@ -163,6 +163,12 @@ impl Folder {
         }
     }
 
+    fn matches(&self, name: &str, hash: blake3::Hash) -> bool {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let Ok(file) = at::openat(&self.0, name, flags, Mode::empty()) else { return false };
+        blake3::Hasher::new().update_reader(File::from(file)).is_ok_and(|hasher| hasher.finalize() == hash)
+    }
+
     fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
@@ -170,6 +176,7 @@ impl Folder {
         let mut output = File::from(at::openat(&self.0, partial, flags, Mode::from_raw_mode(mode))?);
         io::copy(&mut input, &mut output)
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|_| output.sync_all())
             .and_then(|_| {
                 drop(output);
                 at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
@@ -231,14 +238,16 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut input).at(exe.display())?;
-    let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
+    let hash = hasher.finalize();
+    let name = format!("{}-{}", short(revision::COMMIT), &hash.to_hex()[..8]);
     let versions_dir = versions();
     std::fs::create_dir_all(paths::data_home()).at(versions_dir.display())?;
     let builds = Folder::ensure(at::CWD, &versions_dir).at(versions_dir.display())?;
     let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
-    if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
+    // A power cut can leave an installed program empty or cut short: the same build replaces it.
+    if !build.contains(EXE, FileType::RegularFile).at(to.display())? || !build.matches(EXE, hash) {
         build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
     }
     let mut checkout = args.checkout();

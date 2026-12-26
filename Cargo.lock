@@ -4739,6 +4739,7 @@ dependencies = [
  "libc",
  "libdeflater",
  "md-5",
+ "once_cell",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-game",

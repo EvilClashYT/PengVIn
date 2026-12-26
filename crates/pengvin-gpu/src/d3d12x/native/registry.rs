@@ -257,33 +257,6 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    temporal_resolve_fast("temporal_resolve.comp", ["-DTEMPORAL_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    temporal_resolve_fast_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103", "-DTEMPORAL_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    temporal_resolve_fast_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11", "-DTEMPORAL_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
     temporal_resolve("temporal_resolve.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::TEMPORAL,
@@ -343,64 +316,10 @@ shaders! {
         automatic: true,
     }
 
-    screen_probes_fast_gfx103("screen_probes.comp", ["-DSCREEN_PROBES_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
     screen_probes_gfx103("screen_probes.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::SCREEN_PROBES,
         architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    probe_gather_primary_fast_gfx103("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    probe_gather_cache_fast_gfx103("probe_gather.comp", ["-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx103("ray_binning.comp", ["-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11", "-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12", "-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
@@ -415,6 +334,15 @@ shaders! {
         automatic: true,
     }
 
+    ray_binning_mirrors_gfx103("ray_binning.comp", ["-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     ray_binning_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11"]) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
@@ -423,12 +351,30 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    ray_binning_mirrors_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     ray_binning_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12"]) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+    }
+
+    ray_binning_mirrors_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
     }
 
     rigid_skinning_velocity_gfx103("rigid_skinning_velocity.comp", ["-DPENGVIN_GFX103"]) {
@@ -517,60 +463,6 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
-    }
-
-    final_gather_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
     }
 
     final_gather_gfx103("final_gather.comp", ["-DPENGVIN_GFX103"]) {
@@ -2184,22 +2076,6 @@ shaders! {
         uses_raw_desc: false,
     }
 
-    screen_probes_fast_nvk("screen_probes.comp", ["-DSCREEN_PROBES_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
-    screen_probes_fast_nvk_heap("screen_probes.comp", ["-DSCREEN_PROBES_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
     screen_probes_nvk("screen_probes.comp", []) {
         stage: Compute(Module, Card),
         matches: compute::SCREEN_PROBES,
@@ -2216,24 +2092,6 @@ shaders! {
         uses_raw_desc: false,
     }
 
-    probe_gather_primary_fast_nvk("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_primary_fast_nvk_heap("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
     probe_gather_primary_nvk("probe_gather.comp", ["-DPRIMARY"]) {
         stage: Compute(Module, Card),
         matches: compute::PROBE_GATHER_PRIMARY,
@@ -2246,24 +2104,6 @@ shaders! {
     probe_gather_primary_nvk_heap("probe_gather.comp", ["-DPRIMARY", "-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
         matches: compute::PROBE_GATHER_PRIMARY,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_cache_fast_nvk("probe_gather.comp", ["-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_cache_fast_nvk_heap("probe_gather.comp", ["-DPROBE_GATHER_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
@@ -2288,24 +2128,6 @@ shaders! {
         samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
     }
 
-    ray_binning_fast_nvk("ray_binning.comp", ["-DRAY_BINNING_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
-    }
-
-    ray_binning_fast_nvk_heap("ray_binning.comp", ["-DRAY_BINNING_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
-    }
-
     ray_binning_nvk("ray_binning.comp", []) {
         stage: Compute(Module, Card),
         matches: compute::RAY_BINNING,
@@ -2315,12 +2137,32 @@ shaders! {
         samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
+    ray_binning_mirrors_nvk("ray_binning.comp", ["-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Module, Card),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
     ray_binning_nvk_heap("ray_binning.comp", ["-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
         matches: compute::RAY_BINNING,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    ray_binning_mirrors_nvk_heap("ray_binning.comp", ["-DPENGVIN_NVK_HEAP", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Module, Card),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
         samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 

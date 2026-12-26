@@ -20,6 +20,119 @@ const SCRIPT: usize = 0x76d_5420;
 const SOUGHT: usize = 0x98d_781d;
 const WATCHED: usize = 0x98d_7814;
 const VIEWER: usize = 0x9f3_6120;
+
+const MIRROR_GLOBE_M: f32 = 100.0;
+const MIRROR_CONE_M: f32 = 300.0;
+// 150 deg rear cone (75 deg half-angle) covers side + rearview mirrors and curved highways.
+const MIRROR_CONE_COS: f32 = 0.258_819_04;
+const MIRROR_CONE_SIN: f32 = 0.965_925_8;
+const MIRROR_AWAY_SCALE_SQ: f32 = 0.0625; // 1/4 distance -> 4x HD tier reach inside zone
+
+#[derive(Clone, Copy)]
+pub(super) struct MirrorZone {
+    pub(super) active: bool,
+    pub(super) has_rear: bool,
+    pub(super) origin: [f32; 3],
+    pub(super) rear_xy: [f32; 2],
+    pub(super) globe_m: f32,
+    pub(super) cone_m: f32,
+    pub(super) cone_cos: f32,
+    pub(super) cone_sin: f32,
+    pub(super) away_scale_sq: f32,
+}
+
+const MIRROR_PHASE: usize = 0x852_7e38;
+
+impl MirrorZone {
+    pub(super) const fn inactive() -> Self {
+        Self {
+            active: false,
+            has_rear: false,
+            origin: [0.0; 3],
+            rear_xy: [0.0; 2],
+            globe_m: 0.0,
+            cone_m: 0.0,
+            cone_cos: 1.0,
+            cone_sin: 0.0,
+            away_scale_sq: 1.0,
+        }
+    }
+
+    pub(super) unsafe fn mirror_view_bit() -> u64 {
+        unsafe {
+            let phase = read::<usize>(base() + MIRROR_PHASE);
+            if phase < 0x1_0000 || (phase >> 47) != 0 || (phase & 3) != 0 {
+                return 0;
+            }
+            1u64 << (read::<u32>(phase + 0x0c) & 63)
+        }
+    }
+
+    pub(super) unsafe fn now() -> Self {
+        if !pengvin_core::gpu::planar_mirror::is_active() {
+            return Self::inactive();
+        }
+        unsafe {
+            let at = base() + VIEWER;
+            let origin = read::<[f32; 3]>(at + 0x10);
+            let fwd = read::<[f32; 3]>(at + 0x20);
+            if !origin.iter().all(|v| v.is_finite()) {
+                return Self::inactive();
+            }
+            let hlen = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt();
+            let (has_rear, rear_xy) = if hlen.is_finite() && hlen > 1e-4 {
+                (true, [-fwd[0] / hlen, -fwd[1] / hlen])
+            } else {
+                (false, [0.0, 0.0])
+            };
+            Self {
+                active: true,
+                has_rear,
+                origin,
+                rear_xy,
+                globe_m: MIRROR_GLOBE_M,
+                cone_m: MIRROR_CONE_M,
+                cone_cos: MIRROR_CONE_COS,
+                cone_sin: MIRROR_CONE_SIN,
+                away_scale_sq: MIRROR_AWAY_SCALE_SQ,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn contains(&self, pos: [f32; 3]) -> bool {
+        self.contains_radius(pos, 0.0)
+    }
+
+    #[inline(always)]
+    pub(super) fn contains_radius(&self, pos: [f32; 3], radius: f32) -> bool {
+        if !self.active || !pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let r = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+        let dx = pos[0] - self.origin[0];
+        let dy = pos[1] - self.origin[1];
+        let dz = pos[2] - self.origin[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let g = self.globe_m + r;
+        if d2 <= g * g {
+            return true;
+        }
+        if self.has_rear {
+            let c = self.cone_m + r;
+            if d2 <= c * c {
+                let h2 = dx * dx + dy * dy;
+                let dot = dx * self.rear_xy[0] + dy * self.rear_xy[1];
+                // Exact horizontal sphere-cone intersection so wide/curved highway slabs stay kept.
+                let rhs = dot * dot + 2.0 * r * dot * self.cone_sin + r * r;
+                if dot >= -r * self.cone_sin && h2 * (self.cone_cos * self.cone_cos) <= rhs {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
 const LIMITS: usize = 0x9f3_6104;
 const LOADER: [usize; 2] = [0x76d_558c, 0x76d_5590];
 const ASKS: Queue = Queue {
@@ -170,6 +283,7 @@ struct Viewer {
     scripted: bool,
     sought: bool,
     watched: bool,
+    zone: MirrorZone,
 }
 
 struct Far {
@@ -268,8 +382,34 @@ impl Viewer {
                 scripted: read::<usize>(base + SCRIPT) != 0,
                 sought: read::<u8>(base + SOUGHT) == 1,
                 watched: read::<u8>(base + WATCHED) & 1 != 0,
+                zone: MirrorZone::now(),
             }
         }
+    }
+
+    #[inline(always)]
+    unsafe fn in_mirror_zone(&self, object: usize, distance: f32) -> bool {
+        if !self.zone.active || object == 0 {
+            return false;
+        }
+        let w = unsafe { world(object) };
+        let pos: [f32; 4] = unsafe { std::mem::transmute(w) };
+        if self.zone.contains([pos[0], pos[1], pos[2]]) {
+            return true;
+        }
+        if distance <= self.zone.cone_m + 256.0 {
+            let (center, radius) = unsafe {
+                let mut space = [_mm_setzero_ps(); 2];
+                bounds(object, &mut space);
+                let half = _mm_set1_ps(0.5);
+                let center: [f32; 4] = std::mem::transmute(_mm_mul_ps(_mm_add_ps(space[0], space[1]), half));
+                let ext: [f32; 4] = std::mem::transmute(_mm_mul_ps(_mm_sub_ps(space[1], space[0]), half));
+                let radius = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt();
+                ([center[0], center[1], center[2]], radius)
+            };
+            return self.zone.contains_radius(center, radius);
+        }
+        false
     }
 
     unsafe fn ask(&self, line: &Line, object: usize, main: bool, flags: u32, skip: *mut u8) -> f32 {
@@ -320,6 +460,9 @@ impl Viewer {
             }
             if line.kind & SETTLED == SETTLED && !matches!(read::<u8>(object + 0x96) & 15, 0 | 5) {
                 return near + 5.0;
+            }
+            if self.in_mirror_zone(object, line.distance) {
+                return near + 7.0;
             }
             near + 1.0
         }
@@ -527,8 +670,9 @@ unsafe fn chunk(lines: &mut [Line], masks: &Masks, viewer: &Viewer, pools: &mut 
             }
             let line = lines.get_unchecked_mut(i);
             let object = line.object();
+            let in_zone = viewer.in_mirror_zone(object, line.distance);
             let shown = line.views >> 8;
-            if shown & masks.far.views != 0 {
+            if shown & masks.far.views != 0 && !in_zone {
                 masks.far.trim(line, object);
             }
             let shown = line.views >> 8;
@@ -566,11 +710,11 @@ unsafe fn chunk(lines: &mut [Line], masks: &Masks, viewer: &Viewer, pools: &mut 
                 let bits = 8
                     | u32::from(main)
                     | u32::from(lit) << 1
-                    | u32::from(shown & masks.rest != 0) << 2;
+                    | u32::from((shown & masks.rest != 0) || in_zone) << 2;
                 marks.add(pool.marks_words, index, bits);
             }
             if line.kind & HELD != 0 {
-                hold(line, object, main || lit);
+                hold(line, object, main || lit || in_zone);
             }
             if object == 0 || STREAMED >> class & 1 == 0 {
                 continue;

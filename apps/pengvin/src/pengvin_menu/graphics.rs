@@ -109,6 +109,7 @@ pub(super) fn offered(key: &str) -> bool {
     let many = fsr && display.frame_generation_frames.get() >= 3;
     let motion = display.fsr_motion_available() && display.fsr_motion != FsrMotion::Off;
     match key {
+        "display.planar_car_mirrors" => draft::traces_reflections(),
         "display.sharp_sun_shadows" => {
             draft::traces_shadows()
                 && (super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration())

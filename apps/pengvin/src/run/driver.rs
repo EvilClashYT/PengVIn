@@ -167,6 +167,14 @@ pub enum FrameGenerationKernels {
     Nvxrt,
 }
 
+/// Whether PengVIn runs in the Distrobox that install.sh made, and NVIDIA's NGX library is on the system outside it.
+fn ngx_outside_own_box() -> bool {
+    let own = std::env::var("CONTAINER_ID").is_ok_and(|name| name == "pengvin") && Path::new("/etc/pengvin-installer-box").exists();
+    let host = crate::setup::tool::host();
+    own && host != Path::new("/")
+        && ["usr/lib64", "usr/lib", "usr/lib/x86_64-linux-gnu"].iter().any(|dir| host.join(dir).join("libnvidia-ngx.so.1").symlink_metadata().is_ok())
+}
+
 struct Ngx {
     /// `None` on NVK, whose version says nothing about NGX.
     driver: Option<u32>,
@@ -269,17 +277,29 @@ impl Driver {
         self.mesa(settings) == Some(MesaDriver::Nvk) && self.dlssg_through_nvxrt(settings) != Some(true)
     }
 
-    /// Why DLSS can't run here. NVK has none of the arithmetic d4r needs, so only NVIDIA's libraries work on it.
+    /// Why DLSS can't run here. NVK has none of the arithmetic d4r needs, so only NVIDIA's libraries work on it. With
+    /// NVIDIA's own driver an RTX card needs them too, unless d4r is already set up.
     /// `core`: whether NVIDIA's `libnvidia-ngx.so.1`, which loads the others, is on this PC.
     pub fn dlss_refusal(&self, settings: &Settings, files: &pengvin_gpu::external::dlss::Files, core: bool) -> Option<&'static str> {
-        if self.mesa(settings) != Some(MesaDriver::Nvk) || files.native_only() {
+        if files.native_only() {
             return None;
         }
+        let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
         let tensor_cores = |id| MenuFacts::resolve(NVIDIA, id, "").tensor_cores;
         let rtx = || self.card(settings, &gpus()).is_some_and(|(vendor, id)| vendor == NVIDIA && tensor_cores(id));
+        if !nvk && crate::setup::d4r_installed(files) {
+            return None;
+        }
+        let missing = !core && self.family == Family::Nvidia && rtx();
+        if missing && ngx_outside_own_box() {
+            return Some(en("This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."));
+        }
+        if !nvk {
+            return missing.then_some(en("DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."));
+        }
         Some(if files.native {
             en("NVK can't run this Ray Reconstruction preset. Choose another one.")
-        } else if !core && rtx() {
+        } else if missing {
             en("DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR.")
         } else if settings.driver.overrides_icd() && rtx() {
             en("On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR.")

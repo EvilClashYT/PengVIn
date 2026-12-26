@@ -272,6 +272,21 @@ fn metric(raw: &str) -> Result<study::Metric> {
         serde_json::json!({"name":name,"unit":unit,"phase":phase,"reduce":reduce,"window":window}),
     )?)
 }
+
+fn canonical_setting<'a>(key: &str, value: &'a str) -> &'a str {
+    match (key, value) {
+        ("display.ray_tracing", "minimal") => "off",
+        _ => value,
+    }
+}
+
+fn canonicalize_rt(config: &mut Config) {
+    let key = "display.ray_tracing";
+    if let Some(Scalar::Text(value)) = config.set.get_mut(key) {
+        *value = canonical_setting(key, value).to_owned();
+    }
+}
+
 fn assign(config: &mut Config, parameter: bool, key: &str, value: &str) -> Result<()> {
     if parameter {
         config.parameters.insert(key.to_owned(), value.parse()?);
@@ -495,8 +510,13 @@ impl Spec {
             let mut expanded = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for value in values {
+                let effective = if parameter {
+                    value
+                } else {
+                    canonical_setting(key, value)
+                };
                 ensure!(
-                    !value.is_empty() && seen.insert(value),
+                    !value.is_empty() && seen.insert(effective),
                     "empty or duplicated value for {key}"
                 );
                 for mut setup in self.variants.iter().cloned() {
@@ -906,6 +926,7 @@ async fn create(
     spec.settings.timeout = op.timeout.or(spec.settings.timeout);
     for variant in &mut spec.variants {
         variant.config.normalize()?;
+        canonicalize_rt(&mut variant.config);
     }
     spec.min_protocol = op.min_protocol.or(spec.min_protocol);
     if let Some(v) = op.scenario {
@@ -1139,6 +1160,9 @@ async fn dispatch(
             let host = host::Host::open(&path)?;
             let mut spec = host.experiment(id)?;
             spec.authenticate(id, false)?;
+            for variant in &mut spec.plan.variants {
+                canonicalize_rt(&mut variant.config);
+            }
             if spec.settings.scenario == model::Scenario::RushHour {
                 spec.min_protocol = spec.min_protocol.max(model::FULL_RUSH_HOUR);
             }

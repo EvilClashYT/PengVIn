@@ -4421,6 +4421,14 @@ msgid "Takes a little GPU time in heavy rain."
 msgstr "Gasta un poco de tiempo de GPU con lluvia intensa."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."
+msgstr "Oscurece lo que el sol ilumina demasiado y conserva su detalle. Las sombras no cambian."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Costs almost no GPU time."
+msgstr "Casi no usa tiempo de GPU."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Calms the grain in water reflections, most of all in water far away."
 msgstr "Reduce el grano en los reflejos del agua, sobre todo en la lejana."
 
@@ -9265,14 +9273,6 @@ msgid "Fast Simulation"
 msgstr "Simulación rápida"
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
-msgstr "Más FPS. La luz indirecta, las sombras lejanas y los efectos transparentes son menos precisos."
-
-#: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
-msgstr "Iluminación rápida"
-
-#: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
 msgstr "Avisos de logros"
 
@@ -9719,6 +9719,14 @@ msgstr "Lluvia más visible"
 #: apps/pengvin/src/settings.rs
 msgid "Longer raindrops that stay visible farther away."
 msgstr "Gotas de lluvia más largas que se ven desde más lejos."
+
+#: apps/pengvin/src/settings.rs
+msgid "Softer Highlights"
+msgstr "Luces más suaves"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less glare on sunlit sand, walls and clouds."
+msgstr "Menos deslumbramiento en arena, paredes y nubes al sol."
 
 #: apps/pengvin/src/settings.rs
 msgid "Water Filter"

@@ -83,6 +83,38 @@ pub struct ModConfigRow {
     pub kind: ConfigKind,
 }
 
+/// Which input device a mod hotkey slot belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HotkeyDevice {
+    Keyboard,
+    Controller,
+}
+
+/// Active controller button-label family, combining live detection with the user's icon override.
+pub fn active_pad_family() -> pengvin_linux::input::icons::Family {
+    use pengvin_linux::input::icons::{self, Family};
+    use rico::keyboard_events::PadKind;
+    let detected = match rico::keyboard_events::pad_kind() {
+        PadKind::Xbox => Family::Xbox,
+        PadKind::PlayStation => Family::PlayStation,
+        PadKind::Nintendo => Family::Nintendo,
+        PadKind::Steam => Family::Steam,
+    };
+    icons::shown(detected)
+}
+
+/// Compact token encoding the active controller family and Switch label mode for change detection.
+pub fn active_pad_label_state() -> u8 {
+    use pengvin_linux::input::icons::Family;
+    let family = match active_pad_family() {
+        Family::Xbox => 0,
+        Family::PlayStation => 1,
+        Family::Nintendo => 2,
+        Family::Steam => 3,
+    };
+    (family << 1) | u8::from(rico::keyboard_events::switch_labels())
+}
+
 /// One mod hotkey binding projected for the native Settings → PengVIn → Mods tab.
 #[derive(Clone, Debug)]
 pub struct ModHotkeyRow {
@@ -92,9 +124,10 @@ pub struct ModHotkeyRow {
     pub description: String,
     pub key_display: String,
     pub pad_display: String,
-    pub combined_display: String,
-    pub conflicts: Vec<String>,
-    pub capturing: bool,
+    pub pad_icons: Vec<u32>,
+    pub key_conflicts: Vec<String>,
+    pub pad_conflicts: Vec<String>,
+    pub capturing: Option<HotkeyDevice>,
 }
 
 /// Per-mod section of settings and hotkeys for the native Settings → PengVIn → Mods tab.
@@ -2018,7 +2051,7 @@ impl ModRuntime {
         }
     }
 
-    pub fn capturing_hotkey(&self) -> Option<u32> {
+    pub fn capturing_hotkey(&self) -> Option<(u32, HotkeyDevice)> {
         if self.stopped.load(Ordering::Acquire) { return None; }
         self.capture.target()
     }
@@ -2027,8 +2060,8 @@ impl ModRuntime {
         !self.stopped.load(Ordering::Acquire) && self.capture.take_dirty()
     }
 
-    pub fn reset_action_hotkey(&self, action_id: u32) -> bool {
-        !self.stopped.load(Ordering::Acquire) && self.session.actions.reset_action(action_id)
+    pub fn reset_action_hotkey(&self, action_id: u32, device: HotkeyDevice) -> bool {
+        !self.stopped.load(Ordering::Acquire) && self.session.actions.reset_action_device(action_id, device)
     }
 
     pub fn reset_all_hotkeys(&self) {
@@ -2071,12 +2104,12 @@ impl ModRuntime {
         }).collect()
     }
 
-    pub fn start_hotkey_capture(&self, action_id: u32) -> bool {
+    pub fn start_hotkey_capture(&self, action_id: u32, device: HotkeyDevice) -> bool {
         let Some(_guard) = self.enter() else { return false };
         if !self.session.actions.exists(action_id) {
             return false;
         }
-        self.capture.start(action_id);
+        self.capture.start(action_id, device);
         true
     }
 

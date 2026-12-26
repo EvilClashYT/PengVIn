@@ -1552,7 +1552,7 @@ impl<'s> Weave<'s> {
 }
 
 pub(super) fn stitch(a: Func, b: Func, count: usize) -> Result<Func, Refused> {
-    deep(move || {
+    deep(|| (), move || {
         let numbers: Vec<u8> = (0..=u8::MAX).collect();
         let (a, b) = (Side::of(a, numbers.clone(), 0), Side::of(b, numbers, 0));
         weave(&a, &b, [&[], &[]], [count, 1], &[], true, false).map(|made| made.0)
@@ -1894,11 +1894,11 @@ impl Leaf {
     }
 }
 
-pub fn leaf(member: &Member<'_>) -> Result<Leaf, Refused> {
+pub fn leaf<G>(member: &Member<'_>, enter: impl FnOnce() -> G + Send) -> Result<Leaf, Refused> {
     if !member.options.target.lane_ir || !fits(member.options, member.options) {
         return refuse("a program that shades alone");
     }
-    deep(|| {
+    deep(enter, || {
         let (made, trace) = dependencies::trace(|| {
             let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, true))?;
             let (f, whole) = caught(|| ready(f))?;
@@ -2104,19 +2104,30 @@ fn gathered(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<
     Ok(Gathered { shader, whole, full, taken, width, table })
 }
 
-fn deep<T: Send>(make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, Refused> {
+/// `make` on a thread with a deep stack. `enter` runs there first, and what it returns is held until
+/// `make` is done.
+fn deep<T: Send, G>(enter: impl FnOnce() -> G + Send, make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, Refused> {
     std::thread::scope(|scope| {
         let builder = std::thread::Builder::new().name("ray hit family".into()).stack_size(STACK);
-        let run = builder.spawn_scoped(scope, || caught(make)).map_err(|why| Refused(why.to_string()))?;
+        let run = builder.spawn_scoped(scope, || {
+            let _entered = enter();
+            caught(make)
+        });
+        let run = run.map_err(|why| Refused(why.to_string()))?;
         run.join().unwrap_or_else(|_| refuse("a family that never came back"))
     })
 }
 
-pub fn gather(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<(Gathered, Trace), Refused> {
+pub fn gather<G>(
+    members: &[Member<'_>],
+    leaves: &[Arc<Leaf>],
+    old: usize,
+    enter: impl FnOnce() -> G + Send,
+) -> Result<(Gathered, Trace), Refused> {
     if members.iter().any(|member| !member.options.target.lane_ir) {
         return refuse("a family outside the lanes");
     }
-    deep(|| {
+    deep(enter, || {
         let (made, trace) = dependencies::trace(|| gathered(members, leaves, old));
         Ok((made?, trace))
     })

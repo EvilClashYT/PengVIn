@@ -77,9 +77,9 @@ pub(crate) const RDI: usize = 7;
 pub const R8: usize = 8;
 pub const R9: usize = 9;
 pub(crate) const R12: usize = 12;
-pub(crate) const R13: usize = 13;
-pub(crate) const R14: usize = 14;
-pub(crate) const R15: usize = 15;
+pub const R13: usize = 13;
+pub const R14: usize = 14;
+pub const R15: usize = 15;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

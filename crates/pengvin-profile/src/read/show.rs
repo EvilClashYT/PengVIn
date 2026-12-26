@@ -248,6 +248,8 @@ fn system(recording: &Recording, from: u64, to: u64) -> Vec<String> {
             "%" if *name == "gpu busy" => out.push(format!("{name} {:.0}%, {high}% at most", values.iter().sum::<u64>() as f64 / values.len() as f64)),
             "µW" => out.push(format!("{name} up to {:.0} W", high as f64 / 1e6)),
             "%" => {}
+            "MiB" if *name == "host available" => out.push(format!("{name} down to {} MiB", grouped(*values.iter().min().unwrap()))),
+            "MiB" if *name == "title memory" => out.push(format!("title cgroup memory up to {} MiB", grouped(high))),
             "MiB" => out.push(format!("{name} up to {} MiB", grouped(high))),
             "bytes" if name.contains("vram used") => {
                 let total = all.iter().find(|(found, ..)| *found == name.replace("used", "total")).and_then(|(_, _, values)| values.last()).map_or(0, |&(_, total)| total);
@@ -276,7 +278,7 @@ fn steady_card(recording: &Recording, inside: &[super::FrameTime]) -> (u64, Opti
     let steady: Vec<_> = inside.iter().copied().filter(|frame| recording.steady_stamps(frame.frame).is_some()).collect();
     let length = steady.iter().map(|frame| frame.took).sum();
     let card = recording.card();
-    let busy = (length > 0 && !card.jobs.is_empty()).then(|| {
+    let busy = (length > 0 && card.jobs.iter().any(|job| job.0.starts_with("gfx"))).then(|| {
         super::holds::runs(&steady).into_iter().map(|(from, to)| super::gpu::busy(card, from, to)).sum()
     });
     (length, busy)
@@ -342,6 +344,11 @@ pub fn show(recording: &Recording, frames: Option<(u64, u64)>, limit: usize, jso
     }
     let system = system(recording, from, to);
     let (length_ns, card_busy) = steady_card(recording, inside);
+    if recording.gpu_stamps && length_ns > 0 && card_busy.is_none() {
+        let why = recording.summary.get("kernel").and_then(|status| status.strip_prefix("off: "))
+            .unwrap_or("no graphics engine jobs identified");
+        warnings.push(format!("graphics engine busy time unavailable ({why})"));
+    }
     let legs = route(recording, from, to);
     if json {
         let value = json!({

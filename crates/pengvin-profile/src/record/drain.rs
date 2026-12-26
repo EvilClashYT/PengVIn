@@ -78,6 +78,7 @@ pub struct Drained {
 }
 
 pub struct Drain {
+    history: super::history::Rolling,
     shared: Arc<Shared>,
     clock: Clock,
     blocks: Vec<Option<Block>>,
@@ -115,8 +116,9 @@ fn own_image() -> (usize, usize) {
 }
 
 impl Drain {
-    pub fn new(shared: Arc<Shared>, clock: Clock) -> Self {
+    pub fn new(shared: Arc<Shared>, clock: Clock, history: super::History) -> Self {
         Self {
+            history: super::history::Rolling::new(history),
             shared,
             clock,
             blocks: (0..THREADS).map(|_| None).collect(),
@@ -295,6 +297,7 @@ impl Drain {
                         end = t + took;
                     }
                     FRAME => {
+                        self.history.mark(&shared, args[0], t, block.stream);
                         self.frames.row(&[args[0], t], &[]);
                         self.out.frames += 1;
                         self.out.frame_stream = Some(block.stream);
@@ -317,6 +320,9 @@ impl Drain {
             let lost = header.lost.swap(0, Relaxed);
             block.totals.lost.fetch_add(lost, Relaxed);
             self.out.lost += lost;
+            if lost != 0 {
+                facts.push((facts::ProbeLoss::CODE, self.clock.at(pengvin_probe::now()), vec![lost]));
+            }
         }
         for place in places {
             self.place(place);
@@ -340,6 +346,18 @@ impl Drain {
     }
 
     fn fact(&mut self, code: u16, t: u64, stream: u32, args: &[u64]) {
+        if code == pengvin_probe::layout::CARD_BATCH {
+            if !pengvin_probe::layout::card_batch(args, |row| {
+                if row[2] == pengvin_probe::layout::PASSING {
+                    self.fact(facts::Passing::CODE, t, stream, &[row[0], row[1], row[3]]);
+                } else {
+                    self.fact(facts::CardCounts::CODE, t, stream, &row);
+                }
+            }) {
+                self.out.lost += 1;
+            }
+            return;
+        }
         let Some(fact) = facts::fact(code) else {
             self.out.lost += 1;
             return;
@@ -466,6 +484,7 @@ impl Drain {
                 self.tally(index, true);
             }
         }
+        self.history.flush(&self.shared, true);
         self.flush();
         self.out
     }

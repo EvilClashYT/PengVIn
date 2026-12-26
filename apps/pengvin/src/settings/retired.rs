@@ -176,6 +176,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "display.detail_distance", now: Now::Computed(detail_distance) },
     Retired { key: "display.grass_distance", now: Now::Computed(grass_distance) },
     Retired { key: "graphics.preset", now: Now::Computed(console_preset) },
+    Retired { key: "title.fast_lighting", now: Now::Always(Lit::Bool(false)) },
 ];
 
 /// The "console" preset was the title's pick for `title.console`: Series S on a Series S, else Series X.

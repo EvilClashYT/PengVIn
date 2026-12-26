@@ -371,6 +371,9 @@ impl Driver {
                 queue(self.device, 0, std::ptr::null(), 0, std::ptr::null(), &mut signal, std::ptr::null_mut())
             };
             if result == VK_SUCCESS {
+                if signal.value != 0 {
+                    pengvin_probe::emit!(UnifiedPoint { batch: 0, semaphore: signal.semaphore, value: signal.value, signal: false });
+                }
                 return (signal.value != 0).then_some((signal.semaphore, signal.value));
             }
         }
@@ -440,10 +443,14 @@ impl Driver {
                     VkUnifiedMemoryPointPENGVIN { semaphore, value }
                 }).collect();
                 let mut signal = VkUnifiedMemoryPointPENGVIN::default();
+                let began = pengvin_probe::raw_ns();
                 result = unsafe {
                     queue(self.device, entries.len() as u32, entries.as_ptr(), waits.len() as u32,
                           waits.as_ptr(), &mut signal, &mut failed)
                 };
+                if pengvin_probe::attached() && !entries.is_empty() {
+                    super::probe::memory::unified(began, result, &entries, &waits, Some(signal));
+                }
                 if result == VK_SUCCESS && signal.value != 0 {
                     self.semaphore.store(signal.semaphore, Ordering::Relaxed);
                     self.completed_by.fetch_max(signal.value, Ordering::Release);
@@ -451,6 +458,7 @@ impl Driver {
             }).map_err(|e| (0, e))?;
             return if result == VK_SUCCESS { Ok(()) } else { Err((failed as usize, result)) };
         }
+        let began = pengvin_probe::raw_ns();
         let result = unsafe {
             (self.bind)(
                 self.device,
@@ -460,6 +468,9 @@ impl Driver {
                 &mut failed,
             )
         };
+        if pengvin_probe::attached() && !entries.is_empty() {
+            super::probe::memory::unified(began, result, &entries, &[], None);
+        }
         if result == VK_SUCCESS {
             Ok(())
         } else {

@@ -96,6 +96,7 @@ pub(super) fn compiler_profile(hash: &mut blake3::Hasher, target: &pengvin_shade
     hash.update(&super::c2::shader_key());
     hash.update(&super::pro_shadows::shader_key());
     hash.update(&super::raindrops::shader_key());
+    hash.update(&super::highlights::shader_key());
     hash.update(&super::sun_rays::shader_key());
     hash.update(&super::cloud_detail::shader_key());
     hash.update(&pengvin_shader::hit_sun::shader_key());
@@ -755,13 +756,6 @@ pub(super) fn release_epoch() -> u64 {
     PIPELINE_RELEASES.load(Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum VrsMode {
-    #[default]
-    Auto,
-    FullRes,
-}
-
 #[repr(C)]
 pub(crate) struct PipelineState {
     object: Object,
@@ -771,7 +765,6 @@ pub(crate) struct PipelineState {
     pub storage: bool,
     pub wave32: bool,
     pub depth_bounds: bool,
-    pub vrs_mode: VrsMode,
     pub regeneration: Option<crate::external::rr::Role>,
     pub counts_draws: bool,
     derived_parts: Option<u8>,
@@ -953,7 +946,7 @@ impl PipelineState {
             if let Some((_, bound)) = cell.planned(programs) {
                 return Some(Binding::new_compute(bound));
             }
-            let binding = Binding::new_compute(use_compute(&c.program, counted)?);
+            let binding = Binding::new_compute(use_compute(&c.program, counted, self.source.as_deref())?);
             if binding.may_specialize() {
                 binding.specialize_compute(Arc::clone(&c.program), counted);
             }
@@ -1313,7 +1306,6 @@ impl PipelineState {
             storage: true,
             wave32: false,
             depth_bounds: false,
-            vrs_mode: VrsMode::Auto,
             derived_parts: None,
             depth_flags: DEPTH_FLAGS_ALL,
             mesh_batch_depth: false,
@@ -1362,7 +1354,6 @@ impl PipelineState {
         } else {
             0
         };
-        let vrs_mode = classify_vrs_mode(&template.programs);
         Self {
             users,
             depth_bias,
@@ -1372,7 +1363,6 @@ impl PipelineState {
             mesh,
             wave32,
             depth_bounds,
-            vrs_mode,
             derived_parts,
             depth_flags,
             mesh_batch_depth,
@@ -2232,10 +2222,17 @@ fn probe_stages(stages: &[MadeStage]) {
         let shader = u64::from(stage.program);
         let took = stage.took.as_nanos() as u64;
         pengvin_probe::emit!(Compile { shader, cache, took });
-        let fresh = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(stage.object.shader());
+        let object = stage.object.shader();
+        let id = crate::vk::probe::shader_id(object);
+        let fresh = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id);
         if fresh {
-            for driver in super::twins::plain(stage.object.shader()).into_iter().chain([stage.object.shader()]) {
+            for handle in super::twins::plain(object).into_iter().chain([object]) {
+                let driver = if handle == object { id } else { crate::vk::probe::shader_id(handle) };
                 pengvin_probe::emit!(Variant { shader, driver, bytes: 0 });
+                let mut words = stage.object.key().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+                let [a, b, c, d] = std::array::from_fn(|_| words.next().unwrap());
+                pengvin_probe::emit!(ShaderKey { driver, a, b, c, d, plain: handle != object });
+                unsafe { crate::vk::probe::executable(handle, driver) };
             }
         }
     }
@@ -2620,7 +2617,7 @@ fn cached_stage(vk: &backend::VkBackend, input: &StageInput) -> bool {
     objects::Registry::global().has_stage(&key) || vk.object_is_stored(&key)
 }
 
-fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
+fn use_compute(cs: &CompactCompute, counted: bool, source: Option<&super::first_use::Origin>) -> Option<Bound> {
     let vk = backend::get()?;
     let mut recipe = Recipe::compute(cs, counted);
     let programs = [cs.code.program_id(), 0, 0, 0];
@@ -2643,7 +2640,14 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
             }
         }
     }
-    let stage = recipe.make(vk, &mut |_| {}).ok()?;
+    let mut pending = None;
+    let track = recipe.options.target.nvidia_shapes && objects::warm::smart();
+    let stage = recipe.make(vk, &mut |step| {
+        if track && pending.is_none() && matches!(step, ComputeStep::Translating) && let Some(source) = source {
+            pending = super::precompile::smart::Pending::begin(vk, source.id, counted);
+        }
+    });
+    let stage = stage.ok()?;
     used_in_title(
         std::slice::from_ref(&stage),
         &format!("{:08x}", cs.code.program_id()),
@@ -3047,23 +3051,6 @@ fn anticipate_material(program: &Arc<CompactCompute>) {
     });
 }
 
-/// Vertex shaders driving the full-screen deferred PBR material resolve (`TL_PS_PBR_MATERIAL_*`).
-fn is_tiled_deferred_lighting_vs(program_id: u32) -> bool {
-    matches!(
-        program_id,
-        0x6eba_578d // VS_TiledLighting_6ab2dd90
-            | 0x4a20_5358 // VS_TiledLighting_9f8dbb34
-            | 0x70ea_1d36 // VS_TiledLighting_FullScreen_bd146321
-            | 0x701f_8036 // VS_TiledLighting_fbbe4c3c
-            | 0xb343_b9d5 // VS_TiledLighting_fdbb4ddc
-    )
-}
-
-fn classify_vrs_mode(programs: &GraphicsPrograms) -> VrsMode {
-    let resolves = programs.iter().any(|(s, c, _)| *s == HwStage::Vs && is_tiled_deferred_lighting_vs(c.program_id()));
-    if resolves { VrsMode::FullRes } else { VrsMode::Auto }
-}
-
 /// Culls the lights and windows of distant buildings and writes the counts of the draws that tint them.
 const COUNTS_LIGHT_DRAWS: u32 = 0x45c8_3551;
 
@@ -3257,6 +3244,278 @@ impl<'a> Linked<'a> {
 }
 
 type Staged<'a> = [Linked<'a>];
+
+/// Removes per-frame temporal noise and broken GI-cascade fade seams from the title's `Render Phase 43`
+/// planar mirror shading passes (when `display.planar_car_mirrors` is enabled):
+/// - Paired with `vs == 0xfdce_240a` (30 `PS_MIRROR_PBR_MATERIAL` variants):
+///   1. 2x Golden-ratio (`0x3f1e_377a`) 3-tap PCF shadow jitter -> fixed 135 deg diagonal angle.
+///   2. 1x IGN (`0x4253_ee82`) stochastic GI rotation -> `0.5`.
+///   3. Near-GI & coarse-GI cascade boundary sun-visibility blackout fallbacks -> seamless exterior continuity.
+/// - Paired with `vs == 0x70ea_1d36` (2 mirror stochastic SSAO/indirect passes `48e3fb1d`/`f5360bb9`):
+///   1. Frame-counter load (`0x5f0`) -> `0` to stop frame-to-frame LCG boiling.
+///   2. 2x IGN (`0x4253_ee82`) spiral-sampling rotation -> `0.5`.
+/// Exact byte length preserved on all 32 shaders.
+fn denoise_mirror_pbr(programs: &mut [(HwStage, Vec<u8>, StageInputs)]) {
+    if !crate::settings::settings().planar_car_mirrors {
+        return;
+    }
+    const VS_MIRROR_PBR: u32 = 0xfdce_240a;
+    const VS_MIRROR_AO: u32 = 0x70ea_1d36;
+    const VMOV_LITERAL: u32 = 0x7e00_02ff;
+    const VMOV_VGPR: u32 = 0x7e00_0300;
+    const VDST_MASK: u32 = 0x01fe_0000;
+    const SNOP: u32 = 0xbf80_0000;
+    const GOLDEN_RATIO: u32 = 0x3f1e_377a;
+    const IGN_SCALE: u32 = 0x4253_ee82;
+    const GI_EDGE_NEG: u32 = 0xbf73_3333; // -0.95f
+    const GI_EDGE_SCALE: u32 = 0x419f_fffe; // ~20.0f
+    const MID_PCF: u32 = 0x3ec0_0000; // 0.375 turns (135 deg diagonal 3-tap PCF)
+    const MID_HALF: u32 = 0x3f00_0000; // 0.5
+
+    static LOGGED_PBR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LOGGED_AO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    let vs_id = programs
+        .iter()
+        .find(|(stage, _, _)| *stage == HwStage::Vs)
+        .map(|(_, code, _)| pengvin_shader::spirv::program_id(code))
+        .unwrap_or(0);
+    if vs_id != VS_MIRROR_PBR && vs_id != VS_MIRROR_AO {
+        return;
+    }
+
+    for (stage, code, _) in programs.iter_mut() {
+        if *stage != HwStage::Ps || (code.len() & 3) != 0 {
+            continue;
+        }
+        let old_id = pengvin_shader::spirv::program_id(code);
+        let n = code.len() / 4;
+        let word = |c: &[u8], at: usize| u32::from_le_bytes(c[4 * at..4 * at + 4].try_into().unwrap());
+        let write_word = |c: &mut [u8], at: usize, val: u32| {
+            c[4 * at..4 * at + 4].copy_from_slice(&val.to_le_bytes());
+        };
+
+        if vs_id == VS_MIRROR_AO {
+            let mut frame_loads = Vec::new();
+            let mut igns = Vec::new();
+            for i in 0..n.saturating_sub(1) {
+                let w0 = word(code, i);
+                let w1 = word(code, i + 1);
+                if w1 == 0xfa00_05f0 && (w0 & 0xffff_e000) == 0xf420_0000 {
+                    frame_loads.push((i, (w0 >> 6) & 0x7f));
+                } else if w1 == IGN_SCALE
+                    && (w0 & 0xfe00_01ff) == 0x1000_00ff
+                    && ((w0 >> 17) & 0xff) == ((w0 >> 9) & 0xff)
+                {
+                    igns.push(i);
+                }
+            }
+            if frame_loads.is_empty() && igns.is_empty() {
+                continue;
+            }
+            for &(at, sd) in &frame_loads {
+                write_word(code, at, 0xbe80_0380 | (sd << 16)); // s_mov_b32 s<sd>, 0
+                write_word(code, at + 1, SNOP);
+            }
+            for &at in &igns {
+                let mov = VMOV_LITERAL | (word(code, at) & VDST_MASK);
+                write_word(code, at, mov);
+                write_word(code, at + 1, MID_HALF);
+            }
+            let new_id = pengvin_shader::spirv::program_id(code);
+            let count = LOGGED_AO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count <= 4 {
+                tracing::info!(
+                    "planar_mirror: patched mirror AO/vol shader #{count} ({old_id:08x} -> {new_id:08x}, len={}, frame={}, ign={})",
+                    code.len(),
+                    frame_loads.len(),
+                    igns.len(),
+                );
+            }
+            continue;
+        }
+
+        if code.len() < 16384 {
+            continue;
+        }
+        let mut gr = [0usize; 2];
+        let mut gr_n = 0usize;
+        let mut ign = [0usize; 2];
+        let mut ign_n = 0usize;
+
+        for i in 0..n.saturating_sub(1) {
+            let w1 = word(code, i + 1);
+            if w1 == GOLDEN_RATIO && (word(code, i) & 0xfe00_0000) == 0x5800_0000 {
+                if gr_n < gr.len() {
+                    gr[gr_n] = i;
+                }
+                gr_n += 1;
+            } else if w1 == IGN_SCALE {
+                let w0 = word(code, i);
+                if (w0 & 0xfe00_01ff) == 0x1000_00ff && ((w0 >> 17) & 0xff) == ((w0 >> 9) & 0xff) {
+                    if ign_n < ign.len() {
+                        ign[ign_n] = i;
+                    }
+                    ign_n += 1;
+                }
+            }
+        }
+
+        if gr_n != 2 || ign_n > 1 {
+            continue;
+        }
+
+        // Locate Near GI (Site 1) and Coarse GI (Site 2) sun-visibility / GI-gap fallback sites.
+        let mut site1: Option<(usize, usize, u32, u32, u32, u32)> = None;
+        let mut site1_n = 0usize;
+        let mut site2: Option<(usize, usize)> = None;
+        let mut site2_n = 0usize;
+
+        for i in 0..n.saturating_sub(2) {
+            if word(code, i + 1) != GI_EDGE_NEG || (word(code, i) & 0xfe00_01ff) != 0x0600_00ff {
+                continue;
+            }
+            let v_tmp = (word(code, i) >> 17) & 0xff;
+            let v_coord = (word(code, i) >> 9) & 0xff;
+
+            let mut mul20 = None;
+            for j in (i + 2)..(i + 24).min(n.saturating_sub(3)) {
+                if word(code, j + 2) == GI_EDGE_SCALE
+                    && (word(code, j) & 0xffff_ff00) == 0xd508_8000
+                    && word(code, j + 1) == (0x0002_00ff | (v_tmp << 9))
+                {
+                    mul20 = Some((j, word(code, j) & 0xff));
+                    break;
+                }
+            }
+            let Some((mul20_at, v_blend)) = mul20 else {
+                continue;
+            };
+
+            let mut s_out = None;
+            for j in (i + 2)..mul20_at {
+                if (word(code, j) & 0xffff_ff00) == 0xd401_0000
+                    && word(code, j + 1) == (0x0002_00f2 | (v_coord << 9))
+                {
+                    s_out = Some(word(code, j) & 0xff);
+                    break;
+                }
+            }
+            if let Some(s_out) = s_out {
+                let mut mul_ext = None;
+                for j in (mul20_at + 3)..(mul20_at + 24).min(n.saturating_sub(1)) {
+                    let w = word(code, j);
+                    if (w & 0xfe00_0000) == 0x1000_0000 {
+                        let s0 = w & 0x1ff;
+                        let s1 = (w >> 9) & 0xff;
+                        let vd = (w >> 17) & 0xff;
+                        if (s0 == (0x100 | v_blend) && s1 == vd) || (s0 == (0x100 | vd) && s1 == v_blend) {
+                            mul_ext = Some((j, vd));
+                            break;
+                        }
+                    }
+                }
+                if let Some((mul_ext_at, v_ext)) = mul_ext {
+                    let want_w0 = 0xd501_0000 | v_ext;
+                    let want_w1 = 0x80 | ((0x100 | v_ext) << 9) | (s_out << 18);
+                    for j in (mul_ext_at + 1)..(mul_ext_at + 16).min(n.saturating_sub(1)) {
+                        if word(code, j) == want_w0 && word(code, j + 1) == want_w1 {
+                            site2 = Some((mul_ext_at, j));
+                            site2_n += 1;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let mut s_zero = None;
+            for j in (i + 2)..mul20_at {
+                if (word(code, j) & 0xffff_ff00) == 0xd402_0000
+                    && (word(code, j + 1) & 0xfffe_01ff) == 0x0002_0080
+                {
+                    s_zero = Some(word(code, j) & 0xff);
+                    break;
+                }
+            }
+            let Some(s_zero) = s_zero else {
+                continue;
+            };
+
+            let mut mul_sun = None;
+            for j in (mul20_at + 3)..(mul20_at + 20).min(n.saturating_sub(1)) {
+                let w = word(code, j);
+                if (w & 0xfe00_0000) == 0x1000_0000 {
+                    let s0 = w & 0x1ff;
+                    let s1 = (w >> 9) & 0xff;
+                    let vd = (w >> 17) & 0xff;
+                    if s0 == (0x100 | v_blend) && s1 != v_blend {
+                        mul_sun = Some((j, vd, s1));
+                        break;
+                    } else if (s0 & 0x100) != 0 && s1 == v_blend && (s0 & 0xff) != v_blend {
+                        mul_sun = Some((j, vd, s0 & 0xff));
+                        break;
+                    }
+                }
+            }
+            let Some((mul_sun_at, v_sun, v_ext)) = mul_sun else {
+                continue;
+            };
+            let want_w0 = 0xd501_0000 | v_sun;
+            let want_w1 = 0x80 | ((0x100 | v_sun) << 9) | (s_zero << 18);
+            for j in (mul_sun_at + 1)..(mul_sun_at + 16).min(n.saturating_sub(1)) {
+                if word(code, j) == want_w0 && word(code, j + 1) == want_w1 {
+                    site1 = Some((mul_sun_at, j, v_sun, v_ext, v_coord, s_zero));
+                    site1_n += 1;
+                    break;
+                }
+            }
+        }
+
+        let gr_movs = gr.map(|at| VMOV_LITERAL | (word(code, at) & VDST_MASK));
+        let ign_mov = (ign_n == 1).then(|| VMOV_LITERAL | (word(code, ign[0]) & VDST_MASK));
+
+        for (at, mov) in gr.into_iter().zip(gr_movs) {
+            write_word(code, at, mov);
+            write_word(code, at + 1, MID_PCF);
+        }
+        if let Some(mov) = ign_mov {
+            let at = ign[0];
+            write_word(code, at, mov);
+            write_word(code, at + 1, MID_HALF);
+        }
+
+        let gi1_patched = if site1_n == 1
+            && let Some((mul_sun_at, cnd_at, v_sun, v_ext, v_coord, s_zero)) = site1
+        {
+            write_word(code, mul_sun_at, VMOV_VGPR | (v_sun << 17) | v_ext);
+            write_word(code, cnd_at, 0xd501_0000 | v_coord);
+            write_word(code, cnd_at + 1, (0x100 | v_coord) | (0xf2 << 9) | (s_zero << 18));
+            1u32
+        } else {
+            0u32
+        };
+        let gi2_patched = if site2_n == 1
+            && let Some((mul_ext_at, cnd_at)) = site2
+        {
+            write_word(code, mul_ext_at, SNOP);
+            write_word(code, cnd_at, SNOP);
+            write_word(code, cnd_at + 1, SNOP);
+            1u32
+        } else {
+            0u32
+        };
+
+        let new_id = pengvin_shader::spirv::program_id(code);
+        let count = LOGGED_PBR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count == 1 || count == 30 {
+            tracing::info!(
+                "planar_mirror: patched PS_MIRROR_PBR_MATERIAL shader #{count} ({old_id:08x} -> {new_id:08x}, len={}, pcf=2, ign={ign_n}, gi1={gi1_patched}, gi2={gi2_patched})",
+                code.len(),
+            );
+        }
+    }
+}
 
 // Composite NMB reads the same noise texel for jitter and for final dithering.
 // Match the complete pair before changing the translator's private GFX10 input.
@@ -4333,6 +4592,7 @@ fn build_graphics_pso(
     state: FixedState,
     compact: bool,
 ) -> Result<PipelineState, String> {
+    denoise_mirror_pbr(&mut programs);
     let mut users = InlineStageUsers::default();
     let shared = graphics_user_layout(&mut programs);
     let mut is_mesh = false;
@@ -5828,19 +6088,43 @@ pub struct IsaStats {
 
 
 impl IsaStats {
-    /// Cache UUID (16), metadata (4), presence (4), BLAKE3 (32), total size (4), then the binary:
-    /// its `ac_shader_config` at +4, its code size at +640.
-    fn of_radv_blob(blob: &[u8]) -> Option<Self> {
-        const BINARY: usize = 60;
-        let at = |o: usize| Some(u32::from_le_bytes(blob.get(BINARY + o..BINARY + o + 4)?.try_into().ok()?));
-        (u32::from_le_bytes(blob.get(20..24)?.try_into().ok()?) == 1).then_some(())?;
+    /// Inspect the primary binary fresh from vkGetShaderBinaryDataEXT. Other variants may follow it.
+    /// RADV just hashed the payload while writing it, so keep the timed inspection to the headers.
+    pub fn of_radv_blob(blob: &[u8]) -> Option<Self> {
+        let (header, bytes) = blob.split_first_chunk::<60>()?;
+        let size = u32_at(header, 56);
+        let binary = bytes.get(..size as usize)?;
+        let at = |offset| u32_at(binary, offset);
+        // The shader must be present and use RADV_BINARY_TYPE_LEGACY.
+        if u32_at(header, 20) != 1 || at(0) != 0 {
+            return None;
+        }
+
+        // Mesa 26.3.1 with and without radv_recoded_info. The base ends in total_size and
+        // four bytes of padding. The six sizes after it include exec_size, a subset of code_size.
+        let mut layouts = [784, 640].into_iter().filter(|&offset| {
+            let data = offset + 24;
+            if binary.len() < data || at(offset - 8) != size {
+                return false;
+            }
+            let code = at(offset);
+            let exec = at(offset + 4);
+            let total = [0, 8, 12, 16, 20]
+                .into_iter()
+                .try_fold(data as u32, |n, i| n.checked_add(at(offset + i)));
+            total == Some(size) && exec > 0 && exec <= code && (code | exec).is_multiple_of(4)
+        });
+        let offset = layouts.next()?;
+        if layouts.next().is_some() {
+            return None;
+        }
         Some(Self {
-            sgprs: at(4)?,
-            vgprs: at(8)?,
-            spilled_sgprs: at(16)?,
-            spilled_vgprs: at(20)?,
-            scratch_per_wave: at(40)?,
-            code_bytes: at(640)?,
+            sgprs: at(4),
+            vgprs: at(8),
+            spilled_sgprs: at(16),
+            spilled_vgprs: at(20),
+            scratch_per_wave: at(40),
+            code_bytes: at(offset),
         })
     }
 }

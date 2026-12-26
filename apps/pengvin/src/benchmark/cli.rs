@@ -366,15 +366,28 @@ pub(super) fn launch(
             Some(format!("pengvin-probe-{}", std::process::id())),
             precompile::Work::Probe { compute: *compute },
         );
-        if let Some(ran) = child::run(&spec, reporter, None)? {
-            for message in ran.said {
-                if let Message::Probed { hash, micros, peak_ram, cached } = message {
+        let Some(ran) = child::run(&spec, reporter, None)? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        for message in ran.said {
+            match message {
+                Message::Probed { hash, micros, peak_ram, cached } => {
                     run::emit(measurement::Event::Probe { hash, micros, peak_ram, cached });
                     return Ok(ran.exit.into());
                 }
+                Message::Failed { why } => {
+                    let code = ran.exit.code().clamp(1, 255) as u8;
+                    run::emit(measurement::Event::Refused {
+                        kind: if compute.is_some() { "shader_probe" } else { "device_probe" }.into(),
+                        code,
+                        message: why,
+                    });
+                    return Ok(ExitCode::from(code));
+                }
+                _ => {}
             }
         }
-        return Ok(ExitCode::FAILURE);
+        return Ok(if ran.exit == Exit::Code(0) { ExitCode::FAILURE } else { ran.exit.into() });
     }
     let wanted = steps.settings.run.precompile;
     if matches!(cli.task, Some(Task::Identify)) {

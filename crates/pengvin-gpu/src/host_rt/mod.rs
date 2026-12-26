@@ -761,7 +761,7 @@ pub struct HostRtEngine {
     outlived: Vec<(Arc<()>, Arc<OwnedAs>)>,
     /// While a build the title waits for is recorded: what it makes, not to be found before the card is done.
     unshown: Option<Vec<(u64, Arc<OwnedAs>)>>,
-    pipelines: HostRtPipelines,
+    pipelines: Arc<HostRtPipelines>,
     as_pool: AsSlabPool,
     /// Where pooled structures wait while ray tracing is off.
     as_pool_ram: AsSlabPool,
@@ -820,7 +820,11 @@ impl HostRtEngine {
         if !ctx.extensions.acceleration_structure {
             return Err("VK_KHR_acceleration_structure not enabled on VkContext".into());
         }
-        let pipelines = HostRtPipelines::new(ctx)?;
+        let pipelines = if title_memory {
+            Arc::clone(title_pipelines(ctx)?)
+        } else {
+            Arc::new(HostRtPipelines::new(ctx)?)
+        };
         let device = Arc::new(Device::new(ctx, Some(budgets)));
         let records = device.records;
         Ok(Self {
@@ -4528,6 +4532,19 @@ fn release_budgets(start: u64, len: u64) {
     if let Some(m) = BUDGETS.get() {
         m.lock().unwrap_or_else(|e| e.into_inner()).release_range(start, len);
     }
+}
+
+fn title_pipelines(ctx: &'static VkContext) -> Result<&'static Arc<HostRtPipelines>, String> {
+    static PIPELINES: once_cell::sync::OnceCell<Arc<HostRtPipelines>> = once_cell::sync::OnceCell::new();
+    PIPELINES.get_or_try_init(|| HostRtPipelines::new(ctx).map(Arc::new))
+}
+
+pub(crate) fn warm_pipelines(ctx: &'static VkContext) {
+    if !active() || !ray_tracing_loaded() {
+        return;
+    }
+    let Ok(pipelines) = title_pipelines(ctx) else { return };
+    pipelines.warm();
 }
 
 fn runtime() -> Option<&'static Runtime> {

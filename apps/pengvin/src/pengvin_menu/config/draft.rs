@@ -279,8 +279,17 @@ pub fn ray_traced(part: usize) -> bool {
     }
 }
 
+pub fn traces_reflections() -> bool {
+    crate::settings::traces_reflections(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
 pub fn traces_shadows() -> bool {
     crate::settings::traces_shadows(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
+/// The mode that runs: see `RayTracing::with_parts`.
+pub fn ray_tracing_mode() -> crate::settings::RayTracing {
+    crate::settings::RayTracing::at(ray_tracing()).with_parts([0, 1, 2].map(ray_traced))
 }
 
 pub fn set_ray_traced(part: usize, value: bool) {

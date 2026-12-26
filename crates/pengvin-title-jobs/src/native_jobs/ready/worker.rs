@@ -1,5 +1,5 @@
 use super::crew::{self, Member};
-use super::{Job, QUEUES, Queue, RENDER_WORKERS, Ring, SIGNALS, SIM_WORKERS, SLOTS, notify};
+use super::{Job, QUEUES, Queue, RENDER_WORKERS, Ring, SIGNALS, SIM_WORKERS, SLOTS, notify, own_task};
 use crate::native_jobs::{fan, simulation};
 use pengvin_loader::{
     near,
@@ -645,7 +645,7 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
             } else {
                 0
             });
-            let done = run(job) != 0;
+            let done = own_task::within(job, || run(job)) != 0;
             BATCH.set(outer);
             if trace {
                 let t = ACTIVE.take();
@@ -799,6 +799,7 @@ pub(super) unsafe fn install(base: usize) -> Result<bool, ReplaceError> {
     } {
         Ok(()) => {
             CONSUMER.store(true, Ordering::Release);
+            unsafe { own_task::install(base) };
             tracing::info!("job queue: chaining ready successors on the worker");
             Ok(true)
         }

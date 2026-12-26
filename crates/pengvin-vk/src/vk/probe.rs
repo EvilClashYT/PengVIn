@@ -14,8 +14,12 @@ use super::ffi::{
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VkCommandBuffer, VkDevice, VkQueue,
 };
 
+pub(crate) mod compilation;
+pub(crate) mod memory;
 mod queries;
+mod semaphores;
 
+pub(crate) use semaphores::semaphore;
 pub(crate) use queries::stamping;
 pub use queries::{QueryGroup, QueryRun, query_copies};
 
@@ -418,6 +422,41 @@ extern "C" fn fact(_: *mut c_void, code: u32, fields: *const u64, count: u32) {
     pengvin_probe::driver_fact(code, unsafe { std::slice::from_raw_parts(fields, count as usize) });
 }
 
+// A VkShaderEXT can be reused while earlier states still refer to it (#392).
+// Register both twins at creation, before probe_stages or either stamper can see them.
+static SHADER_IDS: std::sync::LazyLock<RwLock<crate::fast_hash::FastMap<u64, u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn shader_created(handle: u64) -> u64 {
+    let id = pengvin_probe::id();
+    SHADER_IDS.write().unwrap_or_else(|e| e.into_inner()).insert(handle, id);
+    id
+}
+
+fn shader_ids(handles: &mut [u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut ids = SHADER_IDS.read().unwrap_or_else(|e| e.into_inner());
+    for handle in handles {
+        if *handle == 0 {
+            continue;
+        }
+        if let Some(&id) = ids.get(handle) {
+            *handle = id;
+            continue;
+        }
+        // A handle first seen at bind must not alias an id from compilation::shaders.
+        drop(ids);
+        *handle = *SHADER_IDS.write().unwrap_or_else(|e| e.into_inner()).entry(*handle).or_insert_with(pengvin_probe::id);
+        ids = SHADER_IDS.read().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+pub fn shader_id(mut handle: u64) -> u64 {
+    shader_ids(std::slice::from_mut(&mut handle));
+    handle
+}
+
 thread_local! {
     static SEEN: std::cell::RefCell<crate::fast_hash::FastMap<u64, (Box<[u64]>, u64)>> = std::cell::RefCell::default();
 }
@@ -428,6 +467,9 @@ extern "C" fn state(_: *mut c_void, pipeline: u64, programs: *const u64, count: 
     };
     let programs = if programs.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(programs, count as usize) } };
     let programs = &programs[..programs.iter().rposition(|&program| program != 0).map_or(0, |last| last + 1)];
+    let mut ids = smallvec::SmallVec::<[u64; 8]>::from_slice(programs);
+    shader_ids(&mut ids);
+    let programs = ids.as_slice();
     let folded = programs.iter().fold(pipeline, |folded, &program| (folded.rotate_left(5) ^ program).wrapping_mul(0x517c_c1b7_2722_0a95));
     let is = |key: &[u64]| key[0] == pipeline && key[1..] == *programs;
     if let Some(id) = SEEN.with_borrow(|seen| seen.get(&folded).filter(|(key, _)| is(key)).map(|&(_, id)| id)) {
@@ -508,7 +550,10 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
         return;
     }
     let cmds = &probe.cmds[shard(cmd as u64)];
-    if pengvin_probe::bare() {
+    let frame = crate::frame::current();
+    let bare = pengvin_probe::bare();
+    let bank = if bare { 0 } else { deep_now(probe, frame) };
+    if bare || (bank == 0 && crate::settings::settings().card_detail == crate::settings::CardDetail::Sampled) {
         if let Stamper::Queries(queries) = &probe.stamper {
             queries.forget(probe, cmd);
             return;
@@ -520,8 +565,6 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
         return;
     }
     let id = pengvin_probe::id();
-    let frame = crate::frame::current();
-    let bank = deep_now(probe, frame);
     if bank != 0 && let Stamper::Driver { stamps, .. } = &probe.stamper {
         stamps.reserve_deep();
     }
@@ -544,11 +587,35 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
             } else {
                 queries::Usage::Unordered
             };
-            queries.began(cmd, id, usage);
-            if bank != 0 {
-                queries.deepen(cmd);
-            }
+            queries.began(cmd, id, usage, bank != 0);
         }
+    }
+}
+
+/// # Safety
+/// The shader object must be live on the global device, as in pipeline::probe_stages.
+pub unsafe fn executable(handle: u64, driver: u64) {
+    type Get = unsafe extern "system" fn(super::ffi::VkDevice, u64, u32, *mut u64) -> u32;
+    let deep = crate::settings::settings().deep;
+    if handle == 0 || (deep.every == 0 && deep.slow_ms == 0) {
+        return;
+    }
+    let Ok(ctx) = VkContext::global() else { return };
+    if ctx.driver_id != super::ffi::VK_DRIVER_ID_MESA_NVK {
+        return;
+    }
+    // KHR_pipeline_executable_properties requires a pipeline. The title uses
+    // VkShaderEXT, so ask the matched runtime for the bound variant (#337).
+    static GET: OnceLock<Option<Get>> = OnceLock::new();
+    let Some(get) = GET.get_or_init(|| queries::found::<Get>(ctx.device, c"vkGetNvkShaderStatisticsPENGVIN")) else { return };
+    let mut values = [0u64; 11];
+    if unsafe { get(ctx.device, handle, values.len() as u32, values.as_mut_ptr()) } != 0 {
+        let [instructions, static_cycles, max_warps_per_sm, memory_spills, memory_fills, register_spills, register_fills,
+             code_bytes, gprs, scratch_bytes, shared_bytes] = values;
+        pengvin_probe::emit!(Executable {
+            driver, instructions, static_cycles, max_warps_per_sm, memory_spills, memory_fills, register_spills, register_fills,
+            code_bytes, gprs, scratch_bytes, shared_bytes,
+        });
     }
 }
 
@@ -565,7 +632,7 @@ pub fn ours(what: &str, graphics: bool, driver: u64, pipeline: bool) {
     if pipeline {
         pengvin_probe::emit!(Pipeline { id, kind, driver }, &[id]);
     } else {
-        pengvin_probe::emit!(Variant { shader: id, driver, bytes: 0 });
+        pengvin_probe::emit!(Variant { shader: id, driver: shader_id(driver), bytes: 0 });
     }
 }
 
@@ -634,8 +701,25 @@ fn ended(probe: &Probe, cmd: VkCommandBuffer, driver: VkCommandBuffer, list: u64
     }
 }
 
-pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::Submission<'_>]) {
-    submitted_with_copies(queue, family, index, batches, |_, _, _| {});
+pub struct Delivery {
+    began: u64,
+    ended: u64,
+}
+
+impl Delivery {
+    #[inline]
+    pub fn time<T>(send: impl FnOnce() -> T) -> (T, Self) {
+        if !pengvin_probe::attached() {
+            return (send(), Self { began: 0, ended: 0 });
+        }
+        let began = pengvin_probe::raw_ns();
+        let result = send();
+        (result, Self { began, ended: pengvin_probe::raw_ns() })
+    }
+}
+
+pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::Submission<'_>], delivery: Delivery) {
+    submitted_with_copies(queue, family, index, batches, delivery, |_, _, _| {});
 }
 
 pub fn submitted_with_copies(
@@ -643,16 +727,22 @@ pub fn submitted_with_copies(
     family: u32,
     index: u32,
     batches: &[super::Submission<'_>],
+    delivery: Delivery,
     mut copied: impl FnMut(u64, u64, u32),
 ) {
     if made().is_none() {
         return;
     }
-    for batch in batches {
+    for (slot, batch) in batches.iter().enumerate() {
         let cmds = batch.cmds.iter().map(|cmd| cmd.commandBuffer);
         let waits = batch.waits.iter().map(|s| (s.semaphore, s.value, s.stageMask, false));
         let signals = batch.signals.iter().map(|s| (s.semaphore, s.value, s.stageMask, true));
-        submitted(queue, family, index, cmds, waits.chain(signals), &mut copied);
+        let submit = submitted(queue, family, index, cmds, waits.chain(signals), &mut copied);
+        if submit != 0 && delivery.began != 0 {
+            pengvin_probe::emit!(Delivery {
+                submit, began: delivery.began, ended: delivery.ended, batch: slot as u32, batches: batches.len() as u32,
+            });
+        }
     }
 }
 
@@ -663,10 +753,11 @@ pub fn submitted(
     cmds: impl Iterator<Item = VkCommandBuffer>,
     semaphores: impl Iterator<Item = (u64, u64, u64, bool)>,
     mut copied: impl FnMut(u64, u64, u32),
-) {
+) -> u64 {
     let Some(probe) = probe() else {
-        return;
+        return 0;
     };
+    let _cost = pengvin_probe::tally!("profiler: submission tracking");
     let ids: Vec<u64> = cmds.filter_map(|cmd| {
         let list = list_of(cmd);
         if list == 0 {
@@ -706,6 +797,7 @@ pub fn submitted(
     for (semaphore, value, stages, signal) in semaphores {
         pengvin_probe::emit!(Semaphore { submit: id, semaphore, value, stages, signal });
     }
+    id
 }
 
 const MAX_CALIBRATION_DEVIATION_NS: u64 = 100_000;

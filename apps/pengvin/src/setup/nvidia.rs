@@ -170,6 +170,12 @@ fn engine(dir: &Path, preset: Active) -> bool {
         || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
 }
 
+/// Whether d4r was set up here before, for any preset: its files only arrive once all of them are built.
+pub fn d4r_installed(files: &Files) -> bool {
+    // This preset runs on the engine of every PengVIn version.
+    engine(files.folder(), Active::M)
+}
+
 pub(super) fn installed_models(files: &Files) -> Vec<Active> {
     let dir = files.folder();
     let native = native_ready(files, verified);

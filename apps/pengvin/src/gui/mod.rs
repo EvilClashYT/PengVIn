@@ -906,7 +906,7 @@ impl App {
                         true
                     }
                     "display.stronger_water_reflections" => !display.water_filter,
-                    "display.full_reflections" | "display.smooth_reflection_shadows" => !display.traces_reflections(),
+                    "display.full_reflections" | "display.smooth_reflection_shadows" | "display.planar_car_mirrors" => !display.traces_reflections(),
                     "display.sharp_reflection_shadows" => !loaded.resolved.settings.can_sharpen_reflection_shadows(),
                     "display.car_paint" => !(display.ray_regeneration && display.traces_reflections()),
                     "display.car_paint_strength" => !(display.ray_regeneration && display.traces_reflections() && display.car_paint),
@@ -2969,6 +2969,7 @@ impl App {
         });
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(CheckMode::Manual));
+        app.on_advised_command(|text| s(updates::advised_command(&text)));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -3533,7 +3534,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     println!("{}", checks_path.display());
     // The same checks on a card with resizable BAR off and half its PCIe lanes.
     let link = crate::run::bus::Link {
-        lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(16.0), card_speed: Some(16.0), slot_speed: Some(32.0),
+        lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(8.0), card_speed: Some(8.0), slot_speed: Some(32.0),
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
     let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };

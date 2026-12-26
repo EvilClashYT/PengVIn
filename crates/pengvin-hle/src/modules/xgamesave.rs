@@ -150,6 +150,18 @@ fn container_dir(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{readable}~{hash:016x}"))
 }
 
+/// Whether a save's name can give the folder `folder` in `root`. The part before `~` is the name made safe, so it
+/// gives the name back and with it the whole folder name; only a name cut short there is left to the manifest.
+fn named_by_a_save(root: &Path, folder: &str) -> bool {
+    let Some((readable, hash)) = folder.rsplit_once('~') else {
+        return false;
+    };
+    if readable.len() == READABLE {
+        return hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    }
+    decode(readable).is_some_and(|name| container_dir(root, &name) == root.join(folder))
+}
+
 const ACTIVE: &str = "active";
 
 /// Beside the save folder, never in it: a folder there that is not a save is taken for one in the old layout.
@@ -851,7 +863,9 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
             // A save is only ever opened in the folder its name gives; a copy beside it would list the slot twice.
-            if let Ok(Some(v)) = current(&path)
+            // Such a folder is not looked into either: finding the version in use removes unfinished and older ones.
+            if named_by_a_save(root, &file)
+                && let Ok(Some(v)) = current(&path)
                 && path == container_dir(root, &v.name)
             {
                 out.push((v.name, path));
@@ -870,7 +884,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     // The old layout wrote plain files only: each blob under its name, the display name, and a
-    // `.new` beside a file it was writing. A folder with anything else in it is the player's own
+    // `.new` for a file it was writing. A folder with anything else in it is the player's own
     // and stays as it is.
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut staged: Vec<String> = Vec::new();
@@ -887,9 +901,9 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             files.push((decode(file)?, e.path()));
         }
     }
-    let known = |of: &String| {
-        of == ".display" || decode(of).is_some_and(|of| files.iter().any(|(blob, _)| *blob == of))
-    };
+    // An interrupted write leaves its `.new` with the file it was for or, at a blob's first write, without it.
+    // Beside no blob at all it is not taken for one.
+    let known = |of: &String| of == ".display" || (decode(of).is_some() && !files.is_empty());
     if !staged.iter().all(known) {
         return None;
     }

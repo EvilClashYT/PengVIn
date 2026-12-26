@@ -47,7 +47,7 @@ pub use title_tls::index as title_tls_index;
 pub use title_tls::title_block as title_tls_block;
 
 pub mod registers {
-    pub use crate::seh::{R8, R9, RAX, RCX, RDX, RSP};
+    pub use crate::seh::{R8, R9, R13, R14, R15, RAX, RCX, RDX, RSP};
 }
 
 pub struct ImageServices {

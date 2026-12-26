@@ -2418,9 +2418,11 @@ impl SlotMap {
         }
     }
 
+    /// The slots known to hold `id`, and whether they are all: not while the heaps are owed a scan, as a slot whose
+    /// table write was lost may hold it too.
     fn read_holders(&self, id: u64) -> (HeldSlots, bool) {
         let mut out = HeldSlots::new();
-        let mut complete = true;
+        let mut complete = self.owed.settled();
         self.each_holder(id, |_, shard| {
             for at in shard.holders_of(id) {
                 match peek_words(at) {

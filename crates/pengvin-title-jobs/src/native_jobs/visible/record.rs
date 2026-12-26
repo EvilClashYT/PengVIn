@@ -1,4 +1,4 @@
-use super::emit::Line;
+use super::emit::{Line, MirrorZone};
 use super::{Block, Rows, VIEW_ID, each, read};
 use std::arch::x86_64::*;
 
@@ -136,6 +136,14 @@ pub(super) unsafe fn record(
     unsafe {
         let objects = Objects::of(block);
         let table = Table::of(block.world);
+        let zone = MirrorZone::now();
+        let mirror_bit = if zone.active { MirrorZone::mirror_view_bit() } else { 0 };
+        let has_bounds = zone.active
+            && mirror_bit != 0
+            && !rows.radius.is_null()
+            && !rows.center[0].is_null()
+            && !rows.center[1].is_null()
+            && !rows.center[2].is_null();
         let seen = block.seen;
         let (loaders, reserved) = (block.loaders, block.reserved);
         let main = 1u64 << (read::<u32>(block.main + VIEW_ID) & 63);
@@ -215,7 +223,18 @@ pub(super) unsafe fn record(
                 let whole = u64::from(shape >> 16 & 15) << 33
                     | table.order[tier]
                     | (ids | kind) & 0xffff_ffe0_3fff_ffff;
-                let fade = fades.0[lane];
+                let mut fade = fades.0[lane];
+                if fade < 255 && plain & main == 0 && plain & mirror_bit != 0 && has_bounds {
+                    let pos = [
+                        rows.center[0].add(at).read(),
+                        rows.center[1].add(at).read(),
+                        rows.center[2].add(at).read(),
+                    ];
+                    let radius = rows.radius.add(at).read();
+                    if zone.contains_radius(pos, radius) {
+                        fade = 255;
+                    }
+                }
                 let whole = if fade != 0 {
                     whole
                 } else {

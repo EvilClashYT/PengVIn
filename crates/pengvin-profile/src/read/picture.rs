@@ -219,6 +219,9 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
         _ if !recording.gpu_stamps => {
             let _ = writeln!(out, "no GPU command timestamps recorded");
         }
+        _ if recording.sampled_stamps() => {
+            let _ = writeln!(out, "only deep frames have GPU timestamps in this capture");
+        }
         _ => {
             let _ = writeln!(out, "no paired windows here; --set profiling.bare_every=60 alternates every 60 frames");
         }

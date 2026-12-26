@@ -1476,9 +1476,12 @@ impl CommandList {
     fn play_records(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, records: &[Recorded], grids: bool) {
         for run in records.chunk_by(|a, b| a.kernel == b.kernel) {
             let grids = grids && matches!(run[0].kernel, Kernel::MeshRecords);
-            self.pen.own(cmd, *b"KRNL", run[0].kernel as u32);
             if !self.run_tabled(cmd, vk, run, grids) {
-                run_each(cmd, vk, run, grids);
+                let kernel = if grids { Kernel::MeshGrid } else { run[0].kernel };
+                if let Some(bound) = kernels::bound(kernel) {
+                    self.pen.own(cmd, *b"KRNL", kernel as u32);
+                    run_each(cmd, vk, run, bound);
+                }
             }
         }
     }
@@ -1491,11 +1494,12 @@ impl CommandList {
         };
         let gfx10_3 = vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3;
         let (parallel, packed) = table_mode(run, grids, gfx10_3, || kernels::bound(Kernel::ParallelGrids));
-        let bound = parallel.or_else(|| {
-            let kernel = if grids { Kernel::MeshGrid } else { first.kernel };
-            kernels::bound(kernel.tabled(packed)?)
+        let bound = parallel.map(|bound| (Kernel::ParallelGrids, bound)).or_else(|| {
+            let base = if grids { Kernel::MeshGrid } else { first.kernel };
+            let kernel = base.tabled(packed)?;
+            Some((kernel, kernels::bound(kernel)?))
         });
-        let Some(kernel) = bound else {
+        let Some((kernel, bound)) = bound else {
             return false;
         };
         let table = self.alloc_list_upload(super::Writer::Cpu, run.len() * row, 16);
@@ -1507,7 +1511,8 @@ impl CommandList {
             log.add(cmd, super::Input::Records(Table { run: run.into(), gfx10_3, grids, parallel: parallel.is_some(), packed }));
         }
         pack_table(run, unsafe { std::slice::from_raw_parts_mut(table as *mut u8, run.len() * row) });
-        kernel.bind(vk, cmd);
+        self.pen.own(cmd, *b"KRNL", kernel as u32);
+        bound.bind(vk, cmd);
         for (k, rows) in run.chunks(MAX_ROWS).enumerate() {
             let at = to_gpu_va(table + (k * MAX_ROWS * row) as u64);
             let max = rows.iter().map(|r| r.max).max().unwrap_or(0);
@@ -2008,11 +2013,7 @@ pub(super) fn record_grid(n: u32, max: u32, parallel: bool, packed: bool) -> [u3
     }
 }
 
-fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {
-    let bound = if grids { kernels::bound(Kernel::MeshGrid) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
-    let Some(kernel) = bound else {
-        return;
-    };
+fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], kernel: &crate::d3d12x::objects::Bound) {
     kernel.bind(vk, cmd);
     for r in run {
         super::push_words(vk, cmd, 0, &r.args);

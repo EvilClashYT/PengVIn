@@ -225,7 +225,6 @@ struct Filter {
     float previousExposure;
 };
 
-#ifndef TEMPORAL_FAST
 // This second bilinear filter is at one eighth resolution. Keep the
 // horizontal sum intact on the top row when normalizing its weights.
 precise float localConfidence(vec2 uv, vec2 extent, float depth) {
@@ -244,7 +243,6 @@ precise float localConfidence(vec2 uv, vec2 extent, float depth) {
     v = fma(value.z, w.z, v);
     return any(greaterThan(w, vec4(0))) ? sat(v * (1.0 / sum)) : 1.0;
 }
-#endif
 
 Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
                vec2 limit, vec3 position, vec3 normal, float depth, uint surface,
@@ -336,7 +334,6 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         maxAge = 1 + toInt(fma(age, inv, 0.5));
     }
 
-#ifndef TEMPORAL_FAST
     // The confidence texture only participates for eligible materials.
     if (mass > 0.0 && (attributes & 128u) == 0u && (stencil & 7u) != 5u
             && (stencil & 23u) != 3u && scalar(settings, 0xdc) > 0.0) {
@@ -352,7 +349,6 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         quality = ((confidence * confidence) * quality) * sat(inv * delta)
                 * fma(params.z, current, 1.0 - params.z);
     }
-#endif
 
     bool special = surface == 1 || surface == 2;
     precise float retention = float(attributes & 15u) * (1.0 / 15.0);

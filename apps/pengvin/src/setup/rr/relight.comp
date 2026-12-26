@@ -33,24 +33,61 @@ struct Node {
 shared Node nodes[NODES.x * NODES.y];
 shared uint anyThrough;
 
+// Those and one more on each side: how bright the light the filter was given is, the depth it came with, and how bright
+// the filter's light is.
+const ivec2 AROUND_NODES = NODES + 2;
+shared vec3 brightness[AROUND_NODES.x * AROUND_NODES.y];
+
 // What a texel that faces another way counts, for the pixels of a fold that none around faces like. Without it they keep
 // their noise.
 const float UNLIKE = 0.02;
 const float LONGEST = 32.0, BRIGHTEST = 4.0;
 
 vec3 color;
-float mass, near;
+// How much of what is near counts at all, and how much of it faces about the same way.
+float mass, near, facing;
 
-Node nodeAt(ivec2 node, ivec2 last, vec2 invSize) {
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// Whether it is light at all: a texel of the filter can be below 0, infinite or no number.
+bool sound(vec3 c) { return all(greaterThanEqual(c, vec3(0.0))) && !any(isinf(c)); }
+
+vec3 brightnessAt(ivec2 node, ivec2 last) {
+    if (any(lessThan(node, ivec2(0))) || any(greaterThan(node, last))) return vec3(0.0);
+    vec4 own = texelFetch(given, node, 0);
+    vec3 clean = texelFetch(filtered, node, 0).rgb;
+    if (own.a > 0.0 && !(sound(own.rgb) && sound(clean))) return vec3(0.0);
+    return vec3(luma(own.rgb), own.a, luma(clean));
+}
+
+// The filter lights up shade smaller than it keeps, such as that under a car. The light it was given around a texel,
+// against its own there, tells how much is missing. A tenth may be noise.
+float shade(ivec2 local) {
+    int middle = (local.y + 1) * AROUND_NODES.x + local.x + 1;
+    float own = brightness[middle].y;
+    vec2 sum = vec2(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec3 one = brightness[middle + y * AROUND_NODES.x + x];
+            if (one.y > 0.0 && abs(one.y - own) <= 0.04 * own) sum += one.xz * float((2 - abs(x)) * (2 - abs(y)));
+        }
+    }
+    float left = sum.y > 0.0 ? clamp(sum.x / sum.y, 0.0, 1.0) : 1.0;
+    return mix(1.0, left, smoothstep(0.1, 0.3, 1.0 - left));
+}
+
+Node nodeAt(ivec2 local, ivec2 corner, ivec2 last, vec2 invSize) {
+    ivec2 node = corner + local;
     Node none = Node(0.0, vec3(0.0), vec3(0.0), 0u);
     if (any(lessThan(node, ivec2(0))) || any(greaterThan(node, last))) return none;
     ivec2 q = node * 4;
     float d = texelFetch(depth, q, 0).x;
     vec3 clean = texelFetch(filtered, node, 0).rgb;
     vec4 material = texelFetch(normalGloss, q, 0);
-    float side = texelFetch(given, node, 0).a;
+    float side = brightness[(local.y + 1) * AROUND_NODES.x + local.x + 1].y;
     none.lit = right.w > 0.0 ? texelFetch(lit, node, 0).x : 0u;
-    if (d <= 0.0 || !all(greaterThanEqual(clean, vec3(0.0))) || any(isinf(clean))) return none;
+    if (d <= 0.0 || !sound(clean)) return none;
+    if (side > 0.0) clean *= shade(local);
     return Node(inverseZ(d), direction(octahedron(material)), clean,
                 none.lit | (right.w > 0.0 && side < 0.0 ? 1u << 16 : 0u));
 }
@@ -61,6 +98,7 @@ void gather(Point own, int index, float weight, bool through, vec3 ray) {
     weight *= max(smoothstep(0.95, 1.0, alike), UNLIKE * max(alike, 0.0));
     if (weight <= 0.0) return;
     near += full;
+    facing += full * smoothstep(0.5, 0.8, alike);
     color += nodes[index].light * weight;
     mass += weight;
 }
@@ -70,7 +108,7 @@ void gatherAt(Point own, int node, vec2 f, bool through) {
     vec2 step = 8.0 / vec2(textureSize(depth, 0));
     vec3 across = right.xyz * step.x, down = -up.xyz * step.y, first = own.ray - f.x * across - f.y * down;
     color = vec3(0.0);
-    mass = near = 0.0;
+    mass = near = facing = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 offset = ivec2(i & 1, i >> 1);
         vec2 w = mix(1.0 - f, f, vec2(offset));
@@ -92,8 +130,6 @@ vec3 filteredAt(Point own, int node, vec2 f, bool through, vec3 source) {
     gatherAt(own, node, f, through);
     return mass > 0.0 ? mix(source, color / mass, min(1.0, near / ENOUGH)) : source;
 }
-
-float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 float detail(ivec2 at, float now) {
     vec2 from = vec2(at) + texelFetch(motion, at, 0).xy;
@@ -150,8 +186,10 @@ void main() {
     ivec2 last = (size - 1) >> 2;
     ivec2 corner = (ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) << ivec2(0, pattern) >> 2) - 1;
     int index = int(gl_LocalInvocationIndex);
-    if (index < NODES.x * NODES.y)
-        nodes[index] = nodeAt(corner + ivec2(index % NODES.x, index / NODES.x), last, invSize);
+    if (index < AROUND_NODES.x * AROUND_NODES.y)
+        brightness[index] = brightnessAt(corner + ivec2(index % AROUND_NODES.x, index / AROUND_NODES.x) - 1, last);
+    barrier();
+    if (index < NODES.x * NODES.y) nodes[index] = nodeAt(ivec2(index % NODES.x, index / NODES.x), corner, last, invSize);
     if (index == 0) anyThrough = anyAlone = 0u;
     barrier();
     if (index < NODES.x * NODES.y && nodes[index].lit != 0u) atomicOr(anyThrough, 1u);
@@ -189,8 +227,9 @@ void main() {
         gatherAt(own, node, f, false);
         if (mass > 0.0) {
             vec3 light = color / mass;
-            // Nearly none needs its own light.
-            if (near < ENOUGH) light = mix(unpackLight(imageLoad(radiance, at).x), light, near / ENOUGH);
+            // Nearly none needs its own light. So does thin cloth where only what lies on it is near, like skin.
+            float held = source != vec3(0.0) ? facing : near;
+            if (held < ENOUGH) light = mix(unpackLight(imageLoad(radiance, at).x), light, held / ENOUGH);
             imageStore(radiance, at, uvec4(packLight(light)));
         }
     }

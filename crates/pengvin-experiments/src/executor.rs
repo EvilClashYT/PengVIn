@@ -1032,6 +1032,15 @@ impl Executor {
                 {
                     trace.route_reason = crate::evidence::route_reason(&error.to_string());
                 }
+                if capture.closed_after_route
+                    && matches!(trace.end, End::Failed | End::Killed)
+                    && trace.route_completed
+                    && study.native()
+                    && status.is_ok()
+                    && !*cancel.borrow()
+                {
+                    trace.end = End::Completed;
+                }
                 if trace.end == End::Unknown {
                     trace.end = if *cancel.borrow() {
                         End::Interrupted

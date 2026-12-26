@@ -1,4 +1,6 @@
-//! Restores missing free-roam rain on the retail build.
+//! Steady free-roam rain in wet weather on the retail build, with
+//! `title.free_roam_rain` on. It replaces the rain the title samples at the
+//! camera, which varies from place to place, so it is off by default.
 //!
 //! Only the weather records being blended affect an update: the previous and
 //! the next one, and the one a script's timed change moves towards. They are

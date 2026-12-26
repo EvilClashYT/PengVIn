@@ -5375,6 +5375,14 @@ msgid ""
 msgstr "A opção em si custa pouco, mas a nova câmera pode mudar a carga da GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Replaces the title's own rain, which varies from place to place, with the same rain everywhere."
+msgstr "Troca a chuva do próprio título, que varia de um lugar para outro, pela mesma chuva em todo lugar."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The option itself costs little, though more rain on screen can change GPU load."
+msgstr "A opção em si custa pouco, mas mais chuva na tela pode mudar a carga da GPU."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Keeps the picture as it is."
 msgstr "Mantém a imagem como está."
 
@@ -9714,16 +9722,12 @@ msgid "Fast Simulation"
 msgstr "Simulação rápida"
 
 #: apps/pengvin/src/settings.rs
-msgid ""
-"Higher frame rate. Indirect light, distant shadows and transparent effects "
-"are less precise."
-msgstr ""
-"Mais quadros por segundo. A luz indireta, as sombras distantes e os efeitos "
-"transparentes ficam menos precisos."
+msgid "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."
+msgstr "Chuva constante em todo lugar no tempo chuvoso, fora das missões. Desligado, o título decide onde chove."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
-msgstr "Iluminação rápida"
+msgid "Free Roam Rain"
+msgstr "Chuva no modo livre"
 
 #: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
@@ -13304,3 +13308,11 @@ msgstr "Separados dos outros perfis"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Separate saves"
 msgstr "Saves próprios"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."
+msgstr "Esta Distrobox foi criada sem as bibliotecas da NVIDIA. Remova-a e instale o PengVIn de novo, ou escolha FSR."
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgstr "O DLSS precisa da libnvidia-ngx.so.1 do pacote do driver da NVIDIA. Instale-a ou escolha FSR."

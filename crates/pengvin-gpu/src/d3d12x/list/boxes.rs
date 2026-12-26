@@ -301,11 +301,11 @@ impl CommandList {
         }
         self.prepare_draw(vk, pso, sample_mask::ALL);
         self.close_occlusion();
-        let paced = (self.shading_rate, self.graphics.vrs_mode);
-        (self.shading_rate, self.graphics.vrs_mode) = ([1, 1], pipeline::VrsMode::FullRes);
+        let paced = self.shading_rate;
+        self.shading_rate = [1, 1];
         self.dynamic_dirty |= DYN_VRS;
         self.sync_dynamic_state(vk, false);
-        (self.shading_rate, self.graphics.vrs_mode) = paced;
+        self.shading_rate = paced;
         self.apply_restart(pso.strip_cut, true);
         if !self.bind_index_buffer() {
             self.dynamic_dirty |= DYN_VRS;

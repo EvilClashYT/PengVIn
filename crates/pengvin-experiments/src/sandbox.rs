@@ -416,6 +416,7 @@ pub fn mesa(
     let jobs = build_jobs(limit, 4);
     cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:/mesa-tools:$PATH"
+export LLVM_CONFIG=llvm-config
 mkdir source
 cd source
 tar -xf /mesa.tar

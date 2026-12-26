@@ -101,7 +101,7 @@ pub fn streamed_wait(bytes: u64, owed: u64) {
 }
 
 pub fn take_streamed_room(bytes: u64) -> bool {
-    STREAMED_ROOM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(bytes)).is_ok()
+    STREAMED_ROOM.try_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(bytes)).is_ok()
 }
 
 pub fn textures_wait(bytes: u64) {

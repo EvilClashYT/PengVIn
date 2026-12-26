@@ -183,8 +183,8 @@ pengvin_core::section! {
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
-        #[help = "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."]
-        pub fast_lighting: bool = false,
+        #[help = "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."]
+        pub free_roam_rain: bool = false,
         #[title = "Achievement Pop-Ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
@@ -394,6 +394,9 @@ pengvin_core::section! {
         #[title = "Clearer Rain"]
         #[help = "Longer raindrops that stay visible farther away."]
         pub clearer_rain: bool = false,
+        #[title = "Softer Highlights"]
+        #[help = "Less glare on sunlit sand, walls and clouds."]
+        pub softer_highlights: bool = false,
         #[title = "Water Filter"]
         #[help = "Less grain in water reflections."]
         pub water_filter: bool = true,
@@ -453,6 +456,9 @@ pengvin_core::section! {
         #[title = "High-Resolution Reflection Shadows"]
         #[help = "Sharper shadows in reflections, at a slightly lower frame rate."]
         pub sharp_reflection_shadows: bool = false,
+        #[title = "Planar Car Mirrors"]
+        #[help = "Sharper rear and side car mirrors in motion, at a lower driving frame rate."]
+        pub planar_car_mirrors: bool = false,
         #[title = "Radiance Cache"]
         #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
@@ -783,7 +789,7 @@ impl Display {
     }
 
     pub fn traces_reflections(&self) -> bool {
-        self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+        traces_reflections(self.ray_tracing, self.ray_traced())
     }
 
     pub fn traces_shadows(&self) -> bool {
@@ -792,6 +798,10 @@ impl Display {
 
     pub fn traces_full_reflections(&self) -> bool {
         self.full_reflections && self.traces_reflections()
+    }
+
+    pub fn planar_car_mirrors(&self) -> bool {
+        self.planar_car_mirrors && self.traces_reflections()
     }
 
     pub(crate) fn fsr_presenter(&self) -> pengvin_gpu::settings::FsrPresenter {
@@ -866,6 +876,10 @@ impl Display {
     pub fn ray_tracing_mode(&self) -> RayTracing {
         self.ray_tracing.with_parts(self.ray_traced())
     }
+}
+
+pub fn traces_reflections(mode: RayTracing, on: [bool; 3]) -> bool {
+    parts_off(mode, on) & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
 }
 
 pub fn traces_shadows(mode: RayTracing, on: [bool; 3]) -> bool {
@@ -1522,6 +1536,9 @@ pengvin_core::section! {
         pub ops: bool = false,
         pub deep_every: u32 = 0,
         pub deep_slow_ms: u32 = 0,
+        pub hitch_ms: u32 = 100,
+        pub hitch_before: u32 = 8,
+        pub hitch_after: u32 = 8,
         pub bare_every: u32 = 0,
     }
 }
@@ -2789,10 +2806,15 @@ impl Settings {
         self.title.menu && self.display.fidelityfx().preset().is_some()
     }
 
-    pub fn traces_ultra_lighting(&self) -> bool {
+    /// Whether global illumination is on Ultra, with or without the ray tracing it needs.
+    pub fn picks_ultra_lighting(&self) -> bool {
         let quality = self.graphics.global_illumination_quality
             .or(Graphics::preset_values(self.graphics.preset).global_illumination_quality);
-        quality == Some(pengvin_game::graphics_settings::Quality::Ultra) && self.display.traces_reflections()
+        quality == Some(pengvin_game::graphics_settings::Quality::Ultra)
+    }
+
+    pub fn traces_ultra_lighting(&self) -> bool {
+        self.picks_ultra_lighting() && self.display.traces_reflections()
     }
 
     pub fn regenerates_raw_reflections(&self) -> bool {
@@ -2842,7 +2864,7 @@ impl Settings {
     }
 
     pub fn raw_reflections(&self) -> bool {
-        self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
+        self.reconstructs_rays() || self.prepares_ray_regeneration() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
 
     pub fn verified_xess(&self) -> bool {
@@ -2924,7 +2946,7 @@ fn gpu_settings(
         ray_tracing: s.display.ray_tracing_mode() != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
-        fast_lighting: s.title.fast_lighting,
+        planar_car_mirrors: s.display.planar_car_mirrors(),
         coarse_shading: s.graphics.coarse_shading.unwrap_or(false),
         load_ray_tracing: true,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()

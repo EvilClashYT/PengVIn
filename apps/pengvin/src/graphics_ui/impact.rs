@@ -305,6 +305,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Sharpens sun shadows in reflections and adds those of trees that are missing there."),
             en("Takes a little GPU time in daylight."),
         ),
+        "display.planar_car_mirrors" => (
+            en("Sharper rear and side car mirrors in motion."),
+            en("Lowers frame rate while driving in first person; no cost on foot."),
+        ),
         "display.radiance_cache" => (
             en("Reuses light in shade and rough reflections, which can lag behind changes."),
             en("Trades video memory for less repeated work on the GPU."),
@@ -350,6 +354,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "display.clearer_rain" => (
             en("Draws raindrops longer, and never too thin to be seen."),
             en("Takes a little GPU time in heavy rain."),
+        ),
+        "display.softer_highlights" => (
+            en("Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."),
+            en("Costs almost no GPU time."),
         ),
         "display.water_filter" => (
             en("Calms the grain in water reflections, most of all in water far away."),
@@ -714,6 +722,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "title.first_person" => (
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
+        ),
+        "title.free_roam_rain" => (
+            en("Replaces the title's own rain, which varies from place to place, with the same rain everywhere."),
+            en("The option itself costs little, though more rain on screen can change GPU load."),
         ),
         "title.docked_power" => (
             en("Keeps the picture as it is."),

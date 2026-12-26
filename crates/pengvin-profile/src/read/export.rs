@@ -4,6 +4,8 @@ use std::io::{self, Write};
 use super::{LOOK_BACK, Recording, Symbols, What};
 use crate::schema::{self, SWITCH_IN, SWITCH_PREEMPTED};
 
+mod links;
+
 const SEQUENCE: u64 = 1;
 const TITLE: u64 = 1;
 const CLEARED: u64 = 1;
@@ -233,6 +235,7 @@ fn enter(trace: &mut Trace<'_>, recording: &Recording, stream: &mut Stream, trac
 }
 
 fn card(recording: &Recording, trace: &mut Trace<'_>, from: u64, to: u64) -> io::Result<()> {
+    let sent = links::emit(recording, trace, from, to)?;
     let card = recording.card();
     let mut queues: BTreeMap<u64, u64> = BTreeMap::new();
     let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
@@ -261,7 +264,10 @@ fn card(recording: &Recording, trace: &mut Trace<'_>, from: u64, to: u64) -> io:
                         trace.event(ended.min(to), SLICE_END, track, None, |_| {})?;
                     }
                     trace.event(command.began.max(from), SLICE_BEGIN, track, Some("command buffer"), |slice| {
-                        slice.fixed(48, SUBMIT_FLOW | command.list);
+                        if sent.get(&command.list).is_some_and(|&t|t <= command.began) {
+                            slice.fixed(48, SUBMIT_FLOW | command.list);
+                        }
+                        annotation(slice,"list",command.list);
                         annotation(slice, "frame", command.frame);
                     })?;
                     open.insert(track, (command.list, command.ended));
@@ -282,17 +288,6 @@ fn card(recording: &Recording, trace: &mut Trace<'_>, from: u64, to: u64) -> io:
     }
     for (track, (_, ended)) in open {
         trace.event(ended.min(to), SLICE_END, track, None, |_| {})?;
-    }
-    if let (Some(rows), Some(def)) = (recording.table("submits", from, to), recording.facts.get("submits")) {
-        let _ = def;
-        for i in 0..rows.len() {
-            let track = THREADS + u64::from(rows.stream[i]);
-            trace.event(rows.t[i], INSTANT, track, Some("submit"), |mark| {
-                for &list in rows.list(i) {
-                    mark.fixed(47, SUBMIT_FLOW | list);
-                }
-            })?;
-        }
     }
     if let (Some(rows), Some(def)) = (recording.table("presents", from, to), recording.facts.get("presents")) {
         let (Some(id), Some(step)) = (def.field("id"), def.field("step")) else {

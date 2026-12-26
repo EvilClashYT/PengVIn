@@ -107,6 +107,18 @@ impl HostRtPipelines {
         Ok(Self(Kernels::new(layout)))
     }
 
+    pub(super) fn warm(&self) {
+        for &kernel in PrepKernel::ALL {
+            if matches!(kernel, PrepKernel::RemapInstances) {
+                continue;
+            }
+            if let Err(why) = self.pipeline(kernel) {
+                tracing::warn!(%why, "host_rt: could not prepare a ray pipeline before use");
+                break;
+            }
+        }
+    }
+
     pub fn pipeline(&self, kernel: PrepKernel) -> Result<VkPipeline, String> {
         self.0.get(kernel as usize, || kernel.module()).map_err(|error| format!("host_rt: {error}"))
     }

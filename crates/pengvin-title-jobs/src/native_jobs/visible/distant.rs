@@ -1,3 +1,4 @@
+use super::emit::MirrorZone;
 use super::plain::{BLOCK, FLAGS, Filter, LISTS, bits, hide, shown};
 use super::sift::{Ball, Boxes};
 use super::{Rows, VIEW_ID, base, each, read};
@@ -68,6 +69,7 @@ struct Distant {
     tall: __m256,
     wide: __m256,
     away: __m256,
+    zone: MirrorZone,
 }
 
 #[inline(always)]
@@ -177,6 +179,12 @@ impl Distant {
             let always = tiers == 0x7f80_0000 || tiers < 0x4000_0000;
             let away = read::<f32>(base() + LEAST_AWAY);
             let eye = |at: usize| each(read::<[f32; 3]>(at), all);
+            let bit = 1u64 << (read::<u8>(view + VIEW_ID) & 63);
+            let zone = if bit & MirrorZone::mirror_view_bit() != 0 {
+                MirrorZone::now()
+            } else {
+                MirrorZone::inactive()
+            };
             Self {
                 view,
                 block,
@@ -191,7 +199,45 @@ impl Distant {
                 tall: all(tall),
                 wide: all(read(base() + LEAST_WIDE)),
                 away: all(away * away),
+                zone,
             }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn protected(&self, boxes: &Boxes, radius: __m256) -> __m256i {
+        if !self.zone.active {
+            return unsafe { _mm256_setzero_si256() };
+        }
+        unsafe {
+            let dx = _mm256_sub_ps(boxes.center[0], all(self.zone.origin[0]));
+            let dy = _mm256_sub_ps(boxes.center[1], all(self.zone.origin[1]));
+            let dz = _mm256_sub_ps(boxes.center[2], all(self.zone.origin[2]));
+            let h2 = _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx));
+            let d2 = _mm256_fmadd_ps(dz, dz, h2);
+            let g = _mm256_add_ps(all(self.zone.globe_m), radius);
+            let mut keep = _mm256_cmp_ps::<_CMP_LE_OS>(d2, _mm256_mul_ps(g, g));
+            if self.zone.has_rear {
+                let c = _mm256_add_ps(all(self.zone.cone_m), radius);
+                let within_cone_r = _mm256_cmp_ps::<_CMP_LE_OS>(d2, _mm256_mul_ps(c, c));
+                let dot = _mm256_fmadd_ps(
+                    dy,
+                    all(self.zone.rear_xy[1]),
+                    _mm256_mul_ps(dx, all(self.zone.rear_xy[0])),
+                );
+                let r_sin = _mm256_mul_ps(radius, all(self.zone.cone_sin));
+                let behind = _mm256_cmp_ps::<_CMP_GE_OS>(_mm256_add_ps(dot, r_sin), _mm256_setzero_ps());
+                let cos_sq = all(self.zone.cone_cos * self.zone.cone_cos);
+                let rhs = _mm256_fmadd_ps(
+                    _mm256_add_ps(dot, _mm256_add_ps(r_sin, r_sin)),
+                    dot,
+                    _mm256_mul_ps(radius, radius),
+                );
+                let in_angle = _mm256_cmp_ps::<_CMP_GE_OS>(rhs, _mm256_mul_ps(h2, cos_sq));
+                let in_cone = _mm256_and_ps(within_cone_r, _mm256_and_ps(behind, in_angle));
+                keep = _mm256_or_ps(keep, in_cone);
+            }
+            _mm256_castps_si256(keep)
         }
     }
 
@@ -203,20 +249,26 @@ impl Distant {
         ids: __m256i,
         boxes: &Boxes,
         radius: __m256,
+        protected: __m256i,
     ) -> __m256i {
         unsafe {
             let zero = _mm256_setzero_ps();
             let tier = _mm256_and_si256(_mm256_srli_epi32::<20>(shapes), _mm256_set1_epi32(7));
             let near = _mm256_permutevar8x32_ps(self.nears, tier);
             let far = _mm256_permutevar8x32_ps(self.fars, tier);
-            let away = square(std::array::from_fn(|i| {
+            let raw_away = square(std::array::from_fn(|i| {
                 _mm256_sub_ps(boxes.center[i], self.eye[i])
             }));
+            let away = _mm256_blendv_ps(
+                raw_away,
+                _mm256_mul_ps(raw_away, all(self.zone.away_scale_sq)),
+                _mm256_castsi256_ps(protected),
+            );
             let reach = _mm256_add_ps(far, radius);
             let least = _mm256_sub_ps(near, radius);
             let unset = _mm256_or_ps(past(zero, near), past(zero, far));
             let within = _mm256_and_ps(
-                _mm256_cmp_ps::<_CMP_LE_OS>(away, _mm256_mul_ps(least, least)),
+                _mm256_cmp_ps::<_CMP_LE_OS>(raw_away, _mm256_mul_ps(least, least)),
                 _mm256_cmp_ps::<_CMP_LE_OS>(zero, least),
             );
             let out = _mm256_or_ps(unset, past(away, _mm256_mul_ps(reach, reach)));
@@ -342,8 +394,9 @@ impl Distant {
             let boxes = Boxes::of(rows, at);
             let radius = _mm256_loadu_ps(rows.radius.add(at));
             let ids = _mm256_loadu_si256(rows.ids.add(at).cast());
-            let gone = either(gone, self.ranged(shapes, tags, ids, &boxes, radius));
-            let gone = either(gone, self.far(shapes, tags, &boxes, radius));
+            let protected = self.protected(&boxes, radius);
+            let gone = either(gone, self.ranged(shapes, tags, ids, &boxes, radius, protected));
+            let gone = either(gone, _mm256_andnot_si256(protected, self.far(shapes, tags, &boxes, radius)));
             let gone = if self.block & (CHANNELS | OPEN) == CHANNELS {
                 let has = _mm256_loadu_si256(rows.channels.add(at).cast());
                 let has = _mm256_and_si256(has, self.channels);
@@ -366,17 +419,20 @@ impl Distant {
             } else {
                 radius
             };
-            let gone = either(gone, self.slight(tags, &boxes, gap, ranges, ranged));
+            let gone = either(
+                gone,
+                _mm256_andnot_si256(protected, self.slight(tags, &boxes, gap, ranges, ranged)),
+            );
             let (size, away, index, spared) = if self.block & RANGED != 0 {
                 let twelfth = is(tags, TAGS, 0x0100_0000);
                 let index =
                     _mm256_blendv_epi8(_mm256_set1_epi32(10), _mm256_set1_epi32(12), twelfth);
                 let last = is(shapes, 0x1f, 0x1f);
                 let index = _mm256_blendv_epi8(index, _mm256_set1_epi32(15), last);
-                (ranges, length(gap), index, _mm256_setzero_si256())
+                (ranges, length(gap), index, protected)
             } else {
                 let judged = either(is(shapes, TIER, 0), is(shapes, TIER, 0x50_0000));
-                let spared = _mm256_andnot_si256(judged, is(shapes, CLASS, 0x4_0000));
+                let spared = either(_mm256_andnot_si256(judged, is(shapes, CLASS, 0x4_0000)), protected);
                 let away = _mm256_loadu_ps(rows.distance.add(at));
                 (radius, away, topmost(tags), spared)
             };

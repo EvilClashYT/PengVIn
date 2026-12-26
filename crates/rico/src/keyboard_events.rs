@@ -4830,7 +4830,7 @@ static PAD_KIND: AtomicU8 = AtomicU8::new(PadKind::Xbox as u8);
 
 static SWITCH_LABELS: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn switch_labels() -> bool {
+pub fn switch_labels() -> bool {
     SWITCH_LABELS.load(Relaxed)
 }
 

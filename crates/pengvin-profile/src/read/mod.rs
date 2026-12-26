@@ -1,4 +1,16 @@
+pub mod barriers;
+pub mod bindings;
 pub mod blocked;
+pub mod dependencies;
+pub mod compilation;
+pub mod captures;
+pub mod critical;
+pub mod investigation;
+mod integrity;
+pub mod overhead;
+pub mod residency;
+pub mod scheduler;
+pub mod shader_diff;
 pub mod card;
 pub mod cardview;
 pub mod cause;
@@ -292,12 +304,14 @@ pub struct Recording {
     pub edges: HashMap<u32, Edge>,
     pub threads: Vec<Thread>,
     pub frames: Vec<FrameTime>,
+    invalid_frames: usize,
     pub names: HashMap<(u64, u64), String>,
     pub images: Vec<(u64, u64, String)>,
     pub waits: HashMap<u32, (Option<Wait>, u32, u64)>,
     by_tid: HashMap<u64, u32>,
     pub facts: HashMap<String, facts::FactDef>,
     gpu_stamps: bool,
+    drm_vendor: OnceLock<Option<u64>>,
     card: OnceLock<card::Card>,
     asked: OnceLock<(u64, u64)>,
     pub ended: u64,
@@ -420,12 +434,14 @@ impl Recording {
             edges,
             threads,
             frames,
+            invalid_frames: 0,
             names,
             images,
             waits,
             by_tid,
             facts,
             gpu_stamps,
+            drm_vendor: OnceLock::new(),
             card: OnceLock::new(),
             asked: OnceLock::new(),
             ended,
@@ -435,13 +451,26 @@ impl Recording {
             deep: OnceLock::new(),
             bare: OnceLock::new(),
         };
-        if recording.in_turns() {
-            let recorded = recording.recorded();
-            recording.frames.retain(|frame| {
+        let windows = recording.in_turns().then(|| recording.recorded());
+        // Check adjacent raw markers before filtering out intentional quiet windows.
+        // An interval spanning a missed marker cannot measure one slow frame (#337).
+        let mut pairs = marks.windows(2);
+        let mut invalid = 0;
+        recording.frames.retain(|frame| {
+            let pair = pairs.next().unwrap();
+            if let Some(recorded) = &windows {
                 let after = recorded.partition_point(|&(from, _)| from <= frame.at);
-                after.checked_sub(1).is_some_and(|at| frame.at + frame.took <= recorded[at].1)
-            });
-        }
+                if after == 0 || frame.at + frame.took > recorded[after - 1].1 {
+                    return false;
+                }
+            }
+            if pair[0].0.checked_add(1) != Some(pair[1].0) || frame.took == 0 {
+                invalid += 1;
+                return false;
+            }
+            true
+        });
+        recording.invalid_frames = invalid;
         Ok(recording)
     }
 
@@ -496,9 +525,16 @@ impl Recording {
         self.stamped(frame)
     }
 
+    fn sampled_stamps(&self) -> bool {
+        self.meta.get("gpu").is_some_and(|mode| mode == "sampled")
+    }
+
     pub fn stamped(&self, frame: u64) -> Option<bool> {
         if !self.gpu_stamps {
             return Some(false);
+        }
+        if self.sampled_stamps() {
+            return Some(self.is_deep(frame));
         }
         let turns = self.bare();
         let Some(at) = turns.partition_point(|&(turn, _)| turn <= frame).checked_sub(1) else {

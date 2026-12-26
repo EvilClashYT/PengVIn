@@ -1,11 +1,15 @@
+use std::sync::TryLockError;
+use std::sync::atomic::Ordering;
+
 use pengvin_core::diagnostics::FileFault;
 use pengvin_game::archives::Host;
 use pengvin_win32::fs::{self, HANDLE};
 
 use super::disk::{self, Again};
-use super::{Files, ON_FILE_FAULT, OPENED_FILES, noted};
+use super::{Files, HAS_MOD_OVERRIDES, ON_FILE_FAULT, OPENED_FILES, noted};
 
 const INDEX: u64 = 1 << 20;
+const DIRECT_FILE_SIZE: usize = 0x8;
 const DIRECT_FILE_HANDLE: usize = 0x30;
 
 pub const ARCHIVES: Host = Host { refused, unopened, pack_refused, note };
@@ -84,4 +88,76 @@ fn tell(name: &str, fault: FileFault) {
     if let Some(tell) = ON_FILE_FAULT.get() {
         tell(name, fault);
     }
+}
+
+fn peek_u64(at: usize) -> Option<u64> {
+    let mut bytes = [0u8; size_of::<u64>()];
+    pengvin_linux::fault::read(at, &mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
+fn leaf(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+pub fn explain_read_past_end(record: usize, offset: u64, size: u64) -> Option<String> {
+    if record == 0 || !record.is_multiple_of(8) {
+        return None;
+    }
+    let object = peek_u64(record)? as usize;
+    let recorded = peek_u64(record.checked_add(DIRECT_FILE_SIZE)?)?;
+    let handle = peek_u64(record.checked_add(DIRECT_FILE_HANDLE)?)? as HANDLE;
+
+    let find = |files: &[(usize, String)]| {
+        files
+            .iter()
+            .rev()
+            .find(|(opened, _)| *opened == object)
+            .map(|(_, path)| leaf(path).to_owned())
+    };
+    let opened_name = match OPENED_FILES.try_lock() {
+        Ok(files) => find(&files),
+        Err(TryLockError::Poisoned(poisoned)) => find(&poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+
+    let open = fs::opened(handle).filter(|open| {
+        opened_name
+            .as_deref()
+            .is_some_and(|name| open.name.eq_ignore_ascii_case(name))
+    });
+
+    let Some(open) = open else {
+        let note = match opened_name {
+            Some(name) => format!("{name}: read of {offset:#x}+{size:#x} passes the recorded size {recorded:#x}"),
+            None => format!("dstorage: read of {offset:#x}+{size:#x} passes the recorded size {recorded:#x} (unknown file)"),
+        };
+        noted(note.clone());
+        return Some(note);
+    };
+
+    let name = open.name;
+    let edited = open.edited || HAS_MOD_OVERRIDES.load(Ordering::Acquire);
+    let files = Files::new(open.file);
+    let actual = files.first.metadata().ok().map(|meta| meta.len());
+    let fs = disk::filesystem(&files);
+
+    let mut note = match actual {
+        Some(disk_len) if disk_len == recorded => {
+            format!("{name}: read of {offset:#x}+{size:#x} passes the file's end at {recorded:#x} ({fs})")
+        }
+        Some(disk_len) => format!(
+            "{name}: read of {offset:#x}+{size:#x} passes the recorded size {recorded:#x} (file is {disk_len:#x} bytes on disk, {fs})"
+        ),
+        None => format!("{name}: read of {offset:#x}+{size:#x} passes the recorded size {recorded:#x} ({fs})"),
+    };
+    if edited {
+        note.push_str(" (modified by a mod)");
+        noted(note.clone());
+        return Some(note);
+    }
+    noted(note.clone());
+    if actual.is_some_and(|disk_len| offset.checked_add(size).is_some_and(|end| end > disk_len)) {
+        tell(&name, FileFault::Damaged);
+    }
+    Some(note)
 }

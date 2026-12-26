@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -111,7 +111,7 @@ struct Take {
     number: AtomicU64,
     closed: AtomicU64,
     steps: AtomicU32,
-    generator: AtomicBool,
+    generator: AtomicUsize,
     blocks: [AtomicU32; HELD],
     marks: [AtomicU32; PLACES],
 }
@@ -171,7 +171,7 @@ impl Board {
                     number: AtomicU64::new(0),
                     closed: AtomicU64::new(0),
                     steps: AtomicU32::new(0),
-                    generator: AtomicBool::new(false),
+                    generator: AtomicUsize::new(0),
                     blocks: [const { AtomicU32::new(0) }; HELD],
                     marks: [const { AtomicU32::new(0) }; PLACES],
                 })
@@ -453,7 +453,7 @@ impl Strokes {
         if cmd == 0 || self.number.get() != 0 {
             return false;
         }
-        self.open();
+        self.open(cmd);
         self.mark(cmd, 0);
         true
     }
@@ -471,13 +471,13 @@ impl Strokes {
         true
     }
 
-    fn open(&self) {
+    fn open(&self, cmd: VkCommandBuffer) {
         let number = self.board.newest.fetch_add(1, Relaxed) + 1;
         let take = &self.board.takes[number as usize % TAKES];
         take.number.store(0, Release);
         take.steps.store(0, Release);
         take.closed.store(RECORDING, Release);
-        take.generator.store(self.generator, Release);
+        take.generator.store(if self.generator { tape::handle(cmd) } else { 0 }, Release);
         take.marks.iter().for_each(|mark| mark.store(0, Release));
         take.number.store(number, Release);
         self.number.set(number);
@@ -546,7 +546,7 @@ pub struct Step {
 
 pub struct Recording {
     pub number: u64,
-    pub generator: bool,
+    pub generator: Option<VkCommandBuffer>,
     pub closed: Option<u64>,
     pub reached: Option<u32>,
     pub ended: Option<u32>,
@@ -590,7 +590,7 @@ impl Recording {
         let reached = board.reached(number);
         let found = Self {
             number,
-            generator: take.generator.load(Acquire),
+            generator: std::num::NonZeroUsize::new(take.generator.load(Acquire)).map(|cmd| cmd.get()),
             closed: (closed != RECORDING).then_some(closed),
             reached,
             ended: board.ended(number),
@@ -636,7 +636,7 @@ pub fn generated() -> Option<(u64, u64)> {
     let sent = board()?.generated.load(Acquire);
     let behind = recent()
         .iter()
-        .filter(|r| r.generator && r.closed.is_some() && !r.finished())
+        .filter(|r| r.generator.is_some() && r.closed.is_some() && !r.finished())
         .count() as u64;
     (sent != 0).then(|| (sent, sent.saturating_sub(behind)))
 }

@@ -9154,14 +9154,6 @@ msgid "Fast Simulation"
 msgstr "快速模拟"
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
-msgstr "提高帧率，但会降低间接光照、远处阴影和透明效果的精度。"
-
-#: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
-msgstr "快速光照"
-
-#: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
 msgstr "成就弹窗"
 

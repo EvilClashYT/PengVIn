@@ -7,6 +7,25 @@ type Past = HashMap<[u8; 32], History>;
 pub(in crate::d3d12x) const ESSENTIAL: &str = "essential-v1";
 const STARTUP: usize = 768;
 
+pub(in crate::d3d12x) struct Pending(&'static Catalog, first_use::Request);
+
+impl Pending {
+    pub(in crate::d3d12x) fn begin(vk: &'static VkBackend, origin: [u8; 32], counted: bool) -> Option<Self> {
+        let catalog = vk.object_store.catalog.as_ref()?;
+        let kind = if counted { first_use::COUNTED } else { first_use::COMPUTE };
+        let id = first_use::request(origin, kind, &Targets::default());
+        warm::keep_binary(move || catalog.smart_compute(id, true));
+        Some(Self(catalog, id))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let Self(catalog, id) = *self;
+        warm::keep_binary(move || catalog.smart_compute(id, false));
+    }
+}
+
 fn early(index: usize, past: Option<&History>) -> bool {
     index < STARTUP || past.is_some_and(|p| p.phase <= 1 || (p.phase == 2 && (p.runs >= 2 || p.waits >= 16_000)))
 }
@@ -21,7 +40,7 @@ pub(super) fn essentials(uses: &mut Vec<Use>, history: &Past) {
 
 fn priorities(
     uses: &[Use],
-    jobs: &[Option<Job>],
+    jobs: impl Iterator<Item = Option<Job>>,
     history: &Past,
     costs: &HashMap<[u8; 32], u64>,
 ) -> HashMap<Job, (u8, u64)> {
@@ -34,7 +53,7 @@ fn priorities(
             .copied()
             .unwrap_or_default()
             .priority(costs.get(&u.key).copied().unwrap_or_default());
-        let entry = result.entry(*job).or_insert((tier, score));
+        let entry = result.entry(job).or_insert((tier, score));
         entry.0 = entry.0.min(tier);
         entry.1 = entry.1.max(score);
     }
@@ -45,7 +64,7 @@ pub(super) fn ordered(
     jobs: Vec<Job>,
     first: usize,
     uses: &[Use],
-    use_jobs: &[Option<Job>],
+    use_jobs: impl Iterator<Item = Option<Job>>,
     history: &Past,
     costs: &HashMap<[u8; 32], u64>,
 ) -> Vec<(u8, Job)> {
@@ -118,7 +137,7 @@ pub(in crate::d3d12x) fn background(game: &Path, predict: bool, smart: bool) -> 
     if !smart {
         return Ok(());
     }
-    let jobs = ordered(jobs, first, &programs.uses, &use_jobs, &history, &costs);
+    let jobs = ordered(jobs, first, &programs.uses, use_jobs.into_iter(), &history, &costs);
     let blocked = catalog.blocked();
     let mut built = HashSet::new();
     let mut total = 0;

@@ -714,7 +714,8 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
         }
         if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
-            && pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+            && (pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+                || mods::pad_labels_changed())
         {
             mods::sync_or_refresh_mods_tab();
         }
@@ -967,5 +968,6 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     hook_inline_n("SettingsVM::RestoreAllConfirm", base + FN_RESTORE_ALL_CONFIRM_RVA, &[0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce], hk_restore_all_confirm as *const () as usize, &ORIG_RESTORE_ALL_CONFIRM, cave_cursor);
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
+    mods::install_hooks(base, cave_cursor);
     exit && update && text
 }

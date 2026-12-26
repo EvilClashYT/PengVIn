@@ -10,6 +10,7 @@
 //! barriers, and whatever a present's commands read is kept until that present's slot comes round again, when its
 //! fence (which covers every earlier submission) has been waited for.
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use pengvin_canvas::gpu::{Encoded, GlyphKey, TILE, Texels};
@@ -148,9 +149,26 @@ struct Placing<'a> {
     /// The list being encoded, for the changes its canvases listed.
     list: &'a DrawList,
     present: u64,
-    /// Bytes to upload, in the order `uploads` lists them.
-    bytes: Vec<u8>,
+    /// What to upload, in the order `uploads` lists it.
+    sent: Vec<Sent>,
+    bytes: u64,
     uploads: Vec<Upload>,
+}
+
+/// The bytes of one upload.
+enum Sent {
+    Copy(Vec<u8>),
+    /// Of a texture, which is large: read once it can go straight to the staging buffer.
+    Texture(Arc<Texture>, Range<usize>),
+}
+
+impl Sent {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Copy(bytes) => bytes,
+            Self::Texture(texture, part) => &texture.as_raw()[part.clone()],
+        }
+    }
 }
 
 fn words_for(bytes: usize) -> u32 {
@@ -160,18 +178,22 @@ fn words_for(bytes: usize) -> u32 {
 impl Placing<'_> {
     /// Uploads `data` whole at word `offset`.
     fn send(&mut self, offset: u32, data: &[u8]) {
-        self.send_at(u64::from(offset) * 4, data);
+        self.send_at(u64::from(offset) * 4, Sent::Copy(data.to_vec()));
     }
 
-    fn send_at(&mut self, to: u64, data: &[u8]) {
-        if data.is_empty() {
+    fn send_texture(&mut self, offset: u32, texture: &Arc<Texture>) {
+        self.send_at(u64::from(offset) * 4, Sent::Texture(Arc::clone(texture), 0..texture.as_raw().len()));
+    }
+
+    fn send_at(&mut self, to: u64, data: Sent) {
+        let size = data.bytes().len() as u64;
+        if size == 0 {
             return;
         }
-        let from = self.bytes.len() as u64;
-        self.bytes.extend_from_slice(data);
+        self.uploads.push(Upload { from: self.bytes, to, size });
+        self.sent.push(data);
         // Each upload starts on a word, as `vkCmdCopyBuffer` likes best.
-        self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
-        self.uploads.push(Upload { from, to, size: data.len() as u64 });
+        self.bytes += size.next_multiple_of(4);
     }
 
     /// The entry under `key` holding `words`, placed anew (and to be filled whole) when it is missing or of
@@ -223,19 +245,20 @@ impl Placing<'_> {
             Some((from, true)) if !placed => self.list.canvas_changes(id, from, version),
             _ => None,
         };
-        let pixels = texture.as_raw();
         match changes {
             Some(rects) => {
                 let row_bytes = texture.width() as usize * 4;
                 for [x, y, w, h] in rects {
-                    for row in y..y + h {
+                    // Whole rows lie one after the other.
+                    let (rows, long) = if w == texture.width() { (1, h as usize) } else { (h, 1) };
+                    for row in y..y + rows {
                         let start = row as usize * row_bytes + x as usize * 4;
                         let to = u64::from(offset) * 4 + start as u64;
-                        self.send_at(to, &pixels[start..start + w as usize * 4]);
+                        self.send_at(to, Sent::Texture(Arc::clone(texture), start..start + w as usize * 4 * long));
                     }
                 }
             }
-            None => self.send(offset, pixels),
+            None => self.send_texture(offset, texture),
         }
         self.arena.entries.get_mut(&key).expect("placed").version = version;
         offset
@@ -256,7 +279,7 @@ impl Texels for Placing<'_> {
         let words = words_for(texture.as_raw().len());
         let (offset, placed) = self.entry(key, words);
         if placed || !same {
-            self.send(offset, texture.as_raw());
+            self.send_texture(offset, texture);
             self.arena.entries.get_mut(&key).expect("placed").image = Arc::downgrade(texture);
         }
         offset
@@ -374,16 +397,17 @@ impl ModLayer {
             arena: &mut self.arena,
             list,
             present: self.present,
-            bytes: Vec::new(),
+            sent: Vec::new(),
+            bytes: 0,
             uploads: Vec::new(),
         };
         let encoded = {
             let _encoding = pengvin_probe::span!("mod overlay: encode for the card");
             list.encode(&mut placing)?
         };
-        let Placing { bytes, uploads, .. } = placing;
-        pengvin_probe::count!("mod overlay: bytes uploaded to the texels", bytes.len());
-        let painted = self.record(pass, encoded, &bytes, &uploads, capacity, current);
+        let Placing { sent, bytes, uploads, .. } = placing;
+        pengvin_probe::count!("mod overlay: bytes uploaded to the texels", bytes);
+        let painted = self.record(pass, encoded, (&sent, bytes), &uploads, capacity, current);
         if painted.is_none() {
             // The entries this present placed were never uploaded: place everything again next time.
             self.arena.forget();
@@ -397,7 +421,7 @@ impl ModLayer {
         &mut self,
         pass: Pass,
         encoded: Encoded,
-        bytes: &[u8],
+        (sent, bytes): (&[Sent], u64),
         uploads: &[Upload],
         capacity: u32,
         current: Option<&Arc<NativeImage>>,
@@ -407,7 +431,7 @@ impl ModLayer {
         let Encoded { origin, size, tiles_x, scene, tiles } = encoded;
         let scene_bytes = scene.len() as u64 * 4;
         let tiles_bytes = tiles.len() as u64 * 4;
-        let staging_bytes = scene_bytes + tiles_bytes + bytes.len() as u64;
+        let staging_bytes = scene_bytes + tiles_bytes + bytes;
 
         let retired = &mut self.retired[pass.slot];
         let storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -422,7 +446,9 @@ impl ModLayer {
         let (tiles_part, texel_part) = rest.split_at_mut(tiles_bytes as usize);
         scene_part.copy_from_slice(words_as_bytes(&scene));
         tiles_part.copy_from_slice(words_as_bytes(&tiles));
-        texel_part.copy_from_slice(bytes);
+        for (upload, sent) in uploads.iter().zip(sent) {
+            texel_part[upload.from as usize..][..upload.size as usize].copy_from_slice(sent.bytes());
+        }
         let staging = staging.buffer;
 
         let image = match current {

@@ -44,6 +44,26 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 {
     uint v[];
 };
 
+#ifdef PLANAR_CAR_MIRRORS
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer PlanarMirrorBuf {
+    uint groups_x;
+    uint groups_y;
+    uint groups_z;
+    uint count;
+    uint flags;
+    uint wl_w;
+    uint wl_h;
+    uint pad2;
+    uint data[];
+};
+
+uint packOctSnorm16(vec3 n) {
+    vec3 v = n / (abs(n.x) + abs(n.y) + abs(n.z) + 1e-8);
+    vec2 o = v.z >= 0.0 ? v.xy : ((1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0));
+    return packSnorm2x16(clamp(o, vec2(-1.0), vec2(1.0)));
+}
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
 };
@@ -90,6 +110,9 @@ const uvec4 POINT_CLAMP_SAMPLER = uvec4(0x00000092u, SAMPLER_MAX_LOD, 0x14000000
 // host_rt null-TLAS diagnostic counter and live Reflections part-off switch (rq_null_tlas.rs).
 const uint64_t RQ_NULL_TLAS_COUNTER = 0x1ffec00000ul;
 const uint64_t RQ_PARTS_OFF = 0x1ffec00040ul;
+#ifdef PLANAR_CAR_MIRRORS
+const uint64_t RQ_PLANAR_MIRROR_VA = 0x1ffec00080ul;
+#endif
 const uint RQ_PART_REFLECTIONS_BIT = 1u;
 
 #ifdef PENGVIN_NVK
@@ -275,6 +298,63 @@ vec3 unpackOctNormal(uint packed24) {
     return unitVector(vec3(xr, yr, z));
 }
 
+#ifdef PLANAR_CAR_MIRRORS
+bool isMirrorPixel(TSharp hdr_img, TSharp dep_img, ivec2 q, ivec2 dims, float ref_depth, float max_dz, out uint out_v, out float out_d) {
+    out_v = 0u;
+    out_d = 0.0;
+    if (q.x < 0 || q.y < 0 || q.x >= dims.x || q.y >= dims.y) return false;
+    uint vq = rawImageLoadU(RAW_IMG_2D, hdr_img, ivec4(q, 0, 0), 0).x;
+    if (((vq & 0x20000000u) != 0u) || (int(vq) >= 0) || (vq == 0xffffffffu)) return false;
+    if ((vq >> 30) != 3u) return false;
+    float dq = rawImageLoadF(RAW_IMG_2D, dep_img, ivec4(q, 0, 0), 0).x;
+    if (dq <= 0.08 || dq >= 5.0 || abs(dq - ref_depth) > max_dz) return false;
+    out_v = vq;
+    out_d = dq;
+    return true;
+}
+
+int mirrorReach(TSharp hdr_img, TSharp dep_img, ivec2 origin_px, ivec2 dir, ivec2 dims, float ref_depth, float res_s) {
+    const float STEPS[8] = float[8](8.0, 20.0, 44.0, 84.0, 144.0, 230.0, 360.0, 560.0);
+    int lo = 0;
+    int hi = 0;
+    float prev_d = ref_depth;
+    uint tv;
+    float td;
+    [[dont_unroll]] for (int i = 0; i < 8; ++i) {
+        int s = max(1, int(round(STEPS[i] * res_s)));
+        if (isMirrorPixel(hdr_img, dep_img, origin_px + dir * s, dims, prev_d, 0.08, tv, td)) {
+            lo = s;
+            prev_d = td;
+        } else {
+            hi = s;
+            break;
+        }
+    }
+    if (hi == 0) return lo;
+    [[dont_unroll]] for (int b = 0; b < 3; ++b) {
+        int mid = (lo + hi) >> 1;
+        if (mid == lo) break;
+        if (isMirrorPixel(hdr_img, dep_img, origin_px + dir * mid, dims, prev_d, 0.08, tv, td)) {
+            lo = mid;
+            prev_d = td;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+vec3 viewVecForPixel(ivec2 q, vec2 inv_res, vec4 cam0, vec4 cam1, float cam_z2) {
+    precise float ndc_x = -1.0 + (inv_res.x * (float(q.x) + 0.5)) * 2.0;
+    precise float ndc_y =  1.0 - (inv_res.y * (float(q.y) + 0.5)) * 2.0;
+    return vec3(
+        cam0.z + fma(cam0.y, ndc_y, cam0.x * ndc_x),
+        cam1.y + fma(cam1.x, ndc_y, cam0.w * ndc_x),
+        cam_z2 + fma(cam1.w, ndc_y, cam1.z * ndc_x)
+    );
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Primary hit state & single-rayQueryEXT traversal (Walks 1-6 + Walk 7)
 // ---------------------------------------------------------------------------
@@ -316,6 +396,12 @@ uint64_t tlasAddress(uint pass_slot) {
 U32 u32Ref(uint64_t va) {
     return U32(va);
 }
+
+#ifdef PLANAR_CAR_MIRRORS
+PlanarMirrorBuf pmRef(uint64_t va) {
+    return PlanarMirrorBuf(va);
+}
+#endif
 
 bool tlasCanTrace(uint64_t va) {
     bool valid = va != 0ul;
@@ -642,8 +728,7 @@ PrimaryResult tracePrimary(
     float radius,
     float spread,
     uint limit,
-    bool tested,
-    float primary_tmax
+    bool tested
 ) {
     PrimaryResult res;
     res.present = false;
@@ -677,7 +762,7 @@ PrimaryResult tracePrimary(
 
     if (direct_far) {
         uint walk_id = view_is_2 ? 1u : 4u;
-        bool hit = runPrimaryWalk(rq, walk_id, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
+        bool hit = runPrimaryWalk(rq, walk_id, acc, origin, dir, 10000.0, origin, spread, limit, tested);
         float committed_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
         res.mark = (committed_t >= acc.mark_t) ? acc.mark : 31u;
         if (hit) {
@@ -699,7 +784,7 @@ PrimaryResult tracePrimary(
 
     // Near walk (Walk 2 or Walk 5), followed by far continuation (Walk 3 or Walk 6) on miss.
     uint near_walk = view_is_2 ? 2u : 5u;
-    bool hit = runPrimaryWalk(rq, near_walk, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
+    bool hit = runPrimaryWalk(rq, near_walk, acc, origin, dir, 10000.0, origin, spread, limit, tested);
     float near_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
     uint saved_packed = (acc.packed_t < near_t) ? acc.packed_hit : 0u;
     uint saved_mark = (near_t >= acc.mark_t) ? acc.mark : 31u;
@@ -707,7 +792,6 @@ PrimaryResult tracePrimary(
     float advance = 0.0;
     bool continued = false;
     float committed_t = near_t;
-#ifndef RAY_BINNING_FAST
     if (!hit) {
         advance = sphereAdvance(origin, dir, radius);
         float rem = 10000.0 - advance;
@@ -719,7 +803,6 @@ PrimaryResult tracePrimary(
             continued = true;
         }
     }
-#endif
 
     res.mark = saved_mark;
     res.packed_hit = saved_packed;
@@ -964,7 +1047,8 @@ void main() {
         uvec2 pixel = uvec2(packed_px & 0xffffu, packed_px >> 16);
 
         // 2. Load packed GBuffer ray header from pass[0x280] (0x0009c..0x000a8)
-        uint v0 = rawImageLoadU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x280u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
+        TSharp hdr_img = loadTSharp(user.sgpr[5], 0x280u);
+        uint v0 = rawImageLoadU(RAW_IMG_2D, hdr_img, ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
 
         // 3. Resolution / checkerboard jittered pixel (0x000b0..0x0026c)
         uvec4 cb1020 = globalDesc(0x1020u);
@@ -1024,7 +1108,8 @@ void main() {
         bool ray_valid = ((v0 & 0x20000000u) == 0u) && (int(v0) < 0) && (v0 != 0xffffffffu);
         if (ray_valid) {
             // 5. Depth -> ray origin, alpha-test limit & spread (0x003d8..0x005c0)
-            float depth = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x140u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
+            TSharp dep_img = loadTSharp(user.sgpr[5], 0x140u);
+            float depth = rawImageLoadF(RAW_IMG_2D, dep_img, ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
             uint cfg_word = cbvLoad1(cb1020, 0x2c4u + (view << 2));
             bool top_cat = (v0 >> 30) == 3u;
             bool cat_bit27 = (v0 & 0x08000000u) != 0u;
@@ -1039,9 +1124,6 @@ void main() {
             precise float lim_scaled = lim_span * t_lim;
             precise float lim_sum = lim_lo_f + lim_scaled;
             uint limit = min(v0 & 0x08000000u, f2uSat(ceil(lim_sum)));
-#ifdef RAY_BINNING_FAST
-            limit = min(limit, 1u);
-#endif
 
             bool tested = false;
             if (limit != 0u) {
@@ -1066,32 +1148,127 @@ void main() {
             float orig_len = sqrt(orig_len2);
             bool direct_far = abs(radius) < orig_len;
 
+#ifdef PLANAR_CAR_MIRRORS
+            // When Render Phase 43 planar car mirrors are enabled and active (driving),
+            // verify bounded near-vertical car mirror panels, flatten bevel waviness on flat glass,
+            // enqueue mirror pixels for pre-lighting composite, and skip RT reflection ray tracing.
+            bool skip_rt_for_planar = false;
+            if (view == 0u && top_cat && depth > 0.08 && depth < 5.0) {
+                uint64_t pm_va = packUint2x32(uvec2(u32Ref(RQ_PLANAR_MIRROR_VA).v[0], u32Ref(RQ_PLANAR_MIRROR_VA).v[1]));
+                if (pm_va != 0ul) {
+                    PlanarMirrorBuf pm = pmRef(pm_va);
+                    if ((pm.flags & 3u) != 0u) {
+                        vec2 cur_res = uintBitsToFloat(cbvLoad2(cb1020, 0u));
+                        vec2 cur_inv = uintBitsToFloat(cbvLoad2(cb1020, 8u));
+                        float res_s = clamp(cur_res.x * (1.0 / 2560.0), 0.25, 2.0);
+                        ivec2 dims = ivec2(cur_res + 0.5);
+                        ivec2 px_i = ivec2(pixel);
+                        int left_r = mirrorReach(hdr_img, dep_img, px_i, ivec2(-1, 0), dims, depth, res_s);
+                        int right_r = mirrorReach(hdr_img, dep_img, px_i, ivec2(1, 0), dims, depth, res_s);
+                        int span_x = left_r + right_r;
+                        int min_sx = max(8, int(round(24.0 * res_s)));
+                        int max_sx = max(64, int(round(1200.0 * res_s)));
+                        if (span_x >= min_sx && span_x < max_sx) {
+                            ivec2 q_x = px_i + ivec2((right_r - left_r) >> 1, 0);
+                            uint v_x;
+                            float d_x;
+                            if (isMirrorPixel(hdr_img, dep_img, q_x, dims, depth, 0.30, v_x, d_x)) {
+                                int up_r = mirrorReach(hdr_img, dep_img, q_x, ivec2(0, -1), dims, d_x, res_s);
+                                int down_r = mirrorReach(hdr_img, dep_img, q_x, ivec2(0, 1), dims, d_x, res_s);
+                                int span_y = up_r + down_r;
+                                int min_sy = max(6, int(round(14.0 * res_s)));
+                                int max_sy = max(48, int(round(800.0 * res_s)));
+                                if (span_y >= min_sy && span_y < max_sy) {
+                                    ivec2 q_c = q_x + ivec2(0, (down_r - up_r) >> 1);
+                                    uint v_c;
+                                    float d_c;
+                                    if (isMirrorPixel(hdr_img, dep_img, q_c, dims, d_x, 0.25, v_c, d_c)) {
+                                        int step_x = clamp(span_x >> 4, max(2, int(round(3.0 * res_s))), max(4, int(round(12.0 * res_s))));
+                                        int step_y = clamp(span_y >> 4, max(2, int(round(2.0 * res_s))), max(3, int(round(8.0 * res_s))));
+                                        ivec2 q_in = clamp(q_c, ivec2(step_x, step_y), dims - 1 - ivec2(step_x, step_y));
+                                        uint vl, vr, vu, vd;
+                                        float dl, dr, du, dd;
+                                        bool ok_l = isMirrorPixel(hdr_img, dep_img, q_in + ivec2(-step_x, 0), dims, d_c, 0.18, vl, dl);
+                                        bool ok_r = isMirrorPixel(hdr_img, dep_img, q_in + ivec2(step_x, 0), dims, d_c, 0.18, vr, dr);
+                                        bool ok_u = isMirrorPixel(hdr_img, dep_img, q_in + ivec2(0, -step_y), dims, d_c, 0.18, vu, du);
+                                        bool ok_d = isMirrorPixel(hdr_img, dep_img, q_in + ivec2(0, step_y), dims, d_c, 0.18, vd, dd);
+                                        if (ok_l && ok_r && ok_u && ok_d) {
+                                            vec3 Pc = viewVecForPixel(q_in, cur_inv, cam0, cam1, cam_z2) * d_c;
+                                            vec3 Pl = viewVecForPixel(q_in + ivec2(-step_x, 0), cur_inv, cam0, cam1, cam_z2) * dl;
+                                            vec3 Pr = viewVecForPixel(q_in + ivec2(step_x, 0), cur_inv, cam0, cam1, cam_z2) * dr;
+                                            vec3 Pu = viewVecForPixel(q_in + ivec2(0, -step_y), cur_inv, cam0, cam1, cam_z2) * du;
+                                            vec3 Pd = viewVecForPixel(q_in + ivec2(0, step_y), cur_inv, cam0, cam1, cam_z2) * dd;
+                                            vec3 cr = cross(Pr - Pl, Pd - Pu);
+                                            float cr_len = length(cr);
+                                            if (cr_len > 1e-6) {
+                                                vec3 plane_n = cr / cr_len;
+                                                if (dot(plane_n, view_dir) > 0.0) plane_n = -plane_n;
+                                                float sag_x = abs(dot(0.5 * (Pl + Pr) - Pc, plane_n));
+                                                float sag_y = abs(dot(0.5 * (Pu + Pd) - Pc, plane_n));
+                                                vec3 n_c = unpackOctNormal(v_c);
+                                                vec3 n_avg = unitVector(n_c + unpackOctNormal(vl) + unpackOctNormal(vr) + unpackOctNormal(vu) + unpackOctNormal(vd));
+                                                if (abs(plane_n.z) < 0.7 && abs(n_avg.z) < 0.7
+                                                    && sag_x < 0.015 && sag_y < 0.015
+                                                    && dot(n_avg, plane_n) > 0.80
+                                                    && dot(n_avg, view_dir) < -0.05
+                                                    && dot(n_avg, surf_n) > 0.45) {
+                                                    if ((pm.flags & 1u) != 0u) {
+                                                        if (sag_x < 0.003 && sag_y < 0.003) {
+                                                            surf_n = n_avg;
+                                                            precise float fd0 = view_dir.x * surf_n.x;
+                                                            precise float fd1 = fma(view_dir.y, surf_n.y, fd0);
+                                                            precise float fd2 = fma(view_dir.z, surf_n.z, fd1);
+                                                            ray_dir = view_dir - surf_n * (2.0 * fd2);
+                                                        }
+                                                        skip_rt_for_planar = true;
+                                                        uint pm_slot = atomicAdd(pm.count, 1u);
+                                                        if (pm_slot < 262144u) {
+                                                            if (pm_slot == 0u) {
+                                                                pm.wl_w = uint(dims.x);
+                                                                pm.wl_h = uint(dims.y);
+                                                            }
+                                                            atomicMax(pm.groups_x, (pm_slot + 32u) >> 5);
+                                                            uint pm_off = pm_slot * 8u;
+                                                            pm.data[pm_off + 0u] = (pixel.x & 0xffffu) | ((pixel.y & 0xffffu) << 16);
+                                                            pm.data[pm_off + 1u] = packOctSnorm16(surf_n);
+                                                            pm.data[pm_off + 2u] = floatBitsToUint(origin.x);
+                                                            pm.data[pm_off + 3u] = floatBitsToUint(origin.y);
+                                                            pm.data[pm_off + 4u] = floatBitsToUint(origin.z);
+                                                            pm.data[pm_off + 5u] = floatBitsToUint(ray_dir.x);
+                                                            pm.data[pm_off + 6u] = floatBitsToUint(ray_dir.y);
+                                                            pm.data[pm_off + 7u] = floatBitsToUint(ray_dir.z);
+                                                        }
+                                                        TSharp img240 = loadTSharp(user.sgpr[5], 0x240u);
+                                                        uvec4 cur240 = rawImageLoadU(RAW_IMG_2D, img240, ivec4(int(pixel.x), int(pixel.y), 0, 0), 0);
+                                                        rawImageStoreU(
+                                                            RAW_IMG_2D,
+                                                            img240,
+                                                            ivec4(int(pixel.x), int(pixel.y), 0, 0),
+                                                            0,
+                                                            uvec4(floatBitsToUint(50.0), cur240.y, cur240.z, cur240.w)
+                                                        );
+                                                        bin_a = DEAD_KEY;
+                                                        bin_b = DEAD_KEY;
+                                                    } else {
+                                                        // ProbeOnly mode: leave stock RT reflections intact and count visible mirror pixels to wake planar mirrors.
+                                                        atomicAdd(pm.count, 1u);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!skip_rt_for_planar) {
+#endif
             // 6. Primary ray trace (Walks 1-6 via single shared rayQueryEXT)
             rayQueryEXT rq;
-            PrimaryResult hit;
-#ifdef RAY_BINNING_FAST
-            if (depth > 75.0 && !top_cat) {
-                hit.present = false;
-                hit.continued = false;
-                hit.front = false;
-                hit.region = false;
-                hit.distance = -1.0;
-                hit.material = 0xffffffffu;
-                hit.object_id = 0xffffffffu;
-                hit.geometry = 0xffffffffu;
-                hit.primitive = 0xffffffffu;
-                hit.instance_id = 0u;
-                hit.mark = 31u;
-                hit.packed_hit = 0u;
-                hit.bary = vec2(0.0);
-                hit.normal = vec3(0.0);
-            } else {
-                float primary_tmax = (depth < 25.0) ? 24.0 : 12.0;
-                hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, primary_tmax);
-            }
-#else
-            hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, 10000.0);
-#endif
+            PrimaryResult hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested);
 
             // 7. Post-primary water/plane irradiance probe mark (0x096e8..0x09ea0)
             if (view != 2u && hit.mark != 31u) {
@@ -1101,15 +1278,8 @@ void main() {
                 float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
                 float inv_dz = (ray_dir.z != 0.0) ? (1.0 / ray_dir.z) : 0.0;
                 float t_plane = max(uintBitsToFloat(0x38d1b717u), ((plane_z - origin.z) + z_bias) * inv_dz);
-#ifdef RAY_BINNING_FAST
-                if (t_plane < 16.0) {
-                    vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
-                    markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
-                }
-#else
                 vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
                 markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
-#endif
             }
 
             // 8. Hit vs miss + screen-space shortcut + Walk 7 visibility (0x09ea0..0x0c034)
@@ -1151,11 +1321,7 @@ void main() {
 
                 uint frame_seed = cbvLoad1(cb1020, 0x180u);
                 float h1 = hash24(sample_px.x * 0x00c083c5u + 0x3c6ef35fu, sample_px.y * 0x00c083c5u + 0x3c6ef35fu, frame_seed & 8u);
-#ifdef RAY_BINNING_FAST
-                bool ss_rand_ok = true;
-#else
                 bool ss_rand_ok = (view != 0u) || (uintBitsToFloat(cbvLoad1(cb1020, 0x2fcu)) > h1);
-#endif
                 bool in_screen = (ndc_z > 0.0) && (sat(hit_uv.x) == hit_uv.x) && (sat(hit_uv.y) == hit_uv.y);
 
                 if (user.sgpr[9] != 0u && ss_rand_ok && in_screen) {
@@ -1163,11 +1329,7 @@ void main() {
                     vec2 zparams = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
                     float min_d = min(min(d4.x, min(d4.y, d4.z)), d4.w);
                     float lin_d = zparams.x * (1.0 / ((zparams.y + 1.0) - min_d));
-#ifdef RAY_BINNING_FAST
-                    bool ss_ok = abs(clip.w - lin_d) < (0.15 * lin_d);
-#else
                     bool ss_ok = abs(clip.w - lin_d) < (0.1 * lin_d);
-#endif
 
                     float neg_vdotr = fma(ray_dir.z, -view_dir.z, fma(ray_dir.y, -view_dir.y, -(view_dir.x * ray_dir.x)));
                     if (neg_vdotr > 0.01 * h1) {
@@ -1200,21 +1362,13 @@ void main() {
                                 vec4 pd = abs(pd4) + vec4(bias_d);
                                 vec4 rel = abs(pd - vec4(lin_d)) * (vec4(1.0) / max(vec4(uintBitsToFloat(0x3727c5acu)), pd));
                                 float min_rel = min(min(rel.x, min(rel.y, rel.z)), rel.w);
-#ifdef RAY_BINNING_FAST
-                                disocc_ok = (min_rel <= 0.2);
-#else
                                 disocc_ok = (min_rel <= 0.125);
-#endif
                             } else {
                                 disocc_ok = false;
                             }
                         }
                         float ndotv_hit = fma(hit.normal.z, -view_dir.z, fma(hit.normal.y, -view_dir.y, -(view_dir.x * hit.normal.x)));
-#ifdef RAY_BINNING_FAST
-                        screen_space_hit = disocc_ok && (ndotv_hit >= 0.0);
-#else
                         screen_space_hit = disocc_ok && (ndotv_hit >= 0.1);
-#endif
                     }
                 }
 
@@ -1261,29 +1415,16 @@ void main() {
                     }
 
                     // Second irradiance probe mark at hit_pos - 0.25 * ray_dir (0x0a714..0x0ae58)
-#ifdef RAY_BINNING_FAST
-                    if (out_dist < 16.0) {
-                        vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
-                        markIrradianceProbe(cb320, probe_pos, -ray_dir);
-                    }
-#else
                     vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
                     markIrradianceProbe(cb320, probe_pos, -ray_dir);
-#endif
 
                     // Walk 7 visibility ray (0x0ae58..0x0b6e4) — reuses the SAME single rayQueryEXT!
-#ifdef RAY_BINNING_FAST
-                    bool run_vis = (out_dist < 12.0) && (depth < 24.0) && ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
-                    float vis_tmax = min(10000.0, out_dist + 8.0);
-#else
                     bool run_vis = ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
-                    float vis_tmax = 10000.0;
-#endif
                     if (run_vis) {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
-                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0xffu, origin, 0.0, ray_dir, vis_tmax);
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0xffu, origin, 0.0, ray_dir, 10000.0);
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);
@@ -1426,6 +1567,9 @@ void main() {
             } else {
                 rawImageStoreU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x260u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0, uvec4(bin_a | 0x8000u));
             }
+#ifdef PLANAR_CAR_MIRRORS
+            }
+#endif
         }
     }
 

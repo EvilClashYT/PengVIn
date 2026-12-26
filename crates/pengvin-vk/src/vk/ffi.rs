@@ -2937,7 +2937,10 @@ unsafe extern "system" fn counted_device_proc_addr(device: VkDevice, name: *cons
     let shown = format!("vk.{}", text.strip_prefix("vk").unwrap_or(&text));
     static UNSTAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let unstamped = *UNSTAMPED.get_or_init(|| crate::vk::probe::use_query_stamping(device, real));
-    let found = if unstamped { crate::vk::probe::stamping(&text, found as usize) } else { found as usize };
+    let found = crate::vk::probe::semaphore(&text, found as usize);
+    let found = if unstamped { crate::vk::probe::stamping(&text, found) } else { found };
+    let found = crate::vk::probe::memory::hook(&text, found);
+    let found = crate::vk::probe::compilation::hook(&text, found);
     let wrapped = pengvin_probe::wrap(pengvin_probe::Boundary::Vulkan, &shown, found);
     // SAFETY: the driver's function or a thunk that calls it with the same arguments.
     Some(unsafe { std::mem::transmute::<usize, PFN_vkVoidFunction>(wrapped) })

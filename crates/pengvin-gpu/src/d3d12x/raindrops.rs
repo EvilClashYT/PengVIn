@@ -20,13 +20,13 @@ const THINNEST: f32 = 0.0014;
 /// How fast it falls at least, in metres a second. Slower ones, such as spray, stay as they are.
 const FALLS: f32 = 3.0;
 
-const LITERAL: u32 = 0xff;
-const VECTOR: u32 = 0x100;
+pub(super) const LITERAL: u32 = 0xff;
+pub(super) const VECTOR: u32 = 0x100;
 const VCC: u32 = 106;
 const EXEC: u32 = 126;
 const S_AND_SAVEEXEC_B64: u32 = 0xbe80_2400;
 const V_CNDMASK_B32: u32 = 0x0200_0000;
-const V_MUL_F32: u32 = 0x1000_0000;
+pub(super) const V_MUL_F32: u32 = 0x1000_0000;
 const V_MAX_F32: u32 = 0x2000_0000;
 
 const fn s_mov_b64(to: u32, from: u32) -> u32 {
@@ -45,8 +45,10 @@ const fn v_cmpx_gt_f32(than: f32, vector: u32) -> [u32; 2] {
     [0x7c28_0000 | vector << 9 | LITERAL, than.to_bits()]
 }
 
-fn s_branch(from: usize, to: usize) -> u32 {
-    0xbf82_0000 | u32::from((to as i64 - from as i64 - 1) as i16 as u16)
+/// `None` where it is too far to jump.
+pub(super) fn s_branch(from: usize, to: usize) -> Option<u32> {
+    let by = i16::try_from(to as i64 - from as i64 - 1).ok()?;
+    Some(0xbf82_0000 | u32::from(by as u16))
 }
 
 /// The registers of a `v_mul_f32`: what it writes, and its two factors.
@@ -99,7 +101,7 @@ pub(super) fn enlarge(code: &[u8]) -> Option<Vec<u8>> {
     let mut words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let Drop { sized, width, length, near, rises } = drop_in(&words)?;
     let last = words[sized];
-    words[sized] = s_branch(sized, words.len());
+    words[sized] = s_branch(sized, words.len())?;
     words.extend([last, s_mov_b64(VCC, EXEC)]);
     words.extend(v_cmpx_gt_f32(-FALLS, rises));
     words.extend(v_mul_f32(length, LONGER));
@@ -110,6 +112,6 @@ pub(super) fn enlarge(code: &[u8]) -> Option<Vec<u8>> {
     words.push(V_MAX_F32 | width << 17 | width << 9 | VECTOR | near);
     words.extend(v_mul_f32(near, 1.0 / THINNEST));
     words.extend([v_rcp_f32(near), s_mov_b64(EXEC, VCC)]);
-    words.push(s_branch(words.len(), sized + 1));
+    words.push(s_branch(words.len(), sized + 1)?);
     Some(words.iter().flat_map(|word| word.to_le_bytes()).collect())
 }

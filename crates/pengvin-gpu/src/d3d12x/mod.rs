@@ -65,6 +65,7 @@ pub fn open_shader_catalog() {
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
 pub mod loop_cap;
+pub mod highlights;
 pub mod raindrops;
 pub use crate::vk::warps::on_told as on_trail;
 pub(crate) mod rq_null_tlas;
@@ -106,10 +107,10 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
+pub use compiler::{Building, building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
-    DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
+    DumpCompile, DumpStage, IsaStats, PooledPso, census_shipped_stencil_back_masks,
     compile_dump_pso_radv, measure_compute_object, set_translate_only,
     compile_shipped_compute_indices_radv, create_dump_pso,
 };
@@ -362,6 +363,7 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     }
     loop_cap::report();
     if device_lost {
+        pipeline::hits::closed();
         marks::lost();
         crate::vk::warps::lost(marks::oldest_programs());
         crate::vk::warps::queue_report(&sync::told_at_loss());

@@ -106,20 +106,6 @@ pub(super) const TRANSMISSION: Kernel = Kernel {
     ..GATHER
 };
 
-pub(super) const GATHER_FAST: Kernel = Kernel {
-    supports: |o| {
-        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
-    },
-    ..GATHER
-};
-
-pub(super) const TRANSMISSION_FAST: Kernel = Kernel {
-    supports: |o| {
-        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
-    },
-    ..TRANSMISSION
-};
-
 pub(super) const TEMPORAL: Kernel = Kernel {
     bytes: 7552,
     digest: [
@@ -140,13 +126,6 @@ pub(super) const TEMPORAL: Kernel = Kernel {
         cbv(5, 1, 0x380, 3),
     ],
     supports: |o| raw(&o.target) && (o.target.on_nvk() || o.target.f2i_sat),
-};
-
-pub(super) const TEMPORAL_FAST: Kernel = Kernel {
-    supports: |o| {
-        o.fast_lighting_gather && !o.target.indexed_nvidia() && raw(&o.target) && o.target.f2i_sat
-    },
-    ..TEMPORAL
 };
 
 pub(super) const TILED_SUN_SHADOW: Kernel = Kernel {
@@ -281,12 +260,7 @@ pub(super) const SCREEN_PROBES: Kernel = Kernel {
     supports: probe_rays,
 };
 
-pub(super) const SCREEN_PROBES_FAST: Kernel = Kernel {
-    supports: |o| o.fast_lighting_ray_binning && probe_rays(o),
-    ..SCREEN_PROBES
-};
-
-pub(super) const PROBE_GATHER_PRIMARY_FAST: Kernel = Kernel {
+pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
     bytes: 39_936,
     digest: [
         0xd1, 0x22, 0xc5, 0xe0, 0xdf, 0x6c, 0xc0, 0xcb, 0xf6, 0x1d, 0xad, 0x02, 0x23, 0x74, 0x2a, 0xa7,
@@ -299,20 +273,10 @@ pub(super) const PROBE_GATHER_PRIMARY_FAST: Kernel = Kernel {
     lds: 2048,
     wave64: false,
     constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
-    supports: |o| o.fast_lighting_ray_binning && probe_rays(o),
-};
-
-pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
     supports: probe_rays,
-    ..PROBE_GATHER_PRIMARY_FAST
 };
 
 pub(super) const PROBE_GATHER_CACHE: Kernel = Kernel {
-    supports: probe_rays,
-    ..PROBE_GATHER_CACHE_FAST
-};
-
-pub(super) const PROBE_GATHER_CACHE_FAST: Kernel = Kernel {
     bytes: 37_824,
     digest: [
         0x30, 0xa0, 0x79, 0x80, 0x62, 0xd5, 0x2d, 0x3b, 0xd5, 0x82, 0xb5, 0x53, 0x4c, 0x87, 0xe2, 0xfc,
@@ -325,7 +289,7 @@ pub(super) const PROBE_GATHER_CACHE_FAST: Kernel = Kernel {
     lds: 2048,
     wave64: false,
     constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
-    supports: |o| o.fast_lighting_ray_binning && probe_rays(o),
+    supports: probe_rays,
 };
 
 pub(super) const SHADE: Kernel = Kernel {
@@ -353,6 +317,16 @@ pub(super) const SHADE: Kernel = Kernel {
     supports: |o| irradiance(&o.target) && turns(&o.target) && (o.target.on_nvk() || o.target.wave64 == Wave64::Native),
 };
 
+fn ray_binning_base(o: &ShaderOptions) -> bool {
+    const COUNTER: u64 = (1 << 37) - (20 << 20);
+    irradiance(&o.target)
+        && turns(&o.target)
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.target.ray_traversal_primitive_culling
+        && o.rq_null_tlas_counter == Some(COUNTER)
+        && o.rq_part_off == Some((COUNTER + 64, 1))
+}
+
 pub(super) const RAY_BINNING: Kernel = Kernel {
     bytes: 53_184,
     digest: [
@@ -371,28 +345,11 @@ pub(super) const RAY_BINNING: Kernel = Kernel {
         cbv(4, 0, 0x1080, 12),
         cbv(5, 1, 0x2a0, 0),
     ],
-    supports: |o| {
-        const COUNTER: u64 = (1 << 37) - (20 << 20);
-        irradiance(&o.target)
-            && turns(&o.target)
-            && o.target.ray_nodes == RayNodes::Structures
-            && o.target.ray_traversal_primitive_culling
-            && o.rq_null_tlas_counter == Some(COUNTER)
-            && o.rq_part_off == Some((COUNTER + 64, 1))
-    },
+    supports: |o| !crate::settings::settings().planar_car_mirrors && ray_binning_base(o),
 };
 
-pub(super) const RAY_BINNING_FAST: Kernel = Kernel {
-    supports: |o| {
-        const COUNTER: u64 = (1 << 37) - (20 << 20);
-        o.fast_lighting_ray_binning
-            && irradiance(&o.target)
-            && turns(&o.target)
-            && o.target.ray_nodes == RayNodes::Structures
-            && o.target.ray_traversal_primitive_culling
-            && o.rq_null_tlas_counter == Some(COUNTER)
-            && o.rq_part_off == Some((COUNTER + 64, 1))
-    },
+pub(super) const RAY_BINNING_MIRRORS: Kernel = Kernel {
+    supports: |o| crate::settings::settings().planar_car_mirrors && ray_binning_base(o),
     ..RAY_BINNING
 };
 

@@ -380,6 +380,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         jobs.push(Box::new(move || drop(compile(name, source, &[], &[]))));
     }
     println!("cargo:rerun-if-changed=src/external/reflection.glsl");
+    println!("cargo:rerun-if-changed=src/external/fog_pixels.glsl");
     println!("cargo:rerun-if-changed=src/external/raw.comp");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
@@ -425,6 +426,18 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     ] {
         jobs.push(Box::new(move || {
             compile(name, "src/d3d12x/changed_rows.comp", &[], &[bytes]);
+        }));
+    }
+    println!("cargo:rerun-if-changed=src/planar_mirror.comp");
+    jobs.push(Box::new(move || drop(compile("planar_mirror", "src/planar_mirror.comp", &[], &[]))));
+    println!("cargo:rerun-if-changed=src/planar_mirror_taa.comp");
+    for (name, mode) in [
+        ("planar_mirror_taa_rgba16f", "-DOUT_MODE=0"),
+        ("planar_mirror_taa_r11f", "-DOUT_MODE=1"),
+        ("planar_mirror_taa_r32ui", "-DOUT_MODE=2"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/planar_mirror_taa.comp", &[], &[mode]);
         }));
     }
     for (dir, name) in [
@@ -474,6 +487,8 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/nvk.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/lighting_nvk.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/meshlet_nvk.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/foliage_access.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/foliage_wind.glsl");
             let mut modules = BTreeSet::new();

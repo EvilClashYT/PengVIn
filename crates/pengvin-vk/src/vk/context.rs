@@ -194,9 +194,9 @@ impl VkQueueHandle {
     ) -> Result<(), VkError> {
         let q = self.lock();
         let paced = ctx.is_graphics_queue(self.family, self.index).then_some(composition);
-        let res = self.deliver(ctx, &q, &[batch], fence, paced);
+        let (res, delivery) = super::probe::Delivery::time(|| self.deliver(ctx, &q, &[batch], fence, paced));
         if res == VK_SUCCESS {
-            super::probe::submitted_batches(*q, self.family, self.index, &[batch]);
+            super::probe::submitted_batches(*q, self.family, self.index, &[batch], delivery);
         }
         VkError::check("vkQueueSubmit2", res)
     }
@@ -434,7 +434,9 @@ pub struct VkContext {
     pub descriptor_indexing: DescriptorIndexing,
     pub scratch_alignment: u64,
     pub host_query_reset: bool,
+    pub(super) performance_query: bool,
     pub pipeline_statistics_query: bool,
+    pub(super) precise_occlusion: bool,
     pub(super) probe_clock: Option<&'static std::ffi::CStr>,
     pub storage_int16: bool,
     pub geometry_shader: bool,
@@ -941,9 +943,16 @@ impl VkContext {
 
         let (instance, inst) = instance_fns(&lib, instance)?;
         let wanted = crate::settings::settings().card;
-        let card = physical_devices(instance.0, &inst)?.into_iter().find(|p| {
-            wanted.is_none_or(|want| (want.vendor, want.device) == (p.props.vendor_id, p.props.device_id))
-        }).ok_or_else(|| VkError::Unsupported("no Vulkan 1.3+ physical device available".into()))?;
+        let mut cards = physical_devices(instance.0, &inst)?;
+        let index = if let Some(want) = wanted {
+            cards.iter().position(|p| (want.vendor, want.device) == (p.props.vendor_id, p.props.device_id)).ok_or_else(|| {
+                let found = cards.iter().map(|p| format!("{:04x}:{:04x}", p.props.vendor_id, p.props.device_id)).collect::<Vec<_>>();
+                VkError::Unsupported(format!("Vulkan 1.3+ did not list the selected GPU {} (found {})", String::from(want), found.join(", ")))
+            })?
+        } else {
+            0
+        };
+        let card = cards.swap_remove(index);
         Ok(Selection {
             ngx,
             lib,
@@ -1080,6 +1089,12 @@ impl VkContext {
         };
         unsafe { (inst.get_physical_device_properties2)(physical_device, &mut props2) };
         let driver_id = driver_props.driver_id.as_raw() as u32;
+        if driver_id == VK_DRIVER_ID_MESA_NVK {
+            match pengvin_linux::sys::allow_open_files(16_384) {
+                Ok((before, limit)) => tracing::info!(before, limit, "NVK: open files per process"),
+                Err(why) => tracing::warn!(%why, "NVK: could not raise the open file limit"),
+            }
+        }
         let want_rt_cull = want_rq
             && (driver_id == VK_DRIVER_ID_MESA_NVK
                 || avail_dev_exts.contains_key("VK_KHR_pipeline_library")
@@ -1560,8 +1575,7 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_NV_fill_rectangle".as_ptr());
             exts.fill_rectangle = true;
         }
-        let want_vrs = crate::settings::settings().coarse_shading
-            || crate::settings::settings().fast_lighting;
+        let want_vrs = crate::settings::settings().coarse_shading;
         let mut en_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
             .pipeline_fragment_shading_rate(true);
         if want_vrs
@@ -2231,7 +2245,9 @@ impl VkContext {
             },
             scratch_alignment: u64::from(as_props.min_acceleration_structure_scratch_offset_alignment).max(256),
             host_query_reset: en_vk12.host_query_reset != 0,
+            performance_query: avail_dev_exts.contains_key("VK_KHR_performance_query"),
             pipeline_statistics_query: en_features.pipeline_statistics_query != 0,
+            precise_occlusion: en_features.occlusion_query_precise != 0,
             probe_clock,
             storage_int16: en_features.shader_int16 != 0 && en_vk11.storage_buffer16_bit_access != 0,
             geometry_shader: en_features.geometry_shader != 0,
@@ -2738,7 +2754,20 @@ impl VkContext {
         } else {
             0
         };
-        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, preferred) else {
+        let mut types = reqs.memoryTypeBits & allowed_types;
+        // NVK can list CPU-visible VRAM before system RAM. Keep the RAM pool of
+        // acceleration structures off the card when a compatible host type exists.
+        if self.driver_id == VK_DRIVER_ID_MESA_NVK
+            && usage == VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            && memory_props == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        {
+            let spill = self.host().pool.spill_types;
+            let ram = types & (spill.host_visible_uncached | spill.host_visible_cached);
+            if self.find_memory_type(ram, memory_props, 0).is_some() {
+                types = ram;
+            }
+        }
+        let Some(mem_type) = self.find_memory_type(types, memory_props, preferred) else {
             return Err(VkError::Unsupported(format!(
                 "no Vulkan memory type matching bits={:#x} props={:#x}",
                 reqs.memoryTypeBits, memory_props
@@ -3537,13 +3566,22 @@ pub(super) fn device_handles(instance: VkInstance, inst: &VkInstanceFns) -> Resu
 
 fn physical_devices(instance: VkInstance, inst: &VkInstanceFns) -> Result<Vec<Physical>, VkError> {
     let mut cards = Vec::new();
+    let mut highest = 0;
     for device in device_handles(instance, inst)? {
         let mut props = VkPhysicalDeviceProperties::default();
         unsafe { (inst.get_physical_device_properties)(device, &mut props) };
-        if props.api_version < VK_API_VERSION_1_3 { continue; }
+        if props.api_version < VK_API_VERSION_1_3 {
+            highest = highest.max(props.api_version);
+            continue;
+        }
         let mut memory = unsafe { std::mem::zeroed() };
         unsafe { (inst.get_physical_device_memory_properties)(device, &mut memory) };
         cards.push(Physical { device, props, memory });
+    }
+    if cards.is_empty() {
+        let major = ash::vk::api_version_major(highest);
+        let minor = ash::vk::api_version_minor(highest);
+        return Err(VkError::Unsupported(format!("Vulkan 1.3 is required, but the newest device API is {major}.{minor}")));
     }
     cards.sort_by_key(|p| std::cmp::Reverse(p.preference()));
     Ok(cards)

@@ -1,4 +1,5 @@
 mod lists;
+mod slots;
 mod transforms;
 mod updates;
 
@@ -159,6 +160,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
     if TITLE.set(title).is_err() {
         return Ok(());
     }
+    unsafe { slots::install(base) };
     let mut calls = Vec::new();
     if is_x86_feature_detected!("fma")
         && same(

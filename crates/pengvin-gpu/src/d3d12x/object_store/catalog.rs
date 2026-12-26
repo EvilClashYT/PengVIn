@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS members(
 CREATE TABLE IF NOT EXISTS jobs(
     root TEXT, key BLOB, objects BLOB, cost INTEGER, used INTEGER, status INTEGER, PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS smart_compute(
+    root TEXT, request BLOB, PRIMARY KEY(root,request)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS first_requests_v1(
     vendor INTEGER, device INTEGER, session INTEGER, position INTEGER, generation INTEGER, request BLOB,
     PRIMARY KEY(vendor,device,session DESC,position)
@@ -74,7 +78,6 @@ fn disable_cow_if_new(path: &Path) {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         use std::fs::OpenOptions;
-        use std::os::fd::AsRawFd;
         const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
         const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
         const FS_NOCOW_FL: libc::c_long = 0x0080_0000;
@@ -520,6 +523,25 @@ impl Catalog {
         });
     }
 
+    pub(in crate::d3d12x) fn smart_compute(&self, request: Request, start: bool) {
+        self.access(|db| {
+            let sql = if start {
+                "INSERT OR IGNORE INTO smart_compute VALUES (?,?)"
+            } else {
+                "DELETE FROM smart_compute WHERE root=? AND request=?"
+            };
+            db.prepare_cached(sql)?.execute(params![self.root, request])
+        });
+    }
+
+    pub(in crate::d3d12x) fn interrupted_compute(&self) -> Vec<Request> {
+        self.access(|db| {
+            db.prepare("SELECT request FROM smart_compute WHERE root=?")?
+                .query_map([&self.root], |row| row.get(0))?
+                .collect()
+        }).unwrap_or_default()
+    }
+
     pub(in crate::d3d12x) fn costs(&self) -> HashMap<Key, u64> {
         self.access(|db| {
             db.prepare("SELECT key,cost FROM jobs WHERE root=? AND cost>0")?
@@ -616,7 +638,7 @@ pub(in crate::d3d12x) fn recording<T>(run: impl FnOnce() -> T) -> (T, Vec<Key>, 
 fn fingerprint(path: &Path) -> Option<[u8; 24]> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.is_symlink() {
+    if meta.is_symlink() || meta.is_file() && meta.len() == 0 {
         return None;
     }
     let mut out = [0; 24];
@@ -742,6 +764,11 @@ pub(in crate::d3d12x) fn keep(
         .and_then(|r| r.file_name()?.to_str())
         .unwrap_or("");
     let dir = base.join(root);
+    // The plan says that these files are made, so they reach the drive before it does.
+    if let Ok(held) = File::open(&dir) {
+        // SAFETY: the descriptor is open for the whole call.
+        unsafe { libc::syncfs(held.as_raw_fd()) };
+    }
     let proof = shards(&dir).ok_or_else(|| std::io::Error::other("object store unavailable"))?;
     let mut lists = Vec::new();
     for shard in proof.chunks_exact(25) {
@@ -788,6 +815,12 @@ pub(in crate::d3d12x) fn matches(
         if (!root.is_empty() && !valid_root(&root)) || !proof.len().is_multiple_of(25) {
             return None;
         }
+        if kind == super::super::precompile::smart::ESSENTIAL
+            && db.table_exists(None, "smart_compute").ok()?
+            && db.query_row("SELECT EXISTS(SELECT 1 FROM smart_compute WHERE root=?)", [&root], |row| row.get::<_, bool>(0)).ok()?
+        {
+            return None;
+        }
         if indexed && !super::super::descriptors::indexed::literals_intact(&super::shaders_in(cache)) {
             return None;
         }
@@ -807,7 +840,7 @@ pub(in crate::d3d12x) fn matches(
                 .query_row(params![kind, seed, shard[0]], |r| r.get(0))
                 .ok()?;
             let (keys, tail) = keys.as_chunks::<32>();
-            if !tail.is_empty() || !keys.iter().all(|k| ObjectStore::entry_path_in(&dir, k).is_file()) {
+            if !tail.is_empty() || !keys.iter().all(|k| super::has_entry(&ObjectStore::entry_path_in(&dir, k))) {
                 return None;
             }
             shard[1..].copy_from_slice(&current);

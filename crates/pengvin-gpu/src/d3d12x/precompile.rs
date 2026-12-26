@@ -4622,8 +4622,16 @@ pub fn run(
             catalog.history()
         })
         .unwrap_or_default();
+    let mut interrupted = Vec::new();
     if smart {
         smart::essentials(&mut uses, &history);
+        if let Some(catalog) = vk.object_store.catalog.as_ref() {
+            interrupted = catalog.interrupted_compute();
+            if !interrupted.is_empty() {
+                let mut seen: HashSet<_> = uses.iter().filter_map(Use::request).collect();
+                uses.extend(interrupted.iter().copied().filter(|id| seen.insert(*id)).filter_map(Use::from_request));
+            }
+        }
         note(&format!(
             "{} essential variants before launch; the rest can run while idle",
             uses.len()
@@ -4756,7 +4764,8 @@ pub fn run(
     let sized_first = sizes_up_front(heavy_permits, policy.precompile_buckets);
     let total = jobs.len();
     let costs = vk.object_store.catalog.as_ref().map(|c| c.costs()).unwrap_or_default();
-    let classified: Vec<(u8, Job, JobComplexity)> = smart::ordered(jobs, priority, &programs.uses, &use_jobs, &history, &costs)
+    let scheduled = use_jobs.iter().map(|job| job.map(|j| in_group.get(&j).copied().unwrap_or(j)));
+    let classified: Vec<(u8, Job, JobComplexity)> = smart::ordered(jobs, priority, &programs.uses, scheduled, &history, &costs)
         .into_iter()
         .map(|(tier, job)| (tier, job, classify_job(&programs, job)))
         .collect();
@@ -4963,6 +4972,10 @@ pub fn run(
     if smart {
         if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {
             note(&format!("essential coverage not saved: {why}"));
+        } else if descriptors.is_some() && let Some(catalog) = vk.object_store.catalog.as_ref() {
+            for request in interrupted {
+                catalog.smart_compute(request, false);
+            }
         }
     } else if !beside {
         match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
@@ -5148,7 +5161,7 @@ fn resident_line(point: &str, r: Option<Resident>) -> String {
 
 pub fn probe(game: &Path, compute: Option<u32>) -> Result<(Option<String>, u64, u64, bool), String> {
     let start = Instant::now();
-    super::backend::get().ok_or("no Vulkan device")?;
+    super::backend::ready()?;
     let Some(index) = compute else {
         return Ok((None, start.elapsed().as_micros() as u64, resident_since_last().map_or(0, |r| r.peak), false));
     };

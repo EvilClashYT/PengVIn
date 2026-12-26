@@ -1563,7 +1563,7 @@ impl<'a> Writer<'a> {
             let given = self.type_of(arg).and_then(|ty| self.shape(ty)).map_err(|why| format!("{name}, argument {k}: {why}"))?;
             let right = match takes {
                 Takes::Long => given == (64, 1),
-                Takes::Flag | Takes::FlagOrNone => given == (1, 1),
+                Takes::FlagOrNone => given == (1, 1),
                 Takes::Data => matches!(given, (8 | 16, 1) | (32, 1..=4)),
                 Takes::Result => Some(given) == shape,
                 _ => given == (32, 1),

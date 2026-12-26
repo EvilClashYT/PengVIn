@@ -11,7 +11,6 @@ use pengvin_game::graphics_settings::{Field, Graphics, Quality, Value};
 pub(crate) struct Preset {
     maps: SunMaps,
     long: bool,
-    fast_lighting: bool,
 }
 
 impl Preset {
@@ -24,27 +23,17 @@ impl Preset {
         Self {
             maps,
             long: settings.shadow_long_shadows == Some(true),
-            fast_lighting: false,
         }
     }
 
-    pub(crate) fn with_fast_lighting(mut self, fast_lighting: bool) -> Self {
-        self.fast_lighting = fast_lighting;
-        self
-    }
-
-    fn has_fit_hooks(self) -> bool {
-        self.long || self.maps != SunMaps::Native
-    }
-
     pub(crate) fn needs_hooks(self) -> bool {
-        self.has_fit_hooks() || self.fast_lighting
+        self.long || self.maps != SunMaps::Native
     }
 
     /// The sun programs translate under this policy. The title and the precompile
     /// step both set it here, so the step builds the objects the title will use.
     pub(crate) fn configure_translation(self) {
-        if self.has_fit_hooks() {
+        if self.needs_hooks() {
             d3d12x::configure_sun_maps(self.maps, self.long);
         }
     }
@@ -63,7 +52,7 @@ impl Preset {
             SunMaps::Mixed => 1,
             SunMaps::Ultra => 2,
         };
-        self.has_fit_hooks().then_some([maps, u8::from(self.long)])
+        self.needs_hooks().then_some([maps, u8::from(self.long)])
     }
 
     pub(crate) fn map_fields(self, fields: &mut [Field]) {
@@ -93,8 +82,6 @@ const WIDTH: u32 = pengvin_gpu::d3d12x::SHADOW_TILE;
 const _: () = assert!(4 * WIDTH <= 1 << 14);
 const TRIM: f32 = 0.13;
 const REACH: f32 = 5.;
-const FAST_SHADOW_INNER_SCALE: f32 = 48.0;
-const FAST_SHADOW_OUTER_SCALE: f32 = 96.0;
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 static LEVELS: AtomicUsize = AtomicUsize::new(0);
 static DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -321,16 +308,15 @@ unsafe extern "win64" fn publish(mode: u32, record: *mut u8, selector: *mut i32)
             middle: FIT_ACTIVE.load(Ordering::Acquire),
             outer: DEEP.load(Ordering::Acquire),
         };
-        let fast_lighting = PRESET.get().is_some_and(|preset| preset.fast_lighting);
         // SAFETY: the title owns the aligned record through the outer cutoff.
-        unsafe { adjust(record, selector, fit, fast_lighting) };
+        unsafe { adjust(record, selector, fit) };
     }
     disabled
 }
 
 // The title rejects small casters by squared projected size. Compensate
 // each enlarged cascade independently and match distant detail to C2.
-unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit, fast_lighting: bool) {
+unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit) {
     // SAFETY: the mapped publication site supplies the record and selector.
     unsafe {
         if !matches!(*selector, 3 | 4) {
@@ -356,26 +342,6 @@ unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit, fast_lighting: b
             }
             *selector = 4;
         }
-        if fast_lighting {
-            let (before_inner, before_outer) = (*inner, *outer);
-            if (*inner).is_finite() && *inner > 0. {
-                *inner *= FAST_SHADOW_INNER_SCALE;
-            }
-            if (*outer).is_finite() && *outer > 0. {
-                *outer *= FAST_SHADOW_OUTER_SCALE;
-            }
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!(
-                    selector = *selector,
-                    before_inner,
-                    before_outer,
-                    after_inner = *inner,
-                    after_outer = *outer,
-                    "fast_lighting: scaled distant sun-shadow caster cutoffs"
-                );
-            });
-        }
     }
 }
 
@@ -397,7 +363,7 @@ pub(crate) unsafe fn place(base: usize, sites: Shadows, preset: Preset) -> Resul
                 call_site(base + site.rva, site.bytes, size as *const () as usize)?;
             }
         }
-        if preset.has_fit_hooks() {
+        if preset.needs_hooks() {
             call_site(
                 base + sites.depth.rva,
                 sites.depth.bytes,

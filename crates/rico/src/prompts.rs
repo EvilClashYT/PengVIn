@@ -327,6 +327,25 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
 }
 
 fn controller_art(n: u32) -> i32 {
+    let kind = if events::playstation() {
+        events::PadKind::PlayStation
+    } else if events::nintendo() {
+        events::PadKind::Nintendo
+    } else if events::steam() {
+        events::PadKind::Steam
+    } else {
+        events::PadKind::Xbox
+    };
+    controller_icon_for(n, kind) as i32
+}
+
+/// The icon-movie picture number for a pad button (`4..=39`) in `kind`'s art set, even while
+/// keyboard/mouse is active; falls back to `CONTROLLER_BASE + n` (shared icons like D-pad) or `n`
+/// when the rewritten icon movie is inactive.
+pub fn controller_icon_for(n: u32, kind: events::PadKind) -> u32 {
+    if !art_active() || meaning(n).is_none() {
+        return n;
+    }
     let (sony, switch, steam) = drawn(|d| {
         (
             d.sony.contains(&n),
@@ -335,16 +354,13 @@ fn controller_art(n: u32) -> i32 {
         )
     })
     .unwrap_or_default();
-    let base = if events::playstation() && sony {
-        PLAYSTATION_BASE
-    } else if events::nintendo() && switch {
-        NINTENDO_BASE
-    } else if events::steam() && steam {
-        STEAM_BASE
-    } else {
-        CONTROLLER_BASE
+    let base = match kind {
+        events::PadKind::PlayStation if sony => PLAYSTATION_BASE,
+        events::PadKind::Nintendo if switch => NINTENDO_BASE,
+        events::PadKind::Steam if steam => STEAM_BASE,
+        _ => CONTROLLER_BASE,
     };
-    (base + n) as i32
+    base + n
 }
 
 pub(crate) const KEY_CAPS: &[&str] = &[

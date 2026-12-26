@@ -283,13 +283,14 @@ enum Doing {
     World(u32),
     Next,
     Go(Box<Machine>),
-    Wait { until_ms: u128 },
+    Wait { until_ms: u128, verified: bool },
     Task(u32),
     Shot { name: String, since_ms: u128 },
     Take { name: String, since_ms: u128 },
     Done,
 }
 
+const SETTLE_MS: u128 = 500;
 static NUDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn camera_nudge() -> bool {
@@ -504,7 +505,7 @@ impl Scene {
                                 listener(true);
                             }
                             self.waited_ms += ms;
-                            self.doing = Doing::Wait { until_ms: now + ms };
+                            self.doing = Doing::Wait { until_ms: now + ms, verified: false };
                         }
                         Step::Task(task) => {
                             tracing::info!("script scene: task {task}, {}", stamp(frame));
@@ -560,7 +561,7 @@ impl Scene {
                         Doing::Task(task)
                     });
                 }
-                Doing::Wait { until_ms } => {
+                Doing::Wait { until_ms, verified } => {
                     let now = (self.ms)();
                     // A scene that placed the player keeps the camera behind them. Frozen waits also
                     // need a fixed view so the title's idle camera cannot exhaust the streaming pool.
@@ -572,14 +573,32 @@ impl Scene {
                         let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
                         super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
                     }
-                    if now < *until_ms {
-                        return None;
-                    }
                     if let Some(listener) = DWELL.get() {
-                        if let Err(why) = world.observe(super::Scene::Visit) {
-                            return Some(End::Lost(why));
+                        let deadline = *until_ms + 2_000;
+                        let recovering = TASK.get().is_some() && now < deadline;
+                        let last = u128::from(nudge_until.load(Ordering::Relaxed));
+                        if !*verified && recovering && now < *until_ms && now + SETTLE_MS >= *until_ms
+                            && now >= self.arrived_ms + SETTLE_MS
+                            && (last == 0 || now >= last + SETTLE_MS)
+                        {
+                            *verified = world.observe(super::Scene::Visit).is_ok();
+                        }
+                        if now < *until_ms {
+                            return None;
+                        }
+                        if recovering && last > *until_ms && now < last + SETTLE_MS {
+                            return None;
+                        }
+                        if !*verified && let Err(why) = world.observe(super::Scene::Visit) {
+                            if !recovering {
+                                return Some(End::Lost(why));
+                            }
+                            hold_view(world, nudge_until, now, deadline);
+                            return None;
                         }
                         listener(false);
+                    } else if now < *until_ms {
+                        return None;
                     }
                     self.doing = Doing::Next;
                 }
@@ -644,7 +663,6 @@ impl Scene {
 
 fn hold_view(world: &dyn World, nudge_until: &AtomicU64, now: u128, until_ms: u128) {
     world.cam_relative(0.0, -0.15, 1.0);
-    const SETTLE_MS: u128 = 500;
     let stop = now + super::CAMERA_NUDGE_MS;
     let previous = nudge_until.load(Ordering::Relaxed);
     if stop + SETTLE_MS < until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {

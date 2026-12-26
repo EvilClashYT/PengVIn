@@ -76,6 +76,12 @@ pub(crate) struct Cell {
     pub compiled: Option<u64>,
     #[serde(default)]
     pub compiling: bool,
+    /// Jobs that read or join ray hit programs, open meanwhile. The picture is complete without them.
+    #[serde(default)]
+    pub joins: u32,
+    /// Joins that finished meanwhile: the title drew with another shader from then on.
+    #[serde(default)]
+    pub joined: u32,
     pub dropped: u64,
     pub moved_m: f32,
     #[serde(skip_serializing_if = "Option::is_none", default)]

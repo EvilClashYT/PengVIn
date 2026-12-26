@@ -382,13 +382,15 @@ impl VkQueueHandle {
             signals: &[VkSemaphoreSubmitInfo::point(done.0, done.1)],
         };
         let queue = self.lock();
-        let sent = super::sent::submit(|| Some(self), &[batch], None, "copy", || unsafe {
-            send(*queue, 1, &batch.raw(), VK_NULL_HANDLE)
+        let (sent, delivery) = super::probe::Delivery::time(|| {
+            super::sent::submit(|| Some(self), &[batch], None, "copy", || unsafe {
+                send(*queue, 1, &batch.raw(), VK_NULL_HANDLE)
+            })
         });
         if sent != VK_SUCCESS {
             return Err(sent);
         }
-        super::probe::submitted_batches(*queue, self.family(), self.index(), &[batch]);
+        super::probe::submitted_batches(*queue, self.family(), self.index(), &[batch], delivery);
         Ok(())
     }
 }

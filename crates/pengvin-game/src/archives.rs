@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pengvin_core::diagnostics::FileFault;
 use pengvin_loader::detour;
+use pengvin_loader::registers::{R13, R14, R15};
 use pengvin_win32::fs::{self, HANDLE};
 
 use crate::frame_rate::Patched;
@@ -46,6 +47,26 @@ const ARCHIVE_PATH: usize = 0x38;
 const ENTRY_MOUNT: usize = 0x70;
 const ENTRY_PATH: usize = 0x80;
 const TEXT_KIND: usize = 0xf;
+/// `int3` in `+0x4ffd520` reached when an uncompressed DirectStorage read (`r13 + min(r14, 128 MiB)`)
+/// passes the file size recorded in `[r15+0x8]`.
+const READ_PAST_END: usize = 0x4ff_d8b8;
+
+pub struct ReadPastEnd {
+    pub record: usize,
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub fn read_past_end(module: &str, offset: usize, gpr: &[u64; 16]) -> Option<ReadPastEnd> {
+    if offset != READ_PAST_END || !module.eq_ignore_ascii_case("game_scarlett_master.exe") {
+        return None;
+    }
+    Some(ReadPastEnd {
+        record: gpr[R15] as usize,
+        offset: gpr[R13],
+        size: gpr[R14],
+    })
+}
 
 type LoadIndex = unsafe extern "win64" fn(usize, *mut usize, u32, usize, usize, u8, u8) -> *mut usize;
 type OpenArchive = unsafe extern "win64" fn(*mut usize, *const c_char, usize) -> *mut usize;

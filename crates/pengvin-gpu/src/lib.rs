@@ -80,6 +80,7 @@ pub use d3d12x::textures::{
 pub use um::rewritten_all_views;
 pub use d3d12x::streamed;
 pub(crate) mod query;
+pub mod planar_mirror;
 pub mod resource;
 pub mod rt_shadow_unpack;
 pub use pengvin_vk::settings;

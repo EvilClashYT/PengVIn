@@ -820,6 +820,7 @@ pub(crate) fn object_store_stats() -> Option<String> {
 }
 
 pub(crate) fn finish_shader_cache() {
+    super::pipeline::hits::closed();
     if let Some(vk) = initialized() {
         vk.object_store.finish_maintenance();
     }
@@ -1570,7 +1571,9 @@ impl VkBackend {
             submission
         };
         let _named = if inline { super::sends::naming_uploads() } else { None };
-        let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
+        let (res, delivery) = crate::vk::probe::Delivery::time(|| {
+            queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false))
+        });
         if res == VK_SUCCESS {
             if let Some(commands) = super::command_stats::read(self.ctx, batches) {
                 commands.sent();
@@ -1582,7 +1585,7 @@ impl VkBackend {
             if crate::vk::probe::on() {
                 let mut cursor = 0usize;
                 crate::vk::probe::submitted_with_copies(
-                    *queue, self.lane_family(lane), lane as u32, batches,
+                    *queue, self.lane_family(lane), lane as u32, batches, delivery,
                     |recording, list, count| {
                         if let Some((_, pending)) = &mut readbacks {
                             while cursor + 1 < pending.len() && pending[cursor].is_done() {
@@ -2338,6 +2341,7 @@ impl<'a> Recipe<'a> {
     pub(super) fn use_title(&mut self) {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
             .or_else(|| super::raindrops::enlarge(&self.code))
+            .or_else(|| super::highlights::soften(&self.code, &self.options))
             .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
             .or_else(|| super::cloud_detail::add(&self.code, &self.options))
             .or_else(|| super::hit_cutouts::take_turns(self.id, &self.code))
@@ -2633,21 +2637,6 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         rq_part_off: super::rq_null_tlas::part_switch(&target, id),
         rq_living_tops: super::rq_null_tlas::living_tops(&target),
         loop_cap: super::loop_cap::of(&target, stage, super::pro_shadows::shipped_id(id)),
-        rq_force_opaque: super::rq_null_tlas::force_opaque(&target, id),
-        rq_tmax_cap: super::rq_null_tlas::tmax_cap(&target, id),
-        fast_lighting_gather: crate::settings::settings().fast_lighting
-            && matches!(id, 0x89df_75bf | 0xa119_f4b5 | 0x845c_3237),
-        fast_lighting_ray_binning: crate::settings::settings().fast_lighting
-            && matches!(
-                id,
-                0x8654_95e4
-                    | 0xf5ac_780e
-                    | 0x7530_5ff8
-                    | 0x7aeb_02d1
-                    | 0x7092_fb0d
-                    | 0xcfd1_43c2
-                    | 0xc778_b5f2
-            ),
         ..input.into_options(stage)
     }
 }

@@ -25,6 +25,25 @@ struct Found {
     modified: SystemTime,
 }
 
+/// The lock a running title holds on its save folder. Dropping it unlocks the file, so a
+/// concurrent fork in another thread cannot keep it held until its exec.
+struct Reserved(fs::File);
+
+impl Reserved {
+    fn new(title_dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(title_dir)?;
+        pengvin_win32::psm::reserve_instance(&title_dir.join("instance.lock"))
+            .map(Self)
+            .map_err(io::Error::other)
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn hex(name: &str, digits: usize) -> bool {
     name.len() == digits && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -126,11 +145,49 @@ enum Outcome {
     Unchanged,
 }
 
+/// Copies a save version to the backup. It gets its name only once it is whole and on the disk.
+fn back_up(version: &Path, to: &Path) -> io::Result<()> {
+    let staged = to.with_extension("new");
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    fs::create_dir_all(&staged)?;
+    for file in fs::read_dir(version)? {
+        let from = file?.path();
+        let copy = staged.join(from.file_name().unwrap_or_default());
+        if super::link(&from, &copy).is_err() {
+            let mut source = fs::File::open(&from)?;
+            // Never an existing file: it could be a link to the save itself.
+            let mut file = fs::File::create_new(&copy)?;
+            io::copy(&mut source, &mut file)?;
+            if let Ok(time) = source.metadata().and_then(|m| m.modified()) {
+                let _ = file.set_modified(time);
+            }
+            file.sync_all()?;
+        }
+    }
+    super::sync_dir(&staged)?;
+    fs::rename(&staged, to)?;
+    // Up to the title's folder, which holds the backup folder.
+    let above = to.ancestors().skip(1);
+    let levels = above
+        .clone()
+        .position(|dir| dir.ends_with(KEPT))
+        .map_or(2, |at| at + 2);
+    above.take(levels).try_for_each(super::sync_dir)
+}
+
 fn install(root: &Path, kept: &Path, save: &Found) -> io::Result<Outcome> {
     let blobs = (0..save.blobs.len())
         .map(|i| fs::read(save.version.join(i.to_string())))
         .collect::<io::Result<Vec<_>>>()?;
     let dir = container_dir(root, &save.name);
+    // The player's own save of this name may still be in the old layout: moved over first, it is
+    // seen here and backed up like any other. Without a name, `old` would be the save folder.
+    let old = root.join(super::file_name(&save.name));
+    if !save.name.is_empty() && old.is_dir() {
+        super::migrate(root, &save.name, &old);
+    }
     let here = match current(&dir) {
         Ok(here) => here,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -148,13 +205,18 @@ fn install(root: &Path, kept: &Path, save: &Found) -> io::Result<Outcome> {
         }
     }
     let number = here.as_ref().map_or(1, |v| v.highest + 1);
-    let moved = match &here {
+    // The replaced version is copied to the backup first and leaves the slot only once the new one
+    // is there: an import stopped in between leaves the slot with a save.
+    let backup = match &here {
         Some(here) => {
-            let to = kept.join(dir.file_name().unwrap_or_default());
-            fs::create_dir_all(&to)?;
-            let to = to.join(here.dir.file_name().unwrap_or_default());
-            fs::rename(&here.dir, &to)?;
-            Some((here.dir.clone(), to))
+            let to = kept
+                .join(dir.file_name().unwrap_or_default())
+                .join(here.dir.file_name().unwrap_or_default());
+            if let Err(e) = back_up(&here.dir, &to) {
+                let _ = fs::remove_dir_all(to.with_extension("new"));
+                return Err(e);
+            }
+            Some(to)
         }
         None => None,
     };
@@ -165,10 +227,17 @@ fn install(root: &Path, kept: &Path, save: &Found) -> io::Result<Outcome> {
         .map(|(name, data)| (name.as_str(), Source::Data(data)))
         .collect();
     if let Err(e) = commit(&dir, number, &save.name, &save.display, &sources) {
-        if let Some((back, from)) = &moved {
-            let _ = fs::rename(from, back);
+        // Not if the new version stayed in the slot after all: it would replace the old one.
+        if let Some(copy) = &backup
+            && !dir.join(format!("v{number}")).exists()
+        {
+            let _ = fs::remove_dir_all(copy);
         }
         return Err(e);
+    }
+    if let Some(here) = &here {
+        // Garbage now, as after a save of the title: left behind, the next read removes it.
+        let _ = fs::remove_dir_all(&here.dir);
     }
     let manifest = dir.join(format!("v{number}")).join(super::MANIFEST);
     if let Err(e) = fs::File::options()
@@ -179,7 +248,7 @@ fn install(root: &Path, kept: &Path, save: &Found) -> io::Result<Outcome> {
         tracing::debug!(file = %manifest.display(), %e, "an imported save keeps the time of its import");
     }
     Ok(Outcome::Imported {
-        replaced: moved.is_some(),
+        replaced: backup.is_some(),
     })
 }
 
@@ -203,6 +272,8 @@ pub fn import_saves(
         .unwrap_or_default()
         .to_owned();
     let title_dir = saves.join(format!("{title:08X}"));
+    // Held through the import, so no title writes the same saves meanwhile.
+    let _reserved = Reserved::new(&title_dir)?;
     let own = fs::canonicalize(title_dir.join("saves")).ok();
     let kept = title_dir.join(KEPT).join(stamp);
     let mut out = ImportedSaves::default();

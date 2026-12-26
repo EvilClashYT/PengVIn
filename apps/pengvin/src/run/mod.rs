@@ -142,6 +142,7 @@ impl Config {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Capture {
     Normal,
+    Sampled,
     Full,
 }
 
@@ -169,7 +170,7 @@ pub struct Args {
     /// Events as one JSON object per line on stdout; the title's output goes to the log only.
     #[arg(long)]
     json: bool,
-    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "normal", help = "Record a profile. =full adds hardware counters and alternates stamped and bare frames; deep frames disturb timing.")]
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "normal", help = "Record a profile. =sampled times GPU commands on deep frames only (every 12 frames by default). =full alternates stamped and bare windows. GPU queries disturb timing.")]
     profiling: Option<Capture>,
     #[arg(long, help = "Keep 60 seconds of performance history. Shift+F3 captures another 30 seconds.")]
     light: bool,
@@ -440,13 +441,21 @@ pub fn run(args: Args) -> ExitCode {
         asked.flags.insert(0, Flag::new("--light", layer));
     }
     let profiling = args.profiling.is_some();
-    if matches!(args.profiling, Some(Capture::Full)) {
+    if matches!(args.profiling, Some(Capture::Full | Capture::Sampled)) {
         let mut layer = SettingsLayer::default();
         layer.profiling.ops = Some(true);
         layer.profiling.stack_bytes = Some(crate::settings::StackBytes::new(32768).unwrap());
-        layer.profiling.deep_every = Some(240);
-        layer.profiling.bare_every = Some(60);
-        asked.flags.insert(0, Flag::new("--profiling=full", layer));
+        let flag = if matches!(args.profiling, Some(Capture::Sampled)) {
+            layer.profiling.gpu = Some(pengvin_gpu::settings::CardDetail::Sampled);
+            layer.profiling.deep_every = Some(12);
+            layer.profiling.bare_every = Some(0);
+            "--profiling=sampled"
+        } else {
+            layer.profiling.deep_every = Some(240);
+            layer.profiling.bare_every = Some(60);
+            "--profiling=full"
+        };
+        asked.flags.insert(0, Flag::new(flag, layer));
     }
     if profiling && let Err(failure) = recording::probed() {
         return refused(&reporter, &[failure]);
@@ -562,6 +571,7 @@ fn played(
     }
     for note in &plan.notes {
         if let plan::Note::Files(_, text)
+        | plan::Note::DamagedFiles(_, text)
         | plan::Note::Bink(text)
         | plan::Note::Runtime(_, _, text) = note
         {
@@ -837,6 +847,7 @@ fn played(
         let verdict = bench::Verdict::heard(&ran.said);
         *round.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::benchmark::round::launcher::Ended {
             done: verdict == bench::Verdict::Done,
+            route_lost: ran.said.iter().any(|message| matches!(message, Message::RouteLost { .. })),
             why: match verdict {
                 bench::Verdict::Lost { why } => Some(why),
                 bench::Verdict::Unfinished => Some(format!("the title closed with exit code {}", exit.code())),

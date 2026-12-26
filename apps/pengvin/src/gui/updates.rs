@@ -121,6 +121,17 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
     true
 }
 
+/// The Radicle command an error asks the player to run, as install.sh quotes it: "Start Radicle with
+/// '~/.radicle/bin/rad node start'." Other quoted text, such as an address git names, is no command.
+pub(super) fn advised_command(text: &str) -> &str {
+    let (_, rest) = text.split_once('\'').unwrap_or_default();
+    let (quoted, _) = rest.split_once('\'').unwrap_or_default();
+    let mut words = quoted.split_whitespace();
+    let rad = words.next().is_some_and(|program| program == "rad" || program.ends_with("/rad"));
+    let more = words.next().is_some();
+    if rad && more { quoted } else { "" }
+}
+
 pub(super) fn failure(app: &Ui<'_>, output: &Output, failure: &Failure) {
     let (title, detail) = match failure {
         Failure::Requirement(_) => (en("Missing update requirements"), None),

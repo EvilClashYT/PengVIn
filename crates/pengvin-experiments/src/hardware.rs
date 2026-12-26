@@ -211,75 +211,84 @@ fn pcie(dir: &std::path::Path) -> (u32, u32) {
 }
 
 fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<(u32, u32), VulkanInfo>>,
-    > = std::sync::LazyLock::new(Default::default);
+    use std::time::{Duration, Instant};
+    type Cache = std::collections::HashMap<(u32, u32), (Instant, VulkanInfo)>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
     let mut entries = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    entries
-        .entry((vendor, device))
-        .or_insert_with(|| unsafe {
-            let Ok(entry) = ash::Entry::load() else {
-                return VulkanInfo::default();
-            };
-            // Vulkan 1.2 for the driver's own name and version.
-            let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::API_VERSION_1_2);
-            let Ok(instance) = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None)
-            else {
-                return VulkanInfo::default();
-            };
-            let info = instance
-                .enumerate_physical_devices()
-                .unwrap_or_default()
-                .into_iter()
-                .find_map(|card| {
-                    let props = instance.get_physical_device_properties(card);
-                    if (props.vendor_id, props.device_id) != (vendor, device) {
-                        return None;
-                    }
-                    let name = props
-                        .device_name_as_c_str()
-                        .ok()
-                        .and_then(|name| name.to_str().ok())
-                        .map(str::trim)
-                        .map(|s| s.split_once(" (RADV ").map_or(s, |(name, _)| name))
-                        .filter(|s| !s.is_empty() && crate::model::printable(s, 160))
-                        .map(str::to_owned);
-                    let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
-                    if props.api_version >= ash::vk::API_VERSION_1_2 {
-                        let mut both = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-                        instance.get_physical_device_properties2(card, &mut both);
-                    }
-                    let mesa = driver
-                        .driver_info_as_c_str()
-                        .ok()
-                        .and_then(|info| info.to_str().ok())
-                        .map(str::trim)
-                        .filter(|info| info.starts_with("Mesa ") && info.len() <= 64 && !info.chars().any(char::is_control))
-                        .map(str::to_owned);
-                    let memory = instance.get_physical_device_memory_properties(card);
-                    let vram = memory.memory_heaps_as_slice().iter()
-                        .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
-                        .map(|heap| heap.size)
-                        .max()
-                        .filter(|size| *size > 0);
-                    Some(VulkanInfo {
-                        vram,
-                        mesa,
-                        name,
-                        extensions: instance
-                            .enumerate_device_extension_properties(card)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|p| {
-                                Some(p.extension_name_as_c_str().ok()?.to_str().ok()?.to_owned())
-                            })
-                            .collect(),
-                    })
-                });
-            instance.destroy_instance(None);
-            info.unwrap_or_default()
-        })
-        .clone()
+    let key = (vendor, device);
+    if let Some((at, info)) = entries.get(&key)
+        && (!info.extensions.is_empty() || at.elapsed() < Duration::from_secs(60))
+    {
+        return info.clone();
+    }
+    let info = read_vulkan(vendor, device);
+    entries.insert(key, (Instant::now(), info.clone()));
+    info
+}
+
+fn read_vulkan(vendor: u32, device: u32) -> VulkanInfo {
+    unsafe {
+        let Ok(entry) = ash::Entry::load() else {
+            return VulkanInfo::default();
+        };
+        // Vulkan 1.2 for the driver's own name and version.
+        let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::API_VERSION_1_2);
+        let Ok(instance) = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None)
+        else {
+            return VulkanInfo::default();
+        };
+        let info = instance
+            .enumerate_physical_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|card| {
+                let props = instance.get_physical_device_properties(card);
+                if (props.vendor_id, props.device_id) != (vendor, device) {
+                    return None;
+                }
+                let name = props
+                    .device_name_as_c_str()
+                    .ok()
+                    .and_then(|name| name.to_str().ok())
+                    .map(str::trim)
+                    .map(|s| s.split_once(" (RADV ").map_or(s, |(name, _)| name))
+                    .filter(|s| !s.is_empty() && crate::model::printable(s, 160))
+                    .map(str::to_owned);
+                let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
+                if props.api_version >= ash::vk::API_VERSION_1_2 {
+                    let mut both = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                    instance.get_physical_device_properties2(card, &mut both);
+                }
+                let mesa = driver
+                    .driver_info_as_c_str()
+                    .ok()
+                    .and_then(|info| info.to_str().ok())
+                    .map(str::trim)
+                    .filter(|info| info.starts_with("Mesa ") && info.len() <= 64 && !info.chars().any(char::is_control))
+                    .map(str::to_owned);
+                let memory = instance.get_physical_device_memory_properties(card);
+                let vram = memory.memory_heaps_as_slice().iter()
+                    .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|heap| heap.size)
+                    .max()
+                    .filter(|size| *size > 0);
+                Some(VulkanInfo {
+                    vram,
+                    mesa,
+                    name,
+                    extensions: instance
+                        .enumerate_device_extension_properties(card)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|p| {
+                            Some(p.extension_name_as_c_str().ok()?.to_str().ok()?.to_owned())
+                        })
+                        .collect(),
+                })
+            });
+        instance.destroy_instance(None);
+        info.unwrap_or_default()
+    }
 }
 fn topology() -> (u32, u32) {
     let mut cores = std::collections::HashSet::new();

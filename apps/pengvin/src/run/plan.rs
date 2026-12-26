@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,6 +32,9 @@ const BINK_IMAGE: u32 = 0x4_4000;
 const RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 const RUNTIME_VERSION: &str = "14.29.30157.0";
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
+const RPF_MAGIC: &[u8; 4] = b"9FPR";
+const RPF_MIN_HEADER: u32 = 0x40;
+const RDS5_MAGIC: &[u8; 4] = b"RDS5";
 const STARTUP_PACKS: [&str; 4] = [
     "appdata0.rpf",
     "packs.rpf",
@@ -98,15 +101,60 @@ fn file(folder: &Path, listed: &str) -> Option<PathBuf> {
     at.is_file().then_some(at)
 }
 
+fn rpf_intact(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0; 16];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    if &header[..4] != RPF_MAGIC {
+        return Ok(false);
+    }
+    let toc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let entries = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let tail = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    Ok(toc >= RPF_MIN_HEADER && entries <= toc && len >= u64::from(toc).saturating_add(u64::from(tail)))
+}
+
+fn ttpf_intact(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0; 16];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    if &header[..4] != RDS5_MAGIC {
+        return Ok(true);
+    }
+    let count = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let Some(last_index) = count.checked_sub(1) else {
+        return Ok(false);
+    };
+    let sentinel = 16u64 + u64::from(last_index) * 8;
+    if len < sentinel + 8 {
+        return Ok(false);
+    }
+    let mut last = [0; 8];
+    match file.read_exact_at(&mut last, sentinel) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    let expected = (u64::from_le_bytes(last) & 0x03ff_ffff) << 8;
+    Ok(expected > sentinel && len >= expected)
+}
+
 fn check_pack(folder: &Path, name: &str) -> Result<(), Failure> {
     let path = file(folder, name).ok_or_else(|| Failure::Game(format!("Missing {name}.")))?;
-    let mut header = [0; 16];
-    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) {
-        Ok(()) if header.starts_with(b"9FPR") => Ok(()),
-        Err(why) if why.kind() != std::io::ErrorKind::UnexpectedEof => {
-            Err(Failure::Game(format!("Cannot read {name}: {why}")))
-        }
-        _ => Err(Failure::Game(format!("Restore {name} from the original files."))),
+    match rpf_intact(&path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Game(format!("Restore {name} from the original files."))),
+        Err(why) => Err(Failure::Game(format!("Cannot read {name}: {why}"))),
     }
 }
 
@@ -135,13 +183,13 @@ impl GameDir {
         Ok(Self(game.to_path_buf()))
     }
 
-    fn runnable(self) -> Result<(Self, Vec<String>), Failure> {
+    fn runnable(self) -> Result<(Self, Vec<String>, Vec<String>), Failure> {
         let missing: Vec<&str> = TITLE_DLLS.into_iter().filter(|dll| file(&self.0, dll).is_none()).collect();
         if !missing.is_empty() {
             return Err(Failure::Game(format!("{} has no {}", self.0.display(), missing.join(" or "))));
         }
-        let lacking = self.archives()?;
-        Ok((self, lacking))
+        let (lacking, damaged) = self.archives()?;
+        Ok((self, lacking, damaged))
     }
 
     fn own_bink(&self) -> bool {
@@ -170,7 +218,7 @@ impl GameDir {
         &self.0
     }
 
-    fn archives(&self) -> Result<Vec<String>, Failure> {
+    fn archives(&self) -> Result<(Vec<String>, Vec<String>), Failure> {
         let mut layouts = std::fs::read_dir(&self.0)
             .into_iter()
             .flatten()
@@ -183,23 +231,38 @@ impl GameDir {
             .map(|bytes| listed(&text(&bytes)));
         let Some(mut names) = layouts.next() else {
             STARTUP_PACKS.into_iter().try_for_each(|name| check_pack(&self.0, name))?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         for other in layouts {
             names.retain(|name| other.contains(name));
         }
         let mut lacking = Vec::new();
+        let mut damaged = Vec::new();
         for name in names {
             let lower = name.to_ascii_lowercase();
             if STARTUP_PACKS.contains(&lower.as_str()) {
                 check_pack(&self.0, &name)?;
-            } else if CONTENT.iter().any(|kind| lower.ends_with(kind)) && file(&self.0, &name).is_none() {
-                lacking.push(name);
+            } else if CONTENT.iter().any(|kind| lower.ends_with(kind)) {
+                match file(&self.0, &name) {
+                    None => lacking.push(name),
+                    Some(path) => {
+                        let intact = if lower.ends_with(".rpf") {
+                            rpf_intact(&path)
+                        } else {
+                            ttpf_intact(&path)
+                        };
+                        if !matches!(intact, Ok(true)) {
+                            damaged.push(name);
+                        }
+                    }
+                }
             }
         }
         lacking.sort();
         lacking.dedup();
-        Ok(lacking)
+        damaged.sort();
+        damaged.dedup();
+        Ok((lacking, damaged))
     }
 
     pub fn exe(&self) -> PathBuf {
@@ -254,6 +317,7 @@ pub enum Note {
     /// The card runs a Nouveau module from another PengVIn version.
     Module(String),
     Files(usize, String),
+    DamagedFiles(Vec<String>, String),
     Bink(String),
     /// A C++ runtime file that is not the title's own, and the version it names, if any.
     Runtime(&'static str, Option<String>, String),
@@ -440,6 +504,21 @@ impl Note {
         Self::Files(lacking.len(), text)
     }
 
+    pub fn damaged_files(game: &GameDir, damaged: Vec<String>) -> Self {
+        let shown: Vec<&str> = damaged.iter().take(SHOWN).map(String::as_str).collect();
+        let more = match damaged.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let restore = if damaged.len() == 1 { "it" } else { "them" };
+        let text = format!(
+            "title files: {} has damaged {}{more}. Restore {restore} from the original files",
+            game.path().display(),
+            shown.join(", ")
+        );
+        Self::DamagedFiles(damaged, text)
+    }
+
     fn bink(game: &GameDir) -> Self {
         Self::Bink(format!(
             "title files: {} is not the original, so the title may stop during startup",
@@ -468,6 +547,7 @@ impl Note {
             | Self::PageTables(text)
             | Self::Module(text)
             | Self::Files(_, text)
+            | Self::DamagedFiles(_, text)
             | Self::Bink(text)
             | Self::Runtime(_, _, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
@@ -637,6 +717,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.display.clearer_rain {
         field(b"clearer_rain");
     }
+    if settings.display.softer_highlights {
+        field(b"softer_highlights");
+    }
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
@@ -649,11 +732,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.sharpens_reflection_shadows() {
         field(b"sharp_reflection_shadows");
     }
+    if settings.display.planar_car_mirrors() {
+        field(b"planar_car_mirrors");
+    }
     if settings.display.detailed_clouds {
         field(b"detailed_clouds");
-    }
-    if settings.title.fast_lighting {
-        field(b"fast_lighting");
     }
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
@@ -748,7 +831,7 @@ impl Plan {
                 "display.frame_generation = \"fsr\" requires FSR, DLSS, or XeSS to supply depth and motion vectors; running with frame generation inactive"
             );
         }
-        let Some((game, lacking)) = game else {
+        let Some((game, lacking, damaged)) = game else {
             return Err(problems);
         };
         if !problems.is_empty() {
@@ -757,6 +840,9 @@ impl Plan {
         let mut notes = Vec::new();
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
+        }
+        if !damaged.is_empty() {
+            notes.push(Note::damaged_files(&game, damaged));
         }
         if !game.own_bink() {
             notes.push(Note::bink(&game));

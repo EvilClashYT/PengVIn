@@ -62,7 +62,7 @@ pub(crate) struct Use {
 
 pub(super) type Request = [u8; 34 + TARGETS];
 
-fn request(origin: [u8; 32], kind: u8, targets: &Targets) -> Request {
+pub(super) fn request(origin: [u8; 32], kind: u8, targets: &Targets) -> Request {
     let mut out = [0; 34 + TARGETS];
     out[..32].copy_from_slice(&origin);
     out[32] = kind;

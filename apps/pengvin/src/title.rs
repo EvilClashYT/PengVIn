@@ -433,8 +433,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         graphics: GraphicsPlan {
             selection,
             settings: graphics,
-            sun: crate::shadows::Preset::from_graphics(graphics)
-                .with_fast_lighting(settings.title.fast_lighting),
+            sun: crate::shadows::Preset::from_graphics(graphics),
         },
         memory, patches,
         services: ServicePlan { mode, saves, route, rr_dir, require_rr },
@@ -538,6 +537,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
     pengvin_gpu::d3d12x::raindrops::set(display.clearer_rain);
+    pengvin_gpu::d3d12x::highlights::set(display.softer_highlights);
     if settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }
@@ -635,8 +635,17 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if verified.is_some() {
         pengvin_loader::explain_breakpoints(|module, offset, gpr| {
-            let refused = pengvin_game::resource_pointers::refused(module, offset, gpr)?;
-            pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer)
+            if let Some(refused) = pengvin_game::resource_pointers::refused(module, offset, gpr) {
+                return pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer);
+            }
+            if let Some(past) = pengvin_game::archives::read_past_end(module, offset, gpr) {
+                return pengvin_hle::modules::dstorage::explain_read_past_end(
+                    past.record,
+                    past.offset,
+                    past.size,
+                );
+            }
+            None
         });
     }
     if let Some(checked) = verified {
@@ -795,6 +804,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::async_job_pool::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
+        if display.planar_car_mirrors() {
+            pengvin_game::planar_mirror::apply(base, size, pengvin_gpu::planar_mirror::record_for_hook);
+        }
         pengvin_game::x3d_fixes::install(base, size);
         pengvin_game::task_delete_sync::install(base, size);
         pengvin_game::world_clear_sync::install(base, size);
@@ -805,6 +817,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::fast_turn::apply(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        pengvin_game::light_cache::apply(base, size);
         pengvin_game::ray_instances::install(base, size, pengvin_gpu::host_rt::told_instances);
         let full = crate::settings::get().full_reflections();
         pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
@@ -1032,7 +1045,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         ahead::install(base);
         // SAFETY: the hash names the retail image mapped at `base`, and no title thread runs yet.
         unsafe {
-            pengvin_game::rain::install(base, size);
+            if settings.title.free_roam_rain {
+                pengvin_game::rain::install(base, size);
+            }
             pengvin_game::rainrange::install(base, size);
         }
     }

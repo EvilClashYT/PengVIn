@@ -101,6 +101,7 @@ pub fn class(reason: Reason) -> Class {
             Some(Wait::Mutex | Wait::CriticalSection | Wait::SrwLock | Wait::TitleMutex) => Class::Lock,
             _ => Class::Signal,
         },
+        Reason::Call { number: IOCTL, ioctl } if super::blocked::nouveau_layout(ioctl).is_some() => Class::Kernel,
         Reason::Call { number: IOCTL, ioctl } if (ioctl >> 8) & 0xff == u64::from(b'd') => match ioctl & 0xff {
             0x49 | 0x52 | 0x47 | 0xc3 | 0xca => Class::Card,
             _ => Class::Kernel,
@@ -119,7 +120,7 @@ pub fn class(reason: Reason) -> Class {
 pub fn label(recording: &Recording, reason: Reason) -> String {
     match reason {
         Reason::Wait { kind, place, object } => recording.waited(Wait::from_code(kind), place, object).trim_start_matches("wait: ").to_owned(),
-        Reason::Call { number: IOCTL, ioctl } if ioctl != 0 => format!("ioctl {}", super::blocked::ioctl_name(ioctl)),
+        Reason::Call { number: IOCTL, ioctl } if ioctl != 0 => format!("ioctl {}", super::blocked::ioctl_name(recording, ioctl)),
         Reason::Call { number, .. } => super::blocked::syscall_name(u64::from(number)),
         Reason::Unknown => "the kernel".to_owned(),
     }
@@ -217,9 +218,11 @@ impl Timeline {
                 let rows = recording.rows_between("card jobs", back, to.saturating_add(2_000_000_000));
                 let get = |name: &str| recording.column("card jobs", &rows, name);
                 let (names, queued, ran, done) = (get("ring"), get("queued"), get("ran"), get("done"));
+                let ioctls = get("ioctl");
                 let mut by: HashMap<u64, Vec<Job>> = HashMap::new();
                 for i in 0..rows.len() {
-                    if ran[i] == 0 || done[i] < ran[i] {
+                    // Nouveau's scheduler fences cover a submission, not a single engine's busy interval (#337).
+                    if ran[i] == 0 || done[i] < ran[i] || ioctls.get(i).is_some_and(|&request| super::blocked::nouveau_ioctl(recording, request).is_some()) {
                         continue;
                     }
                     by.entry(names[i]).or_default().push(Job { queued: queued[i], ran: ran[i], done: done[i], start: ran[i], stream: rows.stream[i] });

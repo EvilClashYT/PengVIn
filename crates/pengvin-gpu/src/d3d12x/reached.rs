@@ -7,21 +7,46 @@ use crate::vk::trail;
 
 const NAMED: usize = 12;
 
-fn name(of: &Unended, lists: &HashMap<u64, u64>) -> String {
+#[derive(Default)]
+struct Lists {
+    title: HashMap<u64, u64>,
+    generated: HashMap<usize, trail::Recording>,
+}
+
+fn generation(recording: &trail::Recording) -> String {
+    let mark = |at: Option<u32>| at.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    let mut out = format!(
+        "frame generation list {} reached mark {}, confirmed {} of {}",
+        recording.number, mark(recording.reached), mark(recording.ended), recording.count,
+    );
+    for step in &recording.steps {
+        let [_, name, part, _] = step.programs;
+        let _ = write!(out, " {}:{}({part})", step.at, String::from_utf8_lossy(&name.to_be_bytes()));
+    }
+    out
+}
+
+fn name(of: &Unended, lists: &Lists) -> String {
+    let kernel = of.kernel();
+    if let Some((ref kernel, at, count)) = kernel
+        && let Some(recording) = lists.generated.get(&of.cmd)
+    {
+        return format!("{}, past the start of DLSS kernel {kernel}, {at} of {count}", generation(recording));
+    }
     let work = match sync::close_of(of.cmd) {
-        Some(closed) => match lists.get(&closed) {
+        Some(closed) => match lists.title.get(&closed) {
             Some(number) => format!("list {number}"),
             None => format!("list closed {closed}"),
         },
         None => "work of our own".into(),
     };
-    match of.kernel() {
+    match kernel {
         Some((kernel, at, count)) => format!("{work}, past the start of DLSS kernel {kernel}, {at} of {count}"),
         None => work,
     }
 }
 
-fn placed(unended: &[Unended], place: Place, lists: &HashMap<u64, u64>) -> String {
+fn placed(unended: &[Unended], place: Place, lists: &Lists) -> String {
     let mut names: Vec<String> = Vec::new();
     let mut left = 0;
     for of in unended.iter().filter(|of| of.place() == place) {
@@ -42,7 +67,7 @@ fn placed(unended: &[Unended], place: Place, lists: &HashMap<u64, u64>) -> Strin
     out
 }
 
-fn told(queue: &Queue, unended: &[Unended], lists: &HashMap<u64, u64>) -> String {
+fn told(queue: &Queue, unended: &[Unended], lists: &Lists) -> String {
     let Queue { family, index, sent, begun, ended, refused, .. } = *queue;
     let mut out = format!("queue {family}.{index}: {sent} command buffers sent, {begun} begun, {ended} ended");
     for (place, what) in [
@@ -66,10 +91,14 @@ pub(super) fn tell() {
     if queues.iter().all(|queue| queue.sent == 0) {
         return;
     }
-    let mut lists = HashMap::new();
+    let mut lists = Lists::default();
     for recording in trail::recent() {
+        if let Some(cmd) = recording.generator {
+            lists.generated.insert(cmd, recording);
+            continue;
+        }
         if let Some(closed) = recording.closed
-            && let Entry::Vacant(place) = lists.entry(closed)
+            && let Entry::Vacant(place) = lists.title.entry(closed)
         {
             place.insert(recording.number);
         }

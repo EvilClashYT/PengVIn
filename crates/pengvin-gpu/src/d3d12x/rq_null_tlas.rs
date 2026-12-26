@@ -9,6 +9,9 @@ const _: () = assert!(COUNTER + BYTES as u64 <= (1 << 37) - (16 << 20));
 /// The word of `host_rt::parts` switches, in the counter's page.
 const PARTS_OFF: u64 = COUNTER + 64;
 
+/// The active `planar_mirror` worklist GPU VA, in the counter's page (`0x1ffec00080`).
+const PLANAR_MIRROR_VA: u64 = COUNTER + 128;
+
 /// The living pooled top trees' addresses, in the counter's page ([`pengvin_shader::spirv::ShaderOptions::rq_living_tops`]).
 const LIVING: u64 = COUNTER + 2048;
 const ROWS: usize = pengvin_shader::spirv::LIVING_TOPS as usize;
@@ -71,57 +74,15 @@ pub(crate) fn part_switch(target: &pengvin_shader::Target, program: u32) -> Opti
     crate::host_rt::parts::part_of(program).map(|part| (PARTS_OFF, part.bit()))
 }
 
-pub(crate) fn force_opaque_for(part: Option<crate::host_rt::parts::Part>, fast_lighting: bool) -> bool {
-    fast_lighting && matches!(part, Some(crate::host_rt::parts::Part::Lighting))
-}
-
-pub(crate) fn force_opaque(target: &pengvin_shader::Target, program: u32) -> bool {
-    if !counter_active(target) {
-        return false;
-    }
-    let program = super::pro_shadows::shipped_id(program);
-    force_opaque_for(
-        crate::host_rt::parts::part_of(program),
-        crate::settings::settings().fast_lighting,
-    )
-}
-
-pub(crate) fn tmax_cap_for(
-    part: Option<crate::host_rt::parts::Part>,
-    program: u32,
-    fast_lighting: bool,
-) -> Option<u32> {
-    if !fast_lighting {
-        return None;
-    }
-    match part {
-        Some(crate::host_rt::parts::Part::Lighting) => Some(20.0f32.to_bits()),
-        Some(crate::host_rt::parts::Part::Reflections) => Some(40.0f32.to_bits()),
-        Some(crate::host_rt::parts::Part::Shadows) => None,
-        None => matches!(
-            program,
-            0x149d_4855 // CS_GatherAlphaVBuffer_WithFar
-                | 0x4c15_0977 // CS_GatherAlphaVBuffer
-        )
-        .then_some(14.0f32.to_bits()),
-    }
-}
-
-pub(crate) fn tmax_cap(target: &pengvin_shader::Target, program: u32) -> Option<u32> {
-    if !counter_active(target) {
-        return None;
-    }
-    let program = super::pro_shadows::shipped_id(program);
-    tmax_cap_for(
-        crate::host_rt::parts::part_of(program),
-        program,
-        crate::settings::settings().fast_lighting,
-    )
-}
-
 pub(crate) fn write_parts_off(mask: u32) {
     if READY.get() == Some(&true) {
         unsafe { (*(PARTS_OFF as *const AtomicU32)).store(mask, Ordering::Release) };
+    }
+}
+
+pub(crate) fn write_planar_mirror_va(va: u64) {
+    if READY.get() == Some(&true) {
+        unsafe { (*(PLANAR_MIRROR_VA as *const AtomicU64)).store(va, Ordering::Release) };
     }
 }
 

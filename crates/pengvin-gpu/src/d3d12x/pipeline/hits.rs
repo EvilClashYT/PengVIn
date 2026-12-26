@@ -1,9 +1,12 @@
+mod deaths;
+
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
+use pengvin_linux::thread::{self, Class, Registration};
 use pengvin_probe::{Mutex, MutexGuard};
 use pengvin_shader::lane::merge::{self, Gathered, Leaf, MOST_HELD, MOST_VARIANTS};
 use pengvin_shader::lane::{Lists, lists};
@@ -101,6 +104,19 @@ fn input(vk: &backend::VkBackend, translation: Key) -> StageInput {
     }
 }
 
+/// Registers the thread a join runs on, and puts it behind the title when the worker that asks is:
+/// the CPU scheduler counts a title thread without that hint as part of the frame.
+fn as_this_worker() -> impl FnOnce() -> Option<Registration> + Send {
+    let behind = thread::is_behind();
+    move || {
+        let registered = thread::register_current(Class::Compile, "ray hit family").ok()?;
+        if behind {
+            let _ = thread::fall_behind();
+        }
+        Some(registered)
+    }
+}
+
 fn shared(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut count) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -157,7 +173,7 @@ impl Member {
             return Ok(Arc::clone(leaf));
         }
         let recipe = told(&self.program);
-        let leaf = merge::leaf(&merge::Member { code: recipe.source(), options: &recipe.options }).map_err(|why| why.0)?;
+        let leaf = merge::leaf(&merge::Member { code: recipe.source(), options: &recipe.options }, as_this_worker()).map_err(|why| why.0)?;
         let (leaf, size) = (Arc::new(leaf), self.size.load(Relaxed));
         if size == 0 {
             self.size.store(leaf.size(), Relaxed);
@@ -224,17 +240,34 @@ fn find(program: &Arc<CompactCompute>) -> Option<Arc<Member>> {
         member
     };
     if !restored(vk, &member) {
-        match member.read() {
-            Ok(_) => {
-                let mut book = book();
-                book.waiting.push(Arc::clone(&member));
-                WAITING.store(book.waiting.len(), Relaxed);
-                LAST.store(crate::frame::current(), Relaxed);
-            }
-            Err(why) => tracing::debug!(program = format_args!("{:08x}", recipe.id), %why, "shades its ray hits alone"),
-        }
+        let member = Arc::clone(&member);
+        compiler::join_hits(move || wait(&member));
     }
     Some(member)
+}
+
+/// Lets a program wait to be joined, if no family that was restored since has it already.
+fn wait(member: &Arc<Member>) {
+    if member.seat().is_some() {
+        return;
+    }
+    if deaths::twice(&member.key) {
+        tracing::warn!(program = format_args!("{:08x}", member.id), "the title died twice while it read or joined this program, so it shades its ray hits alone");
+        return;
+    }
+    let read = {
+        let _open = deaths::open(std::slice::from_ref(member));
+        member.read()
+    };
+    match read {
+        Ok(_) => {
+            let mut book = book();
+            book.waiting.push(Arc::clone(member));
+            WAITING.store(book.waiting.len(), Relaxed);
+            LAST.store(crate::frame::current(), Relaxed);
+        }
+        Err(why) => tracing::debug!(program = format_args!("{:08x}", member.id), %why, "shades its ray hits alone"),
+    }
 }
 
 fn restored(vk: &'static backend::VkBackend, member: &Arc<Member>) -> bool {
@@ -311,7 +344,7 @@ pub(in crate::d3d12x) fn tick() {
         }
     }
     let done = Done;
-    compiler::specialize_soon(move || {
+    compiler::join_hits(move || {
         let _done = done;
         group();
     });
@@ -359,6 +392,10 @@ fn picked() -> Option<Cluster> {
     Some(Cluster { members, old, sketch })
 }
 
+pub(in crate::d3d12x) fn closed() {
+    deaths::closed();
+}
+
 fn ids(members: &[Arc<Member>]) -> String {
     members.iter().map(|member| format!("{:08x}", member.id)).collect::<Vec<_>>().join("+")
 }
@@ -366,7 +403,10 @@ fn ids(members: &[Arc<Member>]) -> String {
 fn group() {
     let (Some(vk), Some(cluster)) = (backend::get(), picked()) else { return };
     let started = Instant::now();
-    let made = gather(vk, &cluster);
+    let made = {
+        let _open = deaths::open(&cluster.members[cluster.old..]);
+        gather(vk, &cluster)
+    };
     let Cluster { members, old, .. } = cluster;
     let mut book = book();
     match made {
@@ -376,6 +416,7 @@ fn group() {
             book.families.insert(key, Arc::new(cell));
             WAITING.store(book.waiting.len(), Relaxed);
             drop(book);
+            compiler::joined_hits();
             seat(&family);
             members.iter().filter(|member| family.members.contains(&member.key)).for_each(|member| member.forget());
             remember(&members.iter().filter(|member| family.members.contains(&member.key)).map(|member| member.id).collect::<Vec<_>>());
@@ -411,7 +452,7 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
     let leaves = members.iter().map(|member| member.read()).collect::<Result<Vec<_>, _>>()?;
     let operations: usize = leaves.iter().map(|leaf| leaf.size()).sum();
     tracing::info!(ids = ids(members), old, operations, "joining ray hits");
-    let (made, trace) = merge::gather(&parts, &leaves, old).map_err(|why| why.0)?;
+    let (made, trace) = merge::gather(&parts, &leaves, old, as_this_worker()).map_err(|why| why.0)?;
     drop(leaves);
     let Gathered { mut shader, whole, full, taken, width, table } = made;
     if old != 0 && (taken.len() <= old || (0..old).any(|k| !taken.contains(&k))) {

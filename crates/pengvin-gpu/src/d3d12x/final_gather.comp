@@ -463,21 +463,25 @@ Transmission transmission(ivec2 cell, uint surface) {
 // used only if none of the four selected weights contributes.
 vec3 gatherTransmission(uvec4 ids, vec4 weights, uint fallback) {
     uvec4 desc = slot1Desc(0x80u);
+#ifdef PENGVIN_GFX12
+    TypedBuf source = typedBuf(desc, false);
+#endif
     precise float total = 0.0;
     precise vec3 color = vec3(0);
     [[dont_unroll]]
-#ifdef FINAL_GATHER_FAST
-    for (int k = 0; k < 3; k++) {
-        bool last = k == 2;
-#else
     for (int k = 0; k < 5; k++) {
         bool last = k == 4;
-#endif
         if (last && total > 0.0) return color * (1.0 / total);
         uint id = last ? fallback : ids[k];
         float w = last ? 1.0 : weights[k];
         if (!last && (id == ~0u || !(w > 0.0))) continue;
+#ifdef PENGVIN_GFX12
+        uint off = recordOffset(source, id);
+        uint packedValue = rawBufLoad1(RAW_BUF_FMT, source.desc, off, 0u, 0u, 0u);
+        if (source.fillW && off == 0x80000000u) packedValue = 0u;
+#else
         uint packedValue = fmtLoad1(desc, id);
+#endif
         vec3 mant = vec3(float(packedValue & 511u),
                          float(bitfieldExtract(packedValue, 9, 9)),
                          float(bitfieldExtract(packedValue, 18, 9)));
@@ -664,13 +668,8 @@ void main() {
             ivec2 c = clamp(cell, ivec2(0), gridSizeI - 1);
             uint id = uint(c.y * gridSizeI.x + c.x);
 
-#ifdef FINAL_GATHER_FAST
-            int maxLayers = min(layers, 2);
-#else
-            int maxLayers = layers;
-#endif
             [[dont_unroll]]
-            for (int layer = 0; layer < maxLayers; ++layer) {
+            for (int layer = 0; layer < layers; ++layer) {
                 uvec3 record = rawBufLoad3(RAW_BUF, t149, id * 12u, 0u, 0u, 0u);
                 float pDepth = uintBitsToFloat(record.y);
                 if (!(0.0 <= pDepth)) {
@@ -725,13 +724,15 @@ void main() {
                         selSampleID = id;
                     }
 
-#ifdef FINAL_GATHER_FAST
-                    int slot = (selWeights.y < selWeights.x) ? 1 : 0;
-                    float minW = (slot == 0) ? selWeights.x : selWeights.y;
-
-                    if (minW < weight) {
-                        if (slot == 0) { selIds.x = id; selWeights.x = weight; }
-                        else { selIds.y = id; selWeights.y = weight; }
+#ifdef PENGVIN_GFX12
+                    // Slots start at zero and accept only positive weights. Ties go to the first slot.
+                    float minW = min(min(selWeights.x, selWeights.y), min(selWeights.z, selWeights.w));
+                    precise float key = exp2(LOG2(r) * (1.0 / weight));
+                    if (minW < key) {
+                        if (selWeights.x == minW) { selIds.x = id; selWeights.x = weight; }
+                        else if (selWeights.y == minW) { selIds.y = id; selWeights.y = weight; }
+                        else if (selWeights.z == minW) { selIds.z = id; selWeights.z = weight; }
+                        else { selIds.w = id; selWeights.w = weight; }
                     }
 #else
                     int slot = 0;
@@ -760,16 +761,11 @@ void main() {
 
     uint probeId = (selSampleID != ~0u) ? selSampleID : selNearest;
 
-    // Bent-normal filter (t43 @ slot 0 + 0xc80): 1-tap under FINAL_GATHER_FAST, 5-tap otherwise.
+    // 5-tap bent-normal filter (t43 @ slot 0 + 0xc80).
     uint bpx = pxy & 0xffffu;
     uint bpy = pxy >> 16u;
     TSharp t43 = slot0Img(0xc80u);
     vec3 bn0 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
-#ifdef FINAL_GATHER_FAST
-    precise vec3 bent = bn0;
-    precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
-    precise float bentLen = sqrt(bentLen2);
-#else
     vec3 bn1 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx + 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn2 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx - 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn3 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy + 1u), 0, 0), 0).xyz, vec3(-1.0));
@@ -813,7 +809,6 @@ void main() {
     precise vec3 bent = (avgBn * avgLen) * avgRlen;
     precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
     precise float bentLen = sqrt(bentLen2);
-#endif
 
     uvec4 b0 = slot1Desc(0x220u);
     bool flagT213Bit3 = (flagsPack & 0x100u) != 0u;
@@ -867,13 +862,8 @@ void main() {
 #else
     [[dont_unroll]]
 #endif
-#ifdef FINAL_GATHER_FAST
-    for (int k = 0; k < 3; ++k) {
-        bool fallback = (k == 2);
-#else
     for (int k = 0; k < 5; ++k) {
         bool fallback = (k == 4);
-#endif
         uint sid = fallback ? probeId : selIds[k];
         float sw = fallback ? 1.0 : selWeights[k];
         bool doEval = fallback ? !(0.0 < accW) : (0.0 < sw && sid != ~0u);
@@ -1145,16 +1135,6 @@ void main() {
             precise float octU = fma(vOut + u, 0.5, 0.5);
             precise float octV = fma(u - vOut, 0.5, 0.5);
 
-#ifdef FINAL_GATHER_FAST
-            precise float mip0 = min(3.0, floor(lod + 0.5));
-            float sz0 = float(8u >> (f2uSat(mip0) & 31u));
-            precise float hi0 = sz0 - 0.5;
-            precise float rcp0 = 1.0 / sz0;
-            precise float u0 = med3(octU * sz0, 0.5, hi0) * 8.0;
-            precise float v0 = med3(octV * sz0, 0.5, hi0) * 8.0;
-            precise vec2 uv0 = atlasInv * vec2(fma(u0, rcp0, tileX), fma(v0, rcp0, tileY));
-            vec3 col = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv0, 0.0, 0.0), vec4(mip0, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
-#else
             precise float mip0 = min(3.0, floor(lod));
             float sz0 = float(8u >> (f2uSat(mip0) & 31u));
             precise float hi0 = sz0 - 0.5;
@@ -1179,7 +1159,6 @@ void main() {
                 fma(c1.y - c0.y, frac, c0.y),
                 fma(c1.z - c0.z, frac, c0.z)
             );
-#endif
 
             if (pass == 0) {
 #ifdef FINAL_GATHER_TRANSMISSION

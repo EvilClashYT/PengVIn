@@ -136,6 +136,23 @@ thread_local! {
     static NEXT: Cell<Tag> = const { Cell::new(Tag::of(Site::Untagged)) };
 }
 
+pub(crate) fn allocation_site() -> u64 {
+    // footprint::allocate consumes NEXT after the nested driver call. NVK
+    // normally has no ledger hook, so consume the one-shot tag here instead.
+    let tag = if REAL.get().is_some() { NEXT.get() } else { NEXT.replace(Tag::of(Site::Untagged)) };
+    if tag.site == Site::Untagged {
+        return 0;
+    }
+    thread_local! {
+        static SITES: std::cell::RefCell<HashMap<Tag, u64>> = std::cell::RefCell::default();
+    }
+    SITES.with_borrow_mut(|sites| *sites.entry(tag).or_insert_with(|| {
+        let id = pengvin_probe::id();
+        pengvin_probe::name(u32::from(pengvin_probe::facts::MemoryOperation::CODE), id, &tag.to_string());
+        id
+    }))
+}
+
 /// Names what the next `vkAllocateMemory` on this thread is for.
 pub fn site(site: Site) {
     NEXT.set(Tag::of(site));

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_core::measurement::PresentOutcome;
 use pengvin_core::switch;
-use pengvin_gpu::d3d12x::{building, compiled, pass_time, readback_probe, waves};
+use pengvin_gpu::d3d12x::{Building, building, compiled, pass_time, readback_probe, waves};
 use pengvin_gpu::frame::{self, PresentSample};
 use pengvin_gpu::vk::{stalls, tape};
 use pengvin_runtime::route::scene::{At, SHOTS, Tick, Walk};
@@ -20,6 +20,8 @@ const SOAK: Duration = Duration::from_millis(900);
 const SHOT: Duration = Duration::from_secs(20);
 const NEXT_FRAME: Duration = Duration::from_secs(2);
 const JOBS: Duration = Duration::from_secs(5);
+/// The same while ray hits are read or joined: a quick job can wait a minute behind one of them.
+const JOBS_BEHIND_JOINS: Duration = Duration::from_secs(90);
 const DRAIN_FRAMES: u64 = 12;
 const COUNTED_FRAMES: u64 = 3;
 const WATCHED_FRAMES: u64 = 8;
@@ -165,6 +167,9 @@ struct Seen {
     built: u64,
     compiled: [u64; 2],
     working: bool,
+    joins: usize,
+    joined: u64,
+    _timing: Option<stalls::Timing>,
     driver: Option<[u64; 3]>,
     card: Box<[Card; 2]>,
     moved_m: f32,
@@ -172,7 +177,7 @@ struct Seen {
 }
 
 impl Seen {
-    fn new(tick: &Tick<'_>, walk: bool) -> Self {
+    fn new(tick: &Tick<'_>, walk: bool, timing: Option<stalls::Timing>) -> Self {
         Self {
             camera: tick.camera,
             walker: walk.then(|| Walker::start(tick)),
@@ -180,9 +185,12 @@ impl Seen {
             last_tick: Instant::now(),
             tick_gap: Duration::ZERO,
             window_ms: 0.0,
-            built: building().1,
+            built: building().built,
             compiled: [compiled(); 2],
             working: false,
+            joins: building().joins,
+            joined: building().joined,
+            _timing: timing,
             driver: stalls::kept_ns(),
             card: Box::new([Card::now(); 2]),
             moved_m: 0.0,
@@ -457,7 +465,8 @@ fn go_on(
     Ok(match doing {
         Doing::Next => (Doing::Next, At::Between),
         Doing::Settling { stop, since, most, calm, compiled: known } => {
-            let ((left, built), compiled) = (building(), compiled());
+            let Building { left, joined, built, .. } = building();
+            let compiled = compiled() + joined;
             let calm = if compiled == known { calm } else { now };
             if left == 0 && now - calm >= CALM || now - since >= most {
                 say(Note::Settled { stop, seconds: (now - since).as_secs_f64(), left, built });
@@ -471,7 +480,7 @@ fn go_on(
         Doing::Soaking { until, window } if now < until || tick.astray => (Doing::Soaking { until, window }, At::Between),
         Doing::Soaking { window, .. } if handoff.passive && !window.frozen && !window.walk => {
             let passive = Box::new(super::limits::Passive::start());
-            let seen = Seen::new(tick, false);
+            let seen = Seen::new(tick, false, None);
             let until = now + window.length.max(Duration::from_secs(8));
             (Doing::Free { until, window, passive, seen }, At::Measuring)
         }
@@ -482,8 +491,8 @@ fn go_on(
             if now < until {
                 (Doing::Free { until, window, passive, seen }, At::Measuring)
             } else {
-                let (left, built) = building();
-                let builds = compiled().saturating_sub(seen.compiled[0]).max(built.saturating_sub(seen.built)).max(left as u64);
+                let Building { left, joined, built, .. } = building();
+                let builds = compiled().saturating_sub(seen.compiled[0]).max(built.saturating_sub(seen.built)).max(left as u64) + joined.saturating_sub(seen.joined);
                 let moved = seen.moved_m >= 0.1 || seen.turned >= 0.01 || valid::away(away_m).is_some();
                 window.free = passive.finish(builds, moved, seen.tick_gap.as_nanos() as u64);
                 open(window, now)?
@@ -494,7 +503,7 @@ fn go_on(
             (Doing::Opening { until, window }, At::Measuring)
         }
         Doing::Opening { window, .. } => {
-            let seen = Seen::new(tick, window.walk);
+            let seen = Seen::new(tick, window.walk, Some(stalls::time_window()));
             if window.walk {
                 super::limits::idle::start();
             }
@@ -523,8 +532,10 @@ fn go_on(
             } else {
                 frame::begin_present_drain(RUN);
                 super::limits::idle::stop();
-                let (left, built) = building();
+                let Building { left, joins, joined, built } = building();
                 seen.working = left > 0;
+                seen.joins = seen.joins.max(joins);
+                seen.joined = joined.saturating_sub(seen.joined);
                 seen.built = built.saturating_sub(seen.built);
                 seen.compiled[1] = compiled();
                 let kept = |(from, to): ([u64; 3], [u64; 3])| std::array::from_fn(|call| to[call].saturating_sub(from[call]));
@@ -537,16 +548,20 @@ fn go_on(
             None => (Doing::Closing { window, seen }, At::Measuring),
             Some(taken) => {
                 let cell = Box::new(Cell { away_m, ..cell(&window, &seen, &taken.samples, taken.newly_lost_events) });
-                let until = if seen.working { now + JOBS } else { now };
+                let until = match seen {
+                    Seen { working: false, .. } => now,
+                    Seen { joins: 0, .. } => now + JOBS,
+                    _ => now + JOBS_BEHIND_JOINS,
+                };
                 (Doing::Checking { until, window, compiled: seen.compiled[0], cell }, At::Measuring)
             }
         },
-        Doing::Checking { until, window, compiled, cell } if now < until && building().0 > 0 => {
+        Doing::Checking { until, window, compiled, cell } if now < until && building().left > 0 => {
             (Doing::Checking { until, window, compiled, cell }, At::Measuring)
         }
         Doing::Checking { window, compiled: from, mut cell, .. } => {
             if cell.compiling {
-                cell.compiling = building().0 > 0;
+                cell.compiling = building().left > 0;
                 cell.compiled = Some(compiled().saturating_sub(from));
             }
             if history.is_some() {
@@ -841,6 +856,8 @@ fn cell(window: &Window, seen: &Seen, samples: &[PresentSample], dropped: u64) -
         builds: seen.built,
         compiled: Some(seen.compiled[1].saturating_sub(seen.compiled[0])),
         compiling: seen.working,
+        joins: seen.joins as u32,
+        joined: seen.joined as u32,
         dropped,
         moved_m: seen.moved_m,
         walked_m: seen.walker.as_ref().map(|walker| walker.metres),

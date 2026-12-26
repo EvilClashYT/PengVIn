@@ -201,7 +201,7 @@ impl Reached {
         self.whole |= by.wall;
         let turn = &self.plan.turns[by.turns.0 as usize];
         let fronts = turn.kind != Kind::Wall && turn.units.meets(Units::FRONT);
-        let mut also = |way: &mut Way, fronts: bool, write: bool| Self::note(way, &self.plan, by.turns, Units::ALL, (fronts, write));
+        let also = |way: &mut Way, fronts: bool, write: bool| Self::note(way, &self.plan, by.turns, Units::ALL, (fronts, write));
         also(&mut self.all, fronts, makes);
         let reads = by.reads.with(by.writes);
         if !reads.is_empty() {

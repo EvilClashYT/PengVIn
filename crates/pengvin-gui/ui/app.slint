@@ -304,6 +304,8 @@ export global App {
     }
     in property <string> update-error;
     in property <string> check-error;
+    // The command such an error tells the player to run, to offer it for copying; empty when it names none.
+    pure callback advised-command(string) -> string;
     in property <bool> checking;
     in property <bool> up-to-date;
     in property <bool> updates-unasked;
@@ -1491,13 +1493,13 @@ component PreviewNote inherits HorizontalLayout {
     alignment: start; spacing: Ink.space-2; height: 22px;
     VerticalLayout { alignment: center; Pill { label: Locale.t("NVIDIA preview"); variant: PillVariant.warn; } }
     Text {
-        text: App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
+        text: App.preview-undone != "" ? Locale.t(App.preview-undone)
+            : App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
             : App.preview == PreviewStage.card ? Locale.t("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card.")
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
             : App.preview == PreviewStage.firmware ? Locale.t("Your card needs newer firmware.")
             : App.preview == PreviewStage.update ? Locale.t("Needs a driver update.")
             : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
-            : App.preview == PreviewStage.driver && App.preview-undone != "" ? Locale.t(App.preview-undone)
             : App.preview == PreviewStage.ready && App.ready ? Locale.t("Expect crashes, broken graphics and low frame rates.")
             : Locale.t("Not ready to play.");
         color: Ink.text; font-size: Ink.label-size; vertical-alignment: center;
@@ -2605,33 +2607,6 @@ component SettingsNav inherits Rectangle {
     if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 6; width: parent.width; title: Locale.t("Controls"); icon: "gamepad"; selected: root.own == 6; activate => { root.go(3); } }
 }
 
-// A small ring that fills clockwise from the top with `value` (0 to 1), its percent inside. At 0 an arc turns.
-component ProgressRing inherits Rectangle {
-    in property <float> value;
-    property <bool> known: root.value > 0;
-    property <float> sweep: root.known ? clamp(root.value, 0, 0.9999) : 0.25;
-    property <angle> start: root.known ? -90deg : mod(animation-tick() / 1100ms, 1.0) * 360deg - 90deg;
-    property <angle> end: root.start + root.sweep * 360deg;
-    width: 44px; height: 44px;
-    Path {
-        width: 100%; height: 100%; viewbox-width: 44; viewbox-height: 44;
-        commands: "M 22 3 A 19 19 0 1 1 21.99 3";
-        stroke: Ink.control; stroke-width: 3px; fill: transparent;
-    }
-    Path {
-        width: 100%; height: 100%; viewbox-width: 44; viewbox-height: 44;
-        commands: "M \{22 + 19 * cos(root.start)} \{22 + 19 * sin(root.start)} A 19 19 0 \{root.sweep > 0.5 ? 1 : 0} 1 \{22 + 19 * cos(root.end)} \{22 + 19 * sin(root.end)}";
-        stroke: Ink.accent; stroke-width: 3px; fill: transparent; stroke-line-cap: round;
-    }
-    // Two digits fit inside the ring; a full one shows a check instead of a "100%" that would touch it.
-    property <int> percent: round(clamp(root.value, 0, 1) * 100);
-    if root.known && root.percent < 100: Text {
-        text: "\{root.percent}%"; color: Ink.text; font-size: 10px; font-weight: Ink.semibold;
-        horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%;
-    }
-    if root.known && root.percent >= 100: Icon { name: "check"; colour: Ink.ok; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-}
-
 component StepRow inherits Rectangle {
     in property <StepItem> item;
     in property <bool> has-log;
@@ -2641,6 +2616,9 @@ component StepRow inherits Rectangle {
     callback ask-remove();
     callback cancel-remove();
     property <bool> running: item.state == StepState.running;
+    // A running step whose progress is known; until then the row shows only its status.
+    property <bool> measured: root.running && item.progress > 0;
+    property <int> percent: round(clamp(item.progress, 0, 1) * 100);
     property <bool> confirming: root.asking && !root.running && root.item.removable;
     property <bool> quiet: item.state == StepState.needed || item.state == StepState.skipped || item.state == StepState.optional;
     HorizontalLayout {
@@ -2657,18 +2635,26 @@ component StepRow inherits Rectangle {
                 if title.preferred-width > title.width: Tooltip { text: @markdown("\{Locale.t(root.item.title)}"); }
             }
             // A failure's note keeps all its lines: it says what to do.
-            if root.item.meta != "" && root.item.state != StepState.failed: Rectangle { min-width: 0; height: meta.preferred-height;
-                meta := Caption { width: parent.width; text: Locale.t(root.item.meta); wrap: no-wrap; overflow: elide; }
-                if meta.preferred-width > meta.width: Tooltip { text: @markdown("\{Locale.t(root.item.meta)}"); }
+            // While it runs, the step's percent ends the line.
+            if root.item.meta != "" && root.item.state != StepState.failed: HorizontalLayout { spacing: Ink.space-3;
+                Rectangle { min-width: 0; horizontal-stretch: 1; height: meta.preferred-height;
+                    meta := Caption { width: parent.width; text: Locale.t(root.item.meta); wrap: no-wrap; overflow: elide; }
+                    if meta.preferred-width > meta.width: Tooltip { text: @markdown("\{Locale.t(root.item.meta)}"); }
+                }
+                if root.measured: Text { text: "\{root.percent}%"; color: Ink.text; font-size: Ink.caption-size;
+                    font-weight: Ink.medium; horizontal-alignment: right; }
             }
+            if root.measured: VerticalLayout { padding-top: Ink.space-1;
+                Rectangle { height: Ink.space-1; border-radius: self.height / 2; background: Ink.control; clip: true;
+                    accessible-role: progress-indicator; accessible-label: Locale.t(root.item.title); accessible-value: "\{root.percent}%";
+                    Rectangle { x: 0; width: parent.width * clamp(root.item.progress, 0, 1); border-radius: parent.height / 2; background: Ink.accent; } } }
             if root.item.state == StepState.failed: Caption { text: Locale.t(root.item.meta); min-height: self.preferred-height; min-width: 0; }
         }
         // The model can also come from a file of one's own instead of the download.
         if root.item.component == Component.dlssnr && !root.running && !root.confirming: VerticalLayout { alignment: center;
             Action { label: Locale.t("Choose file…"); icon: "folder"; kind: ActionKind.quiet; enabled: App.free; activate => { root.cancel-remove(); App.choose-model(); } }
         }
-        // While it runs: the download's speed over a "Show log" link, and a ring that fills with the step's progress,
-        // its percent inside (the size done would repeat it); without a percent yet, a short arc turns.
+        // While it runs: the download's speed over a "Show log" link.
         if root.running || (root.item.state == StepState.failed && root.has-log && !root.confirming): VerticalLayout {
             alignment: center; spacing: 2px;
             if root.running && root.item.rate != "": Text { text: root.item.rate; color: Ink.text; font-size: Ink.caption-size;
@@ -2676,7 +2662,6 @@ component StepRow inherits Rectangle {
             if root.has-log: HorizontalLayout { alignment: end;
                 TextLink { label: root.log-shown ? Locale.t("Hide log") : Locale.t("Show log"); activate => { root.toggle-log(); } } }
         }
-        if root.running: VerticalLayout { alignment: center; ProgressRing { value: root.item.progress; } }
         if root.confirming: VerticalLayout { alignment: center;
             Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; enabled: App.free; activate => { root.cancel-remove(); } }
         }
@@ -3619,6 +3604,7 @@ component UpdatesPage inherits ScrollView {
     property <bool> show-log: root.has-log && !root.hide-log;
     property <string> error: App.update-error != "" ? App.update-error : App.check-error;
     property <bool> failed: root.error != "";
+    property <string> advised: root.failed ? App.advised-command(root.error) : "";
     property <int> selected: -1;
     property <bool> restoring: root.history && root.selected >= 0 && root.selected < App.previous-builds.length;
     changed history => { if !root.history { root.selected = -1; } }
@@ -3703,6 +3689,7 @@ component UpdatesPage inherits ScrollView {
                         }
                     }
                 }
+                if root.advised != "": VerticalLayout { padding-left: Ink.space-8 + Ink.space-4; InstallCommand { command: root.advised; } }
                 if root.has-notes: HorizontalLayout {
                     padding-left: Ink.space-8 + Ink.space-4;
                     spacing: Ink.space-5;

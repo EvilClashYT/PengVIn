@@ -53,6 +53,8 @@ uvec2 sbuf_u2(Pairs d, uint off) { return load2(d.bytes, off, 0u, 8u); }
 #define sbuf_f1(d, off) uintBitsToFloat(sbuf_u1(d, off))
 #define sbuf_f2(d, off) uintBitsToFloat(sbuf_u2(d, off))
 #define sbuf_f4(d, off) uintBitsToFloat(sbuf_u4(d, off))
+// Three words where a buffer may end behind them: a load that runs past the end gives 0 for all of its words.
+#define sbuf_last3(d, off) vec4(uintBitsToFloat(sbuf_u3(d, off)), 0.0)
 #define buf_u1 sbuf_u1
 #define buf_u2 sbuf_u2
 #define buf_u3 sbuf_u3
@@ -74,8 +76,9 @@ uvec2 pair_u2(Pairs d, uint at, uint k) { return load2(d.bytes, at + k, 0u, 8u);
 #define next_f4(d, at, k, c) sbuf_f4(d, at)
 #define rec_u1(d, at, k) sbuf_u1(d, (at) + (k))
 #define rec_u2(d, at, k) uvec2(rec_u1(d, at, k), rec_u1(d, at, (k) + 4u))
-#define rec_u3(d, at, k) row_u4(d, at, k).xyz
-#define rec_u4(d, at, k) row_u4(d, at, k)
+// These records are 92 bytes long and start on four.
+#define rec_u3(d, at, k) load3((d).bytes, (at) + (k), 0u, 4u)
+#define rec_u4(d, at, k) load4((d).bytes, (at) + (k), 0u, 4u)
 
 uint fmt_u1(uvec3 d, uint idx) { return texelU(d, idx).x; }
 uint fmt_u1(uvec4 d, uint idx) { return load1(bytesOf(d, 4u), idx * 4u, 0u); }

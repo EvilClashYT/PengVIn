@@ -2419,10 +2419,24 @@ impl Card for VkCard {
             pSignalSemaphores: &self.clock,
         };
         let queue = self.queue.lock();
+        let began = pengvin_probe::raw_ns();
         let sent = super::sent::submit_sparse(&self.queue, waits, (self.clock, signal), || unsafe {
             (self.queue_bind_sparse)(*queue, 1, &info, VK_NULL_HANDLE)
         });
-        drop(queue);
+        if pengvin_probe::attached() {
+            let ended = pengvin_probe::raw_ns();
+            let submit = if sent == VK_SUCCESS {
+                let semaphores = waits.iter().map(|&(s, v)| (s, v, 0, false))
+                    .chain(std::iter::once((self.clock, signal, 0, true)));
+                super::probe::submitted(*queue, self.queue.family(), self.queue.index(), std::iter::empty(), semaphores, |_, _, _| {})
+            } else {
+                0
+            };
+            drop(queue);
+            super::probe::memory::sparse(began, ended, sent, submit, &pages);
+        } else {
+            drop(queue);
+        }
         if sent == VK_SUCCESS {
             Ok(())
         } else {

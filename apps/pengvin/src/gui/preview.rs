@@ -51,7 +51,7 @@ impl App {
         app.set_preview_trouble(s(trouble.unwrap_or_default()));
         let slower = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.slower_without.as_deref());
         app.set_driver_switch_slower(s(slower.unwrap_or_default()));
-        app.set_preview_undone(s((stage == Some(Stage::Switch)).then(nouveau::undone).flatten().unwrap_or_default()));
+        app.set_preview_undone(s(nouveau::undone(stage == Some(Stage::Switch)).unwrap_or_default()));
     }
 
     /// Once what the player asked to set up is built, the next step comes up by itself.
@@ -116,12 +116,14 @@ impl App {
         }
     }
 
+    fn firmware(&self) -> Option<Firmware> {
+        let state = self.state.borrow();
+        let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
+        Some(Firmware::of(&loaded.resolved.settings))
+    }
+
     fn accept_firmware(&self) {
-        let firmware = {
-            let state = self.state.borrow();
-            let Some(Ok(loaded)) = state.snapshot.as_ref().map(|snapshot| snapshot.loaded.as_ref()) else { return };
-            Firmware::of(&loaded.resolved.settings)
-        };
+        let Some(firmware) = self.firmware() else { return };
         match firmware.accept() {
             Ok(()) => self.preview(Stage::Setup),
             Err(error) => self.app().set_message(s(said(en("Couldn’t save the choice: {error}"), &[("error", &error.to_string())]))),
@@ -134,10 +136,11 @@ impl App {
             let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
             Some(Module::of(&loaded.resolved.settings))
         });
+        let firmware = self.firmware();
         match module {
             Some(None) => {}
-            Some(module) => self.ask_driver(move || nouveau::ask(module.as_ref(), building)),
-            None => self.ask_driver(|| nouveau::ask(None, || {})),
+            Some(module) => self.ask_driver(move || nouveau::ask(module.as_ref(), firmware.as_ref(), building)),
+            None => self.ask_driver(move || nouveau::ask(None, firmware.as_ref(), || {})),
         }
     }
 

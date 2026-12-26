@@ -54,6 +54,8 @@ const TPL_ACTION: u32 = 0x19dc391b;
 const FMT_BOOL_ON_OFF: u32 = 0x471b54f1;
 const FMT_FLOAT_STD: u32 = 0x0d2a5170;
 
+/// `parStructure` member hash for `PengItemHeader::title_hash` (+0x1c, 32-bit `atHashString`).
+const PROP_TITLE: u32 = 0xacec_22be;
 const PROP_ENABLED_VIS: u32 = 0x769b5cd3;
 const PROP_ENABLED: u32 = 0x654f7df1;
 const PROP_VALUE: u32 = 0xf4e53011;
@@ -199,6 +201,9 @@ pub(super) type PengIntItem = SettingItem<i32>;
 #[repr(C)]
 pub(super) struct PengActionItem {
     pub(super) hdr: PengItemHeader,
+    pub(super) has_path: u8,
+    _path_pad: [u8; 7],
+    saved_path: FwuiPath,
 }
 
 const _: () = {
@@ -213,6 +218,7 @@ const _: () = {
     assert!(std::mem::offset_of!(PengBoolItem, saved_path) == 0x78);
     assert!(std::mem::offset_of!(PengFloatItem, saved_path) == 0x88);
     assert!(std::mem::offset_of!(PengIntItem, saved_path) == 0x88);
+    assert!(std::mem::offset_of!(PengActionItem, saved_path) == 0x68);
 };
 
 #[inline]
@@ -254,7 +260,7 @@ unsafe extern "win64" fn drop_item<T>(this: *mut T, flags: u32) -> *mut T {
     this
 }
 
-/// Where a value row keeps the widget path it pushes to; action rows push none.
+/// Where a row keeps the widget path it pushes live updates to.
 unsafe fn binding<'a>(ptr: usize, kind: ItemKind) -> Option<(&'a mut u8, &'a mut FwuiPath)> {
     unsafe {
         match kind {
@@ -270,7 +276,10 @@ unsafe fn binding<'a>(ptr: usize, kind: ItemKind) -> Option<(&'a mut u8, &'a mut
                 let item = &mut *(ptr as *mut PengIntItem);
                 Some((&mut item.has_path, &mut item.saved_path))
             }
-            ItemKind::Action => None,
+            ItemKind::Action => {
+                let item = &mut *(ptr as *mut PengActionItem);
+                Some((&mut item.has_path, &mut item.saved_path))
+            }
         }
     }
 }
@@ -419,10 +428,32 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
 
 unsafe extern "win64" fn push_binding_action(this: *mut PengActionItem, path: usize) {
     unsafe {
+        bind_row(this as usize, ItemKind::Action, path);
         let item = &mut *this;
         let en = u8::from(item.hdr.state != 1);
         push_bool(&mut item.hdr.cached_vis, en, path, PROP_ENABLED_VIS);
         push_bool(&mut item.hdr.cached_enabled, en, path, PROP_ENABLED);
+    }
+}
+
+pub(super) unsafe fn push_action_title(ptr: usize, new_title_hash: u32) {
+    if ptr < 0x10000 {
+        return;
+    }
+    unsafe {
+        let item = &mut *(ptr as *mut PengActionItem);
+        if item.has_path != 0 {
+            item.saved_path.ptr = item.saved_path.data.as_ptr();
+            let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
+            push_int(
+                (&raw mut item.hdr.title_hash).cast::<i32>(),
+                new_title_hash as i32,
+                path_ptr,
+                PROP_TITLE,
+            );
+        } else {
+            item.hdr.title_hash = new_title_hash;
+        }
     }
 }
 
@@ -601,7 +632,12 @@ pub(super) fn action_item(
     if disabled_reason.is_none() {
         hdr.action_hash = action_hash;
     }
-    Box::into_raw(Box::new(PengActionItem { hdr })) as *mut u8
+    Box::into_raw(Box::new(PengActionItem {
+        hdr,
+        has_path: 0,
+        _path_pad: [0; 7],
+        saved_path: FwuiPath::default(),
+    })) as *mut u8
 }
 
 /// Why a graphics row is greyed out: a `--set` pins it, or it is the render scale and the upscaler in use is not

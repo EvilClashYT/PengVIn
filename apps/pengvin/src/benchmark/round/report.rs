@@ -272,8 +272,13 @@ fn fps(cell: &Cell) -> String {
     if cell.frames == 0 { "-".to_owned() } else { format!("{:.1}", (10_000.0 / cell.frame_ms.max(0.001)).floor() / 10.0) }
 }
 
+fn open_joins(cell: &Cell) -> Option<String> {
+    (cell.joins > 0).then(|| format!("ray hit jobs open: {}", cell.joins))
+}
+
 fn rates(cell: &Cell) -> String {
-    let query = format!("{} fps with frame timestamps", fps(cell));
+    let joins = open_joins(cell).map_or_else(String::new, |joins| format!(" ({joins})"));
+    let query = format!("{} fps with frame timestamps{joins}", fps(cell));
     let Some(free) = cell.free.as_ref() else { return query };
     if !free.clean() {
         return format!("{query}; no clean unclocked sample");
@@ -820,6 +825,7 @@ fn table(out: &mut String, round: &Round, cells: &[(&Cell, Judged)], raw: bool) 
             checks.push("the camera moved".to_owned());
         }
         checks.extend(scratch(cell.scratch));
+        checks.extend(open_joins(cell));
         let memory = cell.memory.unwrap_or_default();
         let _ = writeln!(
             out,
@@ -1425,6 +1431,7 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
             ("round.draws", cell.draws),
             ("round.builds", (cell.builds + cell.urgent) as f64),
             ("round.dropped", cell.dropped as f64),
+            ("round.joins", f64::from(cell.joins)),
             ("round.moved", f64::from(cell.moved_m)),
             ("round.turned", f64::from(cell.turned)),
         ] {

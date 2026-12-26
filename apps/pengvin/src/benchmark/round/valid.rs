@@ -60,6 +60,9 @@ pub(super) fn window(cell: &Cell) -> Judged {
         None if cell.builds + cell.urgent == 0 => {}
         None => judged.unsure.push("shaders may have been compiled meanwhile".to_owned()),
     }
+    if cell.joined > 0 {
+        judged.spoiled.push(format!("ray hit joins finished meanwhile: {}", cell.joined));
+    }
     if cell.compiling {
         judged.spoiled.push("shaders were still being compiled".to_owned());
     }

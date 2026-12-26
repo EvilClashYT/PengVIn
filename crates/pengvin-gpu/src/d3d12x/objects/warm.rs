@@ -188,6 +188,12 @@ pub(super) fn handoff(object: &Arc<StageObject>) {
 /// Set once, before the title's first ask, in a process whose warm-up is on: elsewhere (the
 /// precompile, or `warm_objects` off) nothing is held, so no ask is kept track of either.
 static WARMING: AtomicBool = AtomicBool::new(false);
+static SMART: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::d3d12x) fn smart() -> bool {
+    SMART.load(Ordering::Relaxed)
+}
+
 static ON_TRAIL: AtomicBool = AtomicBool::new(false);
 
 /// The objects the warm-up made that the title has not asked for yet: the registry holds them
@@ -795,6 +801,7 @@ fn keep_known(vk: &'static backend::VkBackend) {
 /// objects through the same path and must not list them.
 pub fn start(warm: bool, game: &Path, smart: bool) {
     let game = game.to_owned();
+    SMART.store(smart, Ordering::Relaxed);
     WARMING.store(warm, Ordering::Relaxed);
     *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted::default());
     if warm {
@@ -965,6 +972,10 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                 move || keep_known(vk),
             ) {
                 tracing::warn!(%why, "shader objects: no thread to keep the known ones in memory with");
+            }
+            if warm && backend::shader_target().nvk_ir {
+                crate::host_rt::warm_pipelines(vk.ctx);
+                crate::external::fog::warm(vk.ctx);
             }
             if nvk {
                 prefetch(|| super::super::kernels::warm(vk));

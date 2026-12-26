@@ -50,7 +50,12 @@ impl<const N: usize, L: std::borrow::Borrow<PipelineLayout<'static>>> Kernels<N,
             let layout = self.layout.borrow();
             let (words, label) = shader();
             super::warps::name(&words, label);
+            let started = std::time::Instant::now();
             let raw = layout.compute(&words)?;
+            let elapsed = started.elapsed();
+            if elapsed.as_millis() >= 100 {
+                tracing::warn!(label, ?elapsed, "slow compute pipeline creation");
+            }
             probe::ours(label, false, raw, true);
             Ok::<_, VkError>(Pipeline { ctx: layout.ctx, raw })
         })?;
@@ -96,6 +101,25 @@ impl Compute {
                 (dev.cmd_push_constants)(cmd, self.layout.raw, VK_SHADER_STAGE_COMPUTE_BIT, 0, size_of_val(constants) as u32, constants.as_ptr().cast());
             }
             (dev.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+        }
+    }
+
+    pub unsafe fn dispatch_indirect2(
+        &self,
+        cmd: VkCommandBuffer,
+        writes: &[VkWriteDescriptorSet],
+        constants: &[u32],
+        indirect: unsafe extern "system" fn(VkCommandBuffer, *const VkDispatchIndirect2Info),
+        info: &VkDispatchIndirect2Info,
+    ) {
+        let dev = &self.layout.ctx.dev;
+        unsafe {
+            (dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline);
+            self.layout.write(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, writes);
+            if !constants.is_empty() {
+                (dev.cmd_push_constants)(cmd, self.layout.raw, VK_SHADER_STAGE_COMPUTE_BIT, 0, size_of_val(constants) as u32, constants.as_ptr().cast());
+            }
+            indirect(cmd, info);
         }
     }
 }
@@ -148,5 +172,31 @@ impl<const I: usize, const B: usize, const W: usize, const S: usize> Storage<I, 
             pTexelBufferView: null(),
         }).collect();
         unsafe { self.0.dispatch(cmd, &writes, &constants, groups) };
+    }
+
+    pub unsafe fn dispatch_indirect2(
+        &self,
+        cmd: VkCommandBuffer,
+        views: [VkImageView; I],
+        buffers: [VkBuffer; B],
+        constants: [u32; W],
+        indirect: unsafe extern "system" fn(VkCommandBuffer, *const VkDispatchIndirect2Info),
+        info: &VkDispatchIndirect2Info,
+    ) {
+        let images = views.map(|view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL });
+        let buffers = buffers.map(|buffer| VkDescriptorBufferInfo { buffer, offset: 0, range: VK_WHOLE_SIZE });
+        let writes: SmallVec<[_; 6]> = (0..I + B).map(|n| VkWriteDescriptorSet {
+            sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            pNext: null(),
+            dstSet: VK_NULL_HANDLE,
+            dstBinding: n as u32,
+            dstArrayElement: 0,
+            descriptorCount: 1,
+            descriptorType: Self::kind(n),
+            pImageInfo: if n < I { &images[n] } else { null() },
+            pBufferInfo: if n < I { null() } else { &buffers[n - I] },
+            pTexelBufferView: null(),
+        }).collect();
+        unsafe { self.0.dispatch_indirect2(cmd, &writes, &constants, indirect, info) };
     }
 }

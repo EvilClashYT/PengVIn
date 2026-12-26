@@ -58,11 +58,22 @@ const MAP_TYPES: [(u64, &str); 3] = [
 const MAP_FILES_KEPT: u64 = 0x7c2_1ba4;
 const POOL_USED: u64 = 0x10;
 
+const AT_POOL_EMPTY: u64 = 0x4f3_fc13;
+const AT_POOL: u64 = 0x8f2_37c8;
+const AT_POOL_HEAD: u64 = 0x18;
+const AT_POOL_COUNT: u64 = 0x24;
+const AT_POOL_RETURNS: u64 = 0x8fc_0168;
+const AT_POOL_RETURNS_SIDE: u64 = 0x8fc_0170;
+const AT_POOL_RETURNED: u64 = 0x8fc_0178;
+
 const ASYNC_JOB_POOL_EXHAUSTED: u64 = 0x5_4a19;
 const ASYNC_JOB_POOLS: [(u64, &str); 2] = [
     (0x764_a8f0, "async jobs"),
     (0x98f_14e8, "async job fences"),
 ];
+
+const SCRIPT_TASK_POOL_REFUSED: [u64; 2] = [0x44f_2bbc, 0x44f_2c64];
+const SCRIPT_TASK_POOL: u64 = 0xab5_6668;
 
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
@@ -123,7 +134,9 @@ impl<'a> Title<'a> {
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
+        notes.extend(self.script_tasks());
         notes.extend(self.built());
+        notes.extend(self.at_pool());
         notes.extend(self.script(mod_archives));
         notes
     }
@@ -345,6 +358,27 @@ impl<'a> Title<'a> {
         Some(text)
     }
 
+    /// The title writes through a null entry at `AT_POOL_EMPTY` when its atMemoryPool has no free
+    /// entry. The list's head counts the entries taken in bits 17 to 33. An entry given back stays
+    /// taken until the title frees it: the title notes it in one of two lists, counting as it goes,
+    /// and each time it frees, it frees the other list and swaps them. Waiting are the entries noted
+    /// since the swap and those of the list not being filled. An entry given back among those of
+    /// other pools is not in these lists.
+    fn at_pool(&self) -> Option<String> {
+        let rip = self.frames.first()?.rip;
+        (self.offset(rip) == Some(AT_POOL_EMPTY)).then_some(())?;
+        let pool = self.memory.u64(self.base + AT_POOL, 0)?;
+        let used = self.memory.u64(pool, AT_POOL_HEAD)? >> 17 & 0x1_ffff;
+        let size = self.memory.u32(pool, AT_POOL_COUNT)?;
+        let other = u64::from(!self.memory.u32(self.base + AT_POOL_RETURNS_SIDE, 0)? & 1);
+        let kept = self.memory.u32(self.base + AT_POOL_RETURNS, other * 4)?;
+        let since = self.memory.u32(self.base + AT_POOL_RETURNED, 0)?;
+        let waiting = u64::from(kept) + u64::from(since);
+        Some(format!(
+            "In use: {used} of {size} atMemoryPool entries, {waiting} given back and not yet freed"
+        ))
+    }
+
     fn async_jobs(&self) -> Option<String> {
         let rip = self.frames.first()?.rip;
         (self.offset(rip) == Some(ASYNC_JOB_POOL_EXHAUSTED)).then_some(())?;
@@ -355,6 +389,21 @@ impl<'a> Title<'a> {
             let size = self.memory.u32(pool, POOL_COUNT)?;
             let sep = if i == 0 { "" } else { "," };
             let _ = write!(text, "{sep} {used} of {size} {name}");
+        }
+        Some(text)
+    }
+
+    /// The title stops at one of `SCRIPT_TASK_POOL_REFUSED` when the pool of script tasks has no place left, and
+    /// when it has no memory.
+    fn script_tasks(&self) -> Option<String> {
+        let at = self.offset(self.frames.first()?.rip)?;
+        SCRIPT_TASK_POOL_REFUSED.contains(&at).then_some(())?;
+        let pool = self.memory.u64(self.base + SCRIPT_TASK_POOL, 0)?;
+        let used = self.memory.u32(pool, POOL_USED)?;
+        let size = self.memory.u32(pool, POOL_COUNT)?;
+        let mut text = format!("In use: {used} of {size} script tasks");
+        if self.memory.u64(pool, 0)? == 0 {
+            text.push_str(", and the pool has no memory");
         }
         Some(text)
     }

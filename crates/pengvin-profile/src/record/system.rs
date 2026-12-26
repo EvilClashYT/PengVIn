@@ -38,6 +38,11 @@ fn memory_usage(text: &str) -> Option<u64> {
     number(text).map(|bytes| bytes >> 20)
 }
 
+fn memory_mib(text: &str, key: &str) -> Option<u64> {
+    let value = text.lines().find_map(|line| line.strip_prefix(key))?;
+    Some(value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()? >> 10)
+}
+
 fn io_read(text: &str) -> Option<u64> {
     Some(text.lines().filter_map(|line| field(line, "", "rbytes=")).sum())
 }
@@ -114,6 +119,12 @@ impl System {
             system.add(&named("vram used"), "bytes", gpu.join("mem_info_vram_used"), number);
             system.add(&named("vram total"), "bytes", gpu.join("mem_info_vram_total"), number);
         }
+        system.add("title process RSS", "MiB", PathBuf::from(format!("/proc/{pid}/status")), |s| memory_mib(s, "VmRSS:"));
+        // These are machine-wide host pages, including those of other GPU clients.
+        let mem = PathBuf::from("/proc/meminfo");
+        system.add("host available", "MiB", mem.clone(), |s| memory_mib(s, "MemAvailable:"));
+        system.add("host RAM assigned to GPU objects", "MiB", mem.clone(), |s| memory_mib(s, "GPUActive:"));
+        system.add("host RAM in reclaimable GPU pools", "MiB", mem, |s| memory_mib(s, "GPUReclaim:"));
         system.add("memory pressure", "µs stalled", PathBuf::from("/proc/pressure/memory"), pressure);
         system.add("io pressure", "µs stalled", PathBuf::from("/proc/pressure/io"), pressure);
         system.add("cpu pressure", "µs stalled", PathBuf::from("/proc/pressure/cpu"), pressure);
@@ -144,8 +155,14 @@ impl System {
     }
 
     pub fn sample(&mut self, at: u64) {
+        // Adjacent counters from the same file should describe the same instant.
+        let mut snapshot = None;
         for (key, source) in self.sources.iter_mut().enumerate() {
-            let value = std::fs::read_to_string(&source.path).ok().and_then(|text| (source.read)(&text));
+            let path = &source.path;
+            if !matches!(snapshot, Some((previous, _)) if previous == path) {
+                snapshot = Some((path, std::fs::read_to_string(path).ok()));
+            }
+            let value = snapshot.as_ref().and_then(|(_, text)| text.as_deref()).and_then(source.read);
             if value.is_some() && value != source.last {
                 source.last = value;
                 self.rows.row(&[at, key as u64, value.unwrap_or(0)], &[]);

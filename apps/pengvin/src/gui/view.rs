@@ -748,6 +748,29 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
+            Note::DamagedFiles(files, _) => match files.as_slice() {
+                [only] => {
+                    let name = only.rsplit('/').next().unwrap_or(only);
+                    checks.push(check(
+                        name,
+                        en("Damaged or incomplete. Restore it from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    ));
+                    continue;
+                }
+                many => {
+                    let mut item = check(
+                        en("Title files"),
+                        en("{count} files are damaged or incomplete. Restore them from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    );
+                    item.detail_value = s(many.len().to_string());
+                    checks.push(item);
+                    continue;
+                }
+            },
             Note::Bink(_) => ("Bink2Scarlett.dll", en("Not the original file. The title may not start."), CheckAction::None),
             Note::Runtime(dll, Some(version), _) => {
                 let detail = en(
@@ -864,7 +887,7 @@ fn card(bus: &Bus) -> CheckItem {
         };
         short.push(CheckPart { title: s(en("Resizable BAR off")), detail: s(detail), detail_value: SharedString::default(), mark: Mark::Note });
     }
-    if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
+    if short_of_lanes(bus).is_some() && let Some(lanes) = &lanes {
         let lanes_short = card_lanes(bus);
         let detail = if lanes_short.cause.is_empty() { en("Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.") } else { lanes_short.cause };
         short.push(CheckPart { title: s(lanes), detail: s(detail), detail_value: s(lanes_short.cause_value), mark: Mark::Note });
@@ -899,7 +922,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
-            Some(bus) if bus.narrowed.is_some() && !intended(bus) => en("PCIe lanes reduced"),
+            Some(bus) if short_of_lanes(bus).is_some() => en("PCIe lanes reduced"),
             _ => en("Ready to play"),
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
@@ -919,6 +942,12 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
 /// Whether a narrowed link is the one meant: the processor's lanes split between two graphics cards.
 fn intended(bus: &Bus) -> bool {
     bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
+}
+
+/// The lanes of a narrowed link worth a warning: not a meant one, nor one that still carries enough. Some cards
+/// with only eight lanes list sixteen.
+fn short_of_lanes(bus: &Bus) -> Option<(u32, u32)> {
+    bus.narrowed.filter(|_| !intended(bus) && !bus.link.as_ref().is_some_and(Link::plenty))
 }
 
 /// What PengVIn found about the card's lanes, for the notice's details.
@@ -982,8 +1011,7 @@ pub fn card_warning(snapshot: &Snapshot) -> CardNotice {
 }
 
 fn card_notice(bus: &Bus) -> CardNotice {
-    let narrowed = bus.narrowed.filter(|_| !intended(bus));
-    let plenty = bus.link.as_ref().is_some_and(Link::plenty);
+    let narrowed = short_of_lanes(bus);
     let cause = bus.link.as_ref().map(|link| &link.cause);
     let fix = || match cause {
         Some(Cause::Drive(_)) => en("Its lanes are split with an M.2 drive."),
@@ -1005,7 +1033,6 @@ fn card_notice(bus: &Bus) -> CardNotice {
         (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (true, Some(_)) => CardNotice { short: true, ..notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()) },
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
-        (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
         (false, Some(lanes)) => short(en("The card runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (false, None) => CardNotice::default(),
     }
@@ -1348,7 +1375,7 @@ pub fn step(status: &Status) -> StepItem {
 }
 
 /// A running step's text as `fetched` writes it, `Downloading Mesa · 45% · 23.40 MiB · 390.00 KiB/s`: the words
-/// for under its title, and its size and speed for beside its ring. The percent is the ring's.
+/// for under its title, and its size and speed. The percent comes from the step's progress.
 pub fn step_job(job: &str) -> (String, String, String) {
     let mut parts = job.split(" · ");
     let words = parts.next().unwrap_or_default().to_owned();

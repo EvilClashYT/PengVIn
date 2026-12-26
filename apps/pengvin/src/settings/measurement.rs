@@ -221,7 +221,6 @@ impl Settings {
                         | "title.affinity"
                         | "title.docked_power"
                         | "title.fast_simulation"
-                        | "title.fast_lighting"
                         | "run.precompile"
                         | "run.warm_objects"
                         | "driver.vulkan"

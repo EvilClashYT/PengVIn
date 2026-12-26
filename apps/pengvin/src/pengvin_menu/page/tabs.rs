@@ -178,13 +178,13 @@ static PLACED: &[Setting] = &[
         .locked(pacing_lock),
     toggle(SID_REFRESH_SLOTS, 0x5056_046b),
     list(SID_RAY_TRACING, 0x5056_0430, RayTracing::MENU)
-        .then(Then::Dependents),
+        .then(Then::Rebuild),
     toggle(ray_part::<0>(), 0x5056_0432)
-        .locked(rt_part_lock).then(Then::Dependents),
+        .locked(rt_part_lock).then(Then::Rebuild),
     toggle(ray_part::<1>(), 0x5056_0434)
-        .locked(rt_part_lock),
+        .locked(rt_part_lock).then(Then::Dependents),
     toggle(ray_part::<2>(), 0x5056_0436)
-        .locked(rt_part_lock).noted(shadows_note),
+        .locked(rt_part_lock).then(Then::Dependents).noted(shadows_note),
     list(SID_TEX_DETAIL, 0x5056_0407, TextureDetail::MENU),
     percent(SID_LOD, 0x5056_0419, config::LOD_STEPS),
     percent(SID_GRASS, 0x5056_043a, config::GRASS_STEPS),
@@ -962,14 +962,13 @@ fn filtered_reflections_lock() -> Option<u32> {
 
 /// Neither water row changes anything while the title's own filter, or Ray Reconstruction, writes the water.
 fn water_lock() -> Option<u32> {
-    if !rt_part_shown(0) {
-        return None;
-    }
     if reconstructs_rays() {
         return Some(H_DIS_RECONSTRUCTION);
     }
-    let regenerates = regeneration_offered() && draft::ray_regeneration();
-    let full = draft::full_reflections() || crate::settings::get().traces_full_ultra_lighting();
+    let mode = draft::ray_tracing_mode();
+    let regenerates = mode != RayTracing::Minimal && regeneration_offered() && draft::ray_regeneration();
+    let lit = crate::settings::get().picks_ultra_lighting() && !mode.disables_gi(draft::ray_traced(1));
+    let full = draft::traces_reflections() && (draft::full_reflections() || lit);
     (full && !regenerates).then_some(H_DIS_WATER_NEEDS_REGENERATION)
 }
 

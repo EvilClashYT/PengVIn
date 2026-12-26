@@ -7,7 +7,10 @@ use super::meet::{WORDS, halves};
 use super::mesh::Shapes;
 use super::{CONSTANT_STEPS, Refused, TABLE_STEPS, refuse};
 use crate::ir::builder::Builder;
-use crate::ir::numbered::{APART, AT_COHERENT, BUILTIN_WORKGROUP_INDEX, EXEC_MODE_JOINED_GROUPS, IMAGE_COHERENT, IN_HEAP, SCOPE_WAVE};
+use crate::ir::numbered::{
+    APART, AT_COHERENT, BUILTIN_WORKGROUP_INDEX, EXEC_MODE_JOINED_GROUPS, IMAGE_COHERENT, IN_HEAP, LOD_BIAS, LOD_GRADIENTS, LOD_IMPLICIT, LOD_LEVEL,
+    LOD_ZERO, SAMPLE_CLAMP, SAMPLE_COMPONENT_SHIFT, SAMPLE_GATHER, SAMPLE_LOD_SHIFT, SAMPLE_OFFSET, SAMPLE_SHADOW, SCOPE_WAVE,
+};
 use crate::ir::ops::*;
 use crate::spirv::indexed_abi::*;
 use crate::spirv::roots::{MOST_CONSTANT_BYTES, SET};
@@ -161,16 +164,6 @@ impl<'a> Emit<'a> {
         }
     }
 
-    fn users(&self, v: V) -> String {
-        let mut seen: Vec<String> = (0..self.f.insts.len())
-            .filter(|&k| self.live[k] && (self.f.insts[k].args.contains(&v) || self.f.insts[k].guard == Some(v)))
-            .map(|k| format!("{:?}", self.f.insts[k].op))
-            .collect();
-        seen.sort();
-        seen.dedup();
-        seen.join(" ")
-    }
-
     fn ty(&mut self, ty: Ty) -> u32 {
         match ty {
             Ty::None => self.b.ty_void(),
@@ -178,7 +171,6 @@ impl<'a> Emit<'a> {
             Ty::U32 => self.b.ty_u32(),
             Ty::F32 | Ty::Half => self.b.ty_f32(),
             Ty::U64 => self.b.ty_u64(),
-            Ty::F64 => self.b.ty_f64(),
             Ty::Words(1) => self.b.ty_u32(),
             Ty::Words(n) => {
                 let u = self.b.ty_u32();
@@ -501,17 +493,17 @@ impl<'a> Emit<'a> {
             }
             Op::Sample(how) => {
                 let lod = match how.lod {
-                    Lod::Implicit => 0,
-                    Lod::Bias => 1,
-                    Lod::Level => 2,
-                    Lod::Zero => 3,
-                    Lod::Gradients => 4,
+                    Lod::Implicit => LOD_IMPLICIT,
+                    Lod::Bias => LOD_BIAS,
+                    Lod::Level => LOD_LEVEL,
+                    Lod::Zero => LOD_ZERO,
+                    Lod::Gradients => LOD_GRADIENTS,
                 };
-                let mut word = u32::from(how.dim) | lod << 4 | u32::from(how.shadow) << 7;
+                let mut word = u32::from(how.dim) | lod << SAMPLE_LOD_SHIFT | u32::from(how.shadow) * SAMPLE_SHADOW;
                 if let Some(c) = how.gather {
-                    word |= 1 << 8 | u32::from(c) << 9;
+                    word |= SAMPLE_GATHER | u32::from(c) << SAMPLE_COMPONENT_SHIFT;
                 }
-                word |= u32::from(how.offset) << 11 | u32::from(how.clamp) << 12;
+                word |= u32::from(how.offset) * SAMPLE_OFFSET | u32::from(how.clamp) * SAMPLE_CLAMP;
                 let (place, handle) = self.shown(args[0], Some(args[1]))?;
                 let mut all = vec![word | place];
                 all.extend(handle);
@@ -1667,7 +1659,6 @@ impl<'a> Emit<'a> {
                 let made = self.t(code, two, &pairs);
                 self.b.define(OP_BITCAST, ty, id, &[made]);
             }
-            Op::PackUnorm8(_) => return refuse("a byte packed"),
             Op::IAdd => direct(self, OP_I_ADD),
             Op::ISub if self.opts.target.abs_as_select && ty_ == Ty::U32 && self.f.is(args[0], 0) => {
                 self.b.define(OP_S_NEGATE, ty, id, &[ids[1]]);
@@ -1714,7 +1705,6 @@ impl<'a> Emit<'a> {
             Op::BitCount => direct(self, OP_BIT_COUNT),
             Op::LowBit => ext(self, GLSL_FIND_I_LSB),
             Op::HighBit => ext(self, GLSL_FIND_U_MSB),
-            Op::HighBitSigned => ext(self, GLSL_FIND_S_MSB),
             Op::Reverse => direct(self, OP_BIT_REVERSE),
             Op::Carry => {
                 let sum = self.t(OP_I_ADD, u, &ids);
@@ -1754,9 +1744,6 @@ impl<'a> Emit<'a> {
             Op::Add64 => {
                 let more = self.t(OP_U_CONVERT, ty, &[ids[1]]);
                 self.b.define(OP_I_ADD, ty, id, &[ids[0], more]);
-            }
-            Op::Nonzero64 | Op::FAdd64 | Op::FMul64 | Op::Fma64 | Op::FToF64 | Op::F64ToF => {
-                return refuse("64-bit arithmetic");
             }
             Op::BAnd => direct(self, OP_LOGICAL_AND),
             Op::BOr => direct(self, OP_LOGICAL_OR),
@@ -2339,7 +2326,7 @@ impl<'a> Emit<'a> {
                 self.t(OP_F_MUL, f, &[m, two])
             }
             Op::CubeFace => {
-                let mut side = |s: &mut Self, v: u32, k: f32| {
+                let side = |s: &mut Self, v: u32, k: f32| {
                     let low = less(s, v);
                     let (p, q) = (s.kf(k), s.kf(k + 1.0));
                     s.t(OP_SELECT, f, &[low, q, p])
@@ -2557,7 +2544,6 @@ impl<'a> Emit<'a> {
                 let v = self.t(OP_COMPOSITE_EXTRACT, i, &[v, 0]);
                 self.t(OP_BITCAST, u, &[v])
             }
-            Input::PrimitiveId => return refuse("a primitive number"),
         })
     }
 }
