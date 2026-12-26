@@ -98,6 +98,8 @@ struct SavedChord {
 
 struct ActionState {
     hotkeys_path: PathBuf,
+    /// `hotkeys.toml` is there but did not read: it is moved aside just before the first write.
+    unread: bool,
     sealed: bool,
     next_id: ActionId,
     saved_actions: BTreeMap<String, SavedChord>,
@@ -118,11 +120,12 @@ impl ActionRegistry {
     /// Creates a registry backed by `<root>/.pengvin/hotkeys.toml`.
     pub(crate) fn new(root: &Path) -> Self {
         let hotkeys_path = root.join(".pengvin").join("hotkeys.toml");
-        let loaded = load_hotkeys_file(&hotkeys_path);
+        let (loaded, unread) = load_hotkeys_file(&hotkeys_path);
 
         Self {
             state: Mutex::new(ActionState {
                 hotkeys_path,
+                unread,
                 sealed: false,
                 next_id: 1,
                 saved_actions: loaded.actions,
@@ -296,7 +299,7 @@ impl ActionRegistry {
             pad: Some(Self::format_pad(info.pad)),
         };
         state.saved_actions.insert(key, saved);
-        persist_hotkeys(&state);
+        persist_hotkeys(&mut state);
         true
     }
 
@@ -311,20 +314,23 @@ impl ActionRegistry {
         entry.pad_gate = PadGate::Idle;
         let storage_key = action_storage_key(&entry.info.mod_id, &entry.info.action_id);
         state.saved_actions.remove(&storage_key);
-        persist_hotkeys(&state);
+        persist_hotkeys(&mut state);
         true
     }
 
-    /// Restores every registered action to its default chords and persists atomically.
+    /// Restores every registered action to its default chords and persists atomically. The saved
+    /// chords of a mod that is not loaded now stay: its actions are not registered.
     pub(crate) fn reset_defaults(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *state;
         for entry in &mut state.entries {
             entry.info.key = entry.info.default_key;
             entry.info.pad = entry.info.default_pad;
             entry.pad_gate = PadGate::Idle;
+            let storage_key = action_storage_key(&entry.info.mod_id, &entry.info.action_id);
+            state.saved_actions.remove(&storage_key);
         }
-        state.saved_actions.clear();
-        persist_hotkeys(&state);
+        persist_hotkeys(state);
     }
 
     pub(super) fn rows(
@@ -696,25 +702,48 @@ fn display_action_name(action: &RegisteredAction) -> String {
     format!("{} — {}", action.mod_id, action.label)
 }
 
-fn load_hotkeys_file(path: &Path) -> HotkeysFile {
+/// Moves a hotkeys file that did not read beside its name, so that writing the file anew does
+/// not overwrite it: to `hotkeys.toml.damaged`, or with the first number after it that is free,
+/// so that nothing there is replaced. `None` if it could not be moved.
+fn set_aside(path: &Path) -> Option<PathBuf> {
+    let named = std::iter::once(path.with_extension("toml.damaged"));
+    let numbered = (1u32..).map(|n| path.with_extension(format!("toml.damaged.{n}")));
+    let aside = named
+        .chain(numbered)
+        .find(|name| name.symlink_metadata().is_err())?;
+    fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// The saved chords, and whether a file is there that did not read.
+fn load_hotkeys_file(path: &Path) -> (HotkeysFile, bool) {
     let raw = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HotkeysFile::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (HotkeysFile::default(), false);
+        }
         Err(why) => {
             tracing::warn!(path = %path.display(), %why, "mods: could not read hotkeys.toml; using defaults");
-            return HotkeysFile::default();
+            return (HotkeysFile::default(), true);
         }
     };
     match toml::from_str::<HotkeysFile>(&raw) {
-        Ok(file) => file,
+        Ok(file) => (file, false),
         Err(why) => {
             tracing::warn!(path = %path.display(), %why, "mods: malformed hotkeys.toml; using defaults");
-            HotkeysFile::default()
+            (HotkeysFile::default(), true)
         }
     }
 }
 
-fn persist_hotkeys(state: &ActionState) {
+fn persist_hotkeys(state: &mut ActionState) {
+    if std::mem::take(&mut state.unread) {
+        let aside = set_aside(&state.hotkeys_path);
+        tracing::warn!(
+            path = %state.hotkeys_path.display(),
+            ?aside,
+            "mods: hotkeys.toml did not read and is written anew; aside is where the old file went"
+        );
+    }
     let file = HotkeysFile {
         actions: state.saved_actions.clone(),
     };

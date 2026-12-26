@@ -10,6 +10,7 @@ mod layout;
 mod load;
 mod mod_layer;
 mod model;
+pub mod save_picker;
 mod overlay;
 mod overlay_worker;
 pub(crate) mod paint;
@@ -29,7 +30,7 @@ pub(crate) use mod_layer::{Controls, ModOverlay};
 pub use pengvin_canvas::{ModCanvas, ModFrame};
 
 pub use pengvin_core::hud::Corner;
-use pengvin_core::hud::Level;
+use pengvin_core::hud::{Across, Level};
 use pengvin_mod::overlay::Overlay;
 
 use crate::vk::context::{VkBufferAlloc, VkContext};
@@ -146,20 +147,28 @@ impl Appearance {
         let offset = (margin * scale).floor();
         let width = (width * scale).floor().clamp(1.0, w - offset);
         let height = (height * scale).floor().clamp(1.0, h - offset);
-        let left = if self.look.corner.right() { w - offset - width } else { offset };
+        let left = match self.look.corner.across() {
+            Across::Left => offset,
+            Across::Middle => ((w - width) / 2.0).floor(),
+            Across::Right => w - offset - width,
+        };
         let top = if self.look.corner.bottom() { h - offset - height } else { offset };
         [left / w, top / h, (left + width) / w, (top + height) / h]
     }
 }
 
-/// Where a `size` panel's top-left texel sits on an `output` picture, `margin` in from `corner`; `None` when the
-/// picture cannot hold the panel and its margin.
+/// Where a `size` panel's top-left texel sits on an `output` picture: `margin` in from the edges `corner` names,
+/// or halfway across for a middle one; `None` when the picture cannot hold the panel and its margin.
 fn corner_offset(corner: Corner, margin: u32, size: VkExtent2D, output: (u32, u32)) -> Option<(u32, u32)> {
-    let left = |room: u32, length: u32, far: bool| {
-        let rest = room.checked_sub(length)?.checked_sub(margin)?;
-        Some(if far { rest } else { margin })
+    // What the picture has left beside the panel and its margin.
+    let spare = |room: u32, length: u32| room.checked_sub(length)?.checked_sub(margin);
+    let (wide, tall) = (spare(output.0, size.width)?, spare(output.1, size.height)?);
+    let left = match corner.across() {
+        Across::Left => margin,
+        Across::Middle => (output.0 - size.width) / 2,
+        Across::Right => wide,
     };
-    Some((left(output.0, size.width, corner.right())?, left(output.1, size.height, corner.bottom())?))
+    Some((left, if corner.bottom() { tall } else { margin }))
 }
 
 #[derive(Clone, Copy)]
@@ -384,7 +393,7 @@ impl HeldPanels {
     }
 }
 
-/// Performance panels follow a corner.
+/// Performance panels follow `display.perf_hud_corner`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     Corner { corner: Corner, margin: u32 },
@@ -415,7 +424,7 @@ struct Painted {
     regions: Option<Arc<[VkBufferImageCopy2]>>,
 }
 
-/// Where the panel's corner sits from the picture's, in pixels.
+/// How far in from the picture's edges the panel sits, in pixels.
 fn panel_margin(layout_scale: f32) -> u32 {
     (24.0 * layout_scale).round() as u32
 }

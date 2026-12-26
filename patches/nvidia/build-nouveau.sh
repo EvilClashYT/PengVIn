@@ -5,7 +5,7 @@ src=$(realpath -e "${1:?linux source tree}")
 out=${2:?output .ko path}
 headers=$(realpath -e "${3:-/lib/modules/$(uname -r)/build}")
 here=$(realpath -e "$(dirname "$0")")
-patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory,-ram-in-l2,-evict,-own-room,-flush,-finished,-zcull,-ring,-falcon-dma,-explicit-flips}.patch)
+patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory,-ram-in-l2,-evict,-own-room,-flush,-finished,-zcull,-ring,-falcon-dma,-explicit-flips,-window-lut}.patch)
 # The launcher reads this from the running module, to tell whether it is made of the same patches as its own. Only what
 # changes the module counts, so a change to this script asks nobody to build it again.
 version=$(sha256sum "$here/nouveau.sed" "${patches[@]}" | cut -c-64 | LC_ALL=C sort | sha256sum | cut -c-64)${5:+-$5}
@@ -15,7 +15,10 @@ case ${5:-} in
             'Use a separate module and boot entry. Keep the standard Nouveau build available.' >&2
         patches+=("$here/ad103-hdmi.patch")
         ;;
-    gb206-r580) patches+=("$here/gb206-r580.patch") ;;
+    gb206-r580)
+        patches+=("$here/gb206-r580.patch")
+        version+=-$(sha256sum <"$here/gb206-r580.patch" | cut -c-64)
+        ;;
     queued-moves) patches+=("$here/nouveau-moves.patch") ;;
     "") ;;
     *) printf 'unknown Nouveau profile: %s\n' "$5" >&2; exit 2 ;;

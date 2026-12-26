@@ -1,6 +1,7 @@
 use pengvin_gpu::frame::{Capture, DisplayState, FrameContext, Notice, Panels, Session};
 use pengvin_gpu::hud::{FrameInput, OverlayDraw};
 use rico::keyboard_events as keys;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use pengvin_game::{render_phases, resolution::{Scaling, Upscaler}};
 use pengvin_runtime::{mods, route::scene::{MARKS, PHOTOS, SHOTS}, script_hook};
@@ -25,7 +26,21 @@ fn hud_inset(width: u32, height: u32) -> Option<i32> {
     (!in_menu).then_some(inset)
 }
 
+/// Whether the player is still to be told that the card runs an older Nouveau module.
+pub static OLD_MODULE: AtomicBool = AtomicBool::new(false);
+
+/// In two messages, because each is cut off after one line, and only once the start screen no longer covers them.
+fn say_module_is_old() {
+    if OLD_MODULE.load(Ordering::Relaxed) && pengvin_gpu::splash::closed() {
+        OLD_MODULE.store(false, Ordering::Relaxed);
+        for line in ["Your NVIDIA driver needs an update.", "Open the PengVIn launcher to update it."] {
+            mods::notice(line, 15_000);
+        }
+    }
+}
+
 fn input(extent: Option<(u32, u32)>) -> FrameContext {
+    say_module_is_old();
     let capture = SHOTS.wanted().map(|(turn, path)| Capture {
         path, turn, complete: |turn, result| SHOTS.taken(turn, result),
     }).or_else(|| PHOTOS.wanted().map(|(turn, path)| Capture {
@@ -66,7 +81,10 @@ fn controls() -> Option<OverlayDraw> {
         None => "Scroll to adjust pressure".to_owned(),
     });
     let console = pengvin_core::console_overlay::view();
-    if partial.is_none() && hint.is_none() && console.is_none() {
+    let saves = pengvin_core::save_picker::view();
+    // The picker's text is let go on the first frame after it closed.
+    let saves_closed = saves.is_none() && pengvin_gpu::hud::save_picker::holds_text();
+    if partial.is_none() && hint.is_none() && console.is_none() && saves.is_none() && !saves_closed {
         return None;
     }
     Some(Arc::new(move |surface| {
@@ -75,6 +93,11 @@ fn controls() -> Option<OverlayDraw> {
         }
         // Last, over the partial press panel.
         if let Some(view) = &console { pengvin_gpu::hud::console::draw(surface, view); }
+        match &saves {
+            Some(view) => pengvin_gpu::hud::save_picker::draw(surface, view),
+            None if saves_closed => pengvin_gpu::hud::save_picker::forget(surface),
+            None => {}
+        }
     }))
 }
 

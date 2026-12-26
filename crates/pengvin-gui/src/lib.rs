@@ -46,6 +46,12 @@ pub fn pick_save_file(title: &str, name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).set_file_name(name).save_file()
 }
 
+/// Puts `text` in the clipboard without showing it anywhere first.
+pub fn copy(window: &slint::Window, text: &str) {
+    let context = i_slint_core::window::WindowInner::from_pub(window).context();
+    context.platform().set_clipboard_text(text, slint::platform::Clipboard::DefaultClipboard);
+}
+
 struct Platform {
     surface: Rc<MinimalSoftwareWindow>,
     clipboard: Rc<RefCell<String>>,

@@ -95,7 +95,9 @@ pub(super) fn compiler_profile(hash: &mut blake3::Hasher, target: &pengvin_shade
     target.hash(&mut Blake3Feed(hash));
     hash.update(&super::c2::shader_key());
     hash.update(&super::pro_shadows::shader_key());
+    hash.update(&super::raindrops::shader_key());
     hash.update(&super::sun_rays::shader_key());
+    hash.update(&super::cloud_detail::shader_key());
     hash.update(&pengvin_shader::hit_sun::shader_key());
     hash.update(&[u8::from(crate::external::raw::offered())]);
     if let Some(card) = pengvin_core::gpu::nvidia::plan() {
@@ -2314,15 +2316,10 @@ fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl
 /// written to the object store on a compiler worker, so the next start finds it as `Binary`.
 /// The precompile cannot rebuild these: they come from programs it has no source for (#1576).
 fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
-    let Some((phase, position)) = super::objects::warm::observe(variant) else {
+    let waits = stages.iter().map(|s| (*s.object.key(), s.took.as_micros() as u64));
+    let Some(observed) = super::objects::warm::observe(variant, waits) else {
         return;
     };
-    let objects: Vec<_> = stages.iter().map(|s| *s.object.key()).collect();
-    let mut waits: Vec<_> = stages
-        .iter()
-        .map(|s| (*s.object.key(), s.took.as_micros() as u64))
-        .collect();
-    waits.push((variant, waits.iter().map(|(_, us)| us).sum()));
     let keep: Vec<MadeStage> = stages
         .iter()
         .filter(|stage| stage.object.unstored() && kept_after_title(stage.made))
@@ -2335,8 +2332,9 @@ fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
         if let Err(why) = store_objects(vk, &keep) {
             tracing::warn!(%why, "a stage the title's thread made was not stored: the next start makes it again");
         } else if let Some(catalog) = &vk.object_store.catalog {
+            let objects: Vec<_> = observed.stages.iter().map(|(key, _)| *key).collect();
             catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
-            catalog.learn(phase, position, &waits);
+            catalog.learn(&variant, &observed);
         }
     });
 }
@@ -3072,6 +3070,7 @@ const COUNTS_LIGHT_DRAWS: u32 = 0x45c8_3551;
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     super::pro_shadows::apply(&mut cs);
     super::sun_rays::apply(&mut cs);
+    super::sun_levels::apply(&mut cs);
     super::c2::classify(&mut cs.code);
     let (threads, sgprs) = match &cs.io {
         StageIo::Cs(io) | StageIo::As(native::AmplificationIo { cs: io, .. }) => (io.threads, io.user_sgprs()),
@@ -3169,6 +3168,11 @@ impl<'a> Linked<'a> {
         if std::mem::take(&mut target.recode) {
             self.key = self.recipe.translation();
         }
+    }
+
+    fn use_title(&mut self) {
+        self.recipe.use_title();
+        self.key = self.recipe.translation();
     }
 
     fn stream(&mut self) {
@@ -3488,9 +3492,14 @@ impl<'a> Staging<'a> {
     }
 
     fn split_steps(&mut self) {
-        let Some(mesh) = self.staged.iter().find(|s| s.recipe.stage == HwStage::Ms).map(|s| &s.recipe) else { return };
+        let Some(linked) = self.staged.iter_mut().find(|s| s.recipe.stage == HwStage::Ms) else { return };
+        let mesh = &linked.recipe;
         let Program::Native(module) = &mesh.program else { return };
         let Some(steps) = super::native::steps(module, &mesh.code, &mesh.options) else { return };
+        if ![module, &steps[0], &steps[1]].iter().all(|m| m.compiles(&mesh.options)) {
+            linked.use_title();
+            return;
+        }
         let made = steps.map(|step| {
             let mut recipe = another(mesh);
             recipe.program = Program::Native(step);
@@ -3952,6 +3961,22 @@ pub(super) fn flush_outputs() {
             queue.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&bytes);
         }
     }
+}
+
+pub(super) fn try_flush_outputs() -> bool {
+    let Some(dir) = OUTPUT_DIR.get() else { return true };
+    let files = [(&NEW_OUTPUTS, MASKS, MASK_MAGIC, MASK_RECORD), (&NEW_RECODES, RECODED, RECODED_MAGIC, RECODED_RECORD)];
+    let mut all_flushed = true;
+    for (queue, name, magic, record) in files {
+        let bytes = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
+        if !bytes.is_empty() && super::object_store::ObjectStore::keeps()
+            && !super::first_use::try_append_fixed(dir, name, magic, record, &bytes)
+        {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&bytes);
+            all_flushed = false;
+        }
+    }
+    all_flushed
 }
 
 fn output_masks(key: [u8; 32]) -> OutputCell {

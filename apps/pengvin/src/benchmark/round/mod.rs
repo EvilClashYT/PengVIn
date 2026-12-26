@@ -79,6 +79,8 @@ pub(crate) struct Cell {
     pub dropped: u64,
     pub moved_m: f32,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub away_m: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub walked_m: Option<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub still_ms: Option<f64>,
@@ -206,6 +208,8 @@ pub(crate) struct Passes {
     pub gpu_ms: Option<f64>,
     pub lost: u32,
     pub full: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub away_m: Option<f32>,
     pub rows: Vec<Pass>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub(super) evidence: Option<limits::Evidence>,

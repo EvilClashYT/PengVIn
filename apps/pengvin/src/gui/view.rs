@@ -749,10 +749,48 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
             Note::Bink(_) => ("Bink2Scarlett.dll", en("Not the original file. The title may not start."), CheckAction::None),
+            Note::Runtime(dll, Some(version), _) => {
+                let detail = en(
+                    "Version {version}, not the title’s own. Restore it from the original files.",
+                );
+                let mut item = check(*dll, detail.to_owned(), Mark::Note, CheckAction::None);
+                item.detail_value = s(version);
+                checks.push(item);
+                continue;
+            }
+            Note::Runtime(dll, None, _) => (
+                *dll,
+                en("Not the original file. The title may not start."),
+                CheckAction::None,
+            ),
             Note::Controller(pad) => {
                 let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(&pad.off);
                 item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
+            Note::DualSenseHid => (en("Controller access"), note.message(), CheckAction::None),
+            Note::DualSenseEncoder => ("Opus", note.message(), CheckAction::None),
+            Note::DualSenseOpus => {
+                use setup::tool::OpusInstall;
+                let (detail, command) = match setup::tool::opus() {
+                    OpusInstall::Host(command) => {
+                        (en("Install Opus for DualSense Bluetooth audio and haptics."), command.to_owned())
+                    }
+                    OpusInstall::Container(command) => match install::distrobox_command(command) {
+                        Some(command) => (en("Run this on the host for DualSense Bluetooth audio and haptics."), command),
+                        None => (en("Run this inside PengVIn's container for DualSense Bluetooth audio and haptics."), command.to_owned()),
+                    },
+                    OpusInstall::Image => {
+                        (en("Run PengVIn in a Distrobox with libopus.so.0 for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                    OpusInstall::Unknown => {
+                        (en("Install libopus.so.0 where PengVIn runs for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                };
+                let mut item = check("Opus", detail.to_owned(), Mark::Note, CheckAction::None);
+                item.command = s(command);
                 checks.push(item);
                 continue;
             }
@@ -925,6 +963,8 @@ pub struct CardNotice {
     pub lanes: String,
     pub max: String,
     pub fix: &'static str,
+    /// It says the card is short of lanes, so its Details can explain them.
+    pub short: bool,
 }
 
 impl CardNotice {
@@ -959,11 +999,11 @@ fn card_notice(bus: &Bus) -> CardNotice {
         _ => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."),
     };
     let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
-    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix() };
+    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix(), short: true };
     match (bus.rebar() == Some(false), narrowed) {
         (true, None) if !bus.bar_grows() => notice(en("This card has no Resizable BAR: the title may run poorly"), ""),
         (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
-        (true, Some(_)) => notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()),
+        (true, Some(_)) => CardNotice { short: true, ..notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()) },
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
         (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
         (false, Some(lanes)) => short(en("The card runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
@@ -1368,6 +1408,7 @@ pub fn log_item(file: &logs::File) -> LogItem {
         path: s(file.path.to_string_lossy()),
         when: s(format!("{} · {}", ago(file.modified), bytes(file.size))),
         live: false,
+        large: file.size > logs::COPIED,
     }
 }
 
@@ -1377,5 +1418,6 @@ pub fn live_item() -> LogItem {
         path: s(""),
         when: s(en("running")),
         live: true,
+        large: false,
     }
 }

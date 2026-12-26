@@ -3,9 +3,10 @@ use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 
 use super::report::{self, Output, Trigger};
 
@@ -128,6 +129,11 @@ impl Kind {
         )
     }
 
+    /// A DualSense or DualSense Edge: the pads with adaptive triggers, a speaker and actuators.
+    pub fn is_dualsense(self) -> bool {
+        matches!(self, Kind::DualSense | Kind::DualSenseEdge)
+    }
+
     /// Whether the pad takes rumble as a raw HID output report written to its hidraw node when its
     /// evdev interface exposes no `EV_FF`.
     pub fn has_hid_rumble(self) -> bool {
@@ -168,6 +174,15 @@ impl Found {
 
     pub fn is_usb(&self) -> bool {
         self.bus == BUS_USB
+    }
+
+    pub fn is_bluetooth(&self) -> bool {
+        self.bus == BUS_BLUETOOTH
+    }
+
+    /// Made by a program, such as a remapper: no driver is behind it.
+    pub fn is_virtual(&self) -> bool {
+        self.driver.is_empty()
     }
 
     pub fn same_device(&self, other: &Found) -> bool {
@@ -466,6 +481,15 @@ fn has_bit(bits: &str, code: u16) -> bool {
     usize::from_str_radix(word, 16).is_ok_and(|w| w & (1 << (usize::from(code) % WORD)) != 0)
 }
 
+/// Audio writes packets and reads the headphone jack on the same descriptor.
+fn open_audio_node(node: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(node)
+}
+
 pub fn access_problem(found: &Found) -> Option<String> {
     if found.kind == Kind::SteamController2026 && found.driver == "hid-steam" {
         let available = found.hidraw.as_ref().is_some_and(|node| {
@@ -494,6 +518,14 @@ pub fn access_problem(found: &Found) -> Option<String> {
         .hidraw
         .as_ref()
         .filter(|_| found.kind.has_sony_outputs())?;
+    if found.kind.is_dualsense() {
+        return open_audio_node(node).err().map(|error| {
+            format!(
+                "cannot open {} for reading and writing: {error} (install the DualSense udev rule, 70-dualsense.rules)",
+                node.display()
+            )
+        });
+    }
     match OpenOptions::new().write(true).open(node) {
         Ok(_) => None,
         Err(error) => Some(format!(
@@ -948,34 +980,340 @@ fn output_report(kind: Kind, bus: u16, seq: u8, out: &Output) -> io::Result<Vec<
     })
 }
 
-static HELD_TRIGGERS: Mutex<Vec<(RawFd, Kind, u16, u8)>> = Mutex::new(Vec::new());
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-fn hold_triggers(fd: RawFd, effect: Option<(Kind, u16, u8)>) {
-    let mut held = HELD_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|&(open, ..)| open != fd);
-    if let Some((kind, bus, seq)) = effect {
-        held.push((fd, kind, bus, seq));
-        drop(held);
-        crate::sys::ensure_exit_flush();
+/// The lock, unless it is still held at `deadline`. The title can end on the very thread that holds
+/// it.
+fn lock_by<T>(mutex: &Mutex<T>, deadline: std::time::Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
 
+/// Sends one HID report whole. The rest of a short write would reach the pad as a report of its
+/// own.
+pub(super) fn write_report(mut hid: &File, report: &[u8]) -> io::Result<()> {
+    let written = loop {
+        match hid.write(report) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            written => break written?,
+        }
+    };
+    if written != report.len() {
+        return Err(io::Error::other("incomplete DualSense report"));
+    }
+    Ok(())
+}
+
+/// What everything that writes to one Sony pad shares: its light bar and trigger worker, its audio
+/// worker and the end of the title.
+#[derive(Debug)]
+pub(super) struct OutputShared {
+    /// Confirmed by the kernel for the open node, not only by an earlier scan of its path.
+    kind: Kind,
+    bus: u16,
+    /// Held through each report, so the pad gets them in the order they were numbered.
+    turn: Mutex<Turn>,
+    /// The title is ending: the triggers are freed for good.
+    ending: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Turn {
+    /// The number of the next Bluetooth report, 0 to 15. The pad sees one sequence, whoever writes.
+    number: u8,
+    /// Where to free the triggers, while an effect may be on them.
+    held: Option<Arc<File>>,
+}
+
+impl Turn {
+    /// Sends one numbered report. Its number is used up only once the whole report is taken.
+    fn send(&mut self, hid: &File, report: &[u8]) -> io::Result<()> {
+        write_report(hid, report)?;
+        self.number = (self.number + 1) & 0x0f;
+        Ok(())
+    }
+}
+
+impl OutputShared {
+    /// Only a DualSense has triggers to keep free. A DualShock 4 goes on as before.
+    fn ended(&self) -> bool {
+        self.kind.is_dualsense() && self.ending.load(Ordering::SeqCst)
+    }
+
+    /// Runs `report` in its turn, or not at all (`None`) once the title is ending. A report that
+    /// was under way then, whatever it was and however it went, is followed by the release: the end
+    /// may not have waited for it.
+    fn unless_ended(
+        &self,
+        turn: &mut Turn,
+        report: impl FnOnce(&mut Turn) -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        let sent = (!self.ended()).then(|| report(turn));
+        if self.ended() {
+            self.free(turn);
+        }
+        sent
+    }
+
+    fn write(&self, turn: &mut Turn, hid: &File, out: &Output) -> io::Result<()> {
+        let bytes = output_report(self.kind, self.bus, turn.number, out)?;
+        if self.kind.is_dualsense() && self.bus == BUS_BLUETOOTH {
+            turn.send(hid, &bytes)
+        } else {
+            write_report(hid, &bytes)
+        }
+    }
+
+    /// Frees the triggers if an effect may be on them. The pad plays its last one until it is told
+    /// to stop.
+    fn free(&self, turn: &mut Turn) {
+        let free = Output { triggers: [Some(Trigger::Off); 2], ..Output::default() };
+        if let Some(hid) = turn.held.clone()
+            && self.write(turn, &hid, &free).is_ok()
+        {
+            turn.held = None;
+        }
+    }
+
+    /// Frees the triggers in this pad's turn, if it comes by `deadline`.
+    fn free_by(&self, deadline: std::time::Instant) {
+        if let Some(mut turn) = lock_by(&self.turn, deadline) {
+            self.free(&mut turn);
+        }
+    }
+
+    /// Numbers and sends one Bluetooth audio packet. Audio never waits for another report: it gets
+    /// `WouldBlock` and may try the same packet again.
+    pub(super) fn send_audio(&self, hid: &File, packet: &mut [u8]) -> io::Result<()> {
+        let mut turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        let sent = self.unless_ended(&mut turn, |turn| {
+            packet[1] = turn.number << 4;
+            let end = packet.len() - 4;
+            let crc = report::crc32(&[&[0xa2], &packet[..end]]);
+            packet[end..].copy_from_slice(&crc.to_le_bytes());
+            turn.send(hid, packet)
+        });
+        sent.unwrap_or_else(|| Err(io::Error::other("the title is ending")))
+    }
+}
+
+/// Tells the connections of pads apart: a pad's node is made when it connects, and a new one when
+/// it does again.
+pub(super) type Connection = (u64, u64);
+
+pub(super) fn connection(node: &File) -> io::Result<Connection> {
+    let node = node.metadata()?;
+    Ok((node.dev(), node.ino()))
+}
+
+/// One connection of a pad, by the node it is read from. Another pad can get the name later, but
+/// never that node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plugged {
+    event: PathBuf,
+    node: Option<Connection>,
+}
+
+impl Plugged {
+    /// The pad whose node has the name `event` now.
+    pub fn at(event: &Path) -> Self {
+        let node = fs::metadata(event).ok();
+        Self {
+            event: event.to_owned(),
+            node: node.map(|node| (node.dev(), node.ino())),
+        }
+    }
+
+    /// Whether the pad is still connected. If so, no other pad can have had its names since. One
+    /// whose node was missing when it was looked at cannot be told from another, so it never counts
+    /// as connected.
+    pub fn still(&self) -> bool {
+        self.node.is_some() && *self == Self::at(&self.event)
+    }
+}
+
+/// The Sony pads open for output, each under its open node. The kernel gives that node to no other
+/// pad while it is open.
+struct Outputs {
+    pads: Vec<(Connection, Weak<OutputShared>)>,
+    /// The title is ending, for pads opened from now on.
+    ending: bool,
+}
+
+/// Held to look a pad up or list it, never while a pad is waited for or written to.
+static OUTPUTS: Mutex<Outputs> = Mutex::new(Outputs {
+    pads: Vec::new(),
+    ending: false,
+});
+
+/// What all descriptors open on `hid`'s node share. It goes with the last of them.
+///
+/// The node must still be the pad that was `found`. Its path can have gone to another one since,
+/// and that one's worker trusts what is listed here, so nothing is listed before the kernel has
+/// confirmed it.
+fn share(hid: &File, found: &Found) -> io::Result<Arc<OutputShared>> {
+    const HIDIOCGRAWINFO: u64 = 0x8008_4803;
+    let mut id = [0u16; 4];
+    // SAFETY: HIDIOCGRAWINFO writes the 8 bytes `id` holds.
+    if unsafe { libc::ioctl(hid.as_raw_fd(), HIDIOCGRAWINFO, id.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if id != [found.bus, 0, found.vendor, found.product] {
+        return Err(io::Error::other(
+            "another device has the controller's HID node",
+        ));
+    }
+    let node = connection(hid)?;
+    let mut outputs = lock(&OUTPUTS);
+    outputs.pads.retain(|(_, pad)| pad.strong_count() != 0);
+    let listed = outputs.pads.iter().find(|(open, _)| *open == node);
+    if let Some(shared) = listed.and_then(|(_, shared)| shared.upgrade()) {
+        return Ok(shared);
+    }
+    let shared = Arc::new(OutputShared {
+        kind: Kind::of(found.vendor, found.product),
+        bus: found.bus,
+        turn: Mutex::default(),
+        ending: AtomicBool::new(outputs.ending),
+    });
+    outputs.pads.push((node, Arc::downgrade(&shared)));
+    Ok(shared)
+}
+
+/// A DualSense's node for audio, with what it shares with the pad's light bar and triggers.
+pub(super) fn open_audio(found: &Found) -> io::Result<(Arc<OutputShared>, File)> {
+    let node = found
+        .hidraw
+        .as_deref()
+        .ok_or_else(|| io::Error::other("no DualSense HID path"))?;
+    let hid = open_audio_node(node)?;
+    let shared = share(&hid, found)?;
+    if !shared.kind.is_dualsense() || !matches!(shared.bus, BUS_USB | BUS_BLUETOOTH) {
+        return Err(io::Error::other("no DualSense on USB or Bluetooth"));
+    }
+    Ok((shared, hid))
+}
+
+/// How long the title's end waits for its pads, all together.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Frees the triggers of every pad as the last thing they are told. A report on its way goes first,
+/// and later ones find `ending`. One that is still on its way at the deadline finds it too and
+/// frees the triggers itself, if the process is still there by then.
 pub(crate) fn free_held_triggers() {
-    let mut held = HELD_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
-    let free = Output { triggers: [Some(Trigger::Off); 2], ..Output::default() };
-    for (fd, kind, bus, seq) in held.drain(..) {
-        if let Ok(report) = output_report(kind, bus, seq, &free) {
-            // SAFETY: `Pad::drop` takes `fd` out of the locked list before its file closes, so it is open here.
-            unsafe { libc::write(fd, report.as_ptr().cast(), report.len()) };
+    let deadline = std::time::Instant::now() + EXIT_WAIT;
+    let mut pads: Vec<_> = {
+        let Some(mut outputs) = lock_by(&OUTPUTS, deadline) else {
+            return;
+        };
+        outputs.ending = true;
+        let listed = outputs.pads.iter();
+        listed.filter_map(|(_, shared)| shared.upgrade()).collect()
+    };
+    for shared in &pads {
+        shared.ending.store(true, Ordering::SeqCst);
+    }
+    // The others have nothing to free, and nobody is writing something that would have to be.
+    pads.retain(|shared| !shared.turn.try_lock().is_ok_and(|turn| turn.held.is_none()));
+    if pads.is_empty() {
+        return;
+    }
+    let (last, all_told) = std::sync::mpsc::channel::<()>();
+    for shared in pads {
+        // A driver can hold a report for seconds, and no flag of the descriptor limits that. So
+        // each pad gets its release on a thread of its own: a stuck one holds up neither the others
+        // nor the title.
+        let (pad, told) = (shared.clone(), last.clone());
+        let release = std::thread::Builder::new()
+            .name("pengvin-pad-end".into())
+            .spawn(move || {
+                pad.free_by(deadline);
+                drop(told);
+            });
+        if release.is_err() {
+            shared.free_by(deadline);
         }
+    }
+    drop(last);
+    // Nothing is ever sent. The channel closes with the last release.
+    let _ = all_told.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+}
+
+/// A Sony pad's node, open for its light bar and triggers.
+#[derive(Debug)]
+pub struct SonyOutput {
+    // Before the node: once that closes, its place can go to another pad.
+    shared: Arc<OutputShared>,
+    hid: Arc<File>,
+    sent: Option<Output>,
+}
+
+impl SonyOutput {
+    /// Opens the node that takes the reports and no other: the pad's event node can be closed to PengVIn.
+    pub fn open(found: &Found) -> io::Result<Self> {
+        let node = found
+            .hidraw
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the controller has no HID node"))?;
+        let hid = OpenOptions::new().write(true).open(node)?;
+        Ok(Self {
+            shared: share(&hid, found)?,
+            hid: Arc::new(hid),
+            sent: None,
+        })
+    }
+
+    /// Writes `out` unless the pad was sent it last. A DualSense gets nothing once the title is ending.
+    pub fn set_outputs(&mut self, out: &Output) -> io::Result<()> {
+        if self.sent.as_ref() == Some(out) {
+            return Ok(());
+        }
+        let held = out.triggers.iter().flatten().any(|effect| *effect != Trigger::Off);
+        if held {
+            crate::sys::ensure_exit_flush();
+        }
+        let mut turn = lock(&self.shared.turn);
+        let sent = self.shared.unless_ended(&mut turn, |turn| {
+            if held {
+                // Before the write: one that reports a failure may still have reached the pad.
+                turn.held = Some(self.hid.clone());
+            }
+            self.shared.write(turn, &self.hid, out)?;
+            if out.triggers == [Some(Trigger::Off); 2] {
+                turn.held = None;
+            }
+            Ok(())
+        });
+        if sent.transpose()?.is_some() {
+            self.sent = Some(*out);
+        }
+        Ok(())
     }
 }
 
-impl Drop for Pad {
+impl Drop for SonyOutput {
+    /// Another pad took over, or this one failed or left. One that is still there would keep its
+    /// effect.
     fn drop(&mut self) {
-        if let Some(hid) = &self.hid {
-            hold_triggers(hid.as_raw_fd(), None);
+        let mut turn = lock(&self.shared.turn);
+        if self.shared.kind.is_dualsense() {
+            self.shared.free(&mut turn);
         }
+        turn.held = None;
     }
 }
 
@@ -1126,15 +1464,12 @@ fn touchpad_tap(event: &File) -> io::Result<bool> {
 pub struct Pad {
     pub found: Found,
     event: File,
-    hid: Option<File>,
     hid_rumble: Option<File>,
     touchpad: Option<File>,
     touchpad_inhibited: Option<File>,
     /// The pad's hidraw node, read for the touchpad click when the touchpad's own node cannot be opened.
     raw_touchpad: Option<File>,
     raw_clicked: Cell<Option<bool>>,
-    sent: Option<Output>,
-    seq: u8,
     /// The levels the motors are known to hold before the first rumble (`None`: unknown).
     motors: Option<(u16, u16)>,
     /// Started on the first rumble asked.
@@ -1148,37 +1483,6 @@ pub struct Pad {
 const TAKEN_AFTER: u8 = 2;
 
 impl Pad {
-    pub fn open(found: Found) -> io::Result<Pad> {
-        let event = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&found.event)?;
-        let hid = found
-            .hidraw
-            .as_ref()
-            .filter(|_| found.kind.has_sony_outputs())
-            .and_then(|node| OpenOptions::new().write(true).open(node).ok());
-        let hid_rumble = open_hid_rumble(&found);
-        let grabbable = is_device(&event);
-        Ok(Pad {
-            found,
-            event,
-            hid,
-            hid_rumble,
-            touchpad: None,
-            touchpad_inhibited: None,
-            raw_touchpad: None,
-            raw_clicked: Cell::new(None),
-            sent: None,
-            seq: 0,
-            motors: None,
-            rumbler: None,
-            input: Input::default(),
-            unannounced: None,
-            grabbable,
-        })
-    }
-
     pub fn open_input(mut found: Found) -> io::Result<Pad> {
         let open = |write| {
             OpenOptions::new()
@@ -1214,19 +1518,26 @@ impl Pad {
         Ok(Pad {
             found,
             event,
-            hid: None,
             hid_rumble,
             touchpad,
             touchpad_inhibited,
             raw_touchpad,
             raw_clicked: Cell::new(None),
-            sent: None,
-            seq: 0,
             motors: Some((0, 0)),
             rumbler: None,
             input: Input::default(),
             unannounced: None,
             grabbable,
+        })
+    }
+
+    /// This connection of the pad, or `None` for a pad that a program made. Which one the player
+    /// holds then, only that program knows.
+    pub fn plugged(&self) -> Option<Plugged> {
+        let node = connection(&self.event).ok();
+        (!self.found.is_virtual()).then(|| Plugged {
+            event: self.found.event.clone(),
+            node,
         })
     }
 
@@ -1355,26 +1666,6 @@ impl Pad {
     /// An axis as `refresh` last read it; `None` for one the pad lacks.
     pub fn abs(&self, code: u16) -> Option<AbsInfo> {
         self.input.abs.get(usize::from(code)).copied().flatten()
-    }
-
-    pub fn has_outputs(&self) -> bool {
-        self.hid.is_some()
-    }
-
-    pub fn set_outputs(&mut self, out: &Output) -> io::Result<bool> {
-        if self.sent.as_ref() == Some(out) {
-            return Ok(false);
-        }
-        let Some(hid) = self.hid.as_mut() else {
-            return Ok(false);
-        };
-        let bytes = output_report(self.found.kind, self.found.bus, self.seq, out)?;
-        self.seq = (self.seq + 1) & 0x0f;
-        hid.write_all(&bytes)?;
-        self.sent = Some(*out);
-        let held = out.triggers.iter().flatten().any(|effect| *effect != Trigger::Off);
-        hold_triggers(hid.as_raw_fd(), held.then_some((self.found.kind, self.found.bus, self.seq)));
-        Ok(true)
     }
 
     /// Asks the pad for these motor levels and returns at once: the upload runs on the pad's rumble

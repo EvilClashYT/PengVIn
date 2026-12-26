@@ -54,6 +54,8 @@ bindings! { s;
         draft::set_colour_filter, s.display.colour_filter;
     SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
         draft::set_water_filter, s.display.water_filter;
+    SID_STRONGER_WATER_REFLECTIONS, shared::STRONGER_WATER_REFLECTIONS, super::stronger_water_reflections() =>
+        draft::set_stronger_water_reflections, s.display.stronger_water_reflections;
     SID_WINDOW_GLASS, shared::WINDOW_GLASS, super::window_glass() =>
         draft::set_window_glass, s.display.window_glass;
     SID_WINDOW_GLASS_STRENGTH, shared::WINDOW_GLASS_STRENGTH, super::window_glass_strength() =>

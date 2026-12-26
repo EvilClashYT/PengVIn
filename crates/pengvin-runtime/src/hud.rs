@@ -70,8 +70,8 @@ pub fn on_capture(capture: fn()) {
     let _ = ON_CAPTURE.set(capture);
 }
 
-pub fn status() -> pengvin_gpu::hud::Status {
-    pengvin_gpu::hud::Status {
+pub fn status() -> pengvin_vk::hud::Status {
+    pengvin_vk::hud::Status {
         level: level(),
         capture_toggles: FG_CAPTURE_TOGGLES.load(Ordering::Relaxed),
     }

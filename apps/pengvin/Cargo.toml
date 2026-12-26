@@ -26,12 +26,13 @@ pengvin-win32.workspace = true
 pengvin-linux.workspace = true
 pengvin-probe.workspace = true
 pengvin-profile.workspace = true
+pengvin-title-jobs.workspace = true
 pengvin-gui = { workspace = true, optional = true }
 pengvin-experiments = { workspace = true, optional = true }
 anyhow.workspace = true
 blake3.workspace = true
 object = { workspace = true, features = ["elf"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 # A mod's README on the Mods page.
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

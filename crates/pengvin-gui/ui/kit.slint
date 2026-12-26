@@ -25,6 +25,8 @@ export struct InkColours {
     on-accent: color,
     link: color,
     ok: color,
+    // Errors and failures. The accent in every theme but Christmas, where the accent is green.
+    bad: color,
     warn: color,
     warn-text: color,
     focus: color,
@@ -41,11 +43,11 @@ export global Ink {
     in-out property <bool> controller-active;
     // Set by Rust from the saved preference.
     in-out property <Theme> theme: Theme.original;
-    out property <InkColours> original: { page: #111111, raised: #19171a, selected: #2a1d22, well: #080709, control: #221f23, control-hover: #2b272c, text: #f5f2f2, muted: #b4abae, disabled: #7c7477, line: #322b2e, line-soft: #241f22, accent: #d11430, accent-hover: #e63a52, on-accent: #ffffff, link: #ff6f8a, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
-    out property <InkColours> light: { page: #f4f2f3, raised: #ffffff, selected: #fbe8ec, well: #faf9f9, control: #f0edee, control-hover: #e6e2e4, text: #171315, muted: #5d5659, disabled: #8d8689, line: #dbd5d8, line-soft: #ebe7e9, accent: #d0183f, accent-hover: #b71437, on-accent: #ffffff, link: #b8133a, ok: #1d8a57, warn: #b45309, warn-text: #92400e, focus: #b45309, hover-wash: #000000 };
+    out property <InkColours> original: { page: #111111, raised: #19171a, selected: #2a1d22, well: #080709, control: #221f23, control-hover: #2b272c, text: #f5f2f2, muted: #b4abae, disabled: #7c7477, line: #322b2e, line-soft: #241f22, accent: #d11430, accent-hover: #e63a52, on-accent: #ffffff, link: #ff6f8a, ok: #4cc38a, bad: #d11430, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
+    out property <InkColours> light: { page: #f4f2f3, raised: #ffffff, selected: #fbe8ec, well: #faf9f9, control: #f0edee, control-hover: #e6e2e4, text: #171315, muted: #5d5659, disabled: #8d8689, line: #dbd5d8, line-soft: #ebe7e9, accent: #d0183f, accent-hover: #b71437, on-accent: #ffffff, link: #b8133a, ok: #1d8a57, bad: #d0183f, warn: #b45309, warn-text: #92400e, focus: #b45309, hover-wash: #000000 };
     // A calm red, with green taking the accent's place.
-    out property <InkColours> christmas: { page: #341316, raised: #41181d, selected: #5a222a, well: #270d11, control: #52212a, control-hover: #5f2831, text: #fbf2ee, muted: #dcbcb8, disabled: #a07f7d, line: #6b3038, line-soft: #55242b, accent: #2f9e5c, accent-hover: #3bb46b, on-accent: #ffffff, link: #8fe0ae, ok: #7fdc9f, warn: #ffc04d, warn-text: #ffd27a, focus: #ffc04d, hover-wash: #ffffff };
-    out property <InkColours> dark: { page: #111113, raised: #1b1b1e, selected: #2a2a30, well: #0b0b0c, control: #242428, control-hover: #2d2d32, text: #f2f2f4, muted: #a9a9b1, disabled: #74747c, line: #313136, line-soft: #252529, accent: #e5254f, accent-hover: #f03c64, on-accent: #ffffff, link: #ff7a95, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
+    out property <InkColours> christmas: { page: #341316, raised: #41181d, selected: #5a222a, well: #270d11, control: #52212a, control-hover: #5f2831, text: #fbf2ee, muted: #dcbcb8, disabled: #a07f7d, line: #6b3038, line-soft: #55242b, accent: #2f9e5c, accent-hover: #3bb46b, on-accent: #ffffff, link: #8fe0ae, ok: #7fdc9f, bad: #ff6b6b, warn: #ffc04d, warn-text: #ffd27a, focus: #ffc04d, hover-wash: #ffffff };
+    out property <InkColours> dark: { page: #111113, raised: #1b1b1e, selected: #2a2a30, well: #0b0b0c, control: #242428, control-hover: #2d2d32, text: #f2f2f4, muted: #a9a9b1, disabled: #74747c, line: #313136, line-soft: #252529, accent: #e5254f, accent-hover: #f03c64, on-accent: #ffffff, link: #ff7a95, ok: #4cc38a, bad: #e5254f, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
     public pure function colours-of(which: Theme) -> InkColours {
         return which == Theme.light ? root.light : which == Theme.dark ? root.dark : which == Theme.christmas ? root.christmas : root.original;
     }
@@ -80,6 +82,7 @@ export global Ink {
     out property <color> on-accent: root.fade >= 1 ? root.target.on-accent : root.target.on-accent.mix(root.before.on-accent, root.fade);
     out property <color> link: root.fade >= 1 ? root.target.link : root.target.link.mix(root.before.link, root.fade);
     out property <color> ok: root.fade >= 1 ? root.target.ok : root.target.ok.mix(root.before.ok, root.fade);
+    out property <color> bad: root.fade >= 1 ? root.target.bad : root.target.bad.mix(root.before.bad, root.fade);
     out property <color> warn: root.fade >= 1 ? root.target.warn : root.target.warn.mix(root.before.warn, root.fade);
     out property <color> warn-text: root.fade >= 1 ? root.target.warn-text : root.target.warn-text.mix(root.before.warn-text, root.fade);
     out property <color> focus: root.fade >= 1 ? root.target.focus : root.target.focus.mix(root.before.focus, root.fade);

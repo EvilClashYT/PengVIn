@@ -592,7 +592,14 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 DiffBy::Path => read::diff::By::Path,
                 DiffBy::Cause => read::diff::By::Cause,
             });
-            let ask = read::diff::Ask { frames: self::within(&after, &within)?, thread: within.thread.as_deref(), by, limit, json };
+            let ask = read::diff::Ask {
+                frames: frames(&within.frames)?,
+                at: within.at.as_deref(),
+                thread: within.thread.as_deref(),
+                by,
+                limit,
+                json,
+            };
             read::diff::diff(&before, &after, &ask).map_err(failed)?
         }
         Some(Command::Export { frames: only, output, open: shown }) => {

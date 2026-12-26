@@ -61,6 +61,7 @@ pub enum Part {
     Latency(u32),
     Card(u16),
     CardHeld(u16),
+    Unobserved,
     Blocked(u32, Reason),
 }
 
@@ -335,7 +336,7 @@ impl Timeline {
             match at {
                 At::Thread(stream) => match self.state(stream, t) {
                     State::Unknown => {
-                        push!(floor, t, Part::Blocked(stream, Reason::Unknown));
+                        push!(floor, t, Part::Unobserved);
                         t = floor;
                     }
                     State::On { since } => {

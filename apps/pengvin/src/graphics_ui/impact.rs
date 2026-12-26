@@ -327,6 +327,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Higher values keep detailed branches visible farther down the road."),
             en("Longer distances cost more CPU and GPU time on tree-lined roads."),
         ),
+        "display.clean_detail_changes" => (
+            en("Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."),
+            en("The effect on FPS is very small."),
+        ),
         "display.small_objects" => (
             en("Hides small props earlier, so street clutter may pop in as you approach."),
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
@@ -343,13 +347,25 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.clearer_rain" => (
+            en("Draws raindrops longer, and never too thin to be seen."),
+            en("Takes a little GPU time in heavy rain."),
+        ),
         "display.water_filter" => (
             en("Calms the grain in water reflections, most of all in water far away."),
             en("Uses a little more GPU time when water fills the screen."),
         ),
+        "display.stronger_water_reflections" => (
+            en("Makes reflections in water brighter, a little by day and more at night."),
+            en("Uses no extra GPU time."),
+        ),
         "display.fog_smoothing" => (
             en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
             en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
+        "display.detailed_clouds" => (
+            en("Gives clouds ragged edges and finer folds instead of smooth outlines."),
+            en("Uses a little GPU time while clouds are in view."),
         ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),

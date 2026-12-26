@@ -3105,7 +3105,6 @@ dependencies = [
  "hyper-util",
  "iroh-base",
  "iroh-dns",
- "iroh-metrics",
  "lru 0.19.2",
  "n0-error",
  "n0-future",
@@ -3412,7 +3411,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lobo-claus"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "pengvin-mod",
@@ -4623,6 +4622,7 @@ dependencies = [
  "pengvin-profile",
  "pengvin-runtime",
  "pengvin-shader",
+ "pengvin-title-jobs",
  "pengvin-win32",
  "proc-macro2",
  "pulldown-cmark",
@@ -4736,7 +4736,6 @@ dependencies = [
  "bytemuck",
  "iced-x86",
  "image",
- "jobserver",
  "libc",
  "libdeflater",
  "md-5",
@@ -4932,12 +4931,12 @@ dependencies = [
  "pengvin-core",
  "pengvin-formats",
  "pengvin-game",
- "pengvin-gpu",
  "pengvin-linux",
  "pengvin-loader",
  "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
+ "pengvin-vk",
  "pengvin-win32",
  "resvg",
  "rico",
@@ -4955,6 +4954,7 @@ version = "0.3.3"
 dependencies = [
  "blake3",
  "bumpalo",
+ "pengvin-shader-abi",
  "proc-macro2",
  "sha2 0.10.9",
  "smallvec",
@@ -4966,6 +4966,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengvin-shader-abi"
+version = "0.3.3"
+
+[[package]]
+name = "pengvin-title-jobs"
+version = "0.3.3"
+dependencies = [
+ "blake3",
+ "libc",
+ "pengvin-core",
+ "pengvin-game",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-probe",
+ "pengvin-vk",
+ "pengvin-win32",
+ "tracing",
+]
+
+[[package]]
 name = "pengvin-vk"
 version = "0.3.3"
 dependencies = [
@@ -4973,7 +4993,6 @@ dependencies = [
  "ash",
  "bytemuck",
  "image",
- "jobserver",
  "libc",
  "once_cell",
  "pengvin-canvas",
@@ -4983,6 +5002,7 @@ dependencies = [
  "pengvin-mod",
  "pengvin-probe",
  "pengvin-shader",
+ "pengvin-shader-abi",
  "pengvin-win32",
  "serde",
  "sha2 0.10.9",

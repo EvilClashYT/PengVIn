@@ -43,7 +43,7 @@ mod session;
 mod window;
 mod graphics;
 pub use graphics::prepare_frame;
-use pengvin_gpu::d3d12x::{texture_layers as layers, texture_override as tex};
+use pengvin_vk::{texture_layers as layers, texture_override as tex};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -689,6 +689,7 @@ impl ModContext {
             phone: phone::api(ctx_ptr),
             files: files::api(ctx_ptr),
             calls: calls::api(ctx_ptr),
+            line: calls::line(ctx_ptr),
         }
     }
 

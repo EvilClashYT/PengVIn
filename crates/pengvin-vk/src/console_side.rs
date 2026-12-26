@@ -75,6 +75,13 @@ pub trait ConsoleSide {
     fn unregister_readback(&self, image: VkImage);
     fn deep_frame(&self, frame: u64, chosen: bool);
     fn pager(&self) -> Pager;
+    fn screen_memory(&self, _bytes: usize) -> Option<Box<dyn crate::screens::Memory>> {
+        None
+    }
+    fn restage_overrides(&self) -> bool {
+        false
+    }
+    fn title_froze(&self) {}
 }
 
 #[macro_export]
@@ -223,15 +230,26 @@ pub(crate) fn pager() -> Pager {
     pengvin_console_side().pager()
 }
 
+pub(crate) fn screen_memory(bytes: usize) -> Option<Box<dyn crate::screens::Memory>> {
+    pengvin_console_side().screen_memory(bytes)
+}
+
+pub(crate) fn restage_overrides() -> bool {
+    pengvin_console_side().restage_overrides()
+}
+
+pub fn title_froze() {
+    pengvin_console_side().title_froze();
+}
+
+pub struct NoConsole;
+
 #[cfg(test)]
 mod no_console {
-    use super::*;
+    crate::attach_console_side!(super::NoConsole);
+}
 
-    struct NoConsole;
-
-    crate::attach_console_side!(NoConsole);
-
-    impl ConsoleSide for NoConsole {
+impl ConsoleSide for NoConsole {
         fn context(&self) -> Option<&'static VkContext> {
             None
         }
@@ -341,5 +359,4 @@ mod no_console {
         fn pager(&self) -> Pager {
             Pager::default()
         }
-    }
 }

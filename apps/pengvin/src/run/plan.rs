@@ -4,10 +4,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pengvin_core::config::Source;
+use pengvin_core::config::{Source, en};
 use pengvin_core::mesa::Driver as MesaDriver;
 use serde::{Deserialize, Serialize};
 
+use pengvin_linux::input::audio::dualsense::{OpusStatus, opus_status};
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
@@ -27,6 +28,9 @@ pub(crate) const TITLE_DLLS: [&str; 5] = [
 ];
 const BINK: &str = "Bink2Scarlett.dll";
 const BINK_IMAGE: u32 = 0x4_4000;
+/// The title's C++ runtime, and the version these files have in its package.
+const RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+const RUNTIME_VERSION: &str = "14.29.30157.0";
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
 const STARTUP_PACKS: [&str; 4] = [
     "appdata0.rpf",
@@ -147,6 +151,21 @@ impl GameDir {
             .is_some_and(|image| image.size_of_image == BINK_IMAGE)
     }
 
+    /// The runtime files that are not the title's own, each with the version it names, if any.
+    /// Their image size doesn't tell them apart: `vcruntime140_1.dll` 14.51 has the title's.
+    fn foreign_runtime(&self) -> Vec<(&'static str, Option<String>)> {
+        RUNTIME
+            .into_iter()
+            .filter_map(|dll| {
+                let version = file(&self.0, dll)
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| pengvin_win32::version::file_version(&bytes));
+                let own = version.as_deref() == Some(RUNTIME_VERSION);
+                (!own).then_some((dll, version))
+            })
+            .collect()
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -236,15 +255,20 @@ pub enum Note {
     Module(String),
     Files(usize, String),
     Bink(String),
+    /// A C++ runtime file that is not the title's own, and the version it names, if any.
+    Runtime(&'static str, Option<String>, String),
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
     Controller(Controller),
+    DualSenseHid,
+    DualSenseOpus,
+    DualSenseEncoder,
     GpuDump(PathBuf),
 }
 
 pub struct Controller {
     pub name: String,
-    /// What stays off: trigger effects and the light bar, or rumble.
+    /// What stays off without access to the pad.
     pub off: &'static str,
     pub rule: PathBuf,
 }
@@ -290,13 +314,15 @@ fn fix_command(rule: &Path, home: &Path) -> String {
     )
 }
 
-/// The udev rule that lets this user write a pad's hidraw node, by the pad's kind.
+pub(crate) const DUALSENSE_ACCESS: &str = "Adaptive triggers, the light bar, speaker and Bluetooth haptics are off";
+
+/// The udev rule that lets this user open a pad's hidraw node, by the pad's kind.
 fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static str)> {
     match kind {
         pad::Kind::DualSense | pad::Kind::DualSenseEdge => Some((
             "70-dualsense.rules",
             include_str!("../../../../udev/70-dualsense.rules"),
-            "Trigger effects and the light bar are off",
+            DUALSENSE_ACCESS,
         )),
         pad::Kind::Ultimate2 => {
             Some(("70-8bitdo.rules", include_str!("../../../../udev/70-8bitdo.rules"), "Rumble is off"))
@@ -305,10 +331,25 @@ fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static st
     }
 }
 
-/// The first connected pad whose outputs this user may not write, with its rule copied into PengVIn's
+fn controller_audio_notes(pads: &[pad::Found], notes: &mut Vec<Note>) {
+    // A remapper's copy has no hidraw device of its own.
+    let dualsense = || pads.iter().filter(|pad| pad.kind.is_dualsense() && !pad.is_virtual());
+    if dualsense().any(|pad| pad.hidraw.is_none()) {
+        notes.push(Note::DualSenseHid);
+    }
+    // Each of them can be the one the player uses.
+    if dualsense().any(pad::Found::is_bluetooth) {
+        match opus_status() {
+            OpusStatus::Ready => {}
+            OpusStatus::LibraryUnavailable => notes.push(Note::DualSenseOpus),
+            OpusStatus::EncoderFailed => notes.push(Note::DualSenseEncoder),
+        }
+    }
+}
+
+/// The first connected pad this user may not open for its effects, with its rule copied into PengVIn's
 /// data folder for the fix command to install.
-fn controller_note() -> Option<Note> {
-    let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+fn controller_note(pads: &[pad::Found]) -> Option<Note> {
     let (found, (file, text, off)) = pads
         .iter()
         .filter(|found| pad::access_problem(found).is_some())
@@ -406,6 +447,19 @@ impl Note {
         ))
     }
 
+    fn runtime(game: &GameDir, dll: &'static str, version: Option<String>) -> Self {
+        let found = match &version {
+            Some(version) => format!("version {version}"),
+            None => "no version".to_owned(),
+        };
+        let text = format!(
+            "title files: {} is not the title's own ({found}), so the title may stop during \
+             startup. Restore it from the original files",
+            game.path().join(dll).display()
+        );
+        Self::Runtime(dll, version, text)
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Graphics(_, text)
@@ -414,11 +468,15 @@ impl Note {
             | Self::PageTables(text)
             | Self::Module(text)
             | Self::Files(_, text)
-            | Self::Bink(text) => text,
+            | Self::Bink(text)
+            | Self::Runtime(_, _, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::HudCrashed => "hud: MangoHud closed the title in the last session",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
-            Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
+            Self::Controller(_) => "controller: this user may not open the pad's hidraw node; install its udev rule",
+            Self::DualSenseHid => en("DualSense speaker and Bluetooth haptics need a visible hidraw device."),
+            Self::DualSenseOpus => "Install libopus.so.0 for DualSense Bluetooth audio and haptics.",
+            Self::DualSenseEncoder => en("The Opus encoder could not start for DualSense Bluetooth audio and haptics."),
             Self::GpuDump(_) => "gpu dump: this user may not read what the kernel saves of a hung card; install its udev rule",
         }
     }
@@ -576,6 +634,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
+    if settings.display.clearer_rain {
+        field(b"clearer_rain");
+    }
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
@@ -587,6 +648,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     }
     if settings.sharpens_reflection_shadows() {
         field(b"sharp_reflection_shadows");
+    }
+    if settings.display.detailed_clouds {
+        field(b"detailed_clouds");
     }
     if settings.title.fast_lighting {
         field(b"fast_lighting");
@@ -697,6 +761,9 @@ impl Plan {
         if !game.own_bink() {
             notes.push(Note::bink(&game));
         }
+        for (dll, version) in game.foreign_runtime() {
+            notes.push(Note::runtime(&game, dll, version));
+        }
         if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
             let title = kind.title();
@@ -743,7 +810,9 @@ impl Plan {
         if driver.family == Family::Radv {
             notes.extend(gpu_dump_note());
         }
-        notes.extend(controller_note());
+        let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+        notes.extend(controller_note(&pads));
+        controller_audio_notes(&pads, &mut notes);
         Ok((game, notes))
     }
 
@@ -804,6 +873,13 @@ impl Plan {
             stamp,
             notes,
         })
+    }
+
+    /// Runs without Ray Regeneration. The stamp covers it, so shaders built now do not count as the ones it needs.
+    pub fn drop_ray_regeneration(&mut self) -> Result<(), Failure> {
+        self.settings.display.ray_regeneration = false;
+        self.stamp = stamp(&self.game, &self.driver, &self.gpus, &self.settings, &self.decided)?;
+        Ok(())
     }
 
     pub fn title_env(&self) -> BTreeMap<String, String> {

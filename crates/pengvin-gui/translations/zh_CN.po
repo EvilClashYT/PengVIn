@@ -230,6 +230,10 @@ msgid "Not ready to play."
 msgstr "尚不适合正常游玩。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Expect crashes, broken graphics and low frame rates."
+msgstr "可能出现闪退、画面异常和帧率偏低的问题。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr "切换到每夜版"
 
@@ -292,14 +296,6 @@ msgstr "新配置方案名称"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile name"
 msgstr "配置方案名称"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Own saves"
-msgstr "独立存档"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Separate from other profiles"
-msgstr "与其他配置方案分开"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Shares the default saves"
@@ -890,6 +886,10 @@ msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr "游戏运行所用的显卡驱动。AMD 显卡必需。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "The graphics driver the title runs on. Required on NVIDIA cards."
+msgstr "游戏运行所用的显卡驱动。NVIDIA 显卡必需。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "The kernel side of the NVIDIA preview."
 msgstr "NVIDIA 预览版的内核组件。"
 
@@ -932,6 +932,10 @@ msgstr "适用于任意显卡的帧生成（测试版）。"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Required on AMD"
 msgstr "AMD 显卡必需"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Required on NVIDIA"
+msgstr "NVIDIA 显卡必需"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Welcome"
@@ -1008,6 +1012,10 @@ msgstr "PengVIn 可为你安装的驱动、超分辨率和帧生成组件。按�
 #: crates/pengvin-gui/ui/app.slint
 msgid "On an AMD card the title needs Patched RADV to run. Everything else is optional."
 msgstr "在 AMD 显卡上运行此游戏需要安装定制 RADV 驱动，其余组件均为可选。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On an NVIDIA card the title needs Patched NVK and the Nouveau module to run. Everything else is optional."
+msgstr "在 NVIDIA 显卡上运行此游戏需要安装定制 NVK 驱动和 Nouveau 模块，其余组件均为可选。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Choose the title folder first."
@@ -5160,6 +5168,10 @@ msgstr "单独在 4K 测试中导致游戏崩溃。"
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Frame gen"
 msgstr "帧生成"
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Stopped early"
+msgstr "提前停止"
 
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
@@ -10274,10 +10286,6 @@ msgid "Reserved RAM While Compiling"
 msgstr "编译时保留内存"
 
 #: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."
-msgstr "离线编译着色器时为其他应用保留的内存，例如 2G。"
-
-#: apps/pengvin/src/settings.rs
 msgid "Swap Limit"
 msgstr "交换空间上限"
 
@@ -12246,3 +12254,15 @@ msgstr "关闭游戏的所有声音。"
 
 msgid "How far buildings and objects keep their detailed models."
 msgstr "设置建筑和物体保留精细模型的距离。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Apart from other profiles"
+msgstr "与其他配置方案分开"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Separate saves"
+msgstr "独立存档"
+
+#: apps/pengvin/src/settings.rs
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
+msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"

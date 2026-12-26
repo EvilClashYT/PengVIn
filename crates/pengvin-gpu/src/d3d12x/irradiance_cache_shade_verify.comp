@@ -1035,17 +1035,11 @@ float eval_probe_vis(
     ));
     ivec3 c0 = pick_stochastic_corner(fract(gc), rnd, eval_n);
 
-    bool ok_v65 = false;
-    bool ok_w = false;
-    bool s62_final = false;
-    bool vcc_final = false;
-
     if (edge_max < 1.0) {
         ivec3 base_i = ivec3(int(gc.x), int(gc.y), int(gc.z));
         uint casc_stride = (gx * gx * gy) * c;
         int max_xy = int(gx - 1u);
         int max_z = int(gy - 1u);
-        Cell srv_420 = table_cell(4u, 0x0420u);
         TSharp tex_820 = table_tsharp(4u, 0x0820u);
         vec2 inv_atlas = sbuf_f2(buf_280, 0x06d4u);
         uint casc_off = c << 4;
@@ -1053,8 +1047,8 @@ float eval_probe_vis(
         float z_ext = uintBitsToFloat(buf_u1(raw_280, casc_off + 1520u));
         float max_d = (uintBitsToFloat(0x405db3d7u) * cbounds.w) * inv_gx;
 
-        float w_last = 0.0;
-        float v65_last = 0.0;
+        uint chosen_idx = 0u;
+        bool found = false;
         COMPACT for (uint step = 0u; step < 9u; step++) {
             ivec3 ofs;
             if (step == 0u) {
@@ -1067,15 +1061,9 @@ float eval_probe_vis(
             ivec3 ci = clamp(base_i + ofs, ivec3(0), ivec3(max_xy, max_xy, max_z));
             uint idx = casc_stride + (uint(ci.x) * gy * gx) + (uint(ci.y) * gy) + uint(ci.z);
             uint pid = fmt_u1(srv_040, idx);
-            float vis_raw = fmt_f1(srv_420, idx);
 
-            bool bit29 = (pid & 0x20000000u) != 0u;
-            float v65 = (!bit29 && vis_raw < 1.0) ? 1.0 : 0.0;
-            bool gt0 = vis_raw > 0.0;
             float w = 0.0;
-            bool s62_cur = false;
-
-            if (pid != 0xffffffffu && !bit29) {
+            if (pid != 0xffffffffu && (pid & 0x20000000u) == 0u) {
                 uint p_int = (int(pid) < 0) ? 0x1ffdu : bitfieldExtract(pid, 17, 12);
                 float px0 = float(((pid & 0x7fu) * 10u) | 1u);
                 float py0 = float((bitfieldExtract(pid, 7, 10) * 10u) | 1u);
@@ -1125,29 +1113,28 @@ float eval_probe_vis(
                 if (w < uintBitsToFloat(0x3e4ccccdu)) {
                     w = (uintBitsToFloat(0x41c7ffffu) * w) * w * w;
                 }
-                v65 = w * v65;
-                s62_cur = gt0;
             }
-
-            w_last = w;
-            v65_last = v65;
-            s62_final = s62_cur;
-            vcc_final = gt0;
-            if (!(w_last < uintBitsToFloat(0x3c23d70au))) {
+            // Equality and NaN stop the search without accepting a probe.
+            if (!(w < uintBitsToFloat(0x3c23d70au))) {
+                found = uintBitsToFloat(0x3c23d70au) < w;
+                chosen_idx = idx;
                 break;
             }
         }
-        ok_v65 = uintBitsToFloat(0x3c23d70au) < v65_last;
-        ok_w = uintBitsToFloat(0x3c23d70au) < w_last;
+        if (found) {
+            Cell srv_420 = table_cell(4u, 0x0420u);
+            float vis_raw = fmt_f1(srv_420, chosen_idx);
+            // The weight passed and the edge fallback is zero inside this cascade.
+            return (vis_raw < 1.0 && vis_raw > 0.0) ? 1.0 : 0.0;
+        }
     }
 
-    float r_inner = ok_w ? ((ok_v65 && s62_final) ? 1.0 : 0.0) : (vcc_final ? 1.0 : 0.0);
     float r_fb = 0.0;
     if (1.0 < edge_max) {
         r_fb = ((fallback_ok ? 1.0 : 0.0) * hit_vis_atten)
              * clamp(uintBitsToFloat(0x419ffffeu) * (edge_max + uintBitsToFloat(0xbf733333u)), 0.0, 1.0);
     }
-    return ok_v65 ? r_inner : r_fb;
+    return r_fb;
 }
 
 // Hardware-exact acos approximation (0x1402c..0x141d0): returns pi - acos(x) = acos(-x)
@@ -3459,11 +3446,10 @@ void main() {
         uint ray_idx = h3 & 63u;
 
         uint v19_probe = v4_raw & 0x0001ffffu;
-        uint ray_y = min(7u, f2uSat(uintBitsToFloat(0x31000000u) * float(bitfieldReverse(ray_idx))));
-        uint ray_x = min(7u, f2uSat(uintBitsToFloat(0x3e000000u) * (0.5 + float(ray_idx))));
+        // The high three bits select the column. Reverse the low three for the row.
+        uint ray_y = bitfieldReverse(ray_idx) >> 29;
+        uint ray_x = ray_idx >> 3;
         uint cell_idx = (ray_y << 3) + ray_x;
-        uint v17_cx = cell_idx & 7u;
-        uint v18_cy = cell_idx >> 3;
         uint v16_hash = (0x00c083c5u * cell_idx + 0x3c6ef35fu);
 
         uint vb_base = ((v19_probe << 6) + cell_idx) * 6u;
@@ -3518,8 +3504,8 @@ void main() {
 
         float jx = fma(uintBitsToFloat(0x33800000u), float(t59), -0.5);
         float jy = fma(uintBitsToFloat(0x33800000u), float(t57b), -0.5);
-        float ou = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jx, 0.5 + float(v17_cx)), -1.0);
-        float ov = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jy, 0.5 + float(v18_cy)), -1.0);
+        float ou = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jx, 0.5 + float(ray_x)), -1.0);
+        float ov = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jy, 0.5 + float(ray_y)), -1.0);
 
         // Equal-area octahedral decode -> ray direction (v66, v67, v62)
         float oz = (1.0 - abs(ou)) - abs(ov);

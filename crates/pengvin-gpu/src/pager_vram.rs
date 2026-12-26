@@ -565,18 +565,14 @@ impl Store {
                 return bound;
             }
         }
-        if self.counts.retiring != 0 {
-            return Vec::new();
-        }
-        // If any slab is already completely free, `release_free_slabs` can return it with zero live evictions.
-        if self.slabs.iter().enumerate().any(|(id, slab)| {
-            !slab.gone && self.free.range((id as u32, 0)..(id as u32 + 1, 0)).count() == slab.blocks as usize
-        }) {
-            return Vec::new();
-        }
         let mut bound_counts = vec![0u32; self.slabs.len()];
         for g in self.bound.values() {
             bound_counts[g.slab as usize] += 1;
+        }
+        // A slab with nothing bound is free or will be once its blocks have retired: `release_free_slabs` returns it
+        // with no live eviction. Blocks retiring in other slabs are no reason to wait: while the title streams, some always do.
+        if self.slabs.iter().zip(&bound_counts).any(|(slab, &n)| !slab.gone && !slab.stuck && n == 0) {
+            return Vec::new();
         }
         let mut best: Option<(bool, u32, std::cmp::Reverse<u32>, u32)> = None;
         for (id, slab) in self.slabs.iter().enumerate() {

@@ -7,6 +7,7 @@ use pengvin_core::config::en;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+use super::firmware::Firmware;
 use super::sdk::{self, Download};
 use super::tool::{self, Need, tool};
 use crate::run::Reporter;
@@ -19,7 +20,7 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 25] = patches![
+const FILES: [(&str, &[u8]); 26] = patches![
     "build-nouveau.sh",
     "nouveau.sed",
     "nouveau.patch",
@@ -45,7 +46,11 @@ const FILES: [(&str, &[u8]); 25] = patches![
     "nouveau-ring.patch",
     "nouveau-falcon-dma.patch",
     "nouveau-explicit-flips.patch",
+    "nouveau-window-lut.patch",
 ];
+/// Goes with `FILES` only on a computer whose small RTX 50 card needs the newer firmware.
+const NEWER_FIRMWARE: (&str, &[u8]) = patches!["gb206-r580.patch"][0];
+pub const NEWER_FIRMWARE_PROFILE: &str = "gb206-r580";
 const NEEDED: [&str; 2] = ["drivers/gpu/drm/nouveau", "include/uapi/drm/nouveau_drm.h"];
 
 pub const TRUSTED: &str = "/var/lib/pengvin/nouveau";
@@ -110,11 +115,12 @@ pub fn downloads() -> Vec<Download> {
 pub struct Module {
     root: PathBuf,
     kernel: String,
+    pub firmware: Firmware,
 }
 
 impl Module {
     pub fn of(settings: &Settings) -> Self {
-        Self { root: root(settings), kernel: running() }
+        Self { root: root(settings), kernel: running(), firmware: Firmware::of(settings) }
     }
 
     fn folder(&self) -> PathBuf {
@@ -125,8 +131,21 @@ impl Module {
         self.folder().join("patches")
     }
 
+    fn files(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        FILES.into_iter().chain(self.firmware.wanted().then_some(NEWER_FIRMWARE))
+    }
+
+    /// The profile `build-nouveau.sh` takes, empty for the standard module.
+    pub fn profile(&self) -> &'static str {
+        if self.firmware.wanted() { NEWER_FIRMWARE_PROFILE } else { "" }
+    }
+
+    fn version(&self) -> String {
+        if self.firmware.wanted() { newer_firmware_version() } else { version() }
+    }
+
     pub fn trusted(&self) -> String {
-        format!("{TRUSTED}/{}-{}.ko", self.kernel, version())
+        format!("{TRUSTED}/{}-{}.ko", self.kernel, self.version())
     }
 
     pub fn sources(&self) -> Result<Vec<u8>, String> {
@@ -139,7 +158,7 @@ impl Module {
             return Err(en("The kernel’s source on this PC was changed. Set up the preview again.").into());
         }
         let mut archive = tar::Builder::new(Vec::new());
-        let patches = FILES.iter().map(|(name, content)| (format!("patches/{name}"), *content));
+        let patches = self.files().map(|(name, content)| (format!("patches/{name}"), content));
         let linux = files.iter().map(|(name, content)| (format!("linux/{name}"), content.as_slice()));
         for (name, content) in patches.chain(linux) {
             let mut header = tar::Header::new_gnu();
@@ -155,12 +174,12 @@ impl Module {
     }
 
     pub fn current(&self) -> bool {
-        std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == version())
+        std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == self.version()) && (!self.firmware.wanted() || self.firmware.present())
     }
 
-    /// Whether the module was set up by another PengVIn, of other patches.
+    /// Whether the module was set up by another PengVIn, of other patches. One for the other firmware is not older.
     pub fn outdated(&self) -> bool {
-        self.present() && !self.current()
+        std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp != version() && stamp != newer_firmware_version())
     }
 
     pub fn plan(&self) -> String {
@@ -196,12 +215,15 @@ impl Module {
         tool::require_for_root("nouveau", &needs(&config))?;
         std::fs::create_dir_all(&self.root).at(self.root.display())?;
         self.forget_old_kernels();
+        if self.firmware.wanted() {
+            self.firmware.fetch(reporter)?;
+        }
         let temp = tempfile::tempdir_in(&self.root).at(self.root.display())?;
         self.source(source, temp.path(), reporter)?;
         let folder = self.folder();
         super::remove_path(&folder)?;
         std::fs::create_dir_all(&folder).at(folder.display())?;
-        std::fs::write(self.stamp(), version()).at(self.stamp().display())
+        std::fs::write(self.stamp(), self.version()).at(self.stamp().display())
     }
 
     /// The part of the kernel's source the module is made from: the archive is large, so only that is kept.
@@ -235,12 +257,17 @@ impl Module {
     }
 }
 
-/// The version `build-nouveau.sh` gives a module made of these files.
+/// The version `build-nouveau.sh` gives the standard module made of these files.
 pub fn version() -> String {
     let patches = FILES.iter().filter(|(name, _)| *name != "build-nouveau.sh");
     let mut sums: Vec<_> = patches.map(|(_, content)| tool::sha256(content) + "\n").collect();
     sums.sort_unstable();
     tool::sha256(sums.concat().as_bytes())
+}
+
+/// The version it gives the module for the newer firmware.
+pub fn newer_firmware_version() -> String {
+    format!("{}-{NEWER_FIRMWARE_PROFILE}-{}", version(), tool::sha256(NEWER_FIRMWARE.1))
 }
 
 fn kept(root: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {

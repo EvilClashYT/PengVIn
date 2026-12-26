@@ -11,6 +11,8 @@ use crate::crt::{WinTm, invalid_parameter, refuse};
 unsafe extern "C" {
     fn lroundf(x: c_float) -> c_long;
     fn timegm(tm: *mut libc::tm) -> libc::time_t;
+    fn lgamma_r(x: c_double, sign: *mut c_int) -> c_double;
+    fn lgammaf_r(x: c_float, sign: *mut c_int) -> c_float;
 }
 
 crate::crt::host_calls! {
@@ -30,6 +32,19 @@ crate::crt::host_calls! {
 pub(crate) unsafe extern "win64" fn win_lroundf(x: c_float) -> c_int {
     // SAFETY: scalar libm call on by-value float arguments; no pointer preconditions.
     unsafe { lroundf(x) as c_int }
+}
+
+/// `lgamma`: the host's plain one also writes the sign to `signgam`, one variable for every thread.
+pub(crate) unsafe extern "win64" fn lgamma(x: c_double) -> c_double {
+    let mut sign = 0;
+    // SAFETY: a scalar libm call; the sign goes to this local.
+    unsafe { lgamma_r(x, &mut sign) }
+}
+
+pub(crate) unsafe extern "win64" fn lgammaf(x: c_float) -> c_float {
+    let mut sign = 0;
+    // SAFETY: as `lgamma`.
+    unsafe { lgammaf_r(x, &mut sign) }
 }
 
 /// `nexttowardf`: MSVC's `long double` is a `double`.
@@ -654,6 +669,7 @@ pub(crate) unsafe extern "win64" fn _callnewh(size: usize) -> c_int {
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     resolve_exports! { name;
         erff, expm1, frexp, log1p, modf, modff, nextafterf, nexttowardf, remainderf,
+        lgamma, lgammaf,
         _dtest, _fdtest, __setusermatherr, _itoa, strcspn, strpbrk, strtok, strtok_s, wcstok_s,
         _wcsdup, __pctype_func, btowc, ___mb_cur_max_func, ___lc_locale_name_func,
         _configthreadlocale, localeconv, iswalnum, iswdigit, iswspace, iswxdigit,
@@ -661,6 +677,8 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         _Wcsftime, _Getdays, _Getmonths, _W_Getdays, _W_Getmonths,
         _beginthreadex, _endthreadex, _set_new_handler, _callnewh;
         "lroundf" => win_lroundf as *const () as usize,
+        // MSVC's `long double` is a `double`.
+        "lgammal" => lgamma as *const () as usize,
         "___lc_codepage_func" | "___lc_collate_cp_func" => {
             ___lc_codepage_func as *const () as usize
         }

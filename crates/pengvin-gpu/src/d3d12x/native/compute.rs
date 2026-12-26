@@ -64,6 +64,12 @@ fn turns(t: &Target) -> bool {
     t.on_nvk() || t.turns
 }
 
+pengvin_core::switch!(OWN_GATHER = "dev.gpu.own_gather", Never, Launch, "Lights surfaces from the screen probes with our own shaders on NVK, not the title's. Cards stop there.");
+
+fn gathers(t: &Target) -> bool {
+    irradiance(t) && (!t.on_nvk() || OWN_GATHER.on())
+}
+
 fn irradiance(t: &Target) -> bool {
     raw(t) && (t.on_nvk() || t.f2i_sat && t.log2)
 }
@@ -86,7 +92,7 @@ pub(super) const GATHER: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| irradiance(&o.target),
+    supports: |o| gathers(&o.target),
 };
 
 pub(super) const TRANSMISSION: Kernel = Kernel {

@@ -97,12 +97,12 @@ void main() {
     // Asked for all at once: one that waits for another costs far more than its reading.
     const int SIDE = 2 * REACH + 1, middle = REACH * SIDE + REACH;
     float depths[SIDE * SIDE];
-    vec3 materials[SIDE * SIDE];
+    uint materials[SIDE * SIDE];
     uint lights[SIDE * SIDE];
     [[unroll]] for (int i = 0; i < SIDE * SIDE; ++i) {
         ivec2 at = q + ivec2(i % SIDE, i / SIDE) - REACH;
         depths[i] = holdsLight(at) ? texelFetch(depth, at, 0).x : 0.0;
-        materials[i] = texelFetch(normalGloss, at, 0).gba;
+        materials[i] = octahedronBits(texelFetch(normalGloss, i == middle ? q : clamp(at, ivec2(0), size - 1), 0));
         lights[i] = texelFetch(signal, pattern == 1u ? ivec2(at.x, at.y >> 1) : at, 0).x;
     }
     // Outside of the picture there is nothing.
@@ -125,14 +125,14 @@ void main() {
     vec4 sums[2] = {vec4(0.0), vec4(0.0)};
     sums[depths[middle] < 0.0 ? 1 : 0] = vec4(unpackLight(lights[middle]), 1.0);
     if (depths[middle] != 0.0) {
-        Point own = Point(inverseZ(abs(depths[middle])), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(vec4(0.0, materials[middle]))));
+        Point own = Point(inverseZ(abs(depths[middle])), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(materials[middle])));
         [[unroll]] for (int y = -REACH; y <= REACH; ++y) {
             [[unroll]] for (int x = -REACH; x <= REACH; ++x) {
                 if ((x == 0 && y == 0) || !holdsLight(ivec2(x, y))) continue;
                 int at = middle + y * SIDE + x;
                 if (depths[at] == 0.0 || !sameSurface(own, inverseZ(abs(depths[at])), viewRay((vec2(q + ivec2(x, y)) + 0.5) * invSize))) continue;
                 float weight = (abs(x) == REACH ? 0.5 : 1.0) * (abs(y) == REACH ? 0.5 : 1.0)
-                    * smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(vec4(0.0, materials[at])))));
+                    * smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(materials[at]))));
                 sums[depths[at] < 0.0 ? 1 : 0] += vec4(unpackLight(lights[at]), 1.0) * weight;
             }
         }

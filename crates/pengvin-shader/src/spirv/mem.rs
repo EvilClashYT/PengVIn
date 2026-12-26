@@ -2016,8 +2016,8 @@ impl<'a> LoweringCtx<'a> {
         }
         let host_w1 = match known.stride {
             Some(s) => {
-                let mask16 = self.b.const_u32(0xFFFF);
-                let high = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, mask16]);
+                let keep = self.b.const_u32(self.buffer_high_word(false) & 0xFFFF);
+                let high = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep]);
                 let s = self.b.const_u32(s << 16);
                 self.b.emit_res(OP_BITWISE_OR, u32_ty, &[high, s])
             }
@@ -2361,10 +2361,11 @@ impl<'a> LoweringCtx<'a> {
 
     pub(super) fn native_raw_vsharp(&mut self, [w0, w1, num_records, w3]: [u32; 4], card_tid: bool, known: KnownModes, writes: bool) -> u32 {
         let u32_ty = self.b.ty_u32();
-        let host_w1 = if known.swizzle_zero {
+        let keep = self.buffer_high_word(writes);
+        let host_w1 = if known.swizzle_zero && keep == 0x3FFF_FFFF {
             w1
         } else {
-            let keep1 = self.b.const_u32(self.buffer_high_word(writes));
+            let keep1 = self.b.const_u32(keep);
             self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep1])
         };
         // RESOURCE_LEVEL (bit 24) on GFX10.3, as the driver sets it in every buffer V# of its own.

@@ -268,7 +268,7 @@ impl Display {
                     let wl_output = p
                         .outputs
                         .iter()
-                        .copied()
+                        .map(|&(_, o)| o)
                         .find(|&o| o as usize == id)
                         .ok_or("the output is gone")?;
                     let mut a = [WlArgument { o: ptr::null() }, WlArgument { o: wl_output }];

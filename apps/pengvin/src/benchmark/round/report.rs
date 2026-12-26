@@ -1026,9 +1026,15 @@ pub(crate) fn summary(round: &Round) -> String {
         }
     }
     for launch in [Some(toured), target, quick].into_iter().flatten() {
-        for passes in launch.passes.iter().filter(|passes| !passes.rows.is_empty()) {
+        for passes in &launch.passes {
             let what = if passes.programs { "shader" } else { "pass" };
             let name = round.stops.get(usize::from(passes.stop)).map_or("?", |stop| stop.name.as_str());
+            if let Some(why) = valid::away(passes.away_m) {
+                let _ = writeln!(out, "\nCard time by {what}, {name}, {} doesn't count: {why}", labelled(round, launch));
+            }
+            if passes.rows.is_empty() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "\n<details><summary>Card time by {what}, {name}, {} ({})</summary>\n\n| {what} | ms | with other work beside |{}",
@@ -1493,6 +1499,9 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
 }
 
 fn by_pass(out: &mut Rows<'_>, passes: &Passes) {
+    if valid::away(passes.away_m).is_some() {
+        return;
+    }
     let stop = u32::from(passes.stop) << 24;
     if let Some(evidence) = &passes.evidence {
         evidence.rows(passes, |name, subject, value| out.add(name, subject, value));

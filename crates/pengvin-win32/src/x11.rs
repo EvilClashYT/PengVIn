@@ -18,6 +18,9 @@ use x11rb::{
     xcb_ffi::{XCBConnection, load_libxcb},
 };
 
+mod answer;
+pub use answer::Question;
+
 fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
     let mut hints = [0u32; 18];
     hints[0] = 1 | 2;

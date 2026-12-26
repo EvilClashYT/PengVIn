@@ -32,6 +32,11 @@ Fog at(ivec2 q) {
     return Fog(light9(texelFetch(fogLight, q, 0).x), texelFetch(fogClear, q, 0).rgb);
 }
 
+// The shares of four points in a row for a place `t` of the way from the second to the third (Catmull-Rom).
+vec4 curve(float t) {
+    return 0.5 * vec4(((2.0 - t) * t - 1.0) * t, (3.0 * t - 5.0) * t * t + 2.0, ((4.0 - 3.0 * t) * t + 1.0) * t, (t - 1.0) * t * t);
+}
+
 // The fog for a pixel of the picture, from the points around it that reach as far as the pixel does. Where few of them do,
 // it lies between that of the ones in front and that of the ones behind.
 void main() {
@@ -56,7 +61,23 @@ void main() {
         }
     }
     vec3 lit = vec3(0.0), through = vec3(0.0);
-    if (most < LEVEL) {
+    if (most < LEVEL && depth == 0.0) {
+        // Clouds: a curve through the points instead of a line keeps their edges, within what the closest four have.
+        vec4 across = curve(part.x), down = curve(part.y);
+        Fog least = Fog(vec3(1.0 / 0.0), vec3(1.0)), greatest = Fog(vec3(0.0), vec3(0.0));
+        [[unroll]] for (int i = 0; i < 16; ++i) {
+            ivec2 off = ivec2(i & 3, i >> 2);
+            Fog fog = at(clamp(corner + off - 1, ivec2(0), last));
+            float share = across[off.x] * down[off.y];
+            lit += share * fog.light;
+            through += share * fog.clear;
+            if (any(equal(off % 3, ivec2(0)))) continue;
+            least = Fog(min(least.light, fog.light), min(least.clear, fog.clear));
+            greatest = Fog(max(greatest.light, fog.light), max(greatest.clear, fog.clear));
+        }
+        lit = clamp(lit, least.light, greatest.light);
+        through = clamp(through, least.clear, greatest.clear);
+    } else if (most < LEVEL) {
         [[unroll]] for (int i = 0; i < 4; ++i) {
             ivec2 off = ivec2(i & 1, i >> 1);
             Fog fog = at(clamp(corner + off, ivec2(0), last));

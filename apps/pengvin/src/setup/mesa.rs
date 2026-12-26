@@ -737,7 +737,7 @@ impl Mesa {
         {
             reporter.installing(match self.driver {
                 Driver::Radv => en("Rebuilding Patched RADV after a system update…"),
-                Driver::Nvk => en("Rebuilding Patched NVK after a system update…"),
+                Driver::Nvk => en("Rebuilding the graphics driver after a system update…"),
             });
             reporter.note(&format!("mesa: the driver in {to} does not load: {why}"));
             built = None;
@@ -747,8 +747,10 @@ impl Mesa {
         } else if built.as_ref().is_some_and(|built| built.outdated(self.driver, PATCH).is_some()) {
             reporter.installing(match self.driver {
                 Driver::Radv => en("Updating Patched RADV for this version…"),
-                Driver::Nvk => en("Updating Patched NVK for this version…"),
+                Driver::Nvk => en("Updating the graphics driver for this version…"),
             });
+        } else if built.is_none() && self.driver == Driver::Nvk {
+            reporter.installing(en("Building the graphics driver…"));
         }
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {

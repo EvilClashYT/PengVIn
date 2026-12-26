@@ -1,10 +1,5 @@
-mod ahead;
-mod map_types;
-mod mixer;
-mod native_jobs;
+use pengvin_title_jobs::{ahead, map_types, mixer, native_jobs, native_tables, skins};
 pub(crate) use native_jobs::prepare::assets;
-mod native_tables;
-mod skins;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -105,14 +100,16 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
         origin: results.origin,
         samples: results.samples,
         windows: results.windows,
-        previous: reports.comparable(hud_level, generated, &graphics),
+        // A run that stopped early is neither compared nor compared with.
+        previous: (!results.stopped).then(|| reports.comparable(hud_level, generated, &graphics)).flatten(),
+        stopped: results.stopped,
         system,
         settings,
         timestamp: None,
     });
     reports.shown = Some(ShownBenchmark {
         run_id: results.run_id,
-        summary: report.summary().cloned(),
+        summary: report.summary().filter(|_| !report.data.stopped).cloned(),
         hud_level,
         graphics,
         generated,
@@ -209,6 +206,7 @@ fn finish_play() {
         tracing::info!(generated, "Frame generation: generated frames accepted for presentation");
         crate::run::channel::play_frame_generation(generated > 0);
     }
+    pengvin_gpu::finish_shader_cache();
 }
 
 /// Whether this is a downtown or flight route run, which loads no mods.
@@ -535,9 +533,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             pengvin_gpu::external::raw::allow_regeneration();
         }
     }
+    pengvin_gpu::d3d12x::cloud_detail::set(display.detailed_clouds);
     if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
+    pengvin_gpu::d3d12x::raindrops::set(display.clearer_rain);
     if settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }
@@ -950,7 +950,14 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);
     let retail = hooks.is_some_and(|hooks| hooks.blake3 == pengvin_game::RETAIL_BLAKE3);
     if tables_seen && retail {
-        unsafe { native_tables::install(base) };
+        let table_hooks = native_tables::TableHooks {
+            staged_raw: pengvin_gpu::d3d12x::staged::raw,
+            staged_buffer: pengvin_gpu::d3d12x::staged::buffer,
+            staged_constants: pengvin_gpu::d3d12x::staged::constants,
+            aside_run: pengvin_gpu::d3d12x::aside::run_fn,
+            aside_drain: pengvin_gpu::d3d12x::aside::drain,
+        };
+        unsafe { native_tables::install(base, table_hooks) };
     }
     if retail {
         unsafe { map_types::install(base) }?;
@@ -989,7 +996,19 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             // title thread runs yet.
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
-            unsafe { native_jobs::install(base, hooks, crate::settings::get().title.fast_simulation) }?;
+            unsafe {
+                native_jobs::install(
+                    base,
+                    hooks,
+                    crate::settings::get().title.fast_simulation,
+                    |start, entries| {
+                        pengvin_hle::modules::set_awaited(pengvin_hle::modules::Awaited {
+                            start,
+                            entries,
+                        });
+                    },
+                )
+            }?;
             if let Some(plan) = &crate::settings::get().dev.cuts {
                 pengvin_core::cuts::announce();
                 if let Err(error) = pengvin_core::cuts::arrange(plan) {
@@ -1030,6 +1049,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         None => println!("tree LOD       control needs the retail build"),
     }
     let display = &settings.display;
+    pengvin_gpu::d3d12x::clean_detail_changes(display.clean_detail_changes);
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     pengvin_gpu::external::rr::edit_glass(|glass| {
@@ -1037,6 +1057,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     });
     pengvin_gpu::external::rr::edit_paint(|paint| (paint.on, paint.strength) = (display.car_paint, display.car_paint_strength.get()));
     pengvin_gpu::external::water::set(display.water_filter);
+    pengvin_gpu::external::water::set_stronger(display.stronger_water_reflections);
     display.fog_smoothing.apply();
     display.menu_frame_rate.apply();
     if display.colour_filter {

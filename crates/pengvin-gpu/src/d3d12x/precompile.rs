@@ -27,6 +27,8 @@ pengvin_core::switch!(pub ONE_CACHE = "dev.gpu.one_shader_cache", Nvidia, Launch
 const STATE: &str = "precompile.state";
 const BESIDE_STATE: &str = "precompile-beside.state";
 const POISONED: &str = "precompile-poisoned.txt";
+/// The stamp of the last pass that died joining the ray hits: no pass with that stamp joins them again.
+const UNJOINED: &str = "precompile-unjoined.txt";
 pub(super) const COMPLETE: &str = "all";
 
 pub struct Left {
@@ -139,6 +141,9 @@ const PLANNING: u8 = 13;
 const PLANNED: u8 = 14;
 /// Carried to the step's later launches after such a death: they leave those jobs out.
 const UNPLANNED: u8 = 15;
+/// Around [`join_hits`]: a launch that dies between them died joining the ray hits.
+const JOINING: u8 = 16;
+const JOINED: u8 = 17;
 const DEATHS_WITH_NOTHING_BETWEEN: usize = 3;
 const JOB_RECORD: usize = 1 + 32 + 1 + 4;
 
@@ -290,6 +295,8 @@ pub struct Progress {
     pub cached: usize,
     pub compiled: usize,
     pub failed: usize,
+    /// Of `failed`, those no recorded play has used ([`Builds::unseen`]).
+    pub unseen: usize,
     pub elapsed: Duration,
     /// The [`job_work`] of the jobs done and of all of them: the heavy jobs run first, so the time
     /// left follows these, not the counts. Both 0 where no job has an estimate.
@@ -314,6 +321,7 @@ pub struct Report {
     pub failed: usize,
     pub failed_translation: usize,
     pub failed_driver: usize,
+    pub failed_unseen: usize,
     pub carried: usize,
     pub carried_cached: usize,
     pub carried_rebuilt: usize,
@@ -639,6 +647,8 @@ struct Past {
     planning: bool,
     /// A launch of this step died planning them ([`UNPLANNED`]).
     unplanned: bool,
+    /// The launch was joining the ray hits ([`JOINING`] with no [`JOINED`] after it).
+    joining: bool,
 }
 
 impl Past {
@@ -692,6 +702,8 @@ impl Past {
             PLANNING => self.planning = true,
             PLANNED => self.planning = false,
             UNPLANNED => self.unplanned = true,
+            JOINING => self.joining = true,
+            JOINED => self.joining = false,
             _ => return None,
         }
         Some(())
@@ -740,6 +752,8 @@ struct Guard {
     words: Sizes,
     /// A launch of this step died planning the shader file jobs: this one leaves them out.
     unplanned: bool,
+    /// The launch before this one died joining the ray hits.
+    unjoined: bool,
 }
 
 enum Opened {
@@ -811,7 +825,7 @@ fn end_record_op(warmed: bool, keep_completed: bool) -> u8 {
 /// What the launch that `died` leaves the next one to skip, from what it was doing: the one
 /// pipeline it compiled is poisoned, several compile one at a time, and the jobs that build from
 /// the title's shader files are left out of this step where it died planning them (no pipeline is
-/// to blame then, and the rest still build).
+/// to blame then, and the rest still build). Ray hits it died joining are left for the title to join.
 fn after_death(p: &mut Past, died: &Died, describe: &dyn Fn(Job) -> String, notes: &mut Vec<String>) -> Result<(), String> {
     let finished = finished(p);
     p.deaths.push((died.code, finished));
@@ -827,6 +841,11 @@ fn after_death(p: &mut Past, died: &Died, describe: &dyn Fn(Job) -> String, note
             p.unplanned = true;
             notes.push(format!(
                 "the step died ({how}) while it planned the jobs that build from the title's shader files: this run leaves them out"
+            ));
+        }
+        [] if p.joining => {
+            notes.push(format!(
+                "the step died ({how}) while it joined the ray hits: from now on they are joined while you play"
             ));
         }
         [] => {
@@ -901,6 +920,7 @@ fn open_guard(
             queued: p.queued.into_keys().collect(),
             words: p.words,
             unplanned: p.unplanned,
+            unjoined: p.joining && died.is_some(),
         }),
         p.poisoned,
     ))
@@ -932,9 +952,10 @@ fn failed_line(what: &str, key: &[u8; 32], refusal: Option<&pipeline::Refusal>) 
 pub fn failed_count(r: &Report) -> String {
     let killed = r.poisoned.len();
     format!(
-        "shaders: failed {}: translation {}, driver {}, unbuilt {}, killed {killed}",
+        "shaders: failed {}: translation {} ({} never seen in play), driver {}, unbuilt {}, killed {killed}",
         r.failed + killed,
         r.failed_translation,
+        r.failed_unseen,
         r.failed_driver,
         r.failed.saturating_sub(r.failed_translation + r.failed_driver)
     )
@@ -2027,6 +2048,10 @@ struct Builds {
     refused: Vec<Refused>,
     apart: HashSet<Job>,
     late: Vec<Job>,
+    /// The keys the jobs of recorded uses made ([`Shared::played`]).
+    played: HashSet<[u8; 32]>,
+    /// How many jobs the translator refused, by their key.
+    untranslated: HashMap<[u8; 32], usize>,
 }
 
 enum Admission {
@@ -2052,6 +2077,8 @@ struct Shared {
     /// The sizing pass's, read-only once workers start; empty where it did not run.
     sizes: Sizes,
     queue: WorkQueue,
+    /// The jobs of the uses recorded in play, on this computer or before the release.
+    played: HashSet<Job>,
     started: Instant,
     workers: usize,
     width: Mutex<usize>,
@@ -2098,12 +2125,22 @@ fn watch(
 
 const JOINED_WORK: u64 = 60_000;
 
-fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
+fn join_hits(shared: &Arc<Shared>, stamp: &str, updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
     let wanted = pipeline::hits::planned();
     if wanted.is_empty() {
         return;
     }
+    if std::fs::read_to_string(super::object_store::shaders_dir().join(UNJOINED)).is_ok_and(|kept| kept == stamp) {
+        return note("ray hits are joined while you play: an earlier run died joining them");
+    }
+    shared.guard.state.record([JOINING]);
+    join_wanted(shared, &wanted, updates, note, progress);
+    shared.guard.state.record([JOINED]);
+}
+
+fn join_wanted(shared: &Arc<Shared>, wanted: &[Vec<u32>], updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
     let started = Instant::now();
+    resident_since_last();
     let programs = &shared.programs;
     let ids: HashSet<u32> = wanted.iter().flatten().copied().collect();
     let entries: Vec<usize> = (0..programs.db.compute_count()).collect();
@@ -2145,13 +2182,15 @@ fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl
     let end = shared.counts.done.load(Ordering::Relaxed) + count;
     watch(shared, updates, note, progress, |p, _| p.done >= end.min(p.total));
     note(&format!(
-        "{} ray hit programs joined into {count} shaders in {:.0}s",
+        "{} ray hit programs joined into {count} shaders in {:.0}s, with at most {} MiB of RAM in use",
         joined.load(Ordering::Relaxed),
-        started.elapsed().as_secs_f64()
+        started.elapsed().as_secs_f64(),
+        resident_since_last().map_or(0, |r| r.peak >> 20)
     ));
 }
 
-fn conclude(report: &mut Report, vk: &super::backend::VkBackend, c: &Counts, note: &mut impl FnMut(&str)) {
+fn conclude(report: &mut Report, vk: &super::backend::VkBackend, shared: &Shared, note: &mut impl FnMut(&str)) {
+    let c = &shared.counts;
     report.object_store = super::backend::object_store_stats();
     if let Some(catalog) = &vk.object_store.catalog {
         note(&catalog.report());
@@ -2161,6 +2200,7 @@ fn conclude(report: &mut Report, vk: &super::backend::VkBackend, c: &Counts, not
     report.failed = c.failed.load(Ordering::Relaxed);
     report.failed_translation = c.failed_translation.load(Ordering::Relaxed);
     report.failed_driver = c.failed_driver.load(Ordering::Relaxed);
+    report.failed_unseen = shared.builds().unseen();
     report.carried = c.carried.load(Ordering::Relaxed);
     report.carried_cached = c.carried_cached.load(Ordering::Relaxed);
     report.carried_rebuilt = c.carried_rebuilt.load(Ordering::Relaxed);
@@ -2979,6 +3019,7 @@ fn prepare_compute(e: &super::shipped::Compute<'_>, flags: Option<u32>) -> Resul
     let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
     super::pro_shadows::apply(&mut cs);
     super::sun_rays::apply(&mut cs);
+    super::sun_levels::apply(&mut cs);
     Ok(cs)
 }
 
@@ -3214,6 +3255,19 @@ fn merged_members(merged: &HashMap<(usize, bool), Vec<usize>>) -> HashMap<Job, J
 }
 
 impl Builds {
+    fn count_refusal(&mut self, key: [u8; 32], whose: u8) {
+        if whose == REFUSED_BY_TRANSLATION {
+            *self.untranslated.entry(key).or_default() += 1;
+        }
+    }
+
+    /// Jobs the translator refused whose pipeline no recorded use has. Asked by key, since a use's
+    /// job and an archive entry's can make the same pipeline, in either order. A merged group is
+    /// always one: its programs are then built apart, and each counts for itself.
+    fn unseen(&self) -> usize {
+        self.untranslated.iter().filter(|(key, _)| !self.played.contains(*key)).map(|(_, jobs)| jobs).sum()
+    }
+
     fn covered_build(&self, job: Job) -> Option<[u8; 32]> {
         self.made.get(&job.encode()).copied().filter(|key| self.built.get(key) == Some(&true))
     }
@@ -3265,7 +3319,13 @@ impl Shared {
         let blocked = self.guard.blocked(&key);
         let mut builds = self.builds();
         builds.made.insert(job.encode(), key);
+        if self.played.contains(&job) {
+            builds.played.insert(key);
+        }
         if let Some(reason) = blocked {
+            if let Admission::Refused(whose) = reason {
+                builds.count_refusal(key, whose);
+            }
             return reason;
         }
         if builds.deferred.is_some() && builds.built.contains_key(&key) {
@@ -3359,6 +3419,7 @@ impl Shared {
             cached: c.cached.load(Ordering::Relaxed),
             compiled: c.compiled.load(Ordering::Relaxed),
             failed: c.failed.load(Ordering::Relaxed) + c.poisoned.load(Ordering::Relaxed),
+            unseen: self.builds().unseen(),
             elapsed: self.started.elapsed(),
             work_done: c.work_done.load(Ordering::Relaxed),
             work_total: c.work_total.load(Ordering::Relaxed),
@@ -3655,7 +3716,9 @@ fn build_prepared(
                     if let Some(whose) = whose {
                         let refused = Refused { key, whose, line: line.clone() };
                         shared.guard.state.record(refused_record(&refused));
-                        shared.builds().refused.push(refused);
+                        let mut builds = shared.builds();
+                        builds.count_refusal(key, whose);
+                        builds.refused.push(refused);
                     }
                     shared.failures.lock().unwrap_or_else(|e| e.into_inner()).push(line);
                 }
@@ -4606,6 +4669,9 @@ pub fn run(
         }
     };
 
+    if guard.unjoined {
+        keep_text(UNJOINED, hex(&stamp));
+    }
     if let Some(catalog) = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects()) {
         for key in &guard.poisoned {
             catalog.job(key, &[], 0, Outcome::Quarantined);
@@ -4641,6 +4707,7 @@ pub fn run(
     }
     let include_suffix = first_uses_only && nvidia && !host.lane_ir;
     let (mut jobs, use_jobs, ordered_by_first_use) = plan_jobs(&programs, first_uses_only && !include_suffix);
+    let mut played: HashSet<Job> = jobs[..ordered_by_first_use].iter().copied().collect();
     if !first_uses_only {
         jobs.extend(guesses);
     }
@@ -4672,6 +4739,7 @@ pub fn run(
     let shadows = shadow_jobs(&programs, &mut batched);
     if !shadows.is_empty() {
         note(&format!("{} distinct batched draws from the first uses", shadows.len()));
+        played.extend(&shadows);
         jobs.extend(shadows);
     }
     // The jobs before these are main's and build whatever becomes of these: a failure to plan them
@@ -4746,6 +4814,7 @@ pub fn run(
         total: AtomicUsize::new(total),
         sizes,
         queue,
+        played,
         started: t0,
         workers: pool_workers,
         width: Mutex::new(pool_workers),
@@ -4811,7 +4880,7 @@ pub fn run(
         if let Some(state) = &shared.guard.state.0 {
             let _ = state.lock().unwrap_or_else(|e| e.into_inner()).flush();
         }
-        conclude(&mut report, vk, &shared.counts, &mut note);
+        conclude(&mut report, vk, &shared, &mut note);
         let p = shared.progress();
         progress(&p);
         report.checkpoint = true;
@@ -4844,7 +4913,7 @@ pub fn run(
     for job in fallback {
         run_serial(job);
     }
-    join_hits(&shared, &updates, &mut note, &mut progress);
+    join_hits(&shared, &hex(&stamp), &updates, &mut note, &mut progress);
     progress(&shared.progress());
     drop(building);
     let _finalize = span_us("prep.finalize_us");
@@ -4854,7 +4923,7 @@ pub fn run(
     if complete && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
         note(&format!("{COMPLETE}: {why}; the next run rechecks the catalog"));
     }
-    conclude(&mut report, vk, &shared.counts, &mut note);
+    conclude(&mut report, vk, &shared, &mut note);
     let builds = std::mem::take(&mut *shared.builds());
     let mut listed = HashSet::new();
     let mut kept = Vec::new();

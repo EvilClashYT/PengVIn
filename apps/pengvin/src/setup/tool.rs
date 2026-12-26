@@ -276,6 +276,33 @@ fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     names.join(" ")
 }
 
+/// How to get Opus, which has to be installed where PengVIn runs.
+#[cfg(feature = "launcher")]
+pub(crate) enum OpusInstall {
+    Host(&'static str),
+    Container(&'static str),
+    Image,
+    Unknown,
+}
+
+#[cfg(feature = "launcher")]
+pub(crate) fn opus() -> OpusInstall {
+    let (distro, contained) = (distro(), in_container());
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    // These name a family with packages, but their system is an image, too.
+    let image = os_release_values(&os_release, "ID").any(|id| matches!(id, "chimeraos" | "vanilla"));
+    if matches!(distro, Some(Distro::Immutable)) || (image && !contained) {
+        return OpusInstall::Image;
+    }
+    let command = match distro {
+        Some(Distro::Arch) => "sudo pacman -S --needed opus",
+        Some(Distro::Fedora) => "sudo dnf install opus",
+        Some(Distro::Debian) => "sudo apt install libopus0",
+        Some(Distro::Immutable) | None => return OpusInstall::Unknown,
+    };
+    if contained { OpusInstall::Container(command) } else { OpusInstall::Host(command) }
+}
+
 pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
     if lacking.is_empty() {
         return None;

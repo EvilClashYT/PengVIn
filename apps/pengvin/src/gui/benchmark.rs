@@ -252,8 +252,8 @@ pub(super) fn when(modified: SystemTime) -> String {
 /// The newest finished run, and the best average at its output and upscaler, as (fps, low, when, setup) and
 /// (fps, when).
 pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
-    let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
-    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated;
+    let latest = rows.iter().find(|row| !row.instrumented && !row.stopped && row.fps.is_some())?;
+    let same = |row: &&Row| !row.instrumented && !row.stopped && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
     let preset = latest.setup();
     let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -279,6 +279,8 @@ pub(super) struct Row {
     pub problem: String,
     pub instrumented: bool,
     pub replay: bool,
+    /// The route stopped before its end: its figures cover only part of it, so it is compared with nothing.
+    pub stopped: bool,
 }
 
 impl Row {
@@ -302,6 +304,14 @@ struct Evidence {
     route_hash: Option<String>,
     provenance: Display,
     launch_snapshot: Option<Snapshot>,
+    #[serde(default)]
+    events: Vec<Named>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    event: String,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +393,10 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
             row.replay = crate::frame_work::folder(&row.id).is_dir();
+            row.stopped = header.evidence.events.iter().any(|event| event.event == "route_aborted");
+            if row.stopped {
+                row.problem = en("Stopped early").into();
+            }
             row.instrumented = row.replay || header.evidence.launch_snapshot.as_ref()
                 .and_then(|snapshot| snapshot.settings.get("dev.frame_work"))
                 .is_some_and(|setting| setting.value == "set");
@@ -399,7 +413,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if !row.instrumented && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if !row.instrumented && !row.stopped && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)

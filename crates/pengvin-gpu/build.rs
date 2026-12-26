@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[path = "../pengvin-shader/glsl.rs"]
 mod glsl;
@@ -20,6 +21,7 @@ const CONSTANT: u32 = 43;
 const VECTOR_SHUFFLE: u32 = 79;
 const DECORATE: u32 = 71;
 const MEMBER_DECORATE: u32 = 72;
+const SPEC_ID: u32 = 1;
 const ORIGIN_UPPER_LEFT: u32 = 7;
 const LOCAL_SIZE: u32 = 17;
 const OUTPUT_VERTICES: u32 = 26;
@@ -176,31 +178,163 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
     module.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-fn write(name: &str, bytes: &[u8], modes: &FloatModes, strip: bool) {
+struct NativeOutput {
+    name: &'static str,
+    ftz: Option<bool>,
+    strip: Option<&'static str>,
+}
+
+struct NativeJob {
+    stem_name: &'static str,
+    source: &'static str,
+    args: &'static [&'static str],
+    defines: &'static [&'static str],
+    stage: &'static str,
+    samplers: usize,
+    outputs: &'static [NativeOutput],
+}
+
+fn write_if_changed_bytes(path: &Path, data: &[u8]) {
+    if std::fs::read(path).ok().as_deref() != Some(data) {
+        std::fs::write(path, data).unwrap();
+    }
+}
+
+fn write_assets_bundle(assets: BTreeMap<String, Vec<u8>>) {
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(dir.join(format!("{name}.spv")), module(bytes, modes, strip)).unwrap();
+    let mut blob = Vec::new();
+    let mut dedup: HashMap<Vec<u8>, (usize, usize)> = HashMap::new();
+    let mut entries: Vec<(String, usize, usize)> = Vec::with_capacity(assets.len());
+    for (name, bytes) in assets {
+        let len = bytes.len();
+        let loc = if let Some(&existing) = dedup.get(&bytes) {
+            existing
+        } else {
+            let pad = (4 - (blob.len() % 4)) % 4;
+            blob.resize(blob.len() + pad, 0);
+            let offset = blob.len();
+            blob.extend_from_slice(&bytes);
+            dedup.insert(bytes, (offset, len));
+            (offset, len)
+        };
+        entries.push((name, loc.0, loc.1));
+    }
+    let bin_path = dir.join("assets.bin");
+    write_if_changed_bytes(&bin_path, &blob);
+    let digest = blake3::hash(&blob).to_hex();
+    let raw_path = bin_path.to_str().expect("OUT_DIR must be valid UTF-8");
+    let mut asm_path = String::with_capacity(raw_path.len());
+    for ch in raw_path.chars() {
+        match ch {
+            '\\' => asm_path.push_str("\\\\"),
+            '"' => asm_path.push_str("\\\""),
+            '\n' => asm_path.push_str("\\n"),
+            '\r' => asm_path.push_str("\\r"),
+            _ => asm_path.push(ch),
+        }
+    }
+    let incbin_directive = format!(".incbin \"{asm_path}\"");
+    let mut code = String::with_capacity(entries.len() * 64 + 1024);
+    code.push_str("#[cfg(target_os = \"linux\")]\n");
+    code.push_str("::core::arch::global_asm!(\n");
+    // `rustc` does not track files referenced by `.incbin`, so include the
+    // bundle digest in the assembly template to invalidate incremental CGUs
+    // whenever `assets.bin` bytes change even at identical offsets/lengths.
+    code.push_str(&format!("    \"/* assets-blake3: {digest} */\",\n"));
+    code.push_str("    \".pushsection .rodata.pengvin_gpu_assets,\\\"a\\\",@progbits\",\n");
+    code.push_str("    \".balign 16\",\n");
+    code.push_str("    \".hidden __pengvin_gpu_assets_start\",\n");
+    code.push_str("    \".globl __pengvin_gpu_assets_start\",\n");
+    code.push_str("    \".type __pengvin_gpu_assets_start,@object\",\n");
+    code.push_str("    \"__pengvin_gpu_assets_start:\",\n");
+    code.push_str(&format!("    {incbin_directive:?},\n"));
+    code.push_str(&format!("    \".size __pengvin_gpu_assets_start,{}\",\n", blob.len()));
+    code.push_str("    \".popsection\",\n");
+    code.push_str("    options(raw),\n");
+    code.push_str(");\n");
+    code.push_str("#[cfg(target_os = \"linux\")]\n");
+    code.push_str(&format!("const ASSETS_LEN: usize = {};\n", blob.len()));
+    code.push_str("#[cfg(target_os = \"linux\")]\n");
+    code.push_str("unsafe extern \"C\" {\n");
+    code.push_str("    static __pengvin_gpu_assets_start: [u8; ASSETS_LEN];\n");
+    code.push_str("}\n");
+    code.push_str("#[cfg(not(target_os = \"linux\"))]\n");
+    code.push_str("static ASSETS_FALLBACK: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/assets.bin\"));\n");
+    code.push_str("static TABLE: &[(&str, usize, usize)] = &[\n");
+    for (name, offset, len) in &entries {
+        code.push_str(&format!("    ({name:?}, {offset}, {len}),\n"));
+    }
+    code.push_str("];\n");
+    code.push_str("pub(crate) fn get(name: &str) -> &'static [u8] {\n");
+    code.push_str("    let idx = TABLE\n");
+    code.push_str("        .binary_search_by_key(&name, |entry| entry.0)\n");
+    code.push_str("        .unwrap_or_else(|_| panic!(\"missing embedded GPU asset: {name}\"));\n");
+    code.push_str("    let (_, offset, len) = TABLE[idx];\n");
+    code.push_str("    #[cfg(target_os = \"linux\")]\n");
+    code.push_str("    {\n");
+    code.push_str("        // SAFETY: `__pengvin_gpu_assets_start` is an immutable `[u8; ASSETS_LEN]` in `.rodata`.\n");
+    code.push_str("        unsafe { &__pengvin_gpu_assets_start[offset..offset + len] }\n");
+    code.push_str("    }\n");
+    code.push_str("    #[cfg(not(target_os = \"linux\"))]\n");
+    code.push_str("    {\n");
+    code.push_str("        &ASSETS_FALLBACK[offset..offset + len]\n");
+    code.push_str("    }\n");
+    code.push_str("}\n");
+    write_if_changed_bytes(&dir.join("assets_table.rs"), code.as_bytes());
+}
+
+macro_rules! opt_strip {
+    () => { None };
+    ($strip:literal) => { Some($strip) };
+}
+
+fn check_samplers(name: &str, bytes: &[u8], samplers: usize) {
+    let words: Vec<_> = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+    let mut at = 5;
+    while at < words.len() {
+        let size = (words[at] >> 16) as usize;
+        if words[at] & 0xffff == DECORATE && words[at + 2] == SPEC_ID {
+            let number = words[at + 3];
+            assert!((number as usize) < samplers, "{name}: sampler constant {number} has no entry in `samplers`");
+        }
+        at += size;
+    }
+}
+
+macro_rules! samplers {
+    () => { 0 };
+    (samplers: $samplers:expr, $($rest:tt)*) => {{
+        const SAMPLERS: &[[u32; 4]] = $samplers;
+        SAMPLERS.len()
+    }};
+    ($other:tt $($rest:tt)*) => { samplers!($($rest)*) };
 }
 
 macro_rules! build {
-    ($jobs:ident, $name:ident, $source:literal, $args:expr, $stage:ident;
+    ($jobs:ident, $name:ident, $source:literal, $args:expr, $stage:ident, $samplers:expr;
         $(($stem:literal, $defines:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+],)+
     ) => {{
         let source = concat!("src/d3d12x/", $source);
         println!("cargo:rerun-if-changed={source}");
         $(
-            $jobs.push(Box::new(move || {
-                let bytes = compile(concat!(stringify!($name), $stem), source, &$args, &$defines);
-                $(
-                    let modes = float_modes(stringify!($stage), $ftz);
-                    write(concat!(stringify!($name), $stem, $suffix), &bytes, &modes, false);
-                    $(write(concat!(stringify!($name), $stem, $suffix, $strip), &bytes, &modes, true);)?
-                )+
-            }));
+            $jobs.push(NativeJob {
+                stem_name: concat!(stringify!($name), $stem),
+                source,
+                args: &$args,
+                defines: &$defines,
+                stage: stringify!($stage),
+                samplers: $samplers,
+                outputs: &[$(NativeOutput {
+                    name: concat!(stringify!($name), $stem, $suffix),
+                    ftz: $ftz,
+                    strip: opt_strip!($($strip)?),
+                }),+],
+            });
         )+
     }};
 }
 
-#[path = "../pengvin-shader/src/spirv/mesh_abi.rs"]
+#[path = "../pengvin-shader-abi/src/mesh_abi.rs"]
 mod mesh;
 
 macro_rules! programs {
@@ -343,11 +477,52 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=src/d3d12x/foliage_access.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/foliage_wind.glsl");
             let mut modules = BTreeSet::new();
+            let mut native_jobs: Vec<NativeJob> = Vec::new();
             $(
                 assert!(modules.insert(stringify!($name)), "duplicate native shader: {}", stringify!($name));
-                variants!($stage $(($lanes, $math))?, build, jobs, $name, $source, $args, $stage);
+                variants!($stage $(($lanes, $math))?, build, native_jobs, $name, $source, $args, $stage, samplers!($($fields)*));
             )*
+            let out_dir = Arc::new(PathBuf::from(std::env::var_os("OUT_DIR").unwrap()));
+            let assets: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+            for job in native_jobs {
+                let assets = Arc::clone(&assets);
+                let out_dir = Arc::clone(&out_dir);
+                jobs.push(Box::new(move || {
+                    let bytes = compile(job.stem_name, job.source, job.args, job.defines);
+                    check_samplers(job.stem_name, &bytes, job.samplers);
+                    let mut local = Vec::new();
+                    for out in job.outputs {
+                        let modes = float_modes(job.stage, out.ftz);
+                        let file_name = format!("{}.spv", out.name);
+                        let spv = module(&bytes, &modes, false);
+                        // Examples still read individual `.spv` files from `OUT_DIR` via `include_bytes!`.
+                        write_if_changed_bytes(&out_dir.join(&file_name), &spv);
+                        local.push((file_name, spv));
+                        if let Some(strip) = out.strip {
+                            local.push((
+                                format!("{}{strip}.spv", out.name),
+                                module(&bytes, &modes, true),
+                            ));
+                        }
+                    }
+                    assets.lock().unwrap().extend(local);
+                }));
+            }
             glsl::run(jobs);
+            let mut packed = Arc::try_unwrap(assets).unwrap().into_inner().unwrap();
+            for name in [
+                "first-use.bin",
+                "first-use-masked.bin",
+                "native-roots.bin",
+                "origins.bin",
+            ] {
+                let rel = format!("../../first-uses/{name}");
+                println!("cargo:rerun-if-changed={rel}");
+                let bytes = std::fs::read(&rel)
+                    .unwrap_or_else(|why| panic!("reading {rel}: {why}"));
+                packed.insert(format!("first-uses/{name}"), bytes);
+            }
+            write_assets_bundle(packed);
         }
     };
 }

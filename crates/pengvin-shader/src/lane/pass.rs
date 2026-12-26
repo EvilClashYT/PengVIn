@@ -121,7 +121,7 @@ pub(super) fn earliest(f: &Func, g: &Graph) -> Vec<At> {
     early
 }
 
-fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
+fn equal_phis(f: &Func, g: &Graph, live: &[bool]) -> Vec<V> {
     let order = &g.order;
     let early = earliest(f, g);
     let mut stands: Vec<V> = (0..f.insts.len() as u32).map(V).collect();
@@ -215,7 +215,8 @@ fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
         count = split.len();
     }
     let mut first: HashMap<u32, V> = HashMap::default();
-    for &p in &kept {
+    // a dead phi is not rebuilt, so it cannot stand for one that is needed
+    for &p in kept.iter().filter(|p| live[p.0 as usize]) {
         let lead = *first.entry(class[&p]).or_insert(p);
         stands[p.0 as usize] = lead;
     }
@@ -223,7 +224,8 @@ fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
 }
 
 pub(super) fn settled(f: &Func) -> Vec<Option<u32>> {
-    equal_phis(f, &Graph::of(f)).into_iter().map(|v| if v == NOTHING { None } else { f.constant(v) }).collect()
+    let g = Graph::of(f);
+    equal_phis(f, &g, &needed(f, &g.order)).into_iter().map(|v| if v == NOTHING { None } else { f.constant(v) }).collect()
 }
 
 fn holds_mask(f: &Func, words: [V; 2]) -> bool {
@@ -829,8 +831,8 @@ impl Rebuild<'_> {
 pub(super) fn rebuild(old: &Func) -> Func {
     super::stop_if_closing();
     let g = Graph::of(old);
-    let stands = equal_phis(old, &g);
     let live = needed(old, &g.order);
+    let stands = equal_phis(old, &g, &live);
     let even = spread(old, Among::Wave);
     let mut r = Rebuild { old, new: Func::default(), memo: vec![NOTHING; old.insts.len()], stands };
     r.new.paired = old.paired;

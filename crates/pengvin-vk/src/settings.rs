@@ -48,8 +48,8 @@ pub struct Settings {
     pub shader_cache_bytes: u64,
     pub splash: bool,
     pub vsync: bool,
-    /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
-    /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
+    /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, unless the
+    /// refresh is variable (the menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
     /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
     /// [`crate::vk::dlssg::set_xefg_async`]).

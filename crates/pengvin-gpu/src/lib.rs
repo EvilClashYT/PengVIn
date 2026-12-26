@@ -43,6 +43,10 @@ fn compile_glsl(stage: &str, source: &str) -> Vec<u32> {
     crate::vk::shader_words(&std::fs::read(binary).unwrap())
 }
 
+pub(crate) mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/assets_table.rs"));
+}
+
 pub use pengvin_vk::console;
 pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;
@@ -79,7 +83,7 @@ pub(crate) mod query;
 pub mod resource;
 pub mod rt_shadow_unpack;
 pub use pengvin_vk::settings;
-pub mod screens;
+pub use pengvin_vk::screens;
 mod shot;
 pub mod card_grab;
 pub mod splash;
@@ -239,6 +243,10 @@ pub fn frames_begun() -> u64 {
 
 pub fn close_compile_window() {
     d3d12x::compiler::close_window();
+}
+
+pub fn finish_shader_cache() {
+    d3d12x::backend::finish_shader_cache();
 }
 
 pub fn presents() -> u64 {

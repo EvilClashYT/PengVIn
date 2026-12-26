@@ -12,7 +12,7 @@ use pengvin_gpu::frame::{self, PresentSample};
 use pengvin_gpu::vk::{stalls, tape};
 use pengvin_runtime::route::scene::{At, SHOTS, Tick, Walk};
 
-use super::{Cell, Compute, Drawn, Handoff, Note, Pass, Passes, Pixels, Queues, Runaway, Scratch, Stuck, Task, Wave, Waves};
+use super::{Cell, Compute, Drawn, Handoff, Note, Pass, Passes, Pixels, Queues, Runaway, Scratch, Stuck, Task, Wave, Waves, valid};
 use crate::run::channel::Message;
 
 const CALM: Duration = Duration::from_secs(3);
@@ -28,6 +28,7 @@ const WAVE_ROWS: usize = 160;
 const STRETCH: Duration = Duration::from_millis(250);
 const TICK_MOST: Duration = Duration::from_millis(100);
 const STILL_M_S: f32 = 0.4;
+const RESETTLE: Duration = Duration::from_secs(super::launcher::SETTLE_S as u64);
 
 #[derive(Debug, Clone)]
 struct Window {
@@ -49,6 +50,15 @@ enum Op {
     Measure(Window),
     Passes { stop: u8, frames: u64, programs: bool },
     Waves { stop: u8, frames: u64 },
+}
+
+impl Op {
+    fn measures_at(&self) -> Option<u8> {
+        match self {
+            Self::Measure(Window { stop, .. }) | Self::Passes { stop, .. } | Self::Waves { stop, .. } => Some(*stop),
+            Self::Settle { .. } | Self::Stay(_) | Self::Flip { .. } => None,
+        }
+    }
 }
 
 enum Doing {
@@ -193,11 +203,16 @@ struct Work {
     task: Option<u32>,
     ops: VecDeque<Op>,
     doing: Doing,
+    placed: u32,
+    settled: bool,
+    away_m: Option<f32>,
     history: Option<readback_probe::History>,
 }
 
 static HANDOFF: OnceLock<Handoff> = OnceLock::new();
-static WORK: Mutex<Work> = Mutex::new(Work { task: None, ops: VecDeque::new(), doing: Doing::Next, history: None });
+static WORK: Mutex<Work> = Mutex::new(Work {
+    task: None, ops: VecDeque::new(), doing: Doing::Next, placed: 0, settled: true, away_m: None, history: None,
+});
 
 pub(crate) fn install(mut handoff: Handoff) {
     if let Some(ids) = handoff.suspects.take() {
@@ -335,16 +350,38 @@ fn tick(tick: Tick<'_>) -> Result<At, String> {
         let threads = if work.task.is_none() { threads() } else { Vec::new() };
         say(Note::Began { task: tick.task, queues: Some(Card::now().queues()), threads });
         let history = (handoff.passive && matches!(task, Task::Flips { .. })).then(readback_probe::History::default);
-        *work = Work { task: Some(tick.task), ops: ops(task), doing: Doing::Next, history };
+        (work.task, work.ops, work.doing, work.history) = (Some(tick.task), ops(task), Doing::Next, history);
     }
+    if work.placed != tick.placed {
+        (work.placed, work.settled) = (tick.placed, false);
+        match std::mem::replace(&mut work.doing, Doing::Next) {
+            Doing::Settling { .. } => {}
+            Doing::Soaking { window, .. } => work.ops.push_front(Op::Measure(window)),
+            doing => work.doing = doing,
+        }
+    }
+    let waiting = matches!(work.doing, Doing::Next | Doing::Settling { .. } | Doing::Staying { .. } | Doing::Soaking { .. });
+    work.away_m = work.away_m.filter(|_| !waiting).into_iter().chain(tick.away_m).reduce(f32::max);
     loop {
         let doing = std::mem::replace(&mut work.doing, Doing::Next);
         if matches!(doing, Doing::Next) {
-            let Some(op) = work.ops.pop_front() else { return Ok(At::Done) };
+            let Some(mut op) = work.ops.pop_front() else { return Ok(At::Done) };
+            if let Some(stop) = op.measures_at() {
+                if tick.astray {
+                    work.ops.push_front(op);
+                    return Ok(At::Between);
+                }
+                if !work.settled {
+                    work.ops.push_front(op);
+                    op = Op::Settle { stop, most: RESETTLE };
+                }
+            }
+            work.settled |= matches!(op, Op::Settle { .. });
             work.doing = begin(op)?;
             continue;
         }
-        let (next, at) = go_on(doing, handoff, &tick, work.history.as_mut())?;
+        let away_m = work.away_m;
+        let (next, at) = go_on(doing, handoff, &tick, away_m, work.history.as_mut())?;
         let over = matches!(next, Doing::Next);
         work.doing = next;
         if !over {
@@ -413,7 +450,9 @@ fn show(cell: Box<Cell>, folder: Option<&pengvin_core::paths::Place>) -> (Doing,
     }
 }
 
-fn go_on(doing: Doing, handoff: &Handoff, tick: &Tick<'_>, history: Option<&mut readback_probe::History>) -> Result<(Doing, At), String> {
+fn go_on(
+    doing: Doing, handoff: &Handoff, tick: &Tick<'_>, away_m: Option<f32>, history: Option<&mut readback_probe::History>,
+) -> Result<(Doing, At), String> {
     let now = Instant::now();
     Ok(match doing {
         Doing::Next => (Doing::Next, At::Between),
@@ -429,7 +468,7 @@ fn go_on(doing: Doing, handoff: &Handoff, tick: &Tick<'_>, history: Option<&mut 
         }
         Doing::Staying { until } if now < until => (Doing::Staying { until }, At::Between),
         Doing::Staying { .. } => (Doing::Next, At::Between),
-        Doing::Soaking { until, window } if now < until => (Doing::Soaking { until, window }, At::Between),
+        Doing::Soaking { until, window } if now < until || tick.astray => (Doing::Soaking { until, window }, At::Between),
         Doing::Soaking { window, .. } if handoff.passive && !window.frozen && !window.walk => {
             let passive = Box::new(super::limits::Passive::start());
             let seen = Seen::new(tick, false);
@@ -445,7 +484,8 @@ fn go_on(doing: Doing, handoff: &Handoff, tick: &Tick<'_>, history: Option<&mut 
             } else {
                 let (left, built) = building();
                 let builds = compiled().saturating_sub(seen.compiled[0]).max(built.saturating_sub(seen.built)).max(left as u64);
-                window.free = passive.finish(builds, seen.moved_m >= 0.1 || seen.turned >= 0.01, seen.tick_gap.as_nanos() as u64);
+                let moved = seen.moved_m >= 0.1 || seen.turned >= 0.01 || valid::away(away_m).is_some();
+                window.free = passive.finish(builds, moved, seen.tick_gap.as_nanos() as u64);
                 open(window, now)?
             }
         }
@@ -496,7 +536,7 @@ fn go_on(doing: Doing, handoff: &Handoff, tick: &Tick<'_>, history: Option<&mut 
         Doing::Closing { window, seen } => match frame::try_stop_present_sampling(RUN, false) {
             None => (Doing::Closing { window, seen }, At::Measuring),
             Some(taken) => {
-                let cell = Box::new(cell(&window, &seen, &taken.samples, taken.newly_lost_events));
+                let cell = Box::new(Cell { away_m, ..cell(&window, &seen, &taken.samples, taken.newly_lost_events) });
                 let until = if seen.working { now + JOBS } else { now };
                 (Doing::Checking { until, window, compiled: seen.compiled[0], cell }, At::Measuring)
             }
@@ -619,6 +659,9 @@ fn go_on(doing: Doing, handoff: &Handoff, tick: &Tick<'_>, history: Option<&mut 
                 passes.pixels = pass_time::take_pixels().map(|drawn| pixels(&mut passes, &drawn));
             }
             passes.pages = pengvin_gpu::nvk_page_bytes();
+            if valid::away(away_m).is_some() {
+                *passes = Passes { stop: passes.stop, programs: passes.programs, away_m, ..Passes::default() };
+            }
             say(Note::Passes(*passes));
             (Doing::Next, At::Between)
         }

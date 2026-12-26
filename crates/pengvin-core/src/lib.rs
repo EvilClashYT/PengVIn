@@ -11,5 +11,6 @@ pub mod hud;
 pub mod measurement;
 pub mod paths;
 pub mod picture;
+pub mod save_picker;
 pub mod switch;
 pub mod mesa;

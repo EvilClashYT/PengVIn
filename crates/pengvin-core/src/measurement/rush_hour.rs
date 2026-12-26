@@ -51,14 +51,17 @@ pub fn breakdown(
     peak_vram_bytes: Option<u64>,
 ) -> Breakdown {
     let start = measured.start_ns;
+    // A route that stopped early ends where it stopped: the scenes after that hold no frames and end there too.
+    let stop = (measured.end_ns.saturating_sub(start) as f64 * 1e-9).ceil().min(f64::from(DURATION)) as u32;
     let frames = samples
         .iter()
         .filter(|f| f.segment == Segment::Measured && measured.contains(f.at_ns))
         .collect::<Vec<_>>();
     let segment = |name: &'static str, start_s: u32, end_s: u32| {
+        let (start_s, end_s) = (start_s.min(stop), end_s.min(stop));
         let index =
             |s: u32| frames.partition_point(|f| f.at_ns - start < u64::from(s) * 1_000_000_000);
-        let end = if end_s == DURATION as u32 {
+        let end = if end_s == stop {
             frames.len()
         } else {
             index(end_s)

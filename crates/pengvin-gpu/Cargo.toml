@@ -34,12 +34,12 @@ zlib-rs.workspace = true
 resvg.workspace = true
 tempfile.workspace = true
 
-[build-dependencies]
-jobserver = "0.1.35"
-
 [dev-dependencies]
 libc.workspace = true
 pengvin-game = { workspace = true, features = ["testing"] }
+
+[build-dependencies]
+blake3.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

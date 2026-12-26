@@ -12,10 +12,11 @@ use crate::run::clock;
 use crate::run::nouveau::{self, Asked};
 use crate::run::preview::{self, Stage, Trouble};
 use crate::setup::Step;
+use crate::setup::firmware::{self, Firmware};
 use crate::setup::nouveau::Module;
 
 fn building() {
-    post(|app| app.app().set_message(s(en("Building the driver. You are logged out when it’s ready."))));
+    post(|app| app.app().set_message(s(en("Building the kernel module. You are logged out when it’s ready."))));
 }
 
 fn shown(stage: Option<Stage>) -> PreviewStage {
@@ -24,6 +25,7 @@ fn shown(stage: Option<Stage>) -> PreviewStage {
         Some(Stage::Nightly) => PreviewStage::Nightly,
         Some(Stage::Card) => PreviewStage::Card,
         Some(Stage::Kernel) => PreviewStage::Kernel,
+        Some(Stage::Firmware) => PreviewStage::Firmware,
         Some(Stage::Setup) => PreviewStage::Setup,
         Some(Stage::Update) => PreviewStage::Update,
         Some(Stage::Switch) => PreviewStage::Driver,
@@ -87,6 +89,7 @@ impl App {
 
     fn preview(&self, stage: Stage) {
         match stage {
+            Stage::Firmware => self.app().set_firmware_open(true),
             Stage::Setup | Stage::Update => {
                 self.state.borrow_mut().previewing = true;
                 self.start(Activity::SettingUp(Step::Nouveau));
@@ -110,6 +113,18 @@ impl App {
         });
         if let Some(stage) = self.preview_stage() {
             self.preview(stage);
+        }
+    }
+
+    fn accept_firmware(&self) {
+        let firmware = {
+            let state = self.state.borrow();
+            let Some(Ok(loaded)) = state.snapshot.as_ref().map(|snapshot| snapshot.loaded.as_ref()) else { return };
+            Firmware::of(&loaded.resolved.settings)
+        };
+        match firmware.accept() {
+            Ok(()) => self.preview(Stage::Setup),
+            Err(error) => self.app().set_message(s(said(en("Couldn’t save the choice: {error}"), &[("error", &error.to_string())]))),
         }
     }
 
@@ -153,5 +168,8 @@ impl App {
         app.on_accept_preview(move || me.accept_preview());
         let me = self.clone();
         app.on_switch_driver(move |preview| me.switch_driver(preview));
+        let me = self.clone();
+        app.on_accept_firmware(move || me.accept_firmware());
+        app.on_open_firmware_license(|| super::open(firmware::LICENSE));
     }
 }

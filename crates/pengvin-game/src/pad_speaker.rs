@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const MAKER_CALL: usize = 0x1d2_dd9d;
 const PAD_HAPTICS_MAKER: usize = 0x5cb_2fd0;
@@ -34,7 +34,6 @@ type AddSend = extern "win64" fn(i32, f32, *const f32, usize);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 static GROUP: AtomicUsize = AtomicUsize::new(0);
-static OUTPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 extern "win64" fn scanner_voice(
     engine: usize,
@@ -67,16 +66,8 @@ extern "win64" fn scanner_positional_voice(
     make_voice(engine, sound, handle, settings)
 }
 
-pub(crate) fn output_active() -> bool {
-    OUTPUT_ACTIVE.load(Ordering::Acquire)
-}
-
-pub(crate) fn set_output_active(active: bool) {
-    OUTPUT_ACTIVE.store(active, Ordering::Release);
-}
-
 fn active_index() -> Option<i32> {
-    if !OUTPUT_ACTIVE.load(Ordering::Acquire) {
+    if !crate::haptics::voices_on_pad() {
         return None;
     }
     let index = INDEX.load(Ordering::Acquire);
@@ -164,6 +155,8 @@ pub(crate) fn group() -> Option<usize> {
 }
 
 extern "win64" fn makers() {
+    INDEX.store(u32::MAX, Ordering::Release);
+    GROUP.store(0, Ordering::Release);
     // SAFETY: the title's `PadHaptics` maker, whose call `install` redirected here once `BASE`
     // was set.
     let maker: Maker = unsafe { at(PAD_HAPTICS_MAKER) };
@@ -183,8 +176,17 @@ extern "win64" fn makers() {
             return;
         }
         let pool = *((manager + GROUPS) as *const usize);
+        let count = *((manager + 0x14) as *const u32) as usize;
+        if pool == 0
+            || group < pool
+            || !(group - pool).is_multiple_of(GROUP_SIZE)
+            || (group - pool) / GROUP_SIZE >= count
+        {
+            tracing::warn!("DualSense: invalid Pad pool");
+            return;
+        }
         let index = at::<GroupIndex>(GROUP_INDEX)(pool, group) & 0xffff;
-        if group != pool + index as usize * GROUP_SIZE {
+        if index == 0xffff || (group - pool) / GROUP_SIZE != index as usize {
             tracing::warn!(
                 group = format_args!("{group:#x}"),
                 index,
@@ -199,7 +201,7 @@ extern "win64" fn makers() {
         tracing::info!(
             index,
             group = format_args!("{group:#x}"),
-            "DualSense speaker: the Pad group is made for USB playback"
+            "DualSense speaker: the Pad group is made for controller playback"
         );
     }
 }
@@ -237,7 +239,12 @@ pub(crate) unsafe fn install(base: usize, size: usize) -> bool {
             scanner_positional_voice as *const () as usize,
         ),
     ];
-    if VOICE_ROUTE_LOAD + 7 > size {
+    if base == 0
+        || base.checked_add(size).is_none()
+        || MANAGER + 8 > size
+        || PAD_ID + 2 > size
+        || VOICE_ROUTE_LOAD + 7 > size
+    {
         return false;
     }
     // SAFETY: the read lies inside the idle image.
@@ -252,6 +259,8 @@ pub(crate) unsafe fn install(base: usize, size: usize) -> bool {
         tracing::warn!(%error, "DualSense speaker: title hooks unavailable");
         return false;
     }
-    tracing::info!("DualSense speaker: route 6 goes to the Pad group while USB audio is playing");
+    tracing::info!(
+        "DualSense speaker: route 6 goes to the Pad group while controller audio is playing"
+    );
     true
 }

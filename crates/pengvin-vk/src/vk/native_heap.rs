@@ -1,5 +1,4 @@
-use pengvin_shader::indexed_abi::{HEADER_MARK, HEADER_STAMP};
-use pengvin_shader::spirv::NvkFeatures;
+use pengvin_shader_abi::{HEADER_MARK, HEADER_STAMP, NvkFeatures};
 
 use super::VkError;
 use super::ffi::{PFN_vkGetDeviceProcAddr, VkDevice, VkImageView, VkResult, VkSampler, load_device_fn};

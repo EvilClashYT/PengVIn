@@ -140,7 +140,11 @@ impl Session {
             plan.notes.push(Note::Settings(note));
         }
         if matches!(setup, Setup::Tuning) {
+            let regenerated = plan.settings.display.ray_regeneration;
             prepare_tuning(&mut plan.settings, &mut plan.notes).map_err(|why| vec![why])?;
+            if regenerated && !plan.settings.display.ray_regeneration {
+                plan.drop_ray_regeneration().map_err(|failure| vec![failure])?;
+            }
         } else if let Setup::Gameplay { reporter, .. } | Setup::Benchmark(reporter) = setup {
             use crate::setup::installing;
 
@@ -176,7 +180,7 @@ impl Session {
                 }
                 tracing::warn!(reason = failure.message(), "AMD Ray Regeneration setup failed");
                 reporter.note("AMD Ray Regeneration is unavailable, so the title will use its own noise filters.");
-                plan.settings.display.ray_regeneration = false;
+                plan.drop_ray_regeneration().map_err(|failure| vec![failure])?;
             }
             plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
         }

@@ -826,6 +826,49 @@ pub(crate) unsafe extern "win64" fn atof(s: *const c_char) -> c_double {
     unsafe { strtod(s, null_mut()) }
 }
 
+/// A number is ASCII, so the units before the first other one are read as bytes.
+///
+/// # Safety
+/// `s` is null or NUL-terminated; `end` is null or writable.
+unsafe fn read_wide_float<T: Default>(
+    s: *const u16,
+    end: *mut *mut u16,
+    read: unsafe extern "win64" fn(*const c_char, *mut *mut c_char) -> T,
+) -> T {
+    if !end.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { *end = s.cast_mut() };
+    }
+    if s.is_null() {
+        return refuse(libc::EINVAL, T::default());
+    }
+    // SAFETY: the caller's string, read up to its NUL at most.
+    let mut text: Vec<c_char> = (0..)
+        .map(|i| unsafe { s.add(i).read_unaligned() })
+        .take_while(|unit| (1..0x80).contains(unit))
+        .map(|unit| unit as c_char)
+        .collect();
+    text.push(0);
+    let mut stop = null_mut();
+    // SAFETY: `text` is NUL-terminated and `stop` is this call's own.
+    let value = unsafe { read(text.as_ptr(), &mut stop) };
+    if !end.is_null() {
+        // SAFETY: `stop` is in `text`, which is no longer than the caller's string.
+        unsafe { *end = s.add(stop.offset_from(text.as_ptr()) as usize).cast_mut() };
+    }
+    value
+}
+
+pub(crate) unsafe extern "win64" fn wcstod(s: *const u16, end: *mut *mut u16) -> c_double {
+    // SAFETY: the caller's string and out pointer.
+    unsafe { read_wide_float(s, end, strtod) }
+}
+
+pub(crate) unsafe extern "win64" fn wcstof(s: *const u16, end: *mut *mut u16) -> c_float {
+    // SAFETY: the caller's string and out pointer.
+    unsafe { read_wide_float(s, end, strtof) }
+}
+
 const TRUNCATE: usize = usize::MAX;
 const STRUNCATE: c_int = 80;
 
@@ -1521,6 +1564,21 @@ pub(crate) unsafe extern "win64" fn setlocale(_cat: c_int, locale: *const c_char
     }
 }
 
+/// As [`setlocale`]. A newer `msvcp140.dll` asks for the name with this, keeps a copy and sets
+/// it again when it is done, so the answer to a query is a name that is taken.
+pub(crate) unsafe extern "win64" fn _wsetlocale(_cat: c_int, locale: *const u16) -> *const u16 {
+    static C: [u16; 2] = [b'C' as u16, 0];
+    if locale.is_null() {
+        return C.as_ptr();
+    }
+    // SAFETY: the caller's NUL-terminated name.
+    let name = unsafe { std::slice::from_raw_parts(locale, wcslen(locale)) };
+    match String::from_utf16_lossy(name).as_str() {
+        "" | "C" => C.as_ptr(),
+        _ => null(),
+    }
+}
+
 pub(crate) unsafe extern "win64" fn _time64(out: *mut i64) -> i64 {
     // SAFETY: standard POSIX `time(NULL)`.
     let now = unsafe { libc::time(null_mut()) } as i64;
@@ -1664,7 +1722,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         wcslen, wcsnlen, wcscpy, wcsncpy, wcscat, wcsncmp, _wcsnicmp, wcscpy_s,
         wcsncpy_s, wcscat_s,
         strtol, strtoul, strtod, strtof, atof,
-        wcstol, wcstoul, wcstombs, wcstombs_s,
+        wcstol, wcstoul, wcstod, wcstof, wcstombs, wcstombs_s,
         tolower, toupper, towlower, towupper,
         isdigit, isspace, isalpha, isalnum, isxdigit, isprint, isupper, islower,
         qsort, bsearch,
@@ -1686,7 +1744,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         _c_exit, _cexit, exit, _exit,
         _wassert, _invoke_watson, strerror, _invalid_parameter_noinfo,
         _invalid_parameter_noinfo_noreturn,
-        setlocale, clock, srand, rand, rand_s;
+        setlocale, _wsetlocale, clock, srand, rand, rand_s;
         "memcpy_s" | "memmove_s" => memcpy_s as *const () as usize,
         "memcpy" | "memmove" => memmove as *const () as usize,
         "strnlen" | "__strncnt" => strnlen as *const () as usize,

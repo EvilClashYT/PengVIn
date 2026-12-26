@@ -34,15 +34,31 @@ impl Digests {
         }
         let key = key.finalize().to_hex().to_string();
         let rows = self.known.remove(&key).unwrap_or_else(|| {
-            let digest = |file: source::File| {
-                let code = blake3::hash(source::code(&file.text).as_bytes());
-                format!("{code}{}", file.path.to_str().unwrap())
-            };
-            source::rust(root)
-                .into_iter()
-                .map(digest)
-                .collect::<Vec<_>>()
-                .join("\t")
+            let files = source::rust(root);
+            let workers = std::env::var("NUM_JOBS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(1))
+                .clamp(1, files.len().max(1));
+            let chunk = files.len().div_ceil(workers).max(1);
+            let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = files
+                    .chunks(chunk)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            slice
+                                .iter()
+                                .map(|file| {
+                                    let code = blake3::hash(source::code(&file.text).as_bytes());
+                                    format!("{code}{}", file.path.to_str().unwrap())
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            parts.into_iter().flatten().collect::<Vec<_>>().join("\t")
         });
         let files = rows
             .split('\t')

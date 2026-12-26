@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use pengvin_probe::{Mutex, MutexGuard};
 use super::{Submission, SubmitBatch, VkQueueHandle};
-use pengvin_shader::HostGfx;
+use pengvin_shader_abi::HostGfx;
 use smallvec::SmallVec;
 
 use super::context::VkContext;

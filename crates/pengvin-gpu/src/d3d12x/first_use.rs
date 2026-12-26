@@ -24,10 +24,18 @@ const ORIGINS_MAGIC: &[u8; 8] = b"PVORIG01";
 const STAGES_MAGIC: &[u8; 8] = b"PVSTAG01";
 const PRECOMPILED: &str = "first-uses-precompiled.bin";
 const PRECOMPILED_MAGIC: &[u8; 8] = b"PVPREC01";
-const SHIPPED_USES: &[u8] = include_bytes!("../../../../first-uses/first-use.bin");
-const SHIPPED_MASKED: &[u8] = include_bytes!("../../../../first-uses/first-use-masked.bin");
-const SHIPPED_ROOTS: &[u8] = include_bytes!("../../../../first-uses/native-roots.bin");
-const SHIPPED_ORIGINS: &[u8] = include_bytes!("../../../../first-uses/origins.bin");
+fn shipped_uses() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/first-use.bin")
+}
+fn shipped_masked() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/first-use-masked.bin")
+}
+fn shipped_roots() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/native-roots.bin")
+}
+fn shipped_origins() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/origins.bin")
+}
 const TARGETS: usize = 1 + 4 * 12;
 const USE_RECORD: usize = 1 + 32 + 32 + TARGETS;
 const ROOT_RECORD: usize = 37;
@@ -92,7 +100,7 @@ pub(super) struct Visit {
 pub(super) type Playback = [HashMap<Request, usize>; 3];
 
 pub(super) fn bundled_requests(playback: &Playback) -> HashMap<Request, usize> {
-    let mut uses: Vec<_> = both_uses(SHIPPED_USES, SHIPPED_MASKED).collect();
+    let mut uses: Vec<_> = both_uses(shipped_uses(), shipped_masked()).collect();
     to_host(&mut uses);
     let seen: HashSet<_> = playback.iter().flat_map(|run| run.keys().map(|id| &id[..34])).collect();
     let mut order = HashMap::with_capacity(uses.len());
@@ -335,6 +343,17 @@ pub(super) fn locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io
     Ok(f())
 }
 
+fn try_locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK))?;
+    lock.try_lock()?;
+    Ok(f())
+}
+
 fn records(name: &str, magic: &[u8; 8], whole: impl Fn(&[u8]) -> usize) -> (Vec<u8>, bool) {
     records_in(&super::object_store::shaders_dir(), name, magic, whole)
 }
@@ -375,6 +394,15 @@ pub(super) fn records_in(
 
 pub(super) fn append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
     locked(dir, || {
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header).ok()?;
+        (&header == magic).then(|| append_whole(&mut file, header.len(), stride, bytes).ok()).flatten()
+    }).ok().flatten().is_some()
+}
+
+pub(super) fn try_append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
+    try_locked(dir, || {
         let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
         let mut header = [0; 8];
         file.read_exact(&mut header).ok()?;
@@ -723,7 +751,7 @@ pub(super) fn by_origin() -> HashMap<[u8; 32], Vec<(u8, Targets)>> {
 }
 
 pub(crate) fn uses() -> (Vec<Use>, usize, UsesSnapshot) {
-    uses_in(&super::object_store::shaders_dir(), [SHIPPED_USES, SHIPPED_MASKED])
+    uses_in(&super::object_store::shaders_dir(), [shipped_uses(), shipped_masked()])
 }
 
 fn uses_in(dir: &Path, [shipped_plain, shipped_masked]: [&[u8]; 2]) -> (Vec<Use>, usize, UsesSnapshot) {
@@ -1193,11 +1221,11 @@ pub(crate) fn merge_journals(
 
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    parse_roots(use_body(SHIPPED_ROOTS, ROOTS_MAGIC)).chain(parse_roots(&kept)).collect()
+    parse_roots(use_body(shipped_roots(), ROOTS_MAGIC)).chain(parse_roots(&kept)).collect()
 }
 
 pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
-    roots_stamp_with(local, SHIPPED_ROOTS)
+    roots_stamp_with(local, shipped_roots())
 }
 
 fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
@@ -1215,7 +1243,7 @@ fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
 
 pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
     let kept = read_only(ORIGINS, ORIGINS_MAGIC);
-    let shipped = parse_origins(use_body(SHIPPED_ORIGINS, ORIGINS_MAGIC));
+    let shipped = parse_origins(use_body(shipped_origins(), ORIGINS_MAGIC));
     shipped
         .chain(parse_origins(&kept))
         .map(|(id, kind, payload)| (id, (kind, payload.to_vec())))

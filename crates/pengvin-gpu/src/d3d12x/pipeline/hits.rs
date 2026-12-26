@@ -359,12 +359,15 @@ fn picked() -> Option<Cluster> {
     Some(Cluster { members, old, sketch })
 }
 
+fn ids(members: &[Arc<Member>]) -> String {
+    members.iter().map(|member| format!("{:08x}", member.id)).collect::<Vec<_>>().join("+")
+}
+
 fn group() {
     let (Some(vk), Some(cluster)) = (backend::get(), picked()) else { return };
     let started = Instant::now();
     let made = gather(vk, &cluster);
     let Cluster { members, old, .. } = cluster;
-    let ids = || members.iter().map(|member| format!("{:08x}", member.id)).collect::<Vec<_>>().join("+");
     let mut book = book();
     match made {
         Ok(Some((key, family))) => {
@@ -376,18 +379,21 @@ fn group() {
             seat(&family);
             members.iter().filter(|member| family.members.contains(&member.key)).for_each(|member| member.forget());
             remember(&members.iter().filter(|member| family.members.contains(&member.key)).map(|member| member.id).collect::<Vec<_>>());
-            tracing::info!(programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
+            tracing::info!(ids = ids(&members), programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
         }
-        Ok(None) => members[old..].iter().for_each(|member| member.passed.store(true, Relaxed)),
+        Ok(None) => {
+            tracing::info!(ids = ids(&members), took = ?started.elapsed(), "no more ray hits fit this shader");
+            members[old..].iter().for_each(|member| member.passed.store(true, Relaxed));
+        }
         Err(why) if members.len() > 1 => {
-            tracing::warn!(programs = ids(), %why, "a family of ray hits was too much for one shader");
+            tracing::warn!(ids = ids(&members), %why, "a family of ray hits was too much for one shader");
             members[old..].iter().for_each(|member| member.passed.store(true, Relaxed));
             if old == 0 {
                 book.most = (members.len() / 2).max(1);
             }
         }
         Err(why) => {
-            tracing::warn!(programs = ids(), %why, "shades its ray hits alone");
+            tracing::warn!(ids = ids(&members), %why, "shades its ray hits alone");
             book.waiting.retain(|member| member.key != members[0].key);
             WAITING.store(book.waiting.len(), Relaxed);
             members[0].forget();
@@ -403,6 +409,8 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
     let recipes: Vec<Recipe<'_>> = members.iter().map(|member| told(&member.program)).collect();
     let parts: Vec<_> = recipes.iter().map(|recipe| merge::Member { code: recipe.source(), options: &recipe.options }).collect();
     let leaves = members.iter().map(|member| member.read()).collect::<Result<Vec<_>, _>>()?;
+    let operations: usize = leaves.iter().map(|leaf| leaf.size()).sum();
+    tracing::info!(ids = ids(members), old, operations, "joining ray hits");
     let (made, trace) = merge::gather(&parts, &leaves, old).map_err(|why| why.0)?;
     drop(leaves);
     let Gathered { mut shader, whole, full, taken, width, table } = made;
@@ -527,8 +535,12 @@ impl Planned {
         let vk = backend::get().ok_or("no device")?;
         let _permit = compiler::acquire_heavy_permit(FAMILY_WORDS);
         let cluster = Cluster { members: self.members, old: 0, sketch: Vec::new() };
+        let started = Instant::now();
         let made = gather(vk, &cluster);
         cluster.members.iter().for_each(|member| member.forget());
-        Ok(made?.map_or(0, |(_, family)| family.members.len()))
+        let ids = ids(&cluster.members);
+        let programs = made.map_err(|why| format!("{ids}: {why}"))?.map_or(0, |(_, family)| family.members.len());
+        tracing::info!(ids, programs, of = cluster.members.len(), took = ?started.elapsed(), "ray hits joined before play");
+        Ok(programs)
     }
 }

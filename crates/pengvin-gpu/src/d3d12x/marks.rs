@@ -222,6 +222,14 @@ struct CallSnapshot {
     root_args: Option<[u32; COMPUTE_ROOT_WORDS]>,
 }
 
+fn counted(args: u64) -> Option<[u32; 3]> {
+    let mut bytes = [0; 12];
+    super::crumbs::peek(args, &mut bytes).then(|| {
+        let (words, _) = bytes.as_chunks::<4>();
+        std::array::from_fn(|at| u32::from_le_bytes(words[at]))
+    })
+}
+
 impl CallSnapshot {
     fn title_programs(&self) -> [u32; 4] {
         if self.kind == Some(Kind::Internal) { [0; 4] } else { self.programs }
@@ -409,6 +417,7 @@ impl MarkTable {
             return None;
         }
         let phase_id = (raw_phase_id != NO_PHASE).then_some(raw_phase_id);
+        let groups = if kind == Some(Kind::IndirectDispatch) { counted(extra).unwrap_or(groups) } else { groups };
         Some(CallSnapshot {
             id,
             kind,

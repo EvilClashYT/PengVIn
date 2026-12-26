@@ -311,6 +311,8 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
     for list in calls.values_mut() {
         list.sort_by_key(|call| call.0);
     }
+    // Keep directly measured waits visible when no CPU path could be reconstructed.
+    let held = held.filter(|h| !h.stages.is_empty() || h.on_path.iter().any(|spans| !spans.is_empty()));
     let on_path = |stream: u32, began: u64, ended: u64| held.as_ref().and_then(|held| held.on_path.get(stream as usize)).map_or(0, |spans| super::path::overlap(spans, began, ended));
     let mut rows: HashMap<String, Waited> = HashMap::new();
     let mut covered: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
@@ -405,7 +407,7 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
             "rows": sorted.iter().take(ask.limit).map(|(label, row)| json!({
                 "wait": label,
                 "ms_a_frame": row.took as f64 / frames as f64 / 1e6,
-                "on_the_frames_path_ms_a_frame": row.held as f64 / frames as f64 / 1e6,
+                "on_the_frames_path_ms_a_frame": held.is_some().then_some(row.held as f64 / frames as f64 / 1e6),
                 "times_a_frame": row.count as f64 / frames as f64,
                 "p50_ms": percentile(&row.each, 50) as f64 / 1e6,
                 "p99_ms": percentile(&row.each, 99) as f64 / 1e6,
@@ -415,14 +417,18 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
         return Ok(format!("{value}\n"));
     }
     let mut out = String::new();
-    let _ = writeln!(out, "waits and time off cpu over {frames} frames, every thread summed: {} ms a frame, {} of it while a frame waited through the thread", ms(total / frames), ms(on_frame / frames));
+    if held.is_some() {
+        let _ = writeln!(out, "waits and time off cpu over {frames} frames, every thread summed: {} ms a frame, {} of it while a frame waited through the thread", ms(total / frames), ms(on_frame / frames));
+    } else {
+        let _ = writeln!(out, "Recorded waits total {} ms a frame across all threads over {frames} frames. Frame path unavailable.", ms(total / frames));
+    }
     let _ = writeln!(out, "{:>9} {:>9} {:>9} {:>14}  wait · woken by", "on path", "ms/frame", "times/fr", "p50/p99 ms");
     let shown: Vec<&(String, Waited)> = sorted.iter().filter(|(_, row)| row.held > 0 || held.is_none()).collect();
     for (label, row) in shown.iter().take(ask.limit) {
         let _ = writeln!(
             out,
             "{:>9} {:>9} {:>9.1} {:>14}  {label} · {}",
-            ms(row.held / frames),
+            if held.is_some() { ms(row.held / frames) } else { "-".to_owned() },
             ms(row.took / frames),
             row.count as f64 / frames as f64,
             format!("{}/{}", ms(percentile(&row.each, 50)), ms(percentile(&row.each, 99))),
@@ -438,7 +444,9 @@ pub fn waits(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> {
         let most: Vec<String> = parked.iter().take(3).map(|(label, row)| format!("{label} {}", ms(row.took / frames))).collect();
         let _ = writeln!(out, "{:>9} {:>9}  {} waits never on a frame's path, threads with nothing to do: {}", "", ms(took / frames), parked.len(), most.join(" · "));
     }
-    let _ = writeln!(out, "on path: the part of the wait a frame was waiting through, followed back from the title's main thread, its list recorders, the frame's thread and the card");
+    if held.is_some() {
+        let _ = writeln!(out, "on path: the part of the wait a frame was waiting through, followed back from the title's main thread, its list recorders, the frame's thread and the card");
+    }
     let _ = writeln!(out, "fields for --where: wait, woken_by, thread, ms");
     Ok(out)
 }

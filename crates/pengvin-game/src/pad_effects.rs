@@ -285,6 +285,13 @@ fn player_indicator_for(brightness: f32) -> (u8, u8) {
 }
 
 impl State {
+    /// Another pad is in use, and what the title asked for on the one before is not for it.
+    fn forget_triggers(&mut self) {
+        self.records = [None; 2];
+        self.out.triggers = [Some(Trigger::Off); 2];
+        self.dirty = true;
+    }
+
     fn stop_vibration(&mut self) {
         // Clear both the current report and the records used when settings change.
         for effect in self.records.iter_mut().chain(&mut self.out.triggers) {
@@ -530,6 +537,9 @@ extern "win64" fn hook(pad: usize, list: *const EffectList) {
             let list = &*list;
             let show = SHOW.load(Ordering::Relaxed);
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if list.count != 0 && crate::sony_pad::SONY.first_effects() {
+                state.forget_triggers();
+            }
             for i in 0..list.count as usize {
                 let effect = *list.items.add(i);
                 if effect.is_null() {

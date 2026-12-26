@@ -263,7 +263,7 @@ fn faulty(line: &Line) -> bool {
             .any(|mark| text.starts_with(mark))
 }
 
-fn scrub(line: &str, home: &str) -> String {
+pub(super) fn scrub(line: &str, home: &str) -> String {
     let mut text = if home.len() > 1 {
         line.replace(home, "~")
     } else {

@@ -21,7 +21,7 @@ pub const PUSH_LOW: u32 = 9;
 pub const PUSH_HIGH: u32 = 11;
 pub const PUSH_TRASH: u32 = 13;
 pub const PUSH_ZERO: u32 = 15;
-pub const PUSH_DWORDS: u32 = 16;
+pub use pengvin_shader_abi::PUSH_DWORDS;
 /// Set in a lane's stray word (with the offending instruction's offset) once an access left
 /// every mapped range.
 pub const STRAY: u32 = 0x8000_0000;

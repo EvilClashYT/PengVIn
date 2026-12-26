@@ -71,6 +71,8 @@ pub struct RunDetails {
     pub work: Vec<Fact>,
     pub system: Vec<Fact>,
     pub settings: Vec<Fact>,
+    /// The route stopped before its end, so the figures cover only the part measured until then.
+    pub stopped: bool,
 }
 
 /// A read or parse failure that the page shows instead of a report.
@@ -92,6 +94,8 @@ pub fn parse(export: &Value) -> RunDetails {
         work: measured_work(export),
         system: system(export),
         settings: settings(export),
+        stopped: export["evidence"]["events"].as_array()
+            .is_some_and(|events| events.iter().any(|event| event["event"] == "route_aborted")),
     }
 }
 

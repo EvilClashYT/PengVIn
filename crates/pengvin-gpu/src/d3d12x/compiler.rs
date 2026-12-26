@@ -343,8 +343,10 @@ pub(super) fn working_ahead() -> bool {
     on_worker() && STAGE.with_borrow(|stage| stage.as_ref().is_some_and(|priority| !priority.urgent()))
 }
 
+/// Asked once: every answer reads the files of each control group the process is in, and draws ask for it.
 pub(crate) fn host_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 static BESIDE: AtomicBool = AtomicBool::new(false);

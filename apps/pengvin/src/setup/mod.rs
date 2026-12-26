@@ -2,6 +2,7 @@ pub mod dlssnr;
 pub mod mesa;
 mod kernels;
 mod mfg;
+pub mod firmware;
 pub mod nouveau;
 mod nvidia;
 mod rr;
@@ -525,6 +526,7 @@ fn install_with_model(
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
+        reporter.step(step);
         *current = match step {
             Step::Dlssnr => StartupStep::Setup,
             Step::Mesa | Step::Nouveau => StartupStep::Mesa,

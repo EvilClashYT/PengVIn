@@ -65,12 +65,17 @@ pub fn registered(command: Value) {
 
 /// Keep the same keys out of both the title's keyboard snapshot and GetAsyncKeyState.
 pub fn captures(vk: u8) -> bool {
-    CONSOLE.get().is_some_and(|c| c.captures(vk))
+    crate::save_picker::is_open() || CONSOLE.get().is_some_and(|c| c.captures(vk))
 }
 
 /// Called on a fresh press. The host drops held keys when this closes the console.
 pub fn press(vk: u8, text: impl FnOnce() -> Option<char>, drop_held: impl FnOnce()) {
-    if let Some(c) = CONSOLE.get() {
+    // The boot screen's Saves picker is over the console and takes every key.
+    if crate::save_picker::is_open() {
+        if crate::save_picker::press(vk) {
+            drop_held();
+        }
+    } else if let Some(c) = CONSOLE.get() {
         c.press(vk, text, drop_held);
     }
 }

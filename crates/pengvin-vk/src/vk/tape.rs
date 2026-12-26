@@ -1041,9 +1041,8 @@ unsafe extern "system" fn scope_dep(cmd: VkCommandBuffer, info: *const VkDepende
     unsafe { entry::<BufferScopeDep>(&SCOPE_DEP)(driver(cmd), info) }
 }
 
-pub(crate) fn laid<F: Copy>(found: Option<F>, name: &CStr) -> Option<F> {
-    const { assert!(size_of::<F>() == size_of::<usize>()) };
-    let found = found?;
+#[inline(never)]
+fn laid_addr(address: usize, name: &CStr) -> usize {
     let own = match name.to_bytes() {
         b"vkBeginCommandBuffer" => Some((&BEGIN, begin as *const () as usize)),
         b"vkEndCommandBuffer" => Some((&END, end as *const () as usize)),
@@ -1051,30 +1050,37 @@ pub(crate) fn laid<F: Copy>(found: Option<F>, name: &CStr) -> Option<F> {
         b"vkQueueSubmit2" => Some((&SUBMIT, submit as *const () as usize)),
         b"vkCmdBufferScopePENGVIN" => Some((&SCOPE, scope as *const () as usize)),
         b"vkCmdBufferScopeDepPENGVIN" => Some((&SCOPE_DEP, scope_dep as *const () as usize)),
-        b"vkCmdBeginPassPENGVIN" | b"vkCmdEndPassPENGVIN" | b"vkCmdBeginPiecePENGVIN" | b"vkCmdEndPiecePENGVIN" => return Some(found),
+        b"vkCmdBeginPassPENGVIN" | b"vkCmdEndPassPENGVIN" | b"vkCmdBeginPiecePENGVIN" | b"vkCmdEndPiecePENGVIN" => return address,
         _ => known(name).or_else(|| print::death(name)),
     };
     let Some((real, over)) = own else {
         if name.to_bytes().starts_with(b"vkCmd") {
             MIXED.store(true, Ordering::Relaxed);
         }
-        return Some(found);
+        return address;
     };
-    let address = unsafe { std::mem::transmute_copy::<F, usize>(&found) };
     if address != over
         && let Err(before) = real.compare_exchange(0, address, Ordering::Relaxed, Ordering::Relaxed)
         && pengvin_probe::target(before) != pengvin_probe::target(address)
     {
         if !name.to_bytes().starts_with(b"vkCmd") {
             print::BLIND.store(true, Ordering::Relaxed);
-            return Some(found);
+            return address;
         }
         MIXED.store(true, Ordering::Relaxed);
-        return Some(found);
+        return address;
     }
     if name == c"vkCmdDrawMeshBatchPENGVIN" {
         KNOWN.store(true, Ordering::Relaxed);
     }
+    over
+}
+
+pub(crate) fn laid<F: Copy>(found: Option<F>, name: &CStr) -> Option<F> {
+    const { assert!(size_of::<F>() == size_of::<usize>()) };
+    let found = found?;
+    let address = unsafe { std::mem::transmute_copy::<F, usize>(&found) };
+    let over = laid_addr(address, name);
     Some(unsafe { std::mem::transmute_copy::<usize, F>(&over) })
 }
 

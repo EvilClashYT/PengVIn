@@ -169,13 +169,7 @@ fn test_settings(session: &Session) -> Vec<String> {
 
 fn nouveau(settings: &crate::settings::Settings, driver: &Driver) -> Option<String> {
     let gpus = crate::run::driver::gpus();
-    let module = match nouveau::of(driver.selected_gpu(settings, &gpus)?) {
-        nouveau::Module::Patched => "current",
-        nouveau::Module::Older => "older",
-        nouveau::Module::Standard => "standard",
-        _ => return None,
-    };
-    Some(module.into())
+    nouveau::of(driver.selected_gpu(settings, &gpus)?).name().map(Into::into)
 }
 
 pub(super) fn mods(settings: &crate::settings::Settings) -> Vec<DiscoveredMod> {

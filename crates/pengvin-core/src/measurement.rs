@@ -330,4 +330,7 @@ pub struct Progress {
     pub recovered: u64,
     #[serde(default)]
     pub skipped: u64,
+    /// Of `failed`, those no recorded play has used.
+    #[serde(default)]
+    pub unseen: u64,
 }

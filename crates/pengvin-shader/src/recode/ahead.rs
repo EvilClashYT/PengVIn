@@ -924,12 +924,15 @@ impl Planner<'_, '_> {
             .chain(self.moved.iter().filter(|m| m.batch == batch).map(|m| (self.sites[m.site].step, self.sites[m.site].to)))
             .collect();
         let mut loads = vec![];
-        for (step, to) in own {
+        for &(step, to) in &own {
             writer.load(&self.values.steps[step as usize], to)?;
             loads.push(writer.out.pop()?);
         }
         let mut seen: HashSet<(Words, Option<Id>, u32)> = HashSet::new();
         for &step in touches {
+            let required = self.program.card == Card::Rdna4
+                && matches!(self.program.options.stage, ShaderStage::Pixel | ShaderStage::Mesh)
+                && own.iter().any(|&(read, _)| read == step);
             let step = &self.values.steps[step as usize];
             let marks: Vec<u32> = lines(step).filter(|at| seen.insert((step.base().into(), step.slide(), at / LINE))).collect();
             if marks.is_empty() {
@@ -946,6 +949,11 @@ impl Planner<'_, '_> {
                 let quiet = (0..SGPRS).rev().find(|&r| writer.free.has(r) && !ahead.has(r));
                 let Some(to) = quiet.or_else(|| pick(&writer.free, 1)) else { break };
                 writer.free.cut(to);
+                // A required read already fetches this step. Keep the reservation so
+                // later touches retain the same registers and prefetch budget.
+                if required {
+                    continue;
+                }
                 let code = if step.base().len() == 4 { BUFFER_LOAD } else { LOAD };
                 let mut list: SmallVec<[Arg; 8]> = SmallVec::from_slice(&[args[0], k(at)]);
                 list.extend(args[1..].iter().filter(|a| a.sgpr().is_some()).copied());

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use pengvin_core::bench_stats::ShaderObjectCache;
 use pengvin_core::measurement::rush_hour::{COOLDOWN, DURATION, WARMUP};
 use pengvin_game::pad_effects::BenchmarkControl;
-use pengvin_gpu::hud::{BenchmarkLayer, Labels, Report, ResultsExport};
+use pengvin_vk::hud::{BenchmarkLayer, Labels, Report, ResultsExport};
 use pengvin_probe::Mutex;
 
 use super::{Ped, Scene, World, call, flag, lock, put, rush_hour, stamp, turn_to, vector};
@@ -829,6 +829,8 @@ pub struct BenchmarkResults {
     pub frame_generation: Option<bool>,
     /// The measured average with the generated frames counted, for a run that kept frame generation on.
     pub shown_fps: Option<f64>,
+    /// The route stopped before its end: what was measured until then is shown, and compared with nothing.
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1964,6 +1966,12 @@ impl Flight {
             super::lost("Rush hour could not reach the starting point");
         }
         if let Some(b) = &self.benchmark {
+            // What was measured until the route stopped still counts, as a run that stopped early.
+            if let BenchmarkPhase::Measured { .. } = b.phase {
+                let now = b.hooks.now();
+                b.emit(now, BenchmarkFlightEvent::SegmentEnded { segment: BenchmarkSegment::Measured });
+                b.record(now, BenchmarkSessionEvent::MeasureClosed);
+            }
             b.emit_now(BenchmarkFlightEvent::RouteAborted);
         }
         self.finish(BenchmarkEnd::Interrupted)

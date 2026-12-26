@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use pengvin_shader::{
     Addresses, CompiledShader, Descriptors, HostGfx, LiteralSamplerSlot, ShaderOptions, ShaderStage, Target,
@@ -77,9 +77,24 @@ struct Variant {
     wave64: Option<Wave64>,
     push: PushLayout,
     ftz: Option<bool>,
-    bytes: &'static [u8],
-    validation: &'static [u8],
-    hash: &'static LazyLock<blake3::Hash>,
+    bytes: &'static str,
+    validation: &'static str,
+    hash: &'static OnceLock<blake3::Hash>,
+    compiles: &'static OnceLock<bool>,
+}
+
+impl Variant {
+    fn bytes(&self) -> &'static [u8] {
+        crate::embedded_assets::get(self.bytes)
+    }
+
+    fn validation(&self) -> &'static [u8] {
+        crate::embedded_assets::get(self.validation)
+    }
+
+    fn hash(&self) -> blake3::Hash {
+        *self.hash.get_or_init(|| blake3::hash(self.bytes()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -98,16 +113,16 @@ impl std::fmt::Debug for Module {
 macro_rules! modules {
     ($name:ident; $( ($stem:literal, $args:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+], )+) => {
         &[$($({
-            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), $stem, $suffix, ".spv"));
-            const VALIDATION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), $stem, $suffix, $($strip,)? ".spv"));
-            static HASH: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(BYTES));
+            static HASH: OnceLock<blake3::Hash> = OnceLock::new();
+            static COMPILES: OnceLock<bool> = OnceLock::new();
             Variant {
                 wave64: $wave64,
                 push: PushLayout::$push,
                 ftz: $ftz,
-                bytes: BYTES,
-                validation: VALIDATION,
+                bytes: concat!(stringify!($name), $stem, $suffix, ".spv"),
+                validation: concat!(stringify!($name), $stem, $suffix, $($strip,)? ".spv"),
                 hash: &HASH,
+                compiles: &COMPILES,
             }
         },)+)+]
     };
@@ -336,7 +351,7 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
         h.update(shader.name.as_bytes());
         h.update(&[0]);
         for variant in shader.variants {
-            h.update(variant.hash.as_bytes());
+            h.update(Module { shader, variant }.hash().as_bytes());
         }
     }
     Some(h.finalize())
@@ -344,12 +359,29 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
 
 impl Module {
     pub(super) fn hash(&self) -> blake3::Hash {
-        **self.variant.hash
+        let bytes = self.variant.hash();
+        if self.shader.samplers.is_empty() {
+            return bytes;
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(bytes.as_bytes());
+        for word in self.shader.samplers.as_flattened() {
+            h.update(&word.to_le_bytes());
+        }
+        h.finalize()
+    }
+
+    pub(super) fn compiles(&self, opts: &ShaderOptions) -> bool {
+        *self.variant.compiles.get_or_init(|| {
+            self.compile(opts)
+                .inspect_err(|why| tracing::error!(module = ?self, %why, "our own shader is no module of the driver's, its draws keep the title's program"))
+                .is_ok()
+        })
     }
 
     pub(super) fn compile(&self, opts: &ShaderOptions) -> Result<CompiledShader, String> {
         let strip = opts.strip_custom_ext_for_validation;
-        let bytes = if strip { self.variant.validation } else { self.variant.bytes };
+        let bytes = if strip { self.variant.validation() } else { self.variant.bytes() };
         let mut words: Vec<u32> = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
         let mut literal_samplers = Vec::new();
         if opts.target.on_nvk() {

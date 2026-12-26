@@ -239,7 +239,7 @@ static PLANNED: AtomicUsize = AtomicUsize::new(0);
 /// `display.refresh_slots` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
 static REFRESH_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Frame generation presents one frame per refresh, mid-slot, whether the screen runs VRR or not.
+/// Frame generation presents one frame per refresh, mid-slot, unless the screen's refresh is variable.
 pub fn refresh_slots() -> bool {
     match REFRESH_SLOTS.load(Ordering::Relaxed) {
         0 => crate::settings::settings().refresh_slots,
@@ -1794,6 +1794,8 @@ struct PacerState {
     error: Option<VkError>,
     /// The screen's refresh period on a swapchain, as the window system learned it from the compositor.
     refresh: Option<(VkSwapchainKHR, Duration)>,
+    /// That screen refreshes when a present comes: spacing presents evenly is all it needs, slots would only round them.
+    variable: bool,
     /// Presents since the refresh was last read.
     unread: u32,
     /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
@@ -1811,7 +1813,7 @@ impl PacerState {
 
     fn slot_clock(&self, swapchain: VkSwapchainKHR) -> Option<(Instant, Duration)> {
         let period = self.refresh(swapchain)?;
-        if !refresh_slots() {
+        if !refresh_slots() || self.variable {
             return None;
         }
         Some((super::shown::last_refresh(swapchain)?, period))
@@ -2111,7 +2113,7 @@ impl Pacer {
         let gap = state.min_gap(swapchain);
         let Kept { frames: kept, step: kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
         // At most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
-        let recovers = shown > 1 && made == shown - 1 && kept == shown && !gap.is_zero() && !refresh_slots();
+        let recovers = shown > 1 && made == shown - 1 && kept == shown && !gap.is_zero() && state.slot_clock(swapchain).is_none();
         let (kept_step, spare) = if recovers {
             catch_up(self.mode, frame_catch_up(), state.queue.len() >= shown, kept_step, gap)
         } else {
@@ -2363,6 +2365,9 @@ impl Pacer {
             }
         }
         let guard = super::shown::presenting();
+        if !super::turn::taken() {
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
         let asked = p.timed && p.domain.is_some() && super::shown::may_time(p.swapchain);
         state.stats.asked += u64::from(asked);
         state.stats.unasked += u64::from(p.timed && p.domain.is_some() && !asked);
@@ -2437,13 +2442,14 @@ impl Pacer {
         state.unread += 1;
         if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256) {
             state.unread = 0;
-            if let Some(period) = super::shown::refresh_period(&guard, ctx, p.swapchain) {
+            if let Some(super::shown::Refresh { period, variable }) = super::shown::refresh_now(&guard, ctx, p.swapchain) {
                 // This presenter bypasses the normal present-wait thread's display updates.
                 crate::pacing::policy().set_menu_refresh(period.as_nanos() as u64);
-                if state.refresh(p.swapchain) != Some(period) {
-                    tracing::info!(refresh = ?period, "Frame generation: the screen's refresh, which paced presents keep apart");
+                if state.refresh(p.swapchain) != Some(period) || state.variable != variable {
+                    tracing::info!(refresh = ?period, variable, "Frame generation: the screen's refresh, which paced presents keep apart");
                 }
                 state.refresh = Some((p.swapchain, period));
+                state.variable = variable;
             }
         }
         if matches!(r, VK_SUCCESS | VK_SUBOPTIMAL_KHR) {

@@ -101,6 +101,14 @@ pub fn run<R>(run: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Non-generic entry point for callback tables outside `pengvin-gpu`.
+///
+/// # Safety
+/// The caller must uphold all safety requirements of `f(arg)`.
+pub unsafe fn run_fn(f: unsafe fn(usize), arg: usize) {
+    run(|| unsafe { f(arg) });
+}
+
 pub fn drain() {
     let written = WRITTEN.load(Ordering::Acquire);
     if PLAYED.load(Ordering::Acquire) == written {

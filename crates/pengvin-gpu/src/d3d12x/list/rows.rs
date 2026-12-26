@@ -171,7 +171,7 @@ impl CommandList {
 
     fn follows(&self, pso: &pipeline::PipelineState, row: &Row, groups: Groups) -> bool {
         let rows = &self.rows;
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         rows.any()
             && rows.serial == pso.serial
             && rows.quad_mask == quad_mask

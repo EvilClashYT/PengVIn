@@ -104,6 +104,7 @@
         dbus
         fontconfig
         libglvnd
+        libopus
         libpulseaudio
         libx11
         libxcb

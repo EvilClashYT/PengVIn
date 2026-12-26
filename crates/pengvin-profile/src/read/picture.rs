@@ -105,7 +105,8 @@ fn stretches_text(recording: &Recording, held: &Holds, out: &mut String) -> Vec<
             let _ = write!(out, " {:>10}", mean.map_or_else(String::new, ms));
         }
         let known: Vec<(String, u64)> = means.iter().filter_map(|(name, mean)| mean.map(|mean| (name.clone(), mean))).collect();
-        let holder = held_by(&known);
+        let names = holders(held, &known);
+        let holder = held_by(&names);
         let _ = writeln!(out, "  {}{}", if holder.is_empty() { String::new() } else { format!("{holder} · ") }, stretch.name);
         rows.push(json!({
             "where": stretch.name,
@@ -117,7 +118,7 @@ fn stretches_text(recording: &Recording, held: &Holds, out: &mut String) -> Vec<
             "p50_ms": times.p50 as f64 / 1e6,
             "p90_ms": times.p90 as f64 / 1e6,
             "busy_ms": busy_ms(&known),
-            "held_by": holders(&known),
+            "held_by": names,
         }));
     }
     rows
@@ -140,13 +141,16 @@ fn side(held: &Holds, stages: &[Busy], keep: impl Fn(&FrameTime) -> bool) -> Opt
 
 const TIED: u64 = 97;
 
-fn holders(busy: &[(String, u64)]) -> Vec<&str> {
+fn holders<'a>(held: &Holds, busy: &'a [(String, u64)]) -> Vec<&'a str> {
+    if held.stages.is_empty() {
+        return Vec::new();
+    }
     let most = busy.iter().map(|(_, busy)| *busy).max().unwrap_or(0);
     busy.iter().filter(|(_, busy)| *busy * 100 >= most * TIED && most > 0).map(|(name, _)| name.as_str()).collect()
 }
 
-fn held_by(busy: &[(String, u64)]) -> String {
-    match holders(busy).as_slice() {
+fn held_by(names: &[&str]) -> String {
+    match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
         many => format!("{}, tied", many.join(" and ")),
@@ -184,29 +188,33 @@ fn cost_text(recording: &Recording, held: &Holds, out: &mut String) -> Value {
             let _ = write!(out, "  {:>16} {:>7} {:>8}", "", "frames", "frame ms");
             heads(out, stamped.busy.iter().map(|(name, _)| name.as_str()));
             let _ = writeln!(out, "  held by");
-            for (label, side) in [("with stamps", stamped), ("without", bare)] {
+            let (with, without) = (holders(held, &stamped.busy), holders(held, &bare.busy));
+            for (label, side, names) in [("with stamps", stamped, &with), ("without", bare, &without)] {
                 let _ = write!(out, "  {:>16} {:>7} {:>8}", label, side.frames, ms(side.frame));
                 for (_, busy) in &side.busy {
                     let _ = write!(out, " {:>10}", ms(*busy));
                 }
-                let _ = writeln!(out, "  {}", held_by(&side.busy));
+                let _ = writeln!(out, "  {}", held_by(names));
             }
             let adds = stamped.frame as i64 - bare.frame as i64;
             let unsure = spread_of(held, |frame| recording.steady_stamps(frame.frame) == Some(true))
                 .zip(spread_of(held, |frame| recording.steady_stamps(frame.frame) == Some(false)))
                 .map(|(a, b)| (a + b).sqrt() * 2.0);
-            let (with, without) = (holders(&stamped.busy), holders(&bare.busy));
-            let same = with.iter().any(|name| without.contains(name));
+            let same = (!with.is_empty() && !without.is_empty()).then(|| with.iter().any(|name| without.contains(name)));
             let _ = writeln!(
                 out,
                 "  stamped frames ran {} {} ms a frame, {}; {}",
                 if adds >= 0 { "longer by" } else { "shorter by" },
                 ms(adds.unsigned_abs()),
                 unsure.map_or_else(|| "too few windows to estimate spread".to_owned(), |ns| format!("give or take {} ms", ms(ns as u64))),
-                if same { "the frame is held by the same stage with and without them" } else { "the busiest stage differs between windows" }
+                match same {
+                    Some(true) => "the frame is held by the same stage with and without them",
+                    Some(false) => "the busiest stage differs between windows",
+                    None => "the busiest stage could not be determined",
+                }
             );
-            let each = |side: &Side| json!({"frames": side.frames, "frame_ms": side.frame as f64 / 1e6, "busy_ms": busy_ms(&side.busy), "held_by": holders(&side.busy)});
-            value["stamps"] = json!({"with": each(stamped), "without": each(bare), "add_ms": adds as f64 / 1e6, "give_or_take_ms": unsure.map(|ns| ns / 1e6), "same_holder": same});
+            let each = |side: &Side, names: &[&str]| json!({"frames": side.frames, "frame_ms": side.frame as f64 / 1e6, "busy_ms": busy_ms(&side.busy), "held_by": names});
+            value["stamps"] = json!({"with": each(stamped, &with), "without": each(bare, &without), "add_ms": adds as f64 / 1e6, "give_or_take_ms": unsure.map(|ns| ns / 1e6), "same_holder": same});
         }
         _ if !recording.gpu_stamps => {
             let _ = writeln!(out, "no GPU command timestamps recorded");
@@ -318,7 +326,12 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
         rows.sort_by_key(|(took, _)| std::cmp::Reverse(*took));
         blocks.push(("the card".to_owned(), stage.busy, rows));
     }
+    if blocks.is_empty() {
+        let _ = writeln!(out, "No stage timings available.");
+        return json!({"frame_ms": per(held.length) as f64 / 1e6, "stages": [], "stage_targets": []});
+    }
     blocks.sort_by_key(|(_, busy, _)| std::cmp::Reverse(*busy));
+    let ranked = !held.stages.is_empty() && blocks[0].1 > 0;
     let _ = writeln!(out, "ms over budget per stage, including the title's work; stages overlap, not predicted savings");
     let _ = write!(out, "  {:>6} {:>10}", "fps", "budget");
     for (name, _, _) in &blocks {
@@ -347,7 +360,7 @@ fn fixes_text(held: &Holds, card: &cardview::View, touched: &memory::View, limit
         value.push(json!({
             "stage": name,
             "busy_ms_a_frame": per(*busy) as f64 / 1e6,
-            "holds": rank == 0,
+            "holds": ranked.then_some(rank == 0),
             "parts": rows.iter().map(|(took, what)| json!({"what": what, "ms_a_frame": per(*took) as f64 / 1e6})).collect::<Vec<_>>(),
         }));
     }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-exe=${1:-target/quick/pengvin-installer}
+exe=${1:-target/release/pengvin-installer}
 output=${2:-target/PengVIn-Installer-x86_64.AppImage}
 mkdir -p "$(dirname "$output")"
 work=$(mktemp -d "$(dirname "$output")/.installer.XXXXXXXX")
@@ -12,7 +12,7 @@ runtime=${3:-$work/runtime}
 license=${4:-$work/runtime-license}
 if [[ $# == 0 ]]; then
   RUSTFLAGS="-Ctarget-cpu=x86-64 --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/home/build" \
-    cargo build --locked --profile quick -p pengvin-installer
+    cargo build --locked --release -p pengvin-installer
 fi
 if [[ $# -lt 3 ]]; then
   curl -qfsSL --proto '=https' --max-time 90 -o "$runtime" https://github.com/VHSgunzo/uruntime/releases/download/v0.8.5/uruntime-appimage-squashfs-lite-x86_64

@@ -1,10 +1,10 @@
 mod pacing;
 pub use pacing::frontend;
-pub(in crate::d3d12x) use pacing::{Backlog, background, can_follow, draw_wait, journal_activity, keep_binary, loading, moment, present, yield_to_title};
+pub(in crate::d3d12x) use pacing::{Backlog, background, can_follow, draw_wait, flush_saved, journal_activity, keep_binary, loading, moment, present, yield_to_title};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use pengvin_probe::Mutex;
@@ -96,6 +96,7 @@ struct Noted {
     keys: HashSet<[u8; 32]>,
     unwritten: Vec<u8>,
     seen: HashSet<[u8; 32]>,
+    stages: HashMap<Key, Arc<StageUse>>,
 }
 
 impl Noted {
@@ -111,10 +112,42 @@ impl Noted {
 /// `Some` from the start of the title's process: nothing is listed in any other.
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
-pub(in crate::d3d12x) fn observe(key: [u8; 32]) -> Option<(u8, usize)> {
+pub(in crate::d3d12x) struct StageUse {
+    pub phase: u8,
+    pub position: usize,
+    pub peak: AtomicU64,
+    pub saved: AtomicBool,
+}
+
+pub(in crate::d3d12x) struct Observation {
+    pub phase: u8,
+    pub position: usize,
+    pub wait: u64,
+    pub stages: Vec<(Key, Arc<StageUse>)>,
+}
+
+pub(in crate::d3d12x) fn observe(key: Key, stages: impl Iterator<Item = (Key, u64)>) -> Option<Observation> {
     let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = guard.as_mut()?;
-    noted.seen.insert(key).then(|| (pacing::phase(), noted.seen.len()))
+    if !noted.seen.insert(key) {
+        return None;
+    }
+    let phase = pacing::phase();
+    let position = noted.seen.len();
+    let mut wait = 0;
+    // Saves can arrive out of order. Every variant sharing a stage carries its first observation.
+    let stages = stages.map(|(key, us)| {
+        wait += us;
+        let first = noted.stages.entry(key).or_insert_with(|| Arc::new(StageUse {
+            phase,
+            position,
+            peak: AtomicU64::new(0),
+            saved: AtomicBool::new(false),
+        }));
+        first.peak.fetch_max(us, Ordering::Relaxed);
+        (key, Arc::clone(first))
+    }).collect();
+    Some(Observation { phase, position, wait, stages })
 }
 
 pub(crate) fn listing() -> bool {

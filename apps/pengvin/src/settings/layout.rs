@@ -163,6 +163,7 @@ rows! {
             "display.ray_traced_shadows" Both Live,
             "display.sharp_sun_shadows" Both NextLaunch,
             "display.water_filter" Both Live,
+            "display.stronger_water_reflections" Both Live,
             "display.window_glass" Both Live,
             "display.window_glass_strength" Both Live,
             "display.window_glass_distance" Both Live,
@@ -179,6 +180,7 @@ rows! {
             "graphics.grass_lod" Both Live,
             "display.tree_lod_distance" Both Live,
             "display.small_objects" Both Live,
+            "display.clean_detail_changes" Both NextLaunch,
         ],
         "Effects": [
             "graphics.motion_blur" Both Live,
@@ -186,7 +188,9 @@ rows! {
             "display.vignette" Both Live,
             "display.depth_of_field" Both Live,
             "display.heat_haze" Both Live,
+            "display.clearer_rain" Both NextLaunch,
             "display.fog_smoothing" Both Live,
+            "display.detailed_clouds" Both NextLaunch,
             "display.colour_filter" Both Live,
         ],
         "Advanced": [

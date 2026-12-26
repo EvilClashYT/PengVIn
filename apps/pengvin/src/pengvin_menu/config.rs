@@ -296,6 +296,7 @@ pub(super) fn seed() {
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
         pengvin_gpu::external::water::set(of.water_filter());
+        pengvin_gpu::external::water::set_stronger(of.stronger_water_reflections());
         FogSmoothing::at(of.fog_smoothing()).apply();
         MenuFrameRate::at(of.menu_frame_rate()).apply();
         RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
@@ -1085,6 +1086,8 @@ live! {
         |v: crate::settings::GlassDistance| rr::edit_glass(|glass| glass.meters = v.get());
     WATER_FILTER: water_filter, set_water_filter,
         bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    STRONGER_WATER_REFLECTIONS: stronger_water_reflections, set_stronger_water_reflections,
+        bool, pengvin_gpu::external::water::stronger(), Some, pengvin_gpu::external::water::set_stronger;
     CAR_PAINT: car_paint, set_car_paint,
         bool, rr::paint().on, Some, |v| rr::edit_paint(|paint| paint.on = v);
     CAR_PAINT_STRENGTH: car_paint_strength, set_car_paint_strength,

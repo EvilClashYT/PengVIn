@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::pad::{Found, Kind};
 
+pub mod dualsense;
+
 pub fn usb_card(sys: &Path, pad: &Found) -> Option<u32> {
     if !pad.is_usb() || !matches!(pad.kind, Kind::DualSense | Kind::DualSenseEdge) {
         return None;
@@ -111,7 +113,7 @@ macro_rules! pulse_api {
 
         impl Backend {
             pub fn load() -> io::Result<Self> {
-                let library = Library::open()?;
+                let library = Library::open(c"libpulse.so.0")?;
                 Ok(Self {
                     $($name: {
                         let symbol = library.symbol(concat!(stringify!($name), "\0").as_bytes())?;
@@ -153,20 +155,18 @@ pulse_api! {
 struct Library(NonNull<c_void>);
 
 impl Library {
-    fn open() -> io::Result<Self> {
+    fn open(name: &CStr) -> io::Result<Self> {
         // SAFETY: an installed library, with private symbol visibility.
-        NonNull::new(unsafe {
-            libc::dlopen(c"libpulse.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
-        })
-        .map(Self)
-        .ok_or_else(|| io::Error::other("libpulse.so.0 unavailable"))
+        NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) })
+            .map(Self)
+            .ok_or_else(|| io::Error::other(format!("{name:?} unavailable")))
     }
 
     fn symbol(&self, name: &[u8]) -> io::Result<NonNull<c_void>> {
-        let name = CStr::from_bytes_with_nul(name).expect("libpulse symbol");
+        let name = CStr::from_bytes_with_nul(name).expect("library symbol");
         // SAFETY: the handle remains open and the symbol name is NUL-terminated.
         NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
-            .ok_or_else(|| io::Error::other(format!("libpulse symbol {name:?} unavailable")))
+            .ok_or_else(|| io::Error::other(format!("symbol {name:?} unavailable")))
     }
 }
 

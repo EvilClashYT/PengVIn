@@ -443,8 +443,8 @@ pub fn sizes() -> ((u32, u32), (u32, u32)) {
 /// Before GFX12, RADV keeps DCC keys in a colour image's binding. A discard `need` skips without that transition
 /// leaves them, so an aliased target reads keys another texture's bytes left behind (#2942 on RDNA 3; flashes and
 /// coloured blobs on RDNA 2). On GFX10.3 and GFX11 the transition resets them without the clear `fill` pays for.
-pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
-    matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
+pub fn resets_skipped(amd: Option<pengvin_shader_abi::HostGfx>) -> bool {
+    matches!(amd, Some(pengvin_shader_abi::HostGfx::Gfx10_3 | pengvin_shader_abi::HostGfx::Gfx11))
 }
 
 thread_local! {

@@ -212,7 +212,7 @@ impl CommandList {
             self.finish_shadows();
         }
         let Some(pso) = self.graphics.pso.take() else { return false };
-        let joined = self.holds_depth_back(&pso) || self.join_table(&pso, groups);
+        let joined = self.left_out() || self.holds_depth_back(&pso) || self.join_table(&pso, groups);
         self.graphics.pso = Some(pso);
         joined
     }
@@ -255,7 +255,7 @@ impl CommandList {
             return false;
         }
         let Some(Some(left)) = self.depth_left(pso) else { return false };
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         if quad_mask != sample_mask::ALL && self.targets.count == 0
             || self.viewport_count != 1
             || self.scissor_count != 1

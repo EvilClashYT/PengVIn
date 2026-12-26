@@ -207,6 +207,9 @@ pub struct TitleHandoff {
     /// See [`plan::Plan::sharing_mib`]; 0 where nothing holds the title to its memory.
     #[serde(default)]
     pub sharing_mib: u64,
+    /// The card runs an older Nouveau module, and the player did not pick the driver.
+    #[serde(default)]
+    pub old_module: bool,
     #[serde(default)]
     pub shaders_beside: bool,
     #[serde(default)]
@@ -249,6 +252,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             profile: resolved.profile.clone(),
             probes,
             sharing_mib: if plan.scope { plan.sharing_mib } else { 0 },
+            old_module: !plan.settings.driver.picked() && plan.notes.iter().any(|note| matches!(note, plan::Note::Module(_))),
             shaders_beside: false,
             benchmark: None,
             round: None,
@@ -551,8 +555,16 @@ fn played(
         use std::io::Write;
         let _ = writeln!(&log, "pcie           {}", link.summary());
     }
+    let module = plan.driver.selected_gpu(&plan.settings, &plan.gpus).map(nouveau::of).and_then(|module| module.name());
+    if let Some(module) = module {
+        use std::io::Write;
+        let _ = writeln!(&log, "nouveau        {module} module");
+    }
     for note in &plan.notes {
-        if let plan::Note::Files(_, text) | plan::Note::Bink(text) = note {
+        if let plan::Note::Files(_, text)
+        | plan::Note::Bink(text)
+        | plan::Note::Runtime(_, _, text) = note
+        {
             use std::io::Write;
             let _ = writeln!(&log, "{text}");
         }
@@ -854,6 +866,7 @@ fn played(
             "family": plan.driver.family,
             "reason": plan.driver.reason,
             "icd": plan.driver.icd,
+            "module": module,
         },
         "session_locked": record::session_locked(),
         "settings": plan.settings,

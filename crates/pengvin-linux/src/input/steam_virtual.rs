@@ -50,6 +50,24 @@ pub fn refresh(text: &str, name: &str) -> Option<Family> {
     Some(family_in(text, slot).unwrap_or(Family::Xbox))
 }
 
+/// The vendor and product id of the controller behind a virtual pad named `name`, when Steam's file, read as `text`,
+/// gives both. Only whole lines count, as the file can be read while Steam writes it.
+pub fn ids(text: &str, name: &str) -> Option<(u16, u16)> {
+    let slot = slot(name)?;
+    let fields = text.split("[slot ").find_map(|section| {
+        let (number, fields) = section.split_once(']')?;
+        (number.trim().parse() == Ok(slot)).then_some(fields)
+    })?;
+    let id = |key| {
+        let mut lines = fields
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        let value = lines.find_map(|line| line.trim().strip_prefix(key)?.strip_prefix("0x"))?;
+        u16::from_str_radix(value, 16).ok().filter(|&id| id != 0)
+    };
+    Some((id("VID=")?, id("PID=")?))
+}
+
 /// The slot in a virtual pad's name.
 fn slot(name: &str) -> Option<u32> {
     name.strip_prefix(NAME)?.trim().parse().ok()

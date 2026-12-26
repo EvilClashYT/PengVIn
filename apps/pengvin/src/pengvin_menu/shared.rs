@@ -79,6 +79,7 @@ keys! {
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
     WATER_FILTER = "display.water_filter";
+    STRONGER_WATER_REFLECTIONS = "display.stronger_water_reflections";
     WINDOW_GLASS = "display.window_glass";
     WINDOW_GLASS_STRENGTH = "display.window_glass_strength";
     WINDOW_GLASS_DISTANCE = "display.window_glass_distance";

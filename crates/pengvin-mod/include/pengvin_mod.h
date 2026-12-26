@@ -45,9 +45,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.9); a mod names the one it needs as
+/* Newest minor ABI version this header describes (1.10); a mod names the one it needs as
  * `abi = "1.8"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 9u
+#define PENGVIN_MOD_ABI_MINOR 10u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -1599,6 +1599,23 @@ typedef struct pengvin_calls_api {
     bool (*end)(uintptr_t ctx, uint32_t id);
 } pengvin_calls_api_t;
 
+/* --- ABI v1.10: whether the player is on a call --- */
+
+/* PengVIn cannot say: the phone was not looked at yet or is not made ready. */
+#define PENGVIN_LINE_UNKNOWN 0u
+#define PENGVIN_LINE_FREE 1u /* the player is on no call */
+#define PENGVIN_LINE_RINGS 2u /* the phone rings, or dials */
+#define PENGVIN_LINE_TALKS 3u /* the call was answered */
+
+/* Any thread. */
+typedef struct pengvin_line_api {
+    uintptr_t ctx;
+    /* One PENGVIN_LINE_*: whether the player is on a call, the title's or any mod's. A call that waits
+       for the phone does not count. PengVIn looks after it from the first time a mod asks, so that one
+       gives PENGVIN_LINE_UNKNOWN. Needs the phone made ready as calls.start does. */
+    uint32_t (*state)(uintptr_t ctx);
+} pengvin_line_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -1659,6 +1676,8 @@ typedef struct pengvin_host_api {
     pengvin_files_api_t files;
     /* ABI v1.9 */
     pengvin_calls_api_t calls;
+    /* ABI v1.10 */
+    pengvin_line_api_t line;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1744,7 +1763,8 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_api_t) == 80, "pengvin_phone_api_t si
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_files_api_t) == 24, "pengvin_files_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_call_t) == 64, "pengvin_call_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_calls_api_t) == 24, "pengvin_calls_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1752, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_line_api_t) == 16, "pengvin_line_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1768, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

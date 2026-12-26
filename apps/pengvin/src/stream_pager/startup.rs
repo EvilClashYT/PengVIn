@@ -329,8 +329,8 @@ fn start_pool_maker() {
             };
             let started = std::time::Instant::now();
             let vram = super::ledger::on();
+            let pager_card = vram && crate::settings::decided().pager_card.is_on();
             if vram {
-                let pager_card = crate::settings::decided().pager_card.is_on();
                 pager_vram::refresh_budget(pager_card);
                 start_vram_reclaimer(runtime, pager_card);
             }
@@ -351,8 +351,14 @@ fn start_pool_maker() {
                         }
                         let full = || vram && !pager_vram::can_pregrow() || super::backing::card_shortage() != 0;
                         if kind == pengvin_game::pager::Kind::Gpu && full() {
-                            stopped[i] = true;
-                            break;
+                            // A reading older than half a second counts as no room: only a new one ends the growing.
+                            if vram {
+                                pager_vram::refresh_budget(pager_card);
+                            }
+                            if !vram || full() {
+                                stopped[i] = true;
+                                break;
+                            }
                         }
                         if until_sample == 0 {
                             if !pager_vram::can_pregrow_pools(runtime.integrated) {

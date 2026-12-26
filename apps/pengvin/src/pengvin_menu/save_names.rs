@@ -535,48 +535,31 @@ fn step_save() {
 /// The slot the boot screen's picker chose, for the title's first load: -1 when none.
 static BOOT_SLOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// The boot screen's SAVES: a picker of every playthrough and its saves. The one picked becomes the active
-/// playthrough, and the title starts from it instead of the newest save.
-#[cfg(feature = "launcher")]
+/// The boot screen's SAVES: a picker of every playthrough and its saves, over the boot screen. The one picked becomes
+/// the active playthrough, and the title starts from it instead of the newest save.
 pub(super) fn pick_at_boot() {
     if ASKING.swap(true, Ordering::SeqCst) {
         return;
     }
     let listing = boot_listing();
     std::thread::spawn(move || {
-        let answer = crate::gui::ask::open_dialog(&["pick-save"], &listing);
-        if let Some((playthrough, key)) = answer.as_deref().and_then(|a| a.split_once('\t')) {
-            let switched = playthrough.parse().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)).and_then(xgamesave::switch_playthrough);
-            let key = key.trim().split_once(':').and_then(|(page, slot)| Some((page.parse::<u32>().ok()?, slot)));
+        // Before it shows: the fonts for what it lists are found here, not while it is drawn.
+        let labels = &listing.labels;
+        let own = [&labels.heading, &labels.caption, &labels.playthrough, &labels.empty, &labels.keys, &labels.buttons];
+        let listed = listing.saves.iter().flat_map(|save| [&save.title, &save.detail]);
+        pengvin_win32::lines::prepare(own.into_iter().chain(&listing.playthroughs).chain(listed).map(String::as_str));
+        if let Some((playthrough, key)) = pengvin_core::save_picker::ask(listing) {
+            let switched = xgamesave::switch_playthrough(playthrough);
+            let key = key.split_once(':').and_then(|(page, slot)| Some((page.parse::<u32>().ok()?, slot)));
             let index = switched.as_ref().ok().and(key).and_then(|(page, slot)| ready(page, slot));
             if switched.is_ok() && let Some(index) = index {
                 BOOT_SLOT.store(index as i32, Ordering::SeqCst);
-                // Continue past the boot screen once the title has its window back: a press before that is lost.
-                if focus_returns(Duration::from_secs(5)) {
-                    pengvin_hle::press_landing_accept();
-                } else {
-                    super::log("[PengVIn] Boot screen: the title's window is not back yet; Enter starts from the pick");
-                }
+                pengvin_hle::press_landing_accept();
             }
             super::log(&format!("[PengVIn] Boot screen picked playthrough {playthrough} save {key:?}: switched={switched:?} slot={index:?}"));
         }
         ASKING.store(false, Ordering::SeqCst);
     });
-}
-
-/// Whether the title's window has the focus back within `wait`.
-#[cfg(feature = "launcher")]
-fn focus_returns(wait: Duration) -> bool {
-    let until = Instant::now() + wait;
-    loop {
-        if pengvin_win32::window::focused() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// The slot picked on the boot screen, while the launch has not loaded it yet.
@@ -589,19 +572,51 @@ pub(super) fn take_boot_slot() -> Option<u32> {
     u32::try_from(BOOT_SLOT.swap(-1, Ordering::SeqCst)).ok()
 }
 
-/// Every playthrough and its story saves, as `pengvin pick-save` reads them; a save's key is `<page>:<slot>`.
-#[cfg(feature = "launcher")]
-fn boot_listing() -> String {
-    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let mut out = if pengvin_linux::input::switch_labels() { String::new() } else { "B\tposition\n".to_owned() };
-    for (i, p) in xgamesave::playthroughs_list().iter().enumerate() {
-        out += &format!("{}\t{}\n", if p.active { "A" } else { "P" }, clean(&p.name));
-        for save in xgamesave::story_saves_of(i) {
-            let title = save.name.as_deref().unwrap_or(&save.label);
-            out += &format!("S\t{i}\t{}:{}\t{}\t{}\n", save.page, save.slot, clean(title), clean(&detail(&save)));
-        }
+/// `text` in the launcher's language, as the picker's labels are.
+fn worded(text: &str) -> String {
+    #[cfg(feature = "launcher")]
+    {
+        static LANGUAGE: std::sync::OnceLock<&'static pengvin_gui::locale::Language> = std::sync::OnceLock::new();
+        let language = LANGUAGE.get_or_init(|| {
+            let preferences = crate::gui::preferences::Preferences::load().ok();
+            pengvin_gui::locale::chosen(preferences.as_ref().map_or("", |p| p.language()))
+        });
+        language.translate(text)
     }
-    out
+    #[cfg(not(feature = "launcher"))]
+    {
+        text.to_owned()
+    }
+}
+
+/// Every playthrough and its story saves, as the boot screen's picker lists them; a save's key is `<page>:<slot>`.
+fn boot_listing() -> pengvin_core::save_picker::Listing {
+    let playthroughs = xgamesave::playthroughs_list();
+    let saves = (0..playthroughs.len())
+        .flat_map(|playthrough| {
+            xgamesave::story_saves_of(playthrough).into_iter().map(move |save| pengvin_core::save_picker::Save {
+                playthrough,
+                key: format!("{}:{}", save.page, save.slot),
+                title: save.name.clone().unwrap_or_else(|| save.label.clone()),
+                detail: detail(&save),
+            })
+        })
+        .collect();
+    use pengvin_core::config::en;
+    let labels = pengvin_core::save_picker::Labels {
+        heading: worded(en("Saves")),
+        caption: worded(en("Pick a save to start from.")),
+        playthrough: worded(en("Playthrough")),
+        empty: worded(en("No saves in this playthrough yet.")),
+        keys: worded(en("↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel")),
+        buttons: worded(en("Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel")),
+    };
+    pengvin_core::save_picker::Listing {
+        labels: std::sync::Arc::new(labels),
+        active: active_of(&playthroughs),
+        playthroughs: playthroughs.into_iter().map(|p| p.name).collect(),
+        saves,
+    }
 }
 
 /// `SARC0003` is the title's story slot 3.

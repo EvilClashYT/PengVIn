@@ -11,10 +11,10 @@ index 385d245..84406ba 100644
  nouveau-y += nouveau_sgdma.o
  nouveau-y += nouveau_ttm.o
 diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
-index deba84f..818530e 100644
+index f1605d5..e3325e3 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
-@@ -37,6 +37,7 @@
+@@ -38,6 +38,7 @@
  #include "nouveau_chan.h"
  #include "nouveau_abi16.h"
  #include "nouveau_vmm.h"
@@ -22,7 +22,7 @@ index deba84f..818530e 100644
  #include "nouveau_sched.h"
  
  #include <nvkm/subdev/gsp.h>
-@@ -338,6 +339,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+@@ -329,6 +330,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
  			nouveau_gem_can_place(nouveau_cli_uvmm_locked(cli)) ?
  			NOUVEAU_GEM_PLACE_VERSION : 0;
  		break;
@@ -33,10 +33,10 @@ index deba84f..818530e 100644
  		if (getparam->value == PAGE_SHIFT || getparam->value == 16 ||
  		    getparam->value == 21) {
 diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
-index d4efc0e..201ce8a 100644
+index bdfc344..39299e9 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_bo.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
-@@ -975,7 +975,6 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+@@ -983,7 +983,6 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
  	struct nouveau_channel *chan = drm->ttm.chan;
  	struct nouveau_cli *cli = chan->cli;
  	struct nouveau_fence *fence;
@@ -44,7 +44,7 @@ index d4efc0e..201ce8a 100644
  	int ret;
  
  	/* create temporary vmas for the transfer and attach them to the
-@@ -993,11 +992,9 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+@@ -1001,11 +1000,9 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
  	else
  		mutex_lock_nested(&cli->mutex, SINGLE_DEPTH_NESTING);
  
@@ -59,7 +59,7 @@ index d4efc0e..201ce8a 100644
  
  	ret = nouveau_fence_create(&fence, chan);
  	if (ret)
-@@ -1023,23 +1020,14 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+@@ -1031,23 +1028,14 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
  	 * Without this the operation can timeout and we'll fallback to a
  	 * software copy, which might take several minutes to finish.
  	 */
@@ -85,7 +85,7 @@ index d4efc0e..201ce8a 100644
  	return ret;
  }
  
-@@ -1205,10 +1193,12 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+@@ -1213,10 +1201,12 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
  	struct nouveau_bo *nvbo = nouveau_bo(bo);
  	struct drm_gem_object *obj = &bo->base;
  	struct ttm_resource *old_reg = bo->resource;
@@ -99,7 +99,7 @@ index d4efc0e..201ce8a 100644
  	if (new_reg->mem_type == TTM_PL_TT) {
  		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
  		if (ret)
-@@ -1229,7 +1219,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+@@ -1237,7 +1227,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
  
  		if (left <= 0)
  			return left ? left : -EBUSY;
@@ -108,7 +108,7 @@ index d4efc0e..201ce8a 100644
  		ret = ttm_bo_wait_ctx(bo, ctx);
  		if (ret)
  			return ret;
-@@ -1282,7 +1272,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+@@ -1290,7 +1280,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
  	} else
  		ret = -ENODEV;
  
@@ -117,7 +117,7 @@ index d4efc0e..201ce8a 100644
  		/* Fallback to software copy. */
  		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
  	}
-@@ -1300,6 +1290,7 @@ out_ntfy:
+@@ -1308,6 +1298,7 @@ out_ntfy:
  		drm_gpuvm_bo_gem_evict(obj, !evict);
  	} else if (bo->destroy == nouveau_bo_del_ttm) {
  		WRITE_ONCE(nvbo->resident, bo->resource->mem_type);
@@ -125,30 +125,26 @@ index d4efc0e..201ce8a 100644
  		nouveau_bo_note_stray(nvbo);
  	}
  	return ret;
-@@ -1599,15 +1590,174 @@ nouveau_bo_delete_mem_notify(struct ttm_buffer_object *bo)
- 	nouveau_bo_move_ntfy(bo, NULL);
- }
+@@ -1337,6 +1328,9 @@ nouveau_bo_eviction_valuable(struct ttm_buffer_object *bo, const struct ttm_plac
+ {
+ 	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
  
-+static bool
-+nouveau_bo_eviction_valuable(struct ttm_buffer_object *bo,
-+			     const struct ttm_place *place)
-+{
 +	if (bo->destroy == nouveau_bo_del_ttm && nouveau_bo(bo)->placing)
 +		return false;
 +
-+	return ttm_bo_eviction_valuable(bo, place);
-+}
-+
- struct ttm_device_funcs nouveau_bo_driver = {
- 	.ttm_tt_create = &nouveau_ttm_tt_create,
- 	.ttm_tt_populate = &nouveau_ttm_tt_populate,
- 	.ttm_tt_unpopulate = &nouveau_ttm_tt_unpopulate,
- 	.ttm_tt_destroy = &nouveau_ttm_tt_destroy,
--	.eviction_valuable = ttm_bo_eviction_valuable,
-+	.eviction_valuable = nouveau_bo_eviction_valuable,
- 	.evict_flags = nouveau_bo_evict_flags,
- 	.delete_mem_notify = nouveau_bo_delete_mem_notify,
- 	.move = nouveau_bo_move,
+ 	if (bo->base.resv == READ_ONCE(drm->ttm.making_room) &&
+ 	    (bo->destroy != nouveau_bo_del_ttm ||
+ 	     !(nouveau_bo(bo)->valid_domains & NOUVEAU_GEM_DOMAIN_GART)))
+@@ -1379,7 +1373,7 @@ nouveau_bo_go_home(struct nouveau_bo *nvbo)
+ 
+ 	dma_resv_assert_held(nvbo->bo.base.resv);
+ 
+-	if (nvbo->bo.pin_count || !nvbo->bo.resource ||
++	if (nvbo->placing || nvbo->bo.pin_count || !nvbo->bo.resource ||
+ 	    nvbo->bo.resource->mem_type != TTM_PL_TT)
+ 		return -EBUSY;
+ 
+@@ -1659,3 +1653,154 @@ struct ttm_device_funcs nouveau_bo_driver = {
  	.io_mem_reserve = &nouveau_ttm_io_mem_reserve,
  	.io_mem_free = &nouveau_ttm_io_mem_free,
  };
@@ -173,6 +169,7 @@ index d4efc0e..201ce8a 100644
 +	    (from->mem_type == TTM_PL_SYSTEM && to == TTM_PL_TT)) {
 +		WRITE_ONCE(nvbo->valid_domains, domain);
 +		nouveau_bo_placement_set(nvbo, domain, 0);
++		nouveau_bo_note_stray(nvbo);
 +		return 0;
 +	}
 +	if (from->mem_type != nouveau_bo_place_type(nvbo->valid_domains))
@@ -299,10 +296,11 @@ index d4efc0e..201ce8a 100644
 +	WRITE_ONCE(nvbo->valid_domains, domain);
 +	WRITE_ONCE(nvbo->resident, to->mem_type);
 +	nouveau_bo_placement_set(nvbo, domain, 0);
++	nouveau_bo_note_stray(nvbo);
 +	nvbo->placing = false;
 +}
 diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
-index 49e485a..0397e77 100644
+index 1629912..08ae3ae 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_bo.h
 +++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
 @@ -9,6 +9,7 @@ struct nouveau_channel;
@@ -322,7 +320,7 @@ index 49e485a..0397e77 100644
  	u8 resident;
  
  	/* GPU address space is independent of CPU word size */
-@@ -101,6 +104,15 @@ int nouveau_bo_go_home(struct nouveau_bo *nvbo);
+@@ -102,6 +105,15 @@ int nouveau_bo_validate_in_vm(struct nouveau_bo *nvbo);
  void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo);
  void nouveau_bo_del_io_reserve_lru(struct ttm_buffer_object *bo);
  
@@ -339,10 +337,10 @@ index 49e485a..0397e77 100644
  int nouveau_bo_new_map(struct nouveau_cli *, u32 domain, u32 size, struct nouveau_bo **);
  int nouveau_bo_new_map_gpu(struct nouveau_cli *, u32 domain, u32 size,
 diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
-index 4c2616f..12491b7 100644
+index 9814dde..fdb149b 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_exec.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
-@@ -113,6 +113,8 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+@@ -115,6 +115,8 @@ nouveau_exec_job_submit(struct nouveau_job *job,
  	if (!ret && uvmm->placements)
  		ret = nouveau_job_add_resv(job, drm_gpuvm_resv(&uvmm->base),
  					   DMA_RESV_USAGE_KERNEL);
@@ -1067,7 +1065,7 @@ index 0000000..498c1c6
 +
 +#endif
 diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
-index 961707d..f4f5089 100644
+index 452cf83..8170180 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_sched.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
 @@ -201,7 +201,7 @@ nouveau_job_wait_on_card(struct nouveau_job *job, struct dma_fence *fence)
@@ -1092,7 +1090,7 @@ index 6312c0e..efb708a 100644
  			 enum dma_resv_usage usage);
  void nouveau_job_done(struct nouveau_job *job);
 diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
-index b5b25e8..5800b84 100644
+index cc93c80..89aa86b 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
 @@ -23,6 +23,8 @@
@@ -1104,7 +1102,7 @@ index b5b25e8..5800b84 100644
  #include "nouveau_uvmm.h"
  
  #include <nvif/vmm.h>
-@@ -620,7 +622,7 @@ select_page_shift(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
+@@ -623,7 +625,7 @@ select_page_shift(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
  	if (op_map_aligned_to_page_shift(op, nvbo->page))
  		return nvbo->page;
  
@@ -1113,7 +1111,7 @@ index b5b25e8..5800b84 100644
  	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
  	int i;
  
-@@ -955,7 +957,7 @@ op_map(struct nouveau_uvma *uvma, u32 shifts)
+@@ -958,7 +960,7 @@ op_map(struct nouveau_uvma *uvma, u32 shifts)
  	if (drm_gpuva_invalidated(&uvma->va))
  		return 0;
  
@@ -1122,7 +1120,7 @@ index b5b25e8..5800b84 100644
  				   (uvma->shifts & shifts) ?: uvma->shifts);
  }
  
-@@ -1003,7 +1005,7 @@ op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old)
+@@ -1006,7 +1008,7 @@ op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old)
  	if (!uvma->mapped_shift && !drm_gpuva_invalidated(&uvma->va)) {
  		if (owns)
  			ret = nouveau_uvma_map_at(uvma,
@@ -1131,7 +1129,7 @@ index b5b25e8..5800b84 100644
  						  shifts ?: uvma->shifts);
  		else
  			WRITE_ONCE(uvma->mapped_shift, old->mapped_shift);
-@@ -1418,13 +1420,20 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
+@@ -1421,13 +1423,20 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
  			if (ret)
  				return ret;
  
@@ -1153,7 +1151,7 @@ index b5b25e8..5800b84 100644
  			if (nvbo->migratable)
  				nvbo->gpu_visible = true;
  			if (!(nvbo->valid_domains &
-@@ -1449,6 +1458,8 @@ bind_op_resizes(struct drm_gpuva *va, const struct nouveau_uvma *new, bool grows
+@@ -1452,6 +1461,8 @@ bind_op_resizes(struct drm_gpuva *va, const struct nouveau_uvma *new, bool grows
  
  	if (!new || (old->shifts | new->shifts) == BIT(PAGE_SHIFT))
  		return false;
@@ -1162,7 +1160,7 @@ index b5b25e8..5800b84 100644
  	if (!mapped)
  		return old->shifts != new->shifts || grows;
  	return !(new->shifts & BIT(mapped)) || (grows && !is_power_of_2(new->shifts));
-@@ -2300,6 +2311,47 @@ nouveau_uvmm_strays(struct nouveau_uvmm *uvmm)
+@@ -2346,6 +2357,47 @@ nouveau_uvmm_strays(struct nouveau_uvmm *uvmm)
  	return bytes;
  }
  
@@ -1210,7 +1208,7 @@ index b5b25e8..5800b84 100644
  static void
  nouveau_uvmm_free(struct drm_gpuvm *gpuvm)
  {
-@@ -2409,6 +2461,10 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
+@@ -2455,6 +2507,10 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
  	struct nouveau_cli *cli = uvmm->vmm.cli;
  	struct drm_gpuva *va, *next;
  
@@ -1222,7 +1220,7 @@ index b5b25e8..5800b84 100644
  	drm_gpuvm_for_each_va_safe(va, next, &uvmm->base) {
  		struct nouveau_uvma *uvma = uvma_from_va(va);
 diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
-index 6272436..b2ead14 100644
+index 0382fa5..9ffbfd5 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
 +++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
 @@ -7,6 +7,8 @@
@@ -1234,7 +1232,7 @@ index 6272436..b2ead14 100644
  struct nouveau_uvmm {
  	struct drm_gpuvm base;
  	struct nouveau_vmm vmm;
-@@ -21,6 +23,9 @@ struct nouveau_uvmm {
+@@ -22,6 +24,9 @@ struct nouveau_uvmm {
  	bool late_unmaps;
  	bool bound;
  	u64 zero_end;
@@ -1244,7 +1242,7 @@ index 6272436..b2ead14 100644
  };
  
  struct nouveau_uvma_region {
-@@ -92,6 +97,10 @@ void nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo);
+@@ -94,6 +99,10 @@ void nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo);
  int nouveau_uvmm_bring_home(struct nouveau_uvmm *uvmm);
  u64 nouveau_uvmm_strays(struct nouveau_uvmm *uvmm);
  
@@ -1256,7 +1254,7 @@ index 6272436..b2ead14 100644
  			       struct drm_file *file_priv);
  
 diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
-index a53cbf8..bca83c8 100644
+index 4a3febd..34c144c 100644
 --- a/include/uapi/drm/nouveau_drm.h
 +++ b/include/uapi/drm/nouveau_drm.h
 @@ -76,6 +76,7 @@ extern "C" {
@@ -1268,7 +1266,7 @@ index a53cbf8..bca83c8 100644
  #define NOUVEAU_LIVE_PAGES_OFF 0x534d
  #define NOUVEAU_GETPARAM_PENGVIN_UNMAPS 0x50564706
 diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
-index b758fe8..6ac6fe5 100644
+index 55847fe..df80509 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_gem.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
 @@ -36,2 +36,3 @@
@@ -1291,7 +1289,7 @@ index b758fe8..6ac6fe5 100644
  	nouveau_bo_add_io_reserve_lru(bo);
 +	nouveau_place_release(place);
  	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
-@@ -1079,111 +1087,2 @@ nouveau_gem_can_place(struct nouveau_uvmm *uvmm)
+@@ -1084,111 +1092,2 @@ nouveau_gem_can_place(struct nouveau_uvmm *uvmm)
  
 -static int
 -nouveau_gem_place_one(struct nouveau_bo *nvbo, u32 domain)

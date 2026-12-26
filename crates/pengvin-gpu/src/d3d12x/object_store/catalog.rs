@@ -3,12 +3,12 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::super::first_use::{Request, Visit};
-use super::super::objects::StageInput;
+use super::super::objects::{StageInput, warm::Observation};
 use super::super::pipeline::{Built, Refusal, Why};
 use super::layout::Peer;
 use super::receipts::{self, Receipts, Stages};
@@ -107,11 +107,19 @@ const DELETE_TRANSLATIONS_SQL: &str =
     "DELETE FROM translations INDEXED BY modules WHERE digest=?";
 
 fn connect(base: &Path) -> rusqlite::Result<Connection> {
+    connect_with_timeout(base, BATCH_BUSY_TIMEOUT)
+}
+
+fn connect_with_timeout(base: &Path, timeout: Duration) -> rusqlite::Result<Connection> {
     disable_cow_if_new(&base.join(DATABASE));
     disable_cow_if_new(&base.join(format!("{DATABASE}-wal")));
     disable_cow_if_new(&base.join(format!("{DATABASE}-shm")));
     let db = Connection::open(base.join(DATABASE))?;
-    db.busy_timeout(BATCH_BUSY_TIMEOUT)?;
+    db.busy_timeout(timeout)?;
+    let empty: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    if empty == 0 {
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+    }
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -123,6 +131,15 @@ fn connect(base: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch(SCHEMA)?;
     db.execute_batch(receipts::SCHEMA)?;
     Ok(db)
+}
+
+fn cap_busy_timeout(db: &Connection, deadline: Instant) -> rusqlite::Result<bool> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(false);
+    }
+    db.busy_timeout(remaining.min(LIVE_BUSY_TIMEOUT))?;
+    Ok(true)
 }
 
 fn reader(base: &Path) -> rusqlite::Result<Connection> {
@@ -842,6 +859,558 @@ pub(super) fn priorities(base: &Path) -> HashMap<Key, (u64, u64, u64)> {
     read().unwrap_or_default()
 }
 
+#[derive(Default)]
+pub(super) struct StoreInfo {
+    pub(super) used: HashMap<String, u64>,
+    pub(super) spirv_of: HashMap<String, String>,
+}
+
+pub(super) fn store_info(base: &Path) -> StoreInfo {
+    let read = || -> rusqlite::Result<StoreInfo> {
+        let db = reader(base)?;
+        let mut query = db.prepare("SELECT root,vendor,device,uuid,version,layout,used FROM stores")?;
+        let mut rows = query.query([])?;
+        let mut out = StoreInfo::default();
+        while let Some(row) = rows.next()? {
+            let root: String = row.get(0)?;
+            let used = row.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
+            out.used.entry(root.clone()).and_modify(|v| *v = (*v).max(used)).or_insert(used);
+            if let (Ok(vendor), Ok(device), Ok(uuid), Ok(version), Ok(layout)) = (
+                row.get::<_, u32>(1),
+                row.get::<_, u32>(2),
+                row.get::<_, [u8; 16]>(3),
+                row.get::<_, u32>(4),
+                row.get::<_, [u8; 32]>(5),
+            ) {
+                let spirv = ObjectStoreIdentity::spirv_dir_name_for(vendor, device, &uuid, version, &layout);
+                out.used.entry(spirv.clone()).and_modify(|v| *v = (*v).max(used)).or_insert(used);
+                out.spirv_of.insert(root, spirv);
+            }
+        }
+        Ok(out)
+    };
+    read().unwrap_or_default()
+}
+
+pub(super) fn prune_orphaned(base: &Path, open: &[String]) {
+    let prune = || -> rusqlite::Result<()> {
+        if !matches!(base.join(DATABASE).try_exists(), Ok(true)) {
+            return Ok(());
+        }
+        let mut db = connect(base)?;
+        prune_orphaned_roots(&mut db, base, open, DISCARD_BATCH)?;
+        Ok(())
+    };
+    let _ = prune();
+}
+
+/// Runs shutdown-only unreferenced trace/translator cleanup and incremental space reclamation
+/// when the title or precompile exits, stopping cleanly if `deadline` is reached and using
+/// `PRAGMA data_version` inside every write transaction to abort on concurrent commits.
+pub(super) fn finish_maintenance(base: &Path, open: &[String], deadline: Instant) {
+    let finish = || -> rusqlite::Result<()> {
+        if !matches!(base.join(DATABASE).try_exists(), Ok(true)) {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let mut db = connect_with_timeout(base, remaining.min(LIVE_BUSY_TIMEOUT))?;
+        let version_before: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        prune_unreferenced_traces(&mut db, base, open, DISCARD_BATCH, version_before, deadline)?;
+        reclaim_space(&mut db, base, deadline)?;
+        Ok(())
+    };
+    let _ = finish();
+}
+
+/// Returns `true` only when `path` is confirmed absent (`Ok(false)`); permission or transient
+/// filesystem errors return `false` so catalog rows are never deleted on I/O failures.
+fn path_confirmed_missing(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+fn root_confirmed_missing(base: &Path, root: &str) -> bool {
+    path_confirmed_missing(&base.join(root)) && path_confirmed_missing(&base.join(format!("{root}-merged")))
+}
+
+/// Returns `true` only when no surviving `spirv-v1-*` directory corresponds to `root`'s `stores`
+/// record, preserving the store identity row while `Catalog::peers()` can still discover that peer.
+fn spirv_confirmed_missing(db: &Connection, base: &Path, root: &str) -> bool {
+    let row: rusqlite::Result<Option<(u32, u32, [u8; 16], u32, [u8; 32])>> = db
+        .prepare_cached("SELECT vendor,device,uuid,version,layout FROM stores WHERE root=?1")
+        .and_then(|mut stmt| {
+            stmt.query_row([root], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()
+        });
+    match row {
+        Ok(Some((vendor, device, uuid, version, layout))) => {
+            let spirv = ObjectStoreIdentity::spirv_dir_name_for(vendor, device, &uuid, version, &layout);
+            path_confirmed_missing(&base.join(spirv))
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Deletes rows for `root` in small `Immediate` transactions, revalidating that `root` is still
+/// absent on disk inside every write transaction so a concurrently reopened store's fresh rows are
+/// never deleted (`ObjectStore::open` creates the directory before opening the catalog).
+/// Returns `(rows_deleted, reopened)`.
+fn delete_root_keyed(
+    db: &mut Connection,
+    base: &Path,
+    select_sql: &str,
+    delete_sql: &str,
+    root: &str,
+    batch_size: usize,
+) -> rusqlite::Result<(usize, bool)> {
+    let mut removed = 0usize;
+    loop {
+        if !root_confirmed_missing(base, root) {
+            return Ok((removed, true));
+        }
+        let keys: Vec<Key> = db
+            .prepare_cached(select_sql)?
+            .query_map(params![root, batch_size as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if keys.is_empty() {
+            break;
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !root_confirmed_missing(base, root) {
+            return Ok((removed, true));
+        }
+        {
+            let mut del = tx.prepare_cached(delete_sql)?;
+            for key in &keys {
+                removed += del.execute(params![root, key])?;
+            }
+        }
+        tx.commit()?;
+        if keys.len() < batch_size {
+            break;
+        }
+    }
+    Ok((removed, false))
+}
+
+/// Reads proof keys referenced by `stage-masks.bin` and `stage-recodes.bin` in all surviving `v2-*`
+/// store directories so trace cleanup never deletes proofs still accepted by `pipeline::load_outputs`.
+/// Acquires and returns exclusive leases on all other surviving `v2-*` store directories so no
+/// concurrent process can open a store read-only while traces are being deleted; returns `None` if
+/// any directory listing/read fails or another process holds a lock on any other store directory.
+fn collect_store_journal_proofs(
+    base: &Path,
+    open: &[String],
+    referenced: &mut HashSet<Key>,
+    deadline: Instant,
+) -> Option<Vec<File>> {
+    const JOURNALS: [(&str, &[u8; 8], usize, usize); 2] = [
+        ("stage-masks.bin", b"PVMASK02", 112, 64),
+        ("stage-recodes.bin", b"PVRECO01", 88, 32),
+    ];
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut leases = Vec::new();
+    for entry in entries {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_root(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        if !open.iter().any(|n| n == &name) {
+            leases.push(super::idle_directory(&dir)?);
+        }
+        for &(file_name, magic, stride, proof_offset) in &JOURNALS {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let path = dir.join(file_name);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let Some(body) = bytes.strip_prefix(magic) else {
+                continue;
+            };
+            for (i, row) in body.chunks_exact(stride).enumerate() {
+                if i & 1023 == 0 && Instant::now() >= deadline {
+                    return None;
+                }
+                if let Ok(key) = row[proof_offset..proof_offset + 32].try_into() {
+                    referenced.insert(key);
+                }
+            }
+        }
+    }
+    Some(leases)
+}
+
+fn prune_orphaned_roots(
+    db: &mut Connection,
+    base: &Path,
+    open: &[String],
+    batch_size: usize,
+) -> rusqlite::Result<()> {
+    let batch = batch_size.max(1);
+    let dead_roots: Vec<String> = db
+        .prepare(
+            "SELECT DISTINCT root FROM stores
+             UNION SELECT DISTINCT root FROM binaries
+             UNION SELECT DISTINCT root FROM stages
+             UNION SELECT DISTINCT target FROM rejected
+             UNION SELECT DISTINCT root FROM jobs
+             UNION SELECT DISTINCT root FROM sequence
+             UNION SELECT DISTINCT root FROM plans",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?
+        .into_iter()
+        .filter(|root| valid_root(root) && !open.iter().any(|name| name == root) && root_confirmed_missing(base, root))
+        .collect();
+
+    let mut dropped_rows = 0usize;
+    let mut cleaned_stores = 0usize;
+    'roots: for root in &dead_roots {
+        let before = dropped_rows;
+        let (n, reopened) = delete_root_keyed(
+            db,
+            base,
+            "SELECT key FROM binaries WHERE root=?1 LIMIT ?2",
+            "DELETE FROM binaries WHERE root=?1 AND key=?2",
+            root,
+            batch,
+        )?;
+        dropped_rows += n;
+        if reopened {
+            continue 'roots;
+        }
+        loop {
+            if !root_confirmed_missing(base, root) {
+                continue 'roots;
+            }
+            let stages: Vec<(Key, Vec<u8>)> = db
+                .prepare_cached("SELECT input,proof FROM stages WHERE root=?1 LIMIT ?2")?
+                .query_map(params![root, batch as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if stages.is_empty() {
+                break;
+            }
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !root_confirmed_missing(base, root) {
+                continue 'roots;
+            }
+            {
+                let mut del = tx.prepare_cached("DELETE FROM stages WHERE root=?1 AND input=?2 AND proof=?3")?;
+                for (input, proof) in &stages {
+                    dropped_rows += del.execute(params![root, input, proof])?;
+                }
+            }
+            tx.commit()?;
+            if stages.len() < batch {
+                break;
+            }
+        }
+        let (n, reopened) = delete_root_keyed(
+            db,
+            base,
+            "SELECT digest FROM rejected WHERE target=?1 LIMIT ?2",
+            "DELETE FROM rejected WHERE target=?1 AND digest=?2",
+            root,
+            batch,
+        )?;
+        dropped_rows += n;
+        if reopened {
+            continue 'roots;
+        }
+        let (n, reopened) = delete_root_keyed(
+            db,
+            base,
+            "SELECT key FROM jobs WHERE root=?1 LIMIT ?2",
+            "DELETE FROM jobs WHERE root=?1 AND key=?2",
+            root,
+            batch,
+        )?;
+        dropped_rows += n;
+        if reopened {
+            continue 'roots;
+        }
+        let (n, reopened) = delete_root_keyed(
+            db,
+            base,
+            "SELECT key FROM sequence WHERE root=?1 LIMIT ?2",
+            "DELETE FROM sequence WHERE root=?1 AND key=?2",
+            root,
+            batch,
+        )?;
+        dropped_rows += n;
+        if reopened {
+            continue 'roots;
+        }
+        loop {
+            if !root_confirmed_missing(base, root) {
+                continue 'roots;
+            }
+            let plans: Vec<(String, Vec<u8>)> = db
+                .prepare_cached("SELECT kind,seed FROM plans WHERE root=?1 LIMIT ?2")?
+                .query_map(params![root, batch as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if plans.is_empty() {
+                break;
+            }
+            for (kind, seed) in &plans {
+                loop {
+                    if !root_confirmed_missing(base, root) {
+                        continue 'roots;
+                    }
+                    let shards: Vec<i64> = db
+                        .prepare_cached("SELECT shard FROM members WHERE kind=?1 AND seed=?2 LIMIT ?3")?
+                        .query_map(params![kind, seed, batch as i64], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if shards.is_empty() {
+                        break;
+                    }
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if !root_confirmed_missing(base, root) {
+                        continue 'roots;
+                    }
+                    let mut deleted_here = 0usize;
+                    {
+                        let mut del_members = tx.prepare_cached(
+                            "DELETE FROM members WHERE kind=?1 AND seed=?2 AND shard=?3 \
+                             AND EXISTS(SELECT 1 FROM plans WHERE kind=?1 AND seed=?2 AND root=?4)",
+                        )?;
+                        for shard in &shards {
+                            deleted_here += del_members.execute(params![kind, seed, shard, root])?;
+                        }
+                    }
+                    tx.commit()?;
+                    dropped_rows += deleted_here;
+                    if deleted_here == 0 || shards.len() < batch {
+                        break;
+                    }
+                }
+            }
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !root_confirmed_missing(base, root) {
+                continue 'roots;
+            }
+            let mut deleted_plans = 0usize;
+            {
+                let mut del_plan = tx.prepare_cached(
+                    "DELETE FROM plans WHERE kind=?1 AND seed=?2 AND root=?3",
+                )?;
+                for (kind, seed) in &plans {
+                    deleted_plans += del_plan.execute(params![kind, seed, root])?;
+                }
+            }
+            tx.commit()?;
+            dropped_rows += deleted_plans;
+            if deleted_plans == 0 || plans.len() < batch {
+                break;
+            }
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !root_confirmed_missing(base, root) {
+            continue 'roots;
+        }
+        if spirv_confirmed_missing(&tx, base, root) {
+            dropped_rows += tx.execute("DELETE FROM stores WHERE root=?1", [root])?;
+        }
+        tx.commit()?;
+        if dropped_rows > before {
+            cleaned_stores += 1;
+        }
+    }
+
+    if cleaned_stores > 0 {
+        tracing::info!(
+            dead_stores = cleaned_stores,
+            dropped_rows,
+            "pruned orphaned shader catalog store rows"
+        );
+    }
+    Ok(())
+}
+
+/// Prunes unreferenced `traces` and `translators` from earlier builds during clean shutdown.
+/// Returns `true` if no other database connection committed concurrently (`PRAGMA data_version`
+/// stayed equal to `version_before`).
+fn prune_unreferenced_traces(
+    db: &mut Connection,
+    base: &Path,
+    open: &[String],
+    batch_size: usize,
+    version_before: i64,
+    deadline: Instant,
+) -> rusqlite::Result<bool> {
+    let batch = batch_size.max(1);
+    let current_translator = receipts::current_id();
+    let other_translators: i64 = db.query_row(
+        "SELECT count(*) FROM translators WHERE id<>?1",
+        [current_translator],
+        |r| r.get(0),
+    )?;
+    if other_translators == 0 {
+        let now: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        return Ok(now == version_before);
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let mut referenced = HashSet::<Key>::new();
+    let Some(_store_leases) = collect_store_journal_proofs(base, open, &mut referenced, deadline) else {
+        return Ok(false);
+    };
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    {
+        let mut query = db.prepare("SELECT proof FROM stages")?;
+        let mut rows = query.query([])?;
+        let mut scanned = 0usize;
+        while let Some(row) = rows.next()? {
+            if scanned & 1023 == 0 && Instant::now() >= deadline {
+                return Ok(false);
+            }
+            scanned += 1;
+            let bytes = row.get_ref(0)?.as_blob()?;
+            for chunk in bytes.as_chunks::<32>().0 {
+                referenced.insert(*chunk);
+            }
+        }
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    {
+        let mut query = db.prepare("SELECT signature FROM translations")?;
+        let mut rows = query.query([])?;
+        let mut scanned = 0usize;
+        while let Some(row) = rows.next()? {
+            if scanned & 1023 == 0 && Instant::now() >= deadline {
+                return Ok(false);
+            }
+            scanned += 1;
+            if let Ok(sig) = row.get::<_, Key>(0) {
+                referenced.insert(sig);
+            }
+        }
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let stale_traces: Vec<(Key, Key)> = {
+        let mut query = db.prepare("SELECT translator,proof FROM traces WHERE translator<>?1")?;
+        let mut rows = query.query([current_translator])?;
+        let mut stale = Vec::new();
+        let mut scanned = 0usize;
+        while let Some(row) = rows.next()? {
+            if scanned & 1023 == 0 && Instant::now() >= deadline {
+                return Ok(false);
+            }
+            scanned += 1;
+            let translator: Key = row.get(0)?;
+            let proof: Key = row.get(1)?;
+            if !referenced.contains(&proof) {
+                stale.push((translator, proof));
+            }
+        }
+        stale
+    };
+    let mut dropped_traces = 0usize;
+    for chunk in stale_traces.chunks(batch) {
+        if !cap_busy_timeout(db, deadline)? {
+            break;
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version_now: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if version_now != version_before {
+            return Ok(false);
+        }
+        {
+            let mut del = tx.prepare_cached("DELETE FROM traces WHERE translator=?1 AND proof=?2")?;
+            for (translator, proof) in chunk {
+                dropped_traces += del.execute(params![translator, proof])?;
+            }
+        }
+        tx.commit()?;
+    }
+    let mut dropped_translators = 0usize;
+    if cap_busy_timeout(db, deadline)? {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version_now: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if version_now != version_before {
+            return Ok(false);
+        }
+        dropped_translators = tx.execute(
+            "DELETE FROM translators WHERE id<>?1 AND NOT EXISTS(SELECT 1 FROM traces WHERE translator=translators.id)",
+            [current_translator],
+        )?;
+        tx.commit()?;
+    }
+
+    if dropped_traces > 0 || dropped_translators > 0 {
+        tracing::info!(
+            dropped_traces,
+            dropped_translators,
+            "pruned unreferenced shader catalog traces"
+        );
+    }
+    Ok(true)
+}
+
+fn reclaim_space(db: &mut Connection, base: &Path, deadline: Instant) -> rusqlite::Result<()> {
+    const INCREMENTAL: i64 = 2;
+    const MIN_FREELIST_PAGES: i64 = 1024;
+    const PAGES_PER_STEP: i64 = 2048;
+    const MAX_STEPS: usize = 64;
+    const WAL_TRUNCATE_BYTES: u64 = 32 << 20;
+
+    if !cap_busy_timeout(db, deadline)? {
+        return Ok(());
+    }
+    let auto_vacuum: i64 = db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if auto_vacuum == INCREMENTAL {
+        for _ in 0..MAX_STEPS {
+            if !cap_busy_timeout(db, deadline)? {
+                return Ok(());
+            }
+            let free: i64 = db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            if free <= MIN_FREELIST_PAGES {
+                break;
+            }
+            // `PRAGMA incremental_vacuum(N)` reclaims one page per stepped row; drain all rows.
+            let mut stmt = db.prepare(&format!("PRAGMA incremental_vacuum({PAGES_PER_STEP})"))?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
+        }
+    }
+    if !cap_busy_timeout(db, deadline)? {
+        return Ok(());
+    }
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let wal_len = std::fs::metadata(base.join(format!("{DATABASE}-wal"))).map_or(0, |m| m.len());
+    if busy == 0 && log == checkpointed && wal_len > WAL_TRUNCATE_BYTES && cap_busy_timeout(db, deadline)? {
+        let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+    Ok(())
+}
+
 pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<Key>) {
     if removed.is_empty() {
         return;
@@ -902,19 +1471,28 @@ fn discard_missing_in(
             if !drop_binaries.is_empty() {
                 let mut del = tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?;
                 for &(root_idx, ref key) in drop_binaries.iter() {
-                    del.execute(params![&roots[root_idx], key])?;
+                    if path_confirmed_missing(&ObjectStore::entry_path_in(&root_dirs[root_idx].0, key)) {
+                        del.execute(params![&roots[root_idx], key])?;
+                    }
                 }
             }
             if !drop_stages.is_empty() {
                 let mut del = tx.prepare_cached(DELETE_STAGES_SQL)?;
                 for &(root_idx, ref key) in drop_stages.iter() {
-                    del.execute(params![&roots[root_idx], key])?;
+                    if path_confirmed_missing(&ObjectStore::entry_path_in(&root_dirs[root_idx].0, key))
+                        && path_confirmed_missing(&ObjectStore::entry_path_in(&root_dirs[root_idx].1, key))
+                    {
+                        del.execute(params![&roots[root_idx], key])?;
+                    }
                 }
             }
             if !drop_translations.is_empty() {
                 let mut del = tx.prepare_cached(DELETE_TRANSLATIONS_SQL)?;
                 for key in drop_translations.iter() {
-                    del.execute([key])?;
+                    let hex = hex_32(key);
+                    if path_confirmed_missing(&translations_dir.join(&hex[..2]).join(format!("{hex}.zst"))) {
+                        del.execute([key])?;
+                    }
                 }
             }
         }
@@ -934,13 +1512,15 @@ fn discard_missing_in(
                             EXISTS(SELECT 1 FROM stages WHERE root=?1 AND content=?2)",
                 )?
                 .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            if !(has_binary || has_stage) || ObjectStore::entry_path_in(&root_dirs[root_idx].0, key).exists() {
+            if !(has_binary || has_stage)
+                || !path_confirmed_missing(&ObjectStore::entry_path_in(&root_dirs[root_idx].0, key))
+            {
                 continue;
             }
             if has_binary {
                 drop_binaries.push((root_idx, *key));
             }
-            if has_stage && !ObjectStore::entry_path_in(&root_dirs[root_idx].1, key).exists() {
+            if has_stage && path_confirmed_missing(&ObjectStore::entry_path_in(&root_dirs[root_idx].1, key)) {
                 drop_stages.push((root_idx, *key));
             }
         }
@@ -949,11 +1529,7 @@ fn discard_missing_in(
             .query_row([key], |row| row.get(0))?;
         if has_translation {
             let hex = hex_32(key);
-            if !translations_dir
-                .join(&hex[..2])
-                .join(format!("{hex}.zst"))
-                .exists()
-            {
+            if path_confirmed_missing(&translations_dir.join(&hex[..2]).join(format!("{hex}.zst"))) {
                 drop_translations.push(*key);
             }
         }
@@ -1351,7 +1927,7 @@ impl Catalog {
         });
     }
 
-    pub(in crate::d3d12x) fn learn(&self, phase: u8, position: usize, samples: &[(Key, u64)]) {
+    pub(in crate::d3d12x) fn learn(&self, variant: &Key, observed: &Observation) {
         self.access(|db| {
             let tx = db.transaction()?;
             {
@@ -1361,14 +1937,29 @@ impl Catalog {
                      position=(position+excluded.position*3)/4, waits=max(waits*7/8,excluded.waits),
                      runs=runs+1,used=unixepoch()",
                 )?;
+                let mut peak = tx.prepare_cached(
+                    "UPDATE sequence SET waits=?3 WHERE root=?1 AND key=?2 AND waits<?3",
+                )?;
                 let mut touch =
                     tx.prepare_cached("UPDATE binaries SET uses=uses+1,used=unixepoch() WHERE root=? AND key=?")?;
-                for (key, wait) in samples {
-                    history.execute(params![self.root, key, phase, position as i64, *wait as i64])?;
+                for (i, (key, first)) in observed.stages.iter().enumerate() {
+                    let wait = first.peak.load(Ordering::Relaxed) as i64;
+                    if first.saved.load(Ordering::Relaxed) {
+                        peak.execute(params![self.root, key, wait])?;
+                    } else if !observed.stages[..i].iter().any(|(earlier, _)| earlier == key) {
+                        history.execute(params![self.root, key, first.phase, first.position as i64, wait])?;
+                    }
                     touch.execute(params![self.root, self.receipts.stages.resolve(key)])?;
                 }
+                history.execute(params![self.root, variant, observed.phase, observed.position as i64, observed.wait as i64])?;
+                touch.execute(params![self.root, self.receipts.stages.resolve(variant)])?;
             }
-            tx.commit()
+            tx.commit()?;
+            // Still under the database lock. A failed save leaves the first observation available to retry.
+            for (_, first) in &observed.stages {
+                first.saved.store(true, Ordering::Relaxed);
+            }
+            Ok(())
         });
     }
 

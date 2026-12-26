@@ -48,6 +48,7 @@ fn progress(p: &precompile::Progress) -> Progress {
         recovered: wide(p.recovered),
         skipped: wide(p.skipped),
         failed: wide(p.failed),
+        unseen: wide(p.unseen),
         seconds: p.elapsed.as_secs(),
         work_done: p.work_done,
         work_total: p.work_total,
@@ -57,9 +58,11 @@ fn progress(p: &precompile::Progress) -> Progress {
 pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     let game = handoff.game.path();
     handoff.settings.rt_shadow_passes().configure();
+    pengvin_gpu::d3d12x::cloud_detail::set(handoff.settings.display.detailed_clouds);
     if handoff.settings.sharpens_sun_shadows() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, handoff.settings.reconstructs_rays());
     }
+    pengvin_gpu::d3d12x::raindrops::set(handoff.settings.display.clearer_rain);
     if handoff.settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }
@@ -126,10 +129,12 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
                 }
                 Ok(report) if report.first_uses_unchanged => {
                     println!("shaders: no first use was journaled since the last precompile under this stamp: nothing to build");
+                    pengvin_gpu::finish_shader_cache();
                     Message::Finished
                 }
                 Ok(report) => {
                     summary(&report);
+                    pengvin_gpu::finish_shader_cache();
                     Message::Finished
                 }
             }

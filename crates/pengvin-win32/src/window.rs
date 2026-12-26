@@ -55,6 +55,31 @@ pub enum NativeWindow {
     },
 }
 
+/// Whether the desktop still answers, asked with a time limit.
+pub enum Question {
+    Wayland(crate::wayland::Question),
+    X11(crate::x11::Question),
+}
+
+impl Question {
+    pub fn alive(window: NativeWindow) -> Option<Self> {
+        match window {
+            NativeWindow::Wayland { .. } => crate::wayland::Question::alive(window).map(Self::Wayland),
+            NativeWindow::X11 { .. } => crate::x11::Question::alive(window).map(Self::X11),
+        }
+    }
+
+    pub fn answered(&mut self, wait: std::time::Duration) -> bool {
+        match self {
+            Self::Wayland(question) => {
+                question.ask();
+                question.answered(wait)
+            }
+            Self::X11(question) => question.answered(wait),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WindowHandle {
     Wayland(usize),
@@ -326,6 +351,11 @@ pub fn focused() -> bool {
         (Some(DisplayServer::X11(d)), WindowHandle::X11(xid)) => d.focus() == Some(xid),
         _ => false,
     }
+}
+
+/// Whether the Wayland compositor keeps frames in order itself (`wp_fifo_v1`).
+pub fn has_fifo() -> bool {
+    matches!(display(), Ok(DisplayServer::Wayland(d)) if d.has_fifo())
 }
 
 pub fn hidden() -> bool {

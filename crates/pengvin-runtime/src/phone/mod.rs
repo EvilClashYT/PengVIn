@@ -36,7 +36,7 @@ mod wall;
 pub use apps::{
     Does, Face, Kind, Listed, Listing, add_app, app_of, change_app, listed, mark_app, remove_app,
 };
-pub use calls::{Asked, Caller, News as CallNews, call, drop_call, end_call};
+pub use calls::{Asked, Busy, Caller, News as CallNews, busy, call, drop_call, end_call};
 pub use open::{ACCEPT, BACK, DOWN, FIRST, LEFT, RIGHT, SECOND, UP, Why};
 pub use picture::{Icon, MAX_SIDE as ICON_MAX_SIDE};
 pub use screen::SIZE as SCREEN;

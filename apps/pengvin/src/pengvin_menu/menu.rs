@@ -54,8 +54,7 @@ const EXIT_EVENT_HASH: u32 = 0x45584954;
 const EXIT_ID_XOR: u32 = 0x45584954;
 const ACCOUNT_PICKER_COMP_HASH: u32 = 0x250caea6;
 const LANDING_EXIT_COMP_HASH: u32 = 0x5056_4558;
-/// The boot screen's Account Picker hotkey opens the Saves tab instead.
-#[cfg(feature = "launcher")]
+/// The boot screen's Account Picker hotkey opens the saves picker instead.
 const SAVES_EVENT_HASH: u32 = 0x5056_5356;
 /// The title's native `IB_EXIT` hold-B / hold-Circle / hold-Cancel UI action hash (`.data` +0x6969b10).
 const LANDING_EXIT_INPUT_HASH: u32 = 0x9304_938d;
@@ -597,7 +596,6 @@ fn report_page_attach(page: usize, id: u64) {
 }
 
 /// Turns the boot screen's Account Picker hotkey into SAVES, which opens the saves picker.
-#[cfg(feature = "launcher")]
 fn retarget_account_picker(page: usize) {
     let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else { return };
     let ptr = read64(bag).unwrap_or(0);
@@ -839,7 +837,6 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         rico::prompts::set_control_scheme_page(true);
     }
     if id == LANDING_PAGE_ID {
-        #[cfg(feature = "launcher")]
         retarget_account_picker(page);
         inject_landing_exit_prompt(page);
     }
@@ -947,6 +944,7 @@ unsafe extern "win64" fn hk_page_on_detach(page: usize) {
     }
     let is_landing = id == LANDING_PAGE_ID;
     if is_landing {
+        pengvin_core::save_picker::dismiss();
         pengvin_gpu::splash::set_modal_open(false);
         tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
     }
@@ -1790,7 +1788,6 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
             let settings_hash = SETTINGS_EVENT_HASH;
             (orig(&settings_hash, flow_ctx, flags), true)
         }
-        #[cfg(feature = "launcher")]
         (Some(h), true) if h == SAVES_EVENT_HASH => {
             super::log(&format!("[PengVIn] Boot screen SAVES selected (flags={flags:#x}) -> opening the saves picker"));
             super::save_names::pick_at_boot();

@@ -109,7 +109,11 @@ pub(super) fn offered(key: &str) -> bool {
     let many = fsr && display.frame_generation_frames.get() >= 3;
     let motion = display.fsr_motion_available() && display.fsr_motion != FsrMotion::Off;
     match key {
-        "display.sharp_sun_shadows" => super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration(),
+        "display.sharp_sun_shadows" => {
+            draft::traces_shadows()
+                && (super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration())
+                && !picked_low("graphics.rt_directional_shadows")
+        }
         "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr && !many && !display.hud && !motion,
         "display.fsr_motion" => display.fsr_motion_available(),
@@ -119,6 +123,13 @@ pub(super) fn offered(key: &str) -> bool {
         "display.frame_warp" => settings.input.keyboard_mouse && display.supports_frame_warp(),
         _ => true,
     }
+}
+
+/// Whether the row of `key` is set to Low itself, not through its preset.
+fn picked_low(key: &str) -> bool {
+    PAGE.lock().is_ok_and(|page| {
+        page.items.iter().any(|item| item.key == key && item.entry().value.as_ref().and_then(toml::Value::as_str) == Some("low"))
+    })
 }
 
 pub(super) fn listed_sid(key: &str) -> Option<u32> {
@@ -269,7 +280,11 @@ pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
     }
     let on = value.and_then(toml::Value::as_bool) == Some(true);
     match key {
-        "audio.mute" => pengvin_hle::modules::audio::sink::mute(on),
+        "audio.mute" => {
+            // The main output first: voices that leave the pad's speaker go there.
+            pengvin_hle::modules::audio::sink::mute(on);
+            pengvin_game::haptics::set_audio_muted(on);
+        }
         "input.mouse_invert_y" => rico::mouse_tune::invert_y(on),
         "input.background_gamepad" => pengvin_hle::modules::set_background_gamepad(on),
         "input.nintendo_by_label" => pengvin_linux::input::set_switch_labels(value.and_then(toml::Value::as_bool) != Some(false)),

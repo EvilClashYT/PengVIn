@@ -1414,7 +1414,8 @@ impl<'s> Weave<'s> {
         let (op, first, second) = match (p, q) {
             (Op::Title { dwords, offset: s, wide }, Op::Title { offset: t, .. }) if s != t => {
                 let level = (s ^ t) & 15 == 0;
-                let low = if level { s & 15 } else { 0 };
+                // the check for empty slots knows a slot by its offset modulo 32
+                let low = if (s ^ t) & 31 == 0 { s & 31 } else if level { s & 15 } else { 0 };
                 (Op::Title { dwords, offset: low, wide: wide && level }, (s - low) as u32, (t - low) as u32)
             }
             (Op::Block { offset: s, .. }, Op::Block { offset: t, .. }) if s != t => (kind(p), s, t),

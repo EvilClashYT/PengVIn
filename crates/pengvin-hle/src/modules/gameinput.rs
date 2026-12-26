@@ -473,7 +473,8 @@ struct Sample {
 }
 
 trait Source: Send {
-    fn sample(&mut self) -> Sample;
+    /// `claimed` is how often the keyboard had taken over when a poll last claimed the title for a pad.
+    fn sample(&mut self, claimed: Option<u64>) -> Sample;
     fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>);
 }
 
@@ -555,6 +556,118 @@ fn pad_claims(seen: &mut PadSeen, now: Option<&PadState>) -> bool {
         seen.anchor = sticks;
     }
     claims
+}
+
+/// The vendor and product id of a controller, where they are known.
+type Ids = Option<(u16, u16)>;
+
+/// The seated pad that was used last, by the rule that takes the title from the keyboard to a pad. It looks at what the
+/// pads themselves report, in the player's layout: a script, a mod or a menu that changes it is not in anybody's hands.
+#[derive(Default)]
+struct InHand {
+    /// Stays the last one once it has left, so this is `None` only until somebody uses a pad.
+    pad: Option<u64>,
+    /// By seat, whether that pad is held, and the ids it goes by since its last use, where they are known.
+    seen: [Option<(u64, PadSeen, Held, Ids)>; PADS],
+    takeovers: u64,
+}
+
+/// Whether the player holds a pad: used since the title went by the keyboard last, and since another controller was
+/// certainly used.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    No,
+    /// Used in the last poll, and not held before it.
+    New,
+    Yes,
+    /// Held, and used in the last poll once more.
+    Again,
+}
+
+impl InHand {
+    /// Lets go of the pads that have left, and of all if the keyboard has taken over since the last poll. A pad used in that
+    /// poll stays if the title was `claimed` for a pad after the last takeover, as that key came from an earlier poll. Without
+    /// such a claim the title goes by the keyboard. With keyboard support off no use needs a claim.
+    fn follow(
+        &mut self,
+        claimed: Option<u64>,
+        takeovers: u64,
+        pads: &[(u64, pengvin_linux::input::ControllerState)],
+    ) {
+        for (id, _, held, _) in self.seen.iter_mut().flatten() {
+            let stays = match held {
+                Held::No => false,
+                Held::New | Held::Again => !rico::enabled() || claimed == Some(takeovers),
+                Held::Yes => self.takeovers == takeovers,
+            };
+            let there = pads.iter().any(|(there, _)| there == id);
+            *held = if stays && there { Held::Yes } else { Held::No };
+        }
+        self.takeovers = takeovers;
+    }
+
+    /// The pads that are held, each with the ids it goes by. One that was only just used counts from the next poll on, and
+    /// without keyboard support at once.
+    fn held(&self) -> impl Iterator<Item = (u64, Ids)> {
+        self.seen
+            .iter()
+            .flatten()
+            .filter(|(_, _, held, _)| match held {
+                Held::No => false,
+                Held::New => !rico::enabled(),
+                Held::Yes | Held::Again => true,
+            })
+            .map(|&(id, _, _, ids)| (id, ids))
+    }
+
+    /// The pad that was used since the last poll. Whoever uses a real pad has put the others down. One that a program made
+    /// may stand for a pad that is held, so it puts down only those that are known to have other ids than its own.
+    fn poll(
+        &mut self,
+        seats: &[Option<u64>; PADS],
+        pads: &[(u64, PadState)],
+        controllers: &pengvin_linux::input::Controllers,
+    ) -> Option<u64> {
+        let (mut real_pad, mut made_pad, mut known) = (None, None, None);
+        for (seen, seat) in self.seen.iter_mut().zip(seats) {
+            let Some(&(id, now)) = pads.iter().find(|(id, _)| Some(*id) == *seat) else {
+                *seen = None;
+                continue;
+            };
+            if seen.is_none_or(|(before, ..)| before != id) {
+                *seen = Some((id, PadSeen::NONE, Held::No, None));
+            }
+            if let Some((_, before, held, ids)) = seen
+                && pad_claims(before, Some(&now))
+            {
+                let real = controllers.plugged(id).is_some();
+                *held = if *held == Held::No { Held::New } else { Held::Again };
+                *ids = controllers.ids(id);
+                known = known.or(*ids);
+                let used = if real { &mut real_pad } else { &mut made_pad };
+                // With two alike in one poll, the one in use stays it.
+                if used.is_none() || *used != self.pad {
+                    *used = Some(id);
+                }
+            }
+        }
+        // One that a program made may only repeat what the real one does.
+        let used = real_pad.or(made_pad);
+        // The ids of that one or, if nobody knows them, of another that was used in the same poll.
+        if let Some(known) = used.and_then(|id| controllers.ids(id)).or(known) {
+            for (.., held, ids) in self.seen.iter_mut().flatten() {
+                if *held == Held::Yes {
+                    // One without known ids goes on, but from now on only for a pad with these.
+                    let same = *ids.get_or_insert(known) == known;
+                    if real_pad.is_some() || !same {
+                        *held = Held::No;
+                    }
+                }
+            }
+        }
+        self.pad = used.or(self.pad);
+        used
+    }
 }
 
 // Cue-ball placement ignores a push when either component is exactly zero. Match the
@@ -882,6 +995,7 @@ struct State {
     phone_wheel: (u32, u64),
     zoom_hold: (u8, u64),
     radio_tabs: (i32, f32, u64, u64),
+    claimed: Option<u64>,
 }
 
 pub(crate) struct Hub {
@@ -936,6 +1050,7 @@ impl Hub {
                 phone_wheel: (0, 0),
                 zoom_hold: (0, 0),
                 radio_tabs: (0, 0.0, 0, 0),
+                claimed: None,
             }),
             returned: Condvar::new(),
         }));
@@ -984,20 +1099,28 @@ impl Hub {
     fn poll(&self) {
         let Sample {
             mut pads,
-            own,
+            mut own,
             prompts,
             switch_labels,
             mut keys,
             mut marked,
-            landing_key,
+            mut landing_key,
             host_focused,
             host_keys,
         } = {
+            let claimed = self.state().claimed;
             let mut source = lock(&self.source);
-            let sample = source.sample();
+            let sample = source.sample(claimed);
             self.drain_pending_rumble(&mut **source);
             sample
         };
+        // The boot screen's Saves picker has the pads, and the mouse with them, while it is open.
+        let picking = pengvin_core::save_picker::has_pads();
+        if picking {
+            pengvin_core::save_picker::pad(Instant::now(), picker_pad(&pads, own));
+            (pads, own) = filter_pads(pads, own, u32::MAX);
+            landing_key = false;
+        }
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
         let captured = lock(&SETTINGS_RENAME).poll(&keys, own);
@@ -1077,7 +1200,13 @@ impl Hub {
         let benchmark_escape = dismissal.apply_key(&mut keys, &mut marked);
         // Sample the host pointer before taking `hub.state` so blocking X11 round-trips never hold it.
         let keys_hint = host_keys.as_ref().map(|(seq, down)| (*seq, down.as_slice()));
-        let mouse = if mouse::native_input() {
+        let mouse = if picking {
+            if mouse::native_input() {
+                MouseSample::Native(mouse::NativeMouse::default())
+            } else {
+                MouseSample::Fallback(PadState::default())
+            }
+        } else if mouse::native_input() {
             MouseSample::Native(mouse::read_native_with(host_focused, keys_hint))
         } else {
             let pad_keys: Vec<KeyState> =
@@ -1404,7 +1533,7 @@ impl State {
                 if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                rico::keyboard_events::pad_used(kind, labels);
+                self.claimed = Some(rico::keyboard_events::pad_used(kind, labels));
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -2147,6 +2276,24 @@ fn seat_host_pads(
 /// wholly blocked this poll.
 fn camera_step_asked(pressed: [bool; PADS], blocked: [bool; PADS]) -> bool {
     pressed.iter().zip(blocked).any(|(&pressed, blocked)| pressed && !blocked)
+}
+
+/// The pads' buttons and left sticks together, for the boot screen's Saves picker.
+fn picker_pad(pads: &[Option<PadState>; PADS], own: [u32; PADS]) -> pengvin_core::save_picker::Pad {
+    const TILT: f32 = 0.5;
+    let buttons = own.iter().fold(0, |all, buttons| all | buttons);
+    let held = |button| buttons & button != 0;
+    let tilted = |tilt: fn(&PadState) -> f32| pads.iter().flatten().any(|pad| tilt(pad) > TILT);
+    pengvin_core::save_picker::Pad {
+        up: held(UP) || tilted(|pad| pad.left_y),
+        down: held(DOWN) || tilted(|pad| -pad.left_y),
+        left: held(LEFT) || tilted(|pad| -pad.left_x),
+        right: held(RIGHT) || tilted(|pad| pad.left_x),
+        previous: held(LEFT_SHOULDER),
+        next: held(RIGHT_SHOULDER),
+        accept: held(A),
+        cancel: held(B),
+    }
 }
 
 fn filter_pads(
@@ -3177,6 +3324,8 @@ impl Shaking {
 mod x11_host {
     use std::time::Instant;
 
+    use pengvin_game::sony_pad;
+    use pengvin_linux::input::pad::Plugged;
     use pengvin_win32::window;
 
     use super::*;
@@ -3185,6 +3334,7 @@ mod x11_host {
     pub(super) struct Host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
+        in_hand: InHand,
         rumble: Rumble,
         shaking: Shaking,
         results_nav: ResultsNav,
@@ -3203,6 +3353,19 @@ mod x11_host {
     const MARK_KEY: u8 = 0x7B;
 
     impl Host {
+        /// Whether the player holds `pad`. Its own input says so. If that does not show here, any pad that a program made may
+        /// stand for it, unless that one goes by other ids or other ids are known for it now. Without keyboard support `pad`
+        /// is also held while it is connected and nobody has used any pad yet.
+        fn holds(&self, pad: &Plugged) -> bool {
+            let own = self.pads.ids_of(pad);
+            let may_be = |ids: Ids| ids.is_none() || ids == own;
+            let used = self.in_hand.held().any(|(id, ids)| match self.pads.plugged(id) {
+                Some(held) => held == *pad,
+                None => self.pads.remapped(pad) && may_be(ids) && may_be(self.pads.ids(id)),
+            });
+            used || !rico::enabled() && self.in_hand.pad.is_none() && pad.still()
+        }
+
         fn held_exit(&mut self, focused: bool, down: &[u8], physical: &[(u64, pengvin_linux::input::ControllerState)]) {
             let pause = exit_keys(&rico::keyboard_events::pause_keys());
             static TOLD: std::sync::Once = std::sync::Once::new();
@@ -3225,7 +3388,7 @@ mod x11_host {
     }
 
     impl Source for Host {
-        fn sample(&mut self) -> Sample {
+        fn sample(&mut self, claimed: Option<u64>) -> Sample {
             let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
             let pad_active = focused || background_gamepad();
@@ -3236,6 +3399,8 @@ mod x11_host {
             self.rumble.poll(owner, |id| {
                 self.pads.rumble(id, 0, 0);
             });
+            let takeovers = rico::keyboard_events::pad_ownership().1;
+            self.in_hand.follow(claimed, takeovers, &host);
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
@@ -3273,6 +3438,20 @@ mod x11_host {
                     || camera_nudge
                     || wake_player,
             );
+            // Before the title sees the press, so that nothing it makes of it goes to the pad used before.
+            if pad_active
+                && let Some(id) = self.in_hand.poll(&self.pad_slots, &connected, &self.pads)
+            {
+                let pad = self.pads.plugged(id);
+                // If a program made the pad, and not for one of Sony's, the outputs stay where they are.
+                if pad.is_some() || self.pads.may_be_sony(id) {
+                    sony_pad::used(pad);
+                }
+            }
+            // Asked after the presses of this poll, so that one of another pad ends the hold at once. That the title goes by a
+            // pad is not enough: a script, a mod or a menu can press one that nobody holds. The answer is for these takeovers
+            // only, as the next key can come before the next poll.
+            sony_pad::follow_input(takeovers, |pad| self.holds(pad));
             let results = pengvin_runtime::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
@@ -3551,7 +3730,7 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn sample(&mut self) -> Sample {
+        fn sample(&mut self, _: Option<u64>) -> Sample {
             let host = self.0.lock().unwrap();
             Sample {
                 pads: host.pads,

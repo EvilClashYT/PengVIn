@@ -251,7 +251,7 @@ pengvin_core::section! {
         pub vsync: bool = false,
         #[title = "Refresh-Slot Pacing"]
         #[help = "Spaces generated frames across display refreshes."]
-        pub refresh_slots: bool = false,
+        pub refresh_slots: bool = true,
         #[title = "Frame Rate Limit"]
         #[help = "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."]
         pub frame_interval: Interval = Interval::Ms(10.0),
@@ -391,12 +391,21 @@ pengvin_core::section! {
         #[title = "Heat Haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
+        #[title = "Clearer Rain"]
+        #[help = "Longer raindrops that stay visible farther away."]
+        pub clearer_rain: bool = false,
         #[title = "Water Filter"]
         #[help = "Less grain in water reflections."]
         pub water_filter: bool = true,
+        #[title = "Stronger Water Reflections"]
+        #[help = "Brighter reflections in water, most of all at night."]
+        pub stronger_water_reflections: bool = false,
         #[title = "Fog Smoothing"]
         #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."]
         pub fog_smoothing: FogSmoothing = FogSmoothing::Filter,
+        #[title = "Detailed Clouds"]
+        #[help = "Finer shapes and edges in clouds, at a small cost."]
+        pub detailed_clouds: bool = false,
         #[title = "Color Filter"]
         #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,
@@ -465,6 +474,9 @@ pengvin_core::section! {
         #[title = "Tree Detail Distance"]
         #[help = "Higher values keep distant trees detailed for longer."]
         pub tree_lod_distance: TreeDistance = TreeDistance::default(),
+        #[title = "Clean Detail Changes"]
+        #[help = "Shows no dots on buildings and objects while they change detail."]
+        pub clean_detail_changes: bool = false,
         #[title = "HDR Output"]
         #[help = "Needs an HDR display."]
         pub hdr: bool = false,
@@ -875,7 +887,7 @@ pengvin_core::section! {
         #[help = "Turns off all of the title's sound."]
         pub mute: bool = false,
         #[title = "DualSense Speaker"]
-        #[help = "Wired controllers only. When off, sounds play through the main audio output."]
+        #[help = "Play voices over USB or Bluetooth, with the main output as a fallback."]
         pub controller_speaker: bool = true,
         #[title = "Speakers"]
         #[help = "Auto uses the default output’s speaker layout and falls back to stereo."]
@@ -1216,7 +1228,7 @@ pengvin_core::section! {
         #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
         #[title = "Reserved RAM While Compiling"]
-        #[help = "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."]
+        #[help = "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."]
         pub compile_keep_free: Memory = Memory::from_mib(2048),
         #[title = "Swap Limit"]
         #[help = "Maximum swap usage, e.g. 2G."]
@@ -2819,6 +2831,16 @@ impl Settings {
         self.display.sharp_reflection_shadows && self.can_sharpen_reflection_shadows()
     }
 
+    /// Whether global illumination on Ultra has the title trace full-resolution reflections by itself.
+    pub fn traces_full_ultra_lighting(&self) -> bool {
+        self.traces_ultra_lighting() && !self.display.title_gi_off()
+    }
+
+    /// Whether the water filter can run: with full-resolution reflections it only does while Ray Regeneration is on.
+    pub fn filters_water(&self) -> bool {
+        !(self.full_reflections() || self.traces_full_ultra_lighting()) || self.amd_ray_regeneration()
+    }
+
     pub fn raw_reflections(&self) -> bool {
         self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
@@ -3072,6 +3094,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_linux::input::set_switch_labels(s.input.nintendo_by_label);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
     rico::pad::layout::set_stick_drives(s.input.drive_with_stick);
+    pengvin_game::haptics::set_audio_muted(s.audio.mute);
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());

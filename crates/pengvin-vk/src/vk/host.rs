@@ -1,4 +1,4 @@
-use pengvin_shader::HostGfx;
+use pengvin_shader_abi::HostGfx;
 
 use super::context::{Subgroups, UmFeatures, VkContext};
 use super::image::FormatSupport;
@@ -708,6 +708,10 @@ pub fn driver_lists_swapchain_images_by_use(driver: u32) -> bool {
     driver::rules(driver).lists_swapchain_images_by_use
 }
 
+pub(super) fn driver_orders_presents_with_overlay(driver: u32) -> bool {
+    driver::rules(driver).orders_presents_with_overlay
+}
+
 const fn supports_images_by_level(unified: Option<UmFeatures>) -> bool {
     matches!(
         unified,
@@ -981,8 +985,8 @@ pub struct F32Denormals {
 }
 
 impl F32Denormals {
-    fn independence(self) -> pengvin_shader::spirv::DenormIndependence {
-        use pengvin_shader::spirv::DenormIndependence;
+    fn independence(self) -> pengvin_shader_abi::DenormIndependence {
+        use pengvin_shader_abi::DenormIndependence;
         match self.independence {
             0 => DenormIndependence::Bits32Only,
             1 => DenormIndependence::All,
@@ -997,7 +1001,7 @@ pub struct ShaderFacts {
     pub stencil_export: bool,
     pub pack_half_not_rtz: bool,
     pub rounds_halves_toward_zero: bool,
-    pub lds_limits: pengvin_shader::LdsLimits,
+    pub lds_limits: pengvin_shader_abi::LdsLimits,
     pub uniform_mesh_outputs: bool,
     pub guarded_lane_shuffle: bool,
     pub widen_rcp_f16: bool,
@@ -1008,7 +1012,7 @@ pub struct ShaderFacts {
     pub nvk_features: u32,
     pub flushes_f32_denormals: bool,
     pub keeps_f32_denormals: bool,
-    pub denorm_independence: pengvin_shader::spirv::DenormIndependence,
+    pub denorm_independence: pengvin_shader_abi::DenormIndependence,
     pub partial_hw_f32_flush: bool,
     pub keeps_nan_payloads: bool,
     pub split_utof: bool,
@@ -1028,14 +1032,14 @@ impl ShaderFacts {
         max_task_lds: u32,
     ) -> Self {
         let rules = &driver::rules(driver_id).shader;
-        let defaults = pengvin_shader::LdsLimits::DEFAULT;
+        let defaults = pengvin_shader_abi::LdsLimits::DEFAULT;
         let clamp = |reported: u32, cap: u32| if reported > 0 { reported.min(cap) } else { cap };
         Self {
             storage_input_output16: true,
             stencil_export: shader_stencil_export,
             pack_half_not_rtz: rules.pack_half_not_rtz,
             rounds_halves_toward_zero: shader_rounding_mode_rtz_f16,
-            lds_limits: pengvin_shader::LdsLimits {
+            lds_limits: pengvin_shader_abi::LdsLimits {
                 compute: clamp(max_compute_lds, defaults.compute),
                 mesh: clamp(max_mesh_lds, defaults.mesh),
                 task: clamp(max_task_lds, defaults.task),
@@ -1064,7 +1068,7 @@ impl ShaderFacts {
         (version..=7).contains(&self.nvk_shader_version)
     }
 
-    pub fn apply(self, target: &mut pengvin_shader::Target) {
+    pub fn apply(self, target: &mut pengvin_shader_abi::Target) {
         target.storage_input_output16 = self.storage_input_output16;
         target.stencil_export = self.stencil_export;
         target.pack_half_not_rtz = self.pack_half_not_rtz;
@@ -1079,7 +1083,7 @@ impl ShaderFacts {
         target.nvk_constants = self.nvk_at_least(4);
         target.nvk_blocks = self.nvk_at_least(5);
         target.nvk_vectors = self.nvk_at_least(6);
-        target.nvk_features = pengvin_shader::spirv::NvkFeatures(self.nvk_features);
+        target.nvk_features = pengvin_shader_abi::NvkFeatures(self.nvk_features);
         target.nvk_texel_slots = self.nvk_at_least(7);
         target.rtz_f32 |= self.nvk_at_least(3);
         target.flushes_f32_denormals = self.flushes_f32_denormals;
@@ -1093,8 +1097,8 @@ impl ShaderFacts {
         target.constant_phi_as_select = self.constant_phi_as_select;
     }
 
-    pub fn target(self, gfx: HostGfx) -> pengvin_shader::Target {
-        let mut target = pengvin_shader::Target { gfx, ..pengvin_shader::Target::default() };
+    pub fn target(self, gfx: HostGfx) -> pengvin_shader_abi::Target {
+        let mut target = pengvin_shader_abi::Target { gfx, ..pengvin_shader_abi::Target::default() };
         self.apply(&mut target);
         target
     }
@@ -1131,10 +1135,10 @@ impl TargetCaps {
 
     pub fn supported_targets(
         self,
-        base: pengvin_shader::Target,
+        base: pengvin_shader_abi::Target,
         native_bvh64: bool,
-    ) -> Vec<pengvin_shader::Target> {
-        use pengvin_shader::spirv::{Addresses, Descriptors as ShaderDescriptors, RayNodes, Wave64};
+    ) -> Vec<pengvin_shader_abi::Target> {
+        use pengvin_shader_abi::{Addresses, Descriptors as ShaderDescriptors, RayNodes, Wave64};
 
         let mut wave64s = Vec::with_capacity(2);
         if self.compute_wave64 {
@@ -1170,7 +1174,7 @@ impl TargetCaps {
             for &descriptors in &descriptor_modes {
                 for &addresses in &address_modes {
                     for &ray_nodes in &ray_modes {
-                        let target = pengvin_shader::Target {
+                        let target = pengvin_shader_abi::Target {
                             nir: base.nir && descriptors == ShaderDescriptors::Raw && wave64 == Wave64::Native,
                             descriptors,
                             addresses,
@@ -1195,7 +1199,7 @@ const NVIDIA_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: false, 
 const RADV_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: true, preserve: true, independence: 0 };
 const NVK_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: true, preserve: true, independence: 1 };
 
-fn card_target(base: pengvin_shader::Target, facts: ShaderFacts, unified: bool, lanes: u32) -> pengvin_shader::Target {
+fn card_target(base: pengvin_shader_abi::Target, facts: ShaderFacts, unified: bool, lanes: u32) -> pengvin_shader_abi::Target {
     let mut base = base;
     facts.apply(&mut base);
     let caps = TargetCaps::resolve(unified, Subgroups {
@@ -1204,14 +1208,14 @@ fn card_target(base: pengvin_shader::Target, facts: ShaderFacts, unified: bool, 
     caps.supported_targets(base, unified && base.gfx != HostGfx::Gfx10_1)[0]
 }
 
-pub fn nvidia_target() -> pengvin_shader::Target {
-    let base = pengvin_shader::Target { turns: false, quad_mask_word: true, ..pengvin_shader::Target::default() };
+pub fn nvidia_target() -> pengvin_shader_abi::Target {
+    let base = pengvin_shader_abi::Target { turns: false, quad_mask_word: true, ..pengvin_shader_abi::Target::default() };
     let facts = ShaderFacts::resolve(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false, NVIDIA_F32_DENORMALS, 49_152, 28_672, 32_768);
     card_target(base, facts, false, 32)
 }
 
-pub fn radv_target(gfx: HostGfx) -> pengvin_shader::Target {
-    let base = pengvin_shader::Target {
+pub fn radv_target(gfx: HostGfx) -> pengvin_shader_abi::Target {
+    let base = pengvin_shader_abi::Target {
         gfx,
         nir: true,
         recode: true,
@@ -1221,29 +1225,29 @@ pub fn radv_target(gfx: HostGfx) -> pengvin_shader::Target {
         rtz_f32: true,
         gfx11_native_buffers: gfx == HostGfx::Gfx11,
         gfx11_mix_flushes_denormals: gfx == HostGfx::Gfx11,
-        ..pengvin_shader::Target::default()
+        ..pengvin_shader_abi::Target::default()
     };
     card_target(base, ShaderFacts::resolve(VK_DRIVER_ID_MESA_RADV, true, true, RADV_F32_DENORMALS, 0, 0, 0), true, 64)
 }
 
-pub fn nvk_target(shader_version: u32) -> pengvin_shader::Target {
-    let base = pengvin_shader::Target {
-        addresses: pengvin_shader::spirv::Addresses::Direct,
+pub fn nvk_target(shader_version: u32) -> pengvin_shader_abi::Target {
+    let base = pengvin_shader_abi::Target {
+        addresses: pengvin_shader_abi::Addresses::Direct,
         turns: false,
-        ..pengvin_shader::Target::default()
+        ..pengvin_shader_abi::Target::default()
     };
     let facts = ShaderFacts::resolve(VK_DRIVER_ID_MESA_NVK, false, false, NVK_F32_DENORMALS, 65_536, 28_672, 32_768);
     card_target(base, ShaderFacts { nvk_shader_version: shader_version, ..facts }, false, 32)
 }
 
-pub const fn wave_lanes(wave64: bool, mode: pengvin_shader::spirv::Wave64) -> u32 {
+pub const fn wave_lanes(wave64: bool, mode: pengvin_shader_abi::Wave64) -> u32 {
     match (wave64, mode) {
-        (true, pengvin_shader::spirv::Wave64::Native) => 64,
-        (true, pengvin_shader::spirv::Wave64::Paired) | (false, _) => 32,
+        (true, pengvin_shader_abi::Wave64::Native) => 64,
+        (true, pengvin_shader_abi::Wave64::Paired) | (false, _) => 32,
     }
 }
 
-pub fn describe_target(target: &pengvin_shader::Target) -> String {
+pub fn describe_target(target: &pengvin_shader_abi::Target) -> String {
     format!(
         "gfx={:?} descriptors={:?} addresses={:?} wave64={:?} ray_nodes={:?}",
         target.gfx, target.descriptors, target.addresses, target.wave64, target.ray_nodes
@@ -1284,7 +1288,7 @@ pub struct Host {
     descriptors: Descriptors,
     title_memory: TitleMemory,
     no_arena: Option<ArenaMissing>,
-    address_mode: Option<pengvin_shader::spirv::Addresses>,
+    address_mode: Option<pengvin_shader_abi::Addresses>,
 }
 
 impl Host {
@@ -1324,7 +1328,7 @@ impl Host {
         let address_mode = match provider {
             Ok(super::provider::Provider::Arena(_)) => {
                 provider_facts.shows_device_memory = false;
-                Some(pengvin_shader::spirv::Addresses::Rebased)
+                Some(pengvin_shader_abi::Addresses::Rebased)
             }
             Ok(super::provider::Provider::Driver(driver)) => {
                 provider_facts.shows_device_memory = driver.device_views();
@@ -1332,7 +1336,7 @@ impl Host {
                     provider_facts.memory_waits_on_card = true;
                     provider_facts.wide_memory_waits_on_card = true;
                 }
-                (unified.is_none() || !driver.device_views()).then_some(pengvin_shader::spirv::Addresses::Direct)
+                (unified.is_none() || !driver.device_views()).then_some(pengvin_shader_abi::Addresses::Direct)
             }
             _ => None,
         };
@@ -1375,10 +1379,10 @@ impl Host {
             shader_facts.nvk_shader_version = ask(c"vkGetNvkShaderVersionPENGVIN");
             shader_facts.nvk_features = ask(c"vkGetNvkFeaturesPENGVIN");
             if ctx.descriptors().heap().is_none() {
-                shader_facts.nvk_features &= !pengvin_shader::spirv::NvkFeatures::TEXTURE_MIRROR;
+                shader_facts.nvk_features &= !pengvin_shader_abi::NvkFeatures::TEXTURE_MIRROR;
             }
             if ctx.descriptors().heap().is_none() || ctx.extensions.image_numbers {
-                shader_facts.nvk_features &= !pengvin_shader::spirv::NvkFeatures::BUFFER_MIRROR;
+                shader_facts.nvk_features &= !pengvin_shader_abi::NvkFeatures::BUFFER_MIRROR;
             }
         }
         if driver::rules(ctx.driver_id).probes_f32_flush
@@ -1397,8 +1401,8 @@ impl Host {
             pci_pdev,
             amdgpu_info,
             native_mix_f16: caps.native_mix_f16,
-            nir: (pengvin_shader::NIR_VERSION..=pengvin_shader::NUMBERED_VERSION).contains(&(caps.shader_module & 0xffff)),
-            recode: caps.shader_module >> 16 == pengvin_shader::recode::VERSION,
+            nir: (pengvin_shader_abi::NIR_VERSION..=pengvin_shader_abi::NUMBERED_VERSION).contains(&(caps.shader_module & 0xffff)),
+            recode: caps.shader_module >> 16 == pengvin_shader_abi::RECODE_VERSION,
             shader_facts,
             target_caps,
             native_bvh64: caps.bvh64,
@@ -1406,7 +1410,7 @@ impl Host {
                 && (unified.is_some()
                     || matches!(shader_facts.nvk_shader_version, 2..=7)
                         && target_caps.compute_wave32_paired
-                        && address_mode == Some(pengvin_shader::spirv::Addresses::Direct)),
+                        && address_mode == Some(pengvin_shader_abi::Addresses::Direct)),
             formats: ctx.format_support,
             compile: CompilePolicy::for_driver(ctx.driver_id),
             acceleration_structure: ctx.extensions.acceleration_structure,
@@ -1544,10 +1548,10 @@ impl Host {
         self.descriptors
     }
 
-    pub fn base_target(&self) -> pengvin_shader::Target {
-        let mut target = pengvin_shader::Target {
+    pub fn base_target(&self) -> pengvin_shader_abi::Target {
+        let mut target = pengvin_shader_abi::Target {
             gfx: self.generation().unwrap_or(HostGfx::Gfx10_3),
-            addresses: self.address_mode.unwrap_or(pengvin_shader::spirv::Addresses::Identity),
+            addresses: self.address_mode.unwrap_or(pengvin_shader_abi::Addresses::Identity),
             mesh_via_compute: self.mesh_via_compute,
             compute_derivative_groups: self.target_caps.compute_derivative_groups,
             nir: self.nir,
@@ -1560,23 +1564,23 @@ impl Host {
             fragment_barycentric: self.target_caps.fragment_barycentric,
             gfx11_native_buffers: self.gfx11_0(),
             gfx11_mix_flushes_denormals: self.gfx11_0(),
-            ..pengvin_shader::Target::default()
+            ..pengvin_shader_abi::Target::default()
         };
         self.shader_facts.apply(&mut target);
         target
     }
 
-    pub fn shader_target(&self) -> Option<pengvin_shader::Target> {
+    pub fn shader_target(&self) -> Option<pengvin_shader_abi::Target> {
         let descriptors = match self.descriptors {
-            Descriptors::Native => pengvin_shader::spirv::Descriptors::Raw,
-            Descriptors::Indexed => pengvin_shader::spirv::Descriptors::Indexed,
+            Descriptors::Native => pengvin_shader_abi::Descriptors::Raw,
+            Descriptors::Indexed => pengvin_shader_abi::Descriptors::Indexed,
         };
         self.supported_targets(self.native_bvh64)
             .into_iter()
             .find(|target| target.descriptors == descriptors)
     }
 
-    pub fn supported_targets(&self, native_bvh64: bool) -> Vec<pengvin_shader::Target> {
+    pub fn supported_targets(&self, native_bvh64: bool) -> Vec<pengvin_shader_abi::Target> {
         self.target_caps.supported_targets(self.base_target(), native_bvh64)
     }
 }
@@ -1688,7 +1692,7 @@ mod tests {
 
     #[test]
     fn shader_facts_match_native_defaults_on_radv_and_resolve_quirks_on_nvidia_proprietary() {
-        let defaults = pengvin_shader::Target::default();
+        let defaults = pengvin_shader_abi::Target::default();
         let radv = ShaderFacts::resolve(
             VK_DRIVER_ID_MESA_RADV,
             true,
@@ -1727,7 +1731,7 @@ mod tests {
         assert!(!nv.rounds_halves_toward_zero);
         assert_eq!(
             nv.lds_limits,
-            pengvin_shader::LdsLimits {
+            pengvin_shader_abi::LdsLimits {
                 compute: 49_152,
                 mesh: 28_672,
                 task: 32_768,
@@ -1739,11 +1743,11 @@ mod tests {
         assert!(nv.nvidia_shapes);
         assert!(!nv.flushes_f32_denormals);
         assert!(!nv.keeps_f32_denormals);
-        assert_eq!(nv.denorm_independence, pengvin_shader::spirv::DenormIndependence::All);
+        assert_eq!(nv.denorm_independence, pengvin_shader_abi::DenormIndependence::All);
         assert!(!nv.keeps_nan_payloads);
         assert!(!nv.log2);
         assert!(nv.abs_as_select);
-        let mut target = pengvin_shader::Target::default();
+        let mut target = pengvin_shader_abi::Target::default();
         nv.apply(&mut target);
         assert!(!target.declares_f32_flush());
         assert!(target.nvidia_shapes);
@@ -1825,7 +1829,7 @@ mod tests {
 
     #[test]
     fn the_titles_target_on_each_known_host() {
-        use pengvin_shader::spirv::{Addresses, Descriptors as ShaderDescriptors, RayNodes, Wave64};
+        use pengvin_shader_abi::{Addresses, Descriptors as ShaderDescriptors, RayNodes, Wave64};
 
         let seams = |facts| {
             let target = host(facts).shader_target().unwrap();
@@ -1855,7 +1859,7 @@ mod tests {
             let portable = host(Facts { unified, portable: Portable::Descriptors, ..patched_radv });
             assert_eq!(
                 portable.shader_target(),
-                Some(pengvin_shader::Target { nir: false, descriptors: ShaderDescriptors::Indexed, ..portable.base_target() })
+                Some(pengvin_shader_abi::Target { nir: false, descriptors: ShaderDescriptors::Indexed, ..portable.base_target() })
             );
         }
         assert_eq!(

@@ -3208,6 +3208,9 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "CompareFileTime" => crate::time::CompareFileTime as *const () as usize,
         "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
         "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
+        // What `GetTempPathW` is for every program but the system's own. A newer `msvcp140.dll`
+        // looks it up by name.
+        "GetTempPath2W" => GetTempPathW as *const () as usize,
         _ => return None,
     }
 }

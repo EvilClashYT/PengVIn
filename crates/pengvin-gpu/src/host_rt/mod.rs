@@ -1838,7 +1838,8 @@ impl HostRtEngine {
                 }
                 match next {
                     Ok(Some(mut p)) => {
-                        if let Err(why) = self.lands_clear(&p) {
+                        // Joining a nonempty batch already checked this placement. Every flush empties it, even on failure.
+                        if prepared.is_empty() && let Err(why) = self.lands_clear(&p) {
                             tracing::error!("host_rt: BLAS update at {:#x} refused before submit: {why}", build.dest_va);
                             decode.truncate(mark);
                             self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -4278,8 +4279,10 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
     live_tlases: &[(u64, u64)],
     batch_in_place: &[(usize, u64, u64, bool)],
 ) -> Result<(), String> {
-    let mut sorted: Vec<(usize, u64, u64, bool)> = batch_in_place.to_vec();
-    sorted.sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    let mut sorted = std::borrow::Cow::Borrowed(batch_in_place);
+    if sorted.len() > 1 {
+        sorted.to_mut().sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    }
     for w in sorted.windows(2) {
         let (i0, s0, l0, _) = w[0];
         let (i1, s1, l1, _) = w[1];
@@ -4291,7 +4294,7 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
             ));
         }
     }
-    for &(idx, start, len, is_update) in &sorted {
+    for &(idx, start, len, is_update) in sorted.iter() {
         if !is_update {
             continue;
         }

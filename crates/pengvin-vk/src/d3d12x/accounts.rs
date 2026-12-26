@@ -556,7 +556,7 @@ pub fn device_budget() -> Option<(u64, u64)> {
 }
 
 /// The generation of the active device, without creating a context.
-pub fn device_generation() -> Option<pengvin_shader::HostGfx> {
+pub fn device_generation() -> Option<pengvin_shader_abi::HostGfx> {
     crate::console_side::context()?.host().generation()
 }
 

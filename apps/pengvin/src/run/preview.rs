@@ -8,6 +8,7 @@ use pengvin_gpu::vk::cuda::Architecture;
 use super::driver::{Driver, Gpu};
 use super::nouveau;
 use crate::settings::{Family, Settings};
+use crate::setup::firmware::Firmware;
 use crate::setup::mesa::{Installed, Mesa};
 use crate::setup::nouveau::{Module, supported};
 
@@ -18,6 +19,8 @@ pub enum Stage {
     Nightly,
     Card,
     Kernel,
+    /// The card needs newer firmware, which comes under NVIDIA's license.
+    Firmware,
     /// NVK or its Nouveau module is not built yet.
     Setup,
     /// The Nouveau module was set up by another PengVIn, of other patches.
@@ -47,6 +50,9 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     }
     if !supported() {
         return Some(Stage::Kernel);
+    }
+    if Firmware::of(settings).asks() {
+        return Some(Stage::Firmware);
     }
     let module = Module::of(settings);
     let nvk = Mesa::for_driver(settings, MesaDriver::Nvk);

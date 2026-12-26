@@ -4,19 +4,7 @@ use super::cfg::Cfg;
 use crate::gfx10::effects::{self, Sgprs};
 use crate::gfx10::{Fields, Instruction, Operand};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PixelPaths {
-    pub early_depth: bool,
-}
-
-impl PixelPaths {
-    pub(super) fn hash<H: std::hash::Hasher>(self, state: &mut H) {
-        let Self { early_depth } = self;
-        if early_depth {
-            state.write(b"pengvin-ps-early-depth-v1");
-        }
-    }
-}
+pub use pengvin_shader_abi::PixelPaths;
 
 #[derive(Clone, Copy)]
 struct Covering {

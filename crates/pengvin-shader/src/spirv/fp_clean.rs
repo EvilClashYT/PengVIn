@@ -526,6 +526,7 @@ fn step_bwd(
                 || name == "v_writelane_b32"
                 || name.starts_with("v_fmac_")
                 || name.starts_with("v_mac_")
+                || name.starts_with("v_pk_fmac_")
                 || name.contains("dot4c")
                 || name.contains("dot2c")
                 || name.contains("dot8c")

@@ -197,8 +197,7 @@ pub const IMG_SLOT_MASK: u32 = (1 << 30) - 1;
 
 pub const SAMP_MAGIC: u32 = 0x4E53_5052;
 
-pub const HEADER_STAMP: [(usize, u32, u32, u32); 4] = [(1, 25, 6, 0), (3, 24, 3, 6), (4, 29, 3, 9), (7, 24, 8, 12)];
-pub const HEADER_MARK: usize = 1;
+pub use pengvin_shader_abi::{HEADER_MARK, HEADER_STAMP};
 pub const HEADER_PACKED: (usize, u32) = (3, 27);
 pub const HEADER_UNSIGNED: u32 = 6;
 pub const HEADER_SIGNED: u32 = 7;

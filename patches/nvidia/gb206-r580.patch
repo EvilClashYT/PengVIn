@@ -1,3 +1,20 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
+@@ -121,6 +121,13 @@
+ 
+ struct nvkm_device *nvkm_device_find(u64 name);
+ 
++/* GB206 and GB207 run the 580.196.11 firmware. */
++static inline bool
++nvkm_device_r580(struct nvkm_device *device)
++{
++	return device->chipset == 0x1b6 || device->chipset == 0x1b7;
++}
++
+ /* privileged register interface accessor macros */
+ #define nvkm_rd08(d,a) ioread8((d)->pri + (a))
+ #define nvkm_rd16(d,a) ioread16_native((d)->pri + (a))
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
 index 51384c6..328c72d 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
@@ -24,7 +41,7 @@ index 51384c6..328c72d 100644
  	      struct nvkm_gsp **pgsp)
  {
 -	return nvkm_gsp_new_(gb202_gsps, device, type, inst, pgsp);
-+	return nvkm_gsp_new_(device->chipset == 0x1b6 ? gb206_gsps : gb202_gsps,
++	return nvkm_gsp_new_(nvkm_device_r580(device) ? gb206_gsps : gb202_gsps,
 +			     device, type, inst, pgsp);
  }
  
@@ -32,8 +49,9 @@ index 51384c6..328c72d 100644
  NVKM_GSP_FIRMWARE_FMC(gb203, 570.144);
  NVKM_GSP_FIRMWARE_FMC(gb205, 570.144);
 -NVKM_GSP_FIRMWARE_FMC(gb206, 570.144);
+-NVKM_GSP_FIRMWARE_FMC(gb207, 570.144);
 +NVKM_GSP_FIRMWARE_FMC(gb206, 580.196.11);
- NVKM_GSP_FIRMWARE_FMC(gb207, 570.144);
++NVKM_GSP_FIRMWARE_FMC(gb207, 580.196.11);
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
 index 70b9ee9..f103fc6 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
@@ -51,7 +69,7 @@ index 70b9ee9..f103fc6 100644
 +static size_t
 +ctrl_extra(struct nvkm_gsp_object *object)
 +{
-+	return object->client->gsp->subdev.device->chipset == 0x1b6 ?
++	return nvkm_device_r580(object->client->gsp->subdev.device) ?
 +		sizeof(struct r580_ctrl_extra) : 0;
 +}
 +
@@ -112,7 +130,7 @@ index 76d5846..e7c5e9b 100644
  		ctrl = nvkm_gsp_rm_ctrl_get(&chan->rm.object,
 -					    NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, sizeof(*ctrl));
 +					    NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, sizeof(*ctrl) +
-+					    (fifo->engine.subdev.device->chipset == 0x1b6 ? sizeof(NvBool) : 0));
++					    (nvkm_device_r580(fifo->engine.subdev.device) ? sizeof(NvBool) : 0));
  		if (WARN_ON(IS_ERR(ctrl)))
  			return PTR_ERR(ctrl);
  
@@ -129,7 +147,7 @@ index 4473f7e..247ea79 100644
 +		NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY table[NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE];
 +		u64 subtree_mask[NV2080_INTR_CATEGORY_ENUM_COUNT];
 +	};
-+	const u32 size = gsp->subdev.device->chipset == 0x1b6 ?
++	const u32 size = nvkm_device_r580(gsp->subdev.device) ?
 +		sizeof(struct r580_intr_table) : sizeof(*ctrl);
  	const struct nvkm_rm_api *rmapi = gsp->rm->api;
  	int ret = 0;
@@ -160,10 +178,10 @@ index 4473f7e..247ea79 100644
  			   ctrl->table[i].vectorStall, ctrl->table[i].vectorNonStall);
  
 -		if (!rmapi->gsp->xlat_mc_engine_idx(ctrl->table[i].engineIdx, &type, &inst))
-+		if (gsp->subdev.device->chipset == 0x1b6 && ctrl->table[i].engineIdx == 177) {
++		if (nvkm_device_r580(gsp->subdev.device) && ctrl->table[i].engineIdx == 177) {
 +			type = NVKM_ENGINE_DISP;
 +			inst = 1;
-+		} else if (gsp->subdev.device->chipset == 0x1b6 && ctrl->table[i].engineIdx == 176) {
++		} else if (nvkm_device_r580(gsp->subdev.device) && ctrl->table[i].engineIdx == 176) {
 +			continue;
 +		} else if (!rmapi->gsp->xlat_mc_engine_idx(ctrl->table[i].engineIdx, &type, &inst)) {
  			continue;
@@ -184,7 +202,7 @@ index 1ff42f1..6c70b57 100644
 +		u32 pasid;
 +	};
  	NV_VASPACE_ALLOCATION_PARAMETERS *args;
-+	const u32 size = vmm->mmu->subdev.device->chipset == 0x1b6 ?
++	const u32 size = nvkm_device_r580(vmm->mmu->subdev.device) ?
 +		sizeof(struct r580_vaspace) : sizeof(*args);
  	int ret;
  
@@ -206,7 +224,7 @@ index 8dcdd8c..0f27950 100644
  {
  	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
  	NV2080_CTRL_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE_PARAMS *ctrl;
-+	const bool r580 = gsp->subdev.device->chipset == 0x1b6;
++	const bool r580 = nvkm_device_r580(gsp->subdev.device);
 +	const u32 size = sizeof(*ctrl) + (r580 ? sizeof(NvU32) : 0);
  	unsigned long pces, lces;
  	u32 shared = 0;
@@ -271,7 +289,7 @@ index 8a23837..5b130e7 100644
  {
  	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
 +	struct r580_dp_caps *caps;
-+	const bool r580 = disp->engine.subdev.device->chipset == 0x1b6;
++	const bool r580 = nvkm_device_r580(disp->engine.subdev.device);
 +	const u32 size = r580 ? sizeof(struct r580_dp_caps) : sizeof(*ctrl);
  	int ret;
  
@@ -353,7 +371,7 @@ index 46c47ea..358ed5d 100644
  	int ret;
  
 -	rpc = nvkm_gsp_rpc_rd(gsp, NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, sizeof(*rpc));
-+	if (gsp->subdev.device->chipset == 0x1b6)
++	if (nvkm_device_r580(gsp->subdev.device))
 +		rpc = r580_static_info_read(gsp);
 +	else
 +		rpc = nvkm_gsp_rpc_rd(gsp, NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, sizeof(*rpc));
@@ -372,7 +390,7 @@ index 46c47ea..358ed5d 100644
 +		NvBool bWindowChannelAlwaysMapped;
 +	} *extended;
  	GspSystemInfo *info;
-+	const bool gb206 = device->chipset == 0x1b6;
++	const bool gb206 = nvkm_device_r580(device);
 +
 +	static_assert(sizeof(*info) == 928);
 +	static_assert(sizeof(*extended) == 936);
@@ -430,7 +448,7 @@ index 4cf2207..becd708 100644
 +static bool
 +r570_perf_r580(struct nvkm_gsp *gsp)
 +{
-+	return gsp->subdev.device->chipset == 0x1b6;
++	return nvkm_device_r580(gsp->subdev.device);
 +}
 +
  static const struct r570_perf_layout *

@@ -20,8 +20,10 @@ mod warp;
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
 const PACED_ACQUIRE_WAIT_NS: u64 = 1_000_000;
-const WITHHELD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const WITHHELD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Each old swapchain the X server still holds keeps its images.
+const MOST_LEAVING: usize = 2;
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -194,7 +196,6 @@ pub(crate) struct Surface {
     ctx: &'static VkContext,
     pub(crate) handle: VkSurfaceKHR,
     wayland: bool,
-    question: Option<pengvin_win32::wayland::Question>,
 }
 
 impl Surface {
@@ -238,7 +239,7 @@ impl Surface {
                 })?;
             }
         }
-        Ok(Self { ctx, handle, wayland, question: pengvin_win32::wayland::Question::of(window) })
+        Ok(Self { ctx, handle, wayland })
     }
 }
 
@@ -398,6 +399,8 @@ struct Acquired {
 
 struct Chain {
     ctx: &'static VkContext,
+    /// Outlives the swapchain, which may be destroyed after the presenter is gone ([`destroy_beside`]).
+    surface: Arc<Surface>,
     raw: VkSwapchainKHR,
     amd: Option<super::framegen::Swapchain>,
 }
@@ -407,15 +410,34 @@ impl Drop for Chain {
         if let Some(amd) = self.amd.take() {
             amd.destroy(self.ctx, self.raw);
             super::framegen::release_queue();
-        } else {
+        } else if self.surface.wayland || !destroy_beside(self.ctx, self.raw, &self.surface) {
+            // SAFETY: the presenter made it, waited for its work and uses it no more.
             unsafe { (self.ctx.dev.destroy_swapchain_khr.unwrap())(self.ctx.device, self.raw, std::ptr::null()) };
         }
     }
 }
 
+/// Destroys a swapchain on a thread of its own, and waits a moment for it. On X11 Mesa first waits until the X server has
+/// said of each image it was handed that it was shown, for as long as that takes. `false` when no thread could start.
+fn destroy_beside(ctx: &'static VkContext, raw: VkSwapchainKHR, surface: &Arc<Surface>) -> bool {
+    let surface = Arc::clone(surface);
+    let (tell, gone) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("pengvin-old-swapchain".into()).spawn(move || {
+        // SAFETY: the presenter made it, waited for its work and uses it no more.
+        unsafe { (ctx.dev.destroy_swapchain_khr.unwrap())(ctx.device, raw, std::ptr::null()) };
+        drop(surface);
+        let _ = tell.send(());
+    });
+    if started.is_ok() && gone.recv_timeout(std::time::Duration::from_nanos(PRESENT_WAIT_NS)).is_err() {
+        tracing::warn!("the X server still holds the images of the swapchain before: it goes once they are given back");
+    }
+    started.is_ok()
+}
+
 impl Chain {
     fn replace(
         ctx: &'static VkContext,
+        surface: &Arc<Surface>,
         mut old: Option<Self>,
         mut ci: VkSwapchainCreateInfoKHR,
         timing: bool,
@@ -441,7 +463,7 @@ impl Chain {
                     super::framegen::take_queue();
                     let mut raw = VK_NULL_HANDLE;
                     match super::framegen::Swapchain::create(ctx, &ci, &mut raw, pace) {
-                        Some(Ok(amd)) => return Ok(Self { ctx, raw, amd: Some(amd) }),
+                        Some(Ok(amd)) => return Ok(Self { ctx, surface: Arc::clone(surface), raw, amd: Some(amd) }),
                         Some(Err(why)) => format!("AMD's swapchain could not stand for PengVIn's: {why}"),
                         None => "AMD's swapchain functions are not available".into(),
                     }
@@ -468,7 +490,7 @@ impl Chain {
         let raw = VkError::output("vkCreateSwapchainKHR", |out| unsafe {
             (ctx.dev.create_swapchain_khr.unwrap())(ctx.device, &ci, std::ptr::null(), out)
         })?;
-        Ok(Self { ctx, raw, amd: None })
+        Ok(Self { ctx, surface: Arc::clone(surface), raw, amd: None })
     }
 
     fn images(&self, format: VkFormat) -> Result<Vec<Backbuffer>, VkError> {
@@ -520,8 +542,10 @@ struct Active {
 
 pub struct SwapchainPresenter {
     ctx: &'static VkContext,
-    /// Dropped after `Drop::drop` has destroyed the swapchain made of it.
-    surface: Surface,
+    window: NativeWindow,
+    /// Held by each swapchain made of it as well, until that is destroyed.
+    surface: Arc<Surface>,
+    question: Option<pengvin_win32::window::Question>,
     active: Option<Active>,
     neural_build: super::dlssnr::Build,
     format: VkSurfaceFormatKHR,
@@ -567,7 +591,7 @@ impl SwapchainPresenter {
         height: u32,
         output: Output,
     ) -> Result<Self, VkError> {
-        let surface = Surface::new(ctx, window)?;
+        let surface = Arc::new(Surface::new(ctx, window)?);
         if !ctx.extensions.swapchain
             || ctx.dev.create_swapchain_khr.is_none()
             || ctx.dev.queue_present_khr.is_none()
@@ -603,7 +627,9 @@ impl SwapchainPresenter {
         let frames = cmds.into_iter().map(|cmd| FrameSlot::new(ctx, cmd)).collect::<Result<_, _>>()?;
         let mut presenter = Self {
             ctx,
+            window,
             surface,
+            question: pengvin_win32::window::Question::alive(window),
             active: None,
             neural_build: Default::default(),
             format: VkSurfaceFormatKHR::default(),
@@ -767,13 +793,25 @@ impl SwapchainPresenter {
         if self.withheld { std::time::Duration::from_nanos(PRESENT_WAIT_NS) } else { WITHHELD_AFTER }
     }
 
+    fn withhold(&mut self, why: &'static str) {
+        if !std::mem::replace(&mut self.withheld, true) {
+            tracing::warn!(why, "the title goes on, and its frames are not shown");
+        }
+    }
+
+    /// Old swapchains the X server still holds.
+    fn leaving(&self) -> usize {
+        Arc::strong_count(&self.surface) - 1 - usize::from(self.active.is_some())
+    }
+
     fn compositor_answers(&mut self) -> bool {
         let patience = self.patience();
-        if self.surface.question.as_mut().is_none_or(|question| question.answered(patience)) {
+        let answers = self.question.as_mut().is_none_or(|question| question.answered(patience));
+        if answers && super::turn::back(patience) {
             return true;
         }
-        if !std::mem::replace(&mut self.withheld, true) {
-            tracing::warn!("the compositor does not answer: the title goes on, and its frames are not shown");
+        if !answers {
+            self.withhold("the desktop does not answer");
         }
         self.needs_recreate = true;
         false
@@ -973,7 +1011,7 @@ impl SwapchainPresenter {
             }
             None => (None, next_composer.expect("first swapchain")),
         };
-        let chain = Chain::replace(self.ctx, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
+        let chain = Chain::replace(self.ctx, &self.surface, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
         if latency.is_some() {
             super::reflex::swapchain(chain.raw);
         }
@@ -994,6 +1032,12 @@ impl SwapchainPresenter {
                 );
             }
         }
+        let waits = self.surface.wayland
+            && present_mode == VK_PRESENT_MODE_FIFO_KHR
+            && chain.amd.is_none()
+            && self.ctx.driver_id != VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && !pengvin_win32::window::has_fifo();
+        super::turn::start(waits.then_some(self.window));
         let images = chain.images(chosen_format.format)?;
         let acquirable = images.len().saturating_sub(caps.minImageCount as usize);
         let amd = chain.amd.is_some();
@@ -1253,10 +1297,8 @@ impl SwapchainPresenter {
                     continue;
                 }
                 if self.held.is_empty() {
-                    if !std::mem::replace(&mut self.withheld, true) {
-                        tracing::warn!("the compositor gives no image back: the title goes on, and its frames are not shown");
-                    }
-                    if self.renewed.is_none_or(|at| at.elapsed() >= RENEW_EVERY) {
+                    self.withhold("the desktop gives no image back");
+                    if self.renewed.is_none_or(|at| at.elapsed() >= RENEW_EVERY) && self.leaving() < MOST_LEAVING {
                         self.renewed = Some(std::time::Instant::now());
                         self.needs_recreate = true;
                     }
@@ -1367,6 +1409,10 @@ impl SwapchainPresenter {
             self.needs_recreate |= self.dlssg.is_some();
         }
         if self.amd().is_some() != super::framegen::stands() {
+            self.needs_recreate = true;
+        }
+        if super::turn::missed() {
+            self.withhold("the desktop has not shown the frame before");
             self.needs_recreate = true;
         }
         self.drop_dlssg_given_up()?;
@@ -1960,8 +2006,12 @@ impl SwapchainPresenter {
             if let Some(dlssg) = self.dlssg.as_mut() {
                 dlssg.recorded(title_frame, None);
             }
-            let q = self.ctx.graphics_queue().lock();
-            unsafe { (self.ctx.dev.queue_present_khr.unwrap())(*q, &present_info) }
+            if super::turn::taken() {
+                let q = self.ctx.graphics_queue().lock();
+                unsafe { (self.ctx.dev.queue_present_khr.unwrap())(*q, &present_info) }
+            } else {
+                VK_ERROR_OUT_OF_DATE_KHR
+            }
         };
         drop(handing);
         if present_accepted(pres_res) {
@@ -2121,6 +2171,7 @@ impl Drop for SwapchainPresenter {
         }
         super::reflex::swapchain(VK_NULL_HANDLE);
         let _retiring = super::shown::retiring();
+        super::turn::start(None);
         drop(self.active.take());
         self.hud.destroy();
         self.mod_overlay.destroy();

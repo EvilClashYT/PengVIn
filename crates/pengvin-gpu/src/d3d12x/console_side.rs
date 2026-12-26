@@ -145,4 +145,16 @@ impl ConsoleSide for D3d12x {
             budget_skips: counts.budget_skips,
         }
     }
+
+    fn screen_memory(&self, bytes: usize) -> Option<Box<dyn crate::screens::Memory>> {
+        super::screens::memory(bytes)
+    }
+
+    fn restage_overrides(&self) -> bool {
+        super::streamed::restage_overrides()
+    }
+
+    fn title_froze(&self) {
+        super::title_froze();
+    }
 }

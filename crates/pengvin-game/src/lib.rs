@@ -12,7 +12,7 @@ pub const RETAIL_KEY_PROMPTS: prompts::HookOffsets = prompts::HookOffsets {
 pub use hooks::{SupportedBuild, identify};
 
 mod pad_speaker;
-mod sony_pad;
+pub mod sony_pad;
 mod vehicle_notch;
 pub mod archives;
 pub mod async_job_pool;

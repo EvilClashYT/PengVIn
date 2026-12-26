@@ -23,7 +23,18 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-const WORDS: usize = 33;
+static STRONGER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the water filtered here reflects more light than was traced, from the next frame on.
+pub fn set_stronger(on: bool) {
+    STRONGER.store(on, Ordering::Relaxed);
+}
+
+pub fn stronger() -> bool {
+    STRONGER.load(Ordering::Relaxed)
+}
+
+const WORDS: usize = 34;
 type Pass = Storage<10, 0, WORDS, 8>;
 type Whole = Storage<11, 0, WORDS, 8>;
 
@@ -80,7 +91,7 @@ fn filter(cmd: VkCommandBuffer, global: u32, table: u32, every: bool) -> Result<
     let [before, after] = turns.map(|turn| history.pictures[turn].clone());
     let mut push = [0; WORDS];
     push[..28].copy_from_slice(&frame.geometry().map(f32::to_bits));
-    push[28..].copy_from_slice(&[input.exposure as u32, (input.exposure >> 32) as u32, weight as u32, (weight >> 32) as u32, u32::from(lost.is_some())]);
+    push[28..].copy_from_slice(&[input.exposure as u32, (input.exposure >> 32) as u32, weight as u32, (weight >> 32) as u32, u32::from(lost.is_some()), u32::from(stronger())]);
     let groups = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
     let surfaces = history.surfaces.as_ref().map(|surfaces| turns.map(|turn| surfaces[turn].clone()));
     if let Some([last, next]) = &surfaces {

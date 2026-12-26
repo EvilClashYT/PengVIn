@@ -4,6 +4,7 @@ use crate::vk::host::{CompilePolicy, HeadroomRule, PrecompileBuckets, RssWaterma
 
 pub(super) const RULES: DriverRules = DriverRules {
     lists_swapchain_images_by_use: false,
+    orders_presents_with_overlay: false,
     headroom: HeadroomRule {
         share: 32,
         clamp: None,

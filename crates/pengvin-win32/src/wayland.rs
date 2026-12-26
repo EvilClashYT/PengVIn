@@ -320,6 +320,7 @@ struct WindowState {
     destination: Option<(u32, u32)>,
     destination_sent: Option<(u32, u32)>,
     hidden: bool,
+    has_fifo: bool,
     keyboard_focus: bool,
     keys_down: Vec<u32>,
     keyboard_layout: Option<crate::keyboard_layout::Layout>,
@@ -364,6 +365,7 @@ impl WindowState {
             destination: None,
             destination_sent: None,
             hidden: false,
+            has_fifo: false,
             keyboard_focus: false,
             keys_down: Vec::new(),
             keyboard_layout: None,
@@ -418,6 +420,11 @@ impl WindowState {
             ..Output::default()
         });
         self.outputs.last_mut().expect("just pushed")
+    }
+
+    fn on_output_removed(&mut self, id: usize) {
+        self.outputs.retain(|o| o.id != id);
+        self.on_surface_leave(id);
     }
 
     fn on_output_geometry(&mut self, id: usize, transform: i32) {
@@ -843,7 +850,8 @@ struct Proxies {
     fractional_scale_manager: *mut WlProxy,
     content_type_manager: *mut WlProxy,
     seat: *mut WlProxy,
-    outputs: Vec<*mut WlProxy>,
+    /// Each `wl_output` under the registry's name for it.
+    outputs: Vec<(u32, *mut WlProxy)>,
     keyboard: *mut WlProxy,
     pointer: *mut WlProxy,
     relative_pointer: *mut WlProxy,
@@ -968,6 +976,23 @@ impl Inner {
             } else {
                 (self.wl.proxy_destroy)(proxy);
             }
+        }
+    }
+
+    /// A monitor that comes back is a new `wl_output` with the same connector name, so the old one must not stay.
+    fn remove_output(&self, name: u32) {
+        let mut proxies = self.proxies();
+        let Some(at) = proxies.outputs.iter().position(|&(n, _)| n == name) else {
+            return;
+        };
+        let (_, output) = proxies.outputs.remove(at);
+        self.state().on_output_removed(output as usize);
+        // SAFETY: `output` is live and in no list any more; `proxies` stays locked for `output_luminances`.
+        unsafe {
+            self.destroy_proxy(
+                output,
+                Some((wl_output::REQ_RELEASE_OPCODE as u32, wl_output::REQ_RELEASE_SINCE)),
+            );
         }
     }
 
@@ -1367,10 +1392,14 @@ unsafe extern "C" fn dispatch_registry(
     _msg: *const WlMessage,
     args: *mut WlArgument,
 ) -> c_int {
+    let inner = unsafe { inner_from_data(user_data) };
+    if opcode == wl_registry::EVT_GLOBAL_REMOVE_OPCODE as u32 {
+        inner.remove_output(unsafe { (*args).u });
+        return 0;
+    }
     if opcode != wl_registry::EVT_GLOBAL_OPCODE as u32 {
         return 0;
     }
-    let inner = unsafe { inner_from_data(user_data) };
     let (name, iface_ptr, version) = unsafe { ((*args).u, (*args.add(1)).s, (*args.add(2)).u) };
     if iface_ptr.is_null() {
         return 0;
@@ -1446,6 +1475,7 @@ unsafe extern "C" fn dispatch_registry(
                     version.min(1),
                 );
             }
+            b"wp_fifo_manager_v1" => inner.state().has_fifo = true,
             b"wl_seat" if proxies.seat.is_null() => {
                 let p = bind(interface::<wl_seat::WlSeat>(), version.min(5));
                 if !p.is_null() {
@@ -1461,7 +1491,7 @@ unsafe extern "C" fn dispatch_registry(
                 );
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(p, dispatch_output, user_data, user_data.cast_mut());
-                    proxies.outputs.push(p);
+                    proxies.outputs.push((name, p));
                 }
             }
             _ => {}
@@ -2352,6 +2382,10 @@ impl Display {
         self.inner.state().hidden
     }
 
+    pub fn has_fifo(&self) -> bool {
+        self.inner.state().has_fifo
+    }
+
     pub fn keys_down(&self) -> Vec<u8> {
         let state = self.inner.state();
         if !state.keyboard_focus {
@@ -2614,7 +2648,7 @@ impl Drop for Display {
             );
             self.inner
                 .destroy_proxy(p.surface, Some((wl_surface::REQ_DESTROY_OPCODE as u32, 1)));
-            for out in p.outputs.drain(..) {
+            for (_, out) in p.outputs.drain(..) {
                 self.inner.destroy_proxy(
                     out,
                     Some((

@@ -10,3 +10,6 @@ mod geometry_probe;
 pub mod presence;
 mod vehicle_seat;
 pub use route::tour::{TourPad, tour_pad, tour_stick};
+
+#[cfg(test)]
+pengvin_vk::attach_console_side!(pengvin_vk::console_side::NoConsole);

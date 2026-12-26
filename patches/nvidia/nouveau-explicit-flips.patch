@@ -24,10 +24,10 @@ index f5b34bf..185672a 100644
  	struct work_struct work;
  	struct list_head worker;
 diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
-index dc2c617..af941d5 100644
+index 8b29fc7..5d6dd99 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_exec.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
-@@ -121,12 +121,25 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+@@ -121,12 +121,26 @@ nouveau_exec_job_submit(struct nouveau_job *job,
  	return 0;
  }
  
@@ -43,10 +43,11 @@ index dc2c617..af941d5 100644
 +
 +	/* every job fences every shared buffer of its VM, used or not. as a
 +	 * write, that holds a finished picture back until newer work is done.
-+	 * as a read it doesn't, and moving the buffer still waits for it.
++	 * a compositor on an AMD card waits for reads as well. bookkeeping holds
++	 * nobody back, and moving or freeing the buffer still waits for it.
 +	 */
 +	if (READ_ONCE(nouveau_explicit_flips) && READ_ONCE(job->cli->explicit_sync))
-+		shared = DMA_RESV_USAGE_READ;
++		shared = DMA_RESV_USAGE_BOOKKEEP;
 +
  	drm_gpuvm_exec_resv_add_fence(vme, job->done_fence,
 -				      job->resv_usage, job->resv_usage);

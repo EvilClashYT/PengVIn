@@ -57,7 +57,7 @@ pub const ABI_VERSION: u32 = 1;
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
 /// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 9;
+pub const ABI_MINOR: u32 = 10;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -232,6 +232,8 @@ pub struct HostApi {
     pub files: files::FilesApi,
     // ABI v1.9
     pub calls: calls::CallsApi,
+    // ABI v1.10
+    pub line: calls::LineApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -326,7 +328,10 @@ impl Host {
         let v1_6 = std::mem::offset_of!(HostApi, phone);
         let v1_7 = std::mem::offset_of!(HostApi, files);
         let v1_8 = std::mem::offset_of!(HostApi, calls);
-        let known = if size >= v1_8 {
+        let v1_9 = std::mem::offset_of!(HostApi, line);
+        let known = if size >= v1_9 {
+            v1_9
+        } else if size >= v1_8 {
             v1_8
         } else if size >= v1_7 {
             v1_7
@@ -377,7 +382,10 @@ impl Host {
             if known < v1_8 {
                 (&raw mut (*full).files).write(files::FilesApi::unsupported(0));
             }
-            (&raw mut (*full).calls).write(calls::CallsApi::unsupported(0));
+            if known < v1_9 {
+                (&raw mut (*full).calls).write(calls::CallsApi::unsupported(0));
+            }
+            (&raw mut (*full).line).write(calls::LineApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -520,7 +528,7 @@ impl Host {
 
     /// ABI v1.9: calls to and from the player on the in-game phone.
     pub fn calls(&self) -> calls::Calls<'_> {
-        calls::Calls { api: &self.raw().calls }
+        calls::Calls { api: &self.raw().calls, line: &self.raw().line }
     }
 }
 
@@ -743,7 +751,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 9);
+        assert_eq!(ABI_MINOR, 10);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -764,7 +772,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1752,
+        layout!(HostApi, pengvin_host_api_t, 1768,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -773,9 +781,10 @@ mod tests {
             programs: 1200, register_command: 1216, title_dir: 1224, session: 1240, regions: 1280,
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
-            phone: 1624, files: 1704, calls: 1728,
+            phone: 1624, files: 1704, calls: 1728, line: 1752,
         );
         layout!(calls::CallsApi, pengvin_calls_api_t, 24, start: 8, end: 16);
+        layout!(calls::LineApi, pengvin_line_api_t, 16, state: 8);
         layout!(calls::CallDesc, pengvin_call_t, 64,
             size: 0, flags: 4, name: 8, picture: 24, picture_width: 32, picture_height: 36,
             title_picture: 40, on_news: 48, user: 56,
@@ -837,6 +846,10 @@ mod tests {
             ("PENGVIN_CALL_MISSED", calls::CALL_MISSED),
             ("PENGVIN_CALL_OVER", calls::CALL_OVER),
             ("PENGVIN_CALL_REFUSED", calls::CALL_REFUSED),
+            ("PENGVIN_LINE_UNKNOWN", calls::LINE_UNKNOWN),
+            ("PENGVIN_LINE_FREE", calls::LINE_FREE),
+            ("PENGVIN_LINE_RINGS", calls::LINE_RINGS),
+            ("PENGVIN_LINE_TALKS", calls::LINE_TALKS),
         ] {
             check(name, value as usize);
         }

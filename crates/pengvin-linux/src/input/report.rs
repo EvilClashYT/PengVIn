@@ -239,7 +239,7 @@ pub fn dualshock4_bluetooth_report(out: &Output) -> [u8; 78] {
     r
 }
 
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for part in parts {
         for &b in *part {

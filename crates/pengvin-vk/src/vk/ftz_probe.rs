@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use pengvin_shader::spirv::ftz_probe::{
+use pengvin_shader_abi::ftz_probe::{
     FTZ_PROBE_INPUTS, FTZ_PROBE_OUTPUTS, FTZ_PROBE_WORDS, ftz_probe_failures, ftz_probe_spirv,
 };
 

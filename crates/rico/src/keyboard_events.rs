@@ -4757,13 +4757,15 @@ impl ReorderState {
         self.applied_pad_first.load(Ordering::Acquire)
     }
 
-    fn request(&self, pad_first: bool) {
+    /// The keyboard's takeovers up to then.
+    fn request(&self, pad_first: bool) -> u64 {
         let changed = self.device_changes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             (n & 1 != u64::from(pad_first)).then(|| n.wrapping_add(1))
         });
         if changed.is_ok() {
             self.pending.store(true, Ordering::SeqCst);
         }
+        changed.map_or_else(|n| n, |n| n.wrapping_add(1)) >> 1
     }
 
     fn flush_with(&self, apply: impl FnOnce(bool) -> usize) -> Option<(bool, usize)> {
@@ -4832,13 +4834,15 @@ pub(crate) fn switch_labels() -> bool {
     SWITCH_LABELS.load(Relaxed)
 }
 
-pub fn pad_used(kind: PadKind, switch_labels: bool) {
+/// The keyboard's takeovers up to then, as [`pad_ownership`] counts them.
+pub fn pad_used(kind: PadKind, switch_labels: bool) -> u64 {
     SWITCH_LABELS.store(switch_labels, Relaxed);
     if PAD_KIND.swap(kind as u8, Relaxed) != kind as u8 {
         tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }
-    REORDER_STATE.request(true);
+    let takeovers = REORDER_STATE.request(true);
     claim_pad_device();
+    takeovers
 }
 
 /// The one the prompts show now.

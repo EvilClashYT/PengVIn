@@ -22,7 +22,6 @@ import { Reports, ReportsPage, ReviewModal, DataModal, ReportItem, Note, TeamMes
 export { Privacy, Permission, Record, LocalFile, FieldRow, DataRow, Reports, ReportItem, Note, TeamMessage, Cover, Offer }
 export { Ink, Theme, Tone, Locale, RunStat, RunFact, RunScene, FrameBand }
 export { AskWindow } from "ask.slint";
-export { PickWindow, SaveRow } from "pick.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
 export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports, photos }
@@ -51,7 +50,7 @@ export struct UpdateProgress { stage: UpdateStage, detail: string, detail-value:
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver, mangohud }
 // What the NVIDIA preview asks for next; none on another card.
-export enum PreviewStage { none, nightly, card, kernel, setup, update, driver, keep, ready }
+export enum PreviewStage { none, nightly, card, kernel, firmware, setup, update, driver, keep, ready }
 export enum StepState { done, needed, optional, skipped, running, failed }
 export enum Component { mesa, nouveau, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
@@ -68,7 +67,7 @@ export struct Place { label: string, icon: string, shown: string, path: string }
 // open group.
 export struct TransferItem { group: string, key: string, title: string, detail: string, heading: bool, on: bool, some: bool, open: bool }
 export struct Override { key: string, title: string, value: string }
-export struct LogItem { name: string, path: string, when: string, live: bool }
+export struct LogItem { name: string, path: string, when: string, live: bool, large: bool }
 // A photo the title's photo mode saved: its picture small, empty until it is read.
 // `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
 export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
@@ -149,6 +148,8 @@ export global App {
     in property <string> card-lanes;
     in property <string> card-lanes-max;
     in property <string> card-fix;
+    // The warning is about the card's lanes, which Details explains.
+    in property <bool> card-short;
     // The card's link as PengVIn read it, why it is narrow, and whether it still carries enough for the title.
     in property <string> card-link;
     in property <string> card-cause;
@@ -198,6 +199,9 @@ export global App {
     // The firmware folder that the card runs much slower without, when the system lacks it.
     in property <string> driver-switch-slower;
     in property <bool> driver-asking;
+    in-out property <bool> firmware-open;
+    callback accept-firmware();
+    callback open-firmware-license();
     callback accept-preview();
     callback switch-driver(bool);
     in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
@@ -302,6 +306,9 @@ export global App {
     in property <string> check-error;
     in property <bool> checking;
     in property <bool> up-to-date;
+    in property <bool> updates-unasked;
+    // In the background, so a check by hand can still take over.
+    in property <bool> asking-for-updates;
     in-out property <string> message;
     // A change that replaces others waits under this question for Apply or Cancel.
     in property <string> confirm;
@@ -387,6 +394,7 @@ export global App {
     in property <[string]> log-levels;
     in property <int> log-level;
     in-out property <string> log-query;
+    callback copy-log() -> bool;
     in-out property <string> new-profile-name;
     // A new profile keeps its saves (and the in-game settings beside them) apart unless this is turned off.
     in-out property <bool> new-profile-own-saves: true;
@@ -1140,7 +1148,7 @@ component StatusRow inherits Pressable {
         HorizontalLayout {
             spacing: Ink.space-3;
             VerticalLayout { alignment: center;
-                Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.accent : Ink.warn; } }
+                Icon { name: root.item.mark == Mark.ok ? "check" : root.item.mark == Mark.problem ? "cross" : "warning"; colour: root.item.mark == Mark.ok ? Ink.ok : root.item.mark == Mark.problem ? Ink.bad : Ink.warn; } }
             VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
                 Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
                 Text { text: root.item.detail-value == "" ? Locale.t(root.item.detail) : Locale.fill(Locale.t(root.item.detail), "", root.item.detail-value); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; min-height: self.preferred-height; }
@@ -1394,9 +1402,9 @@ component ChecksStatusButton inherits Pressable {
     accessible-role: button; accessible-label: Locale.fill(Locale.t("Requirements: {status}"), "status", Locale.t(App.headline));
     focus-ring: false;
     activate => { App.open-checks(); }
-    property <color> tone: App.checks-mark == Mark.problem ? Ink.accent : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
+    property <color> tone: App.checks-mark == Mark.problem ? Ink.bad : App.checks-mark == Mark.note ? Ink.warn : Ink.ok;
     // Named, and washed red while something blocks a launch, so it is found before anyone asks.
-    property <color> rest: App.checks-mark == Mark.problem ? Ink.raised.mix(Ink.accent, 72%) : Ink.raised;
+    property <color> rest: App.checks-mark == Mark.problem ? Ink.raised.mix(Ink.bad, 72%) : Ink.raised;
     Rectangle {
         border-radius: 20px;
         background: root.hovered ? root.rest.mix(Ink.control-hover, 40%) : root.rest.transparentize(6%);
@@ -1486,9 +1494,11 @@ component PreviewNote inherits HorizontalLayout {
         text: App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
             : App.preview == PreviewStage.card ? Locale.t("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card.")
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
+            : App.preview == PreviewStage.firmware ? Locale.t("Your card needs newer firmware.")
             : App.preview == PreviewStage.update ? Locale.t("Needs a driver update.")
             : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
             : App.preview == PreviewStage.driver && App.preview-undone != "" ? Locale.t(App.preview-undone)
+            : App.preview == PreviewStage.ready && App.ready ? Locale.t("Expect crashes, broken graphics and low frame rates.")
             : Locale.t("Not ready to play.");
         color: Ink.text; font-size: Ink.label-size; vertical-alignment: center;
     }
@@ -1667,12 +1677,13 @@ component HomePage inherits Rectangle {
                                     target-height: 48px; corner-radius: Ink.control-radius + 2px; subtle-edge: true; nudge: false;
                                     font-size: 16px; icon-size: 18px; icon-gap: 7px; optical-offset: 4px;
                                     label: App.preview == PreviewStage.nightly ? Locale.t("Switch to Nightly")
+                                        : App.preview == PreviewStage.firmware ? Locale.t("Get the firmware")
                                         : App.preview == PreviewStage.setup ? Locale.t("Set up the preview")
                                         : App.preview == PreviewStage.update ? Locale.t("Update driver")
                                         : App.preview == PreviewStage.driver ? Locale.t("Switch driver")
                                         : App.preview == PreviewStage.keep ? Locale.t("Keep this driver")
                                         : Locale.t("Play");
-                                    icon: App.preview == PreviewStage.nightly || App.preview == PreviewStage.setup || App.preview == PreviewStage.update ? "download"
+                                    icon: App.preview == PreviewStage.nightly || App.preview == PreviewStage.firmware || App.preview == PreviewStage.setup || App.preview == PreviewStage.update ? "download"
                                         : App.preview == PreviewStage.driver ? "refresh" : App.preview == PreviewStage.keep ? "check" : "play";
                                     enabled: App.free && !App.driver-asking && (App.preview == PreviewStage.none || App.preview == PreviewStage.ready ? App.ready
                                         : App.preview != PreviewStage.card && App.preview != PreviewStage.kernel);
@@ -1897,10 +1908,10 @@ component ProfilesPage inherits Rectangle {
                             accepted(text) => { if text != "" { App.create-profile(text); } } }
                         HorizontalLayout { spacing: Ink.space-3; height: Ink.row-height;
                             VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
-                                Text { text: Locale.t("Own saves"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
-                                Text { text: App.new-profile-own-saves ? Locale.t("Separate from other profiles") : Locale.t("Shares the default saves"); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+                                Text { text: Locale.t("Separate saves"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                                Text { text: App.new-profile-own-saves ? Locale.t("Apart from other profiles") : Locale.t("Shares the default saves"); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
                             }
-                            VerticalLayout { alignment: center; Toggle { checked: App.new-profile-own-saves; label: Locale.t("Own saves"); enabled: App.free; toggled(on) => { App.new-profile-own-saves = on; } } }
+                            VerticalLayout { alignment: center; Toggle { checked: App.new-profile-own-saves; label: Locale.t("Separate saves"); enabled: App.free; toggled(on) => { App.new-profile-own-saves = on; } } }
                         }
                         HorizontalLayout { spacing: Ink.space-2;
                             Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; horizontal-stretch: 1; activate => { App.new-profile-name = ""; App.new-profile-own-saves = true; root.adding = false; } }
@@ -2636,7 +2647,7 @@ component StepRow inherits Rectangle {
         padding-top: Ink.space-4; padding-bottom: Ink.space-4; spacing: Ink.space-4;
         VerticalLayout { alignment: center; Icon {
             name: root.item.state == StepState.done ? "check" : root.running ? "active-dot" : root.item.state == StepState.failed ? "cross" : "pending-ring";
-            colour: root.item.state == StepState.done ? Ink.ok : root.running || root.item.state == StepState.failed ? Ink.accent : Ink.line; } }
+            colour: root.item.state == StepState.done ? Ink.ok : root.running ? Ink.accent : root.item.state == StepState.failed ? Ink.bad : Ink.line; } }
         VerticalLayout {
             alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
             // A long title or path ends in "…" before it reaches the buttons; the pointer on it shows it whole.
@@ -3012,6 +3023,39 @@ component DriverSwitchModal inherits Modal {
     }
 }
 
+component FirmwareModal inherits Modal {
+    TouchArea { clicked => { root.leave(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.leave(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 520px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, firmware-body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        TouchArea {}
+        firmware-body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            Text { text: Locale.t("Get newer firmware from NVIDIA?"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            BodyText { text: Locale.t("Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."); }
+            HorizontalLayout { alignment: start; TextLink { label: Locale.t("Read NVIDIA’s license agreement"); activate => { App.open-firmware-license(); } } }
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: end;
+                Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.leave(); } }
+                Action { label: Locale.t("Accept license and download"); enabled: App.free; activate => { root.leave(); App.accept-firmware(); } }
+            }
+        }
+    }
+}
+
 component ChecksModal inherits Modal {
     TouchArea { clicked => { root.leave(); } }
     FocusScope {
@@ -3213,9 +3257,9 @@ component Banner inherits Rectangle {
 // A graphics card the title may run poorly on: it shows until it is fixed, closed for the session, or put away for good.
 // Requirements, at the bottom left, keeps saying it either way.
 component CardWarning inherits Banner {
-    icon: "alert"; tone: Ink.accent; title: Locale.fill(Locale.fill(Locale.t(App.card-warning), "lanes", App.card-lanes), "max", App.card-lanes-max);
+    icon: "alert"; tone: Ink.bad; title: Locale.fill(Locale.fill(Locale.t(App.card-warning), "lanes", App.card-lanes), "max", App.card-lanes-max);
     detail: Locale.t(App.card-fix);
-    if App.card-link != "": VerticalLayout { alignment: center;
+    if App.card-short && App.card-link != "": VerticalLayout { alignment: center;
         Action { label: Locale.t("Details"); icon: "info"; kind: ActionKind.quiet; activate => { App.lanes-open = true; } }
     }
     VerticalLayout { alignment: center; Action { label: Locale.t("Don’t show again"); kind: ActionKind.quiet; activate => { App.dismiss-card-warning(); } } }
@@ -3237,8 +3281,10 @@ component WelcomeComponent inherits Rectangle {
     in property <StepItem> item;
     in property <bool> divider: true;
     property <bool> amd-driver: root.item.component == Component.mesa;
+    // On an NVIDIA card this row is Patched NVK, which the title needs there as RADV is needed on AMD.
+    property <bool> nvidia: App.preview != PreviewStage.none;
     property <string> about:
-        root.item.component == Component.mesa ? Locale.t("The graphics driver the title runs on. Required on AMD cards.")
+        root.item.component == Component.mesa ? (root.nvidia ? Locale.t("The graphics driver the title runs on. Required on NVIDIA cards.") : Locale.t("The graphics driver the title runs on. Required on AMD cards."))
         : root.item.component == Component.nouveau ? Locale.t("The kernel side of the NVIDIA preview.")
         : root.item.component == Component.fsr4 ? Locale.t("AMD's upscaler: a sharper picture from a lower render resolution.")
         : root.item.component == Component.fsr-mfg ? Locale.t("Adds up to three generated frames for each one rendered.")
@@ -3256,12 +3302,12 @@ component WelcomeComponent inherits Rectangle {
             padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-4;
             VerticalLayout { alignment: center; Icon {
                 name: root.done ? "check" : root.running ? "active-dot" : root.item.state == StepState.failed ? "cross" : "pending-ring";
-                colour: root.done ? Ink.ok : root.running || root.item.state == StepState.failed ? Ink.accent : root.amd-driver ? Ink.warn : Ink.line; } }
+                colour: root.done ? Ink.ok : root.running ? Ink.accent : root.item.state == StepState.failed ? Ink.bad : root.amd-driver ? Ink.warn : Ink.line; } }
             VerticalLayout {
                 alignment: center; spacing: 2px; horizontal-stretch: 1;
                 HorizontalLayout { spacing: Ink.space-2; alignment: start;
                     Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; vertical-alignment: center; }
-                    if root.amd-driver && !root.done: VerticalLayout { alignment: center; Pill { label: Locale.t("Required on AMD"); variant: PillVariant.warn; } }
+                    if root.amd-driver && !root.done: VerticalLayout { alignment: center; Pill { label: root.nvidia ? Locale.t("Required on NVIDIA") : Locale.t("Required on AMD"); variant: PillVariant.warn; } }
                 }
                 Text { text: root.about; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
                 if root.running || root.item.state == StepState.failed: Text { text: Locale.t(root.item.meta); color: root.running ? Ink.muted : Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
@@ -3336,7 +3382,7 @@ component WelcomePage inherits Rectangle {
                                 Text { text: App.welcome-game != "" ? App.welcome-game : Locale.t("Title Folder"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; overflow: elide; }
                                 Text {
                                     text: App.welcome-game-note != "" ? Locale.t(App.welcome-game-note) : Locale.t("Holds game_scarlett_master.exe and shaders.rpf.");
-                                    color: App.welcome-game == "" ? Ink.muted : App.welcome-game-ok ? Ink.ok : Ink.accent;
+                                    color: App.welcome-game == "" ? Ink.muted : App.welcome-game-ok ? Ink.ok : Ink.bad;
                                     font-size: Ink.caption-size; wrap: word-wrap;
                                 }
                             }
@@ -3413,7 +3459,7 @@ component WelcomePage inherits Rectangle {
                         HorizontalLayout {
                             padding: Ink.space-3; padding-left: Ink.space-4; spacing: Ink.space-3;
                             VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn; } }
-                            Text { text: Locale.t("On an AMD card the title needs Patched RADV to run. Everything else is optional."); color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: App.preview != PreviewStage.none ? Locale.t("On an NVIDIA card the title needs Patched NVK and the Nouveau module to run. Everything else is optional.") : Locale.t("On an AMD card the title needs Patched RADV to run. Everything else is optional."); color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                         }
                     }
                     Card { VerticalLayout {
@@ -3576,13 +3622,17 @@ component UpdatesPage inherits ScrollView {
     property <int> selected: -1;
     property <bool> restoring: root.history && root.selected >= 0 && root.selected < App.previous-builds.length;
     changed history => { if !root.history { root.selected = -1; } }
+    // A release found in the background moves the rows.
+    property <int> builds: App.previous-builds.length;
+    changed builds => { root.selected = -1; }
     property <bool> current: App.up-to-date && !App.restart-offered;
+    property <bool> unasked: App.updates-unasked && !App.restart-offered;
     property <string> title: root.restoring ? Locale.fill(Locale.t("Roll back to build {build}?"), "build", App.previous-builds[root.selected].short)
         : root.busy ? (App.stopping ? Locale.t("Cancelling update") : Locale.t(App.job))
         : App.update-message != "" ? Locale.t(App.update-message) : App.restart-offered ? Locale.t("Restart to use the installed build")
         : !App.has-install ? Locale.t("PengVIn is not installed") : App.update-offer != "" ? Locale.t("Update available")
-        : root.failed ? Locale.t("Couldn’t check for updates") : App.checking ? Locale.t("Checking for updates")
-        : root.current ? Locale.t("PengVIn is up to date") : "PengVIn";
+        : root.failed ? Locale.t("Couldn’t check for updates") : App.checking || (root.unasked && App.asking-for-updates) ? Locale.t("Checking for updates")
+        : root.current ? Locale.t("PengVIn is up to date") : root.unasked ? Locale.t("Not checked for updates yet") : "PengVIn";
     property <string> detail: root.restoring
             ? Locale.fill(Locale.fill(Locale.t("{date} · {subject}. Older builds may not support channel switching."), "date", App.previous-builds[root.selected].date), "subject", App.previous-builds[root.selected].subject)
         : root.busy ? (App.update-progress.detail-value == "" ? Locale.t(App.update-progress.detail) : Locale.fill(Locale.t(App.update-progress.detail), "", App.update-progress.detail-value)) : root.failed ? Locale.t(root.error) : !App.has-install ? Locale.fill(Locale.t(App.running), "", App.running-value) : "";
@@ -3593,7 +3643,7 @@ component UpdatesPage inherits ScrollView {
         : root.busy && App.update-progress.stage == UpdateStage.build ? "cpu"
         : root.busy && App.update-progress.stage == UpdateStage.verify ? "file-code"
         : root.busy && App.update-progress.stage == UpdateStage.install ? "box" : "download";
-    property <bool> recheck: root.current || (root.failed && App.has-install);
+    property <bool> recheck: root.current || root.unasked || (root.failed && App.has-install);
     property <bool> history: App.has-install && !App.restart-offered && !root.busy && !root.show-log && !App.checking;
     property <bool> show-offer-notes: root.history && !root.restoring && App.update-offer != "" && App.update-notes != "";
     property <bool> show-installed-notes: root.history && !root.restoring && App.installed-notes != "";
@@ -3640,11 +3690,16 @@ component UpdatesPage inherits ScrollView {
                                 activate => { App.restore-build(root.selected); }
                             }
                         }
-                        if !root.restoring && !root.busy && !App.restart-offered && !App.checking: Action {
-                            label: root.failed ? Locale.t("Try again") : root.recheck ? Locale.t("Check again") : App.has-install ? Locale.t("Update and restart") : Locale.t("Install PengVIn");
-                            icon: root.recheck ? "refresh" : "download";
-                            kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
-                            activate => { if root.recheck { App.check-updates(); } else { App.update(); } }
+                        if !root.restoring && !root.busy && !App.restart-offered && !App.checking: HorizontalLayout {
+                            spacing: Ink.space-3;
+                            // A newer build may be out since this one was offered.
+                            if App.has-install && App.update-offer != "" && !root.recheck: Action { label: Locale.t("Check again"); icon: "refresh"; enabled: App.free; activate => { App.check-updates(); } }
+                            Action {
+                                label: root.failed ? Locale.t("Try again") : root.unasked ? Locale.t("Check for updates") : root.recheck ? Locale.t("Check again") : App.has-install ? Locale.t("Update and restart") : Locale.t("Install PengVIn");
+                                icon: root.recheck ? "refresh" : "download";
+                                kind: root.current ? ActionKind.secondary : ActionKind.primary; enabled: App.free;
+                                activate => { if root.recheck { App.check-updates(); } else { App.update(); } }
+                            }
                         }
                     }
                 }
@@ -3748,8 +3803,8 @@ component UpdatesPage inherits ScrollView {
         if root.history && App.previous-builds.length > 0: PreviousBuilds { min-height: 200px; vertical-stretch: 1; selected <=> root.selected; }
         if root.history && App.previous-builds.length == 0 && !root.failed: HorizontalLayout {
             alignment: start;
-            if root.current || App.update-offer != "": Caption { text: Locale.t("No earlier builds to roll back to"); }
-            if !root.current && App.update-offer == "": Action { label: Locale.t("Roll back to an earlier build"); icon: "undo"; enabled: App.free; activate => { App.check-updates(); } }
+            if root.current || root.unasked || App.update-offer != "": Caption { text: Locale.t("No earlier builds to roll back to"); }
+            if !root.current && !root.unasked && App.update-offer == "": Action { label: Locale.t("Roll back to an earlier build"); icon: "undo"; enabled: App.free; activate => { App.check-updates(); } }
         }
         if !root.show-log && (!root.history || App.previous-builds.length == 0): Rectangle { vertical-stretch: 1; }
     }
@@ -3971,7 +4026,11 @@ component LogsPage inherits Rectangle {
                 Select { width: 160px; model: App.log-levels; current-index: App.log-level; picked(index) => { App.filter-log(index); } }
             }
             if App.log-status != "": Caption { text: Locale.t(App.log-status); }
-            LogPane { vertical-stretch: 1; name: App.log.live ? Locale.t(App.log.name) : App.log.path; text: App.log-text; source: App.log-source; }
+            LogPane { vertical-stretch: 1; name: App.log.live ? Locale.t(App.log.name) : App.log.path; text: App.log-text; source: App.log-source;
+                own-copy: true; large: App.log.large && App.log-query == "" && App.log-level == 0;
+                copy => { App.copy-log() }
+                open-folder => { App.open(App.logs-folder); }
+            }
         }
     }
 }
@@ -4927,14 +4986,16 @@ component CleanupModal inherits Modal {
                     commands := ScrollView {
                         x: Ink.space-3; y: Ink.space-2;
                         width: parent.width - Ink.space-3 * 2; height: parent.height - Ink.space-2 * 2;
-                        content-width: self.visible-width;
-                        content-height: command-text.preferred-height;
+                        // Each command keeps its own lines, so a long path scrolls sideways rather than splitting a word.
+                        content-width: max(self.visible-width, command-text.preferred-width);
+                        // Room under the last line for the sideways scroll bar.
+                        content-height: command-text.preferred-height + Ink.space-3;
                         command-text := MonoText {
-                            x: 0; y: 0; width: commands.visible-width;
-                            text: App.cleanup-commands; wrap: char-wrap; color: Ink.text;
+                            x: 0; y: 0; width: commands.content-width;
+                            text: App.cleanup-commands; wrap: no-wrap; color: Ink.text;
                         }
                     }
-                    height: min(command-text.preferred-height + Ink.space-2 * 2, 220px);
+                    height: min(command-text.preferred-height + Ink.space-3 + Ink.space-2 * 2, 220px);
                 }
                 if App.cleanup-error != "": Caption { text: Locale.t(App.cleanup-error); color: Ink.warn-text; wrap: word-wrap; }
                 HorizontalLayout {
@@ -5269,6 +5330,10 @@ export component AppWindow inherits FramedWindow {
     if App.driver-switch-open: DriverSwitchModal {
         width: parent.width; height: parent.height;
         gone => { App.driver-switch-open = false; }
+    }
+    if App.firmware-open: FirmwareModal {
+        width: parent.width; height: parent.height;
+        gone => { App.firmware-open = false; }
     }
     if App.checks-open: ChecksModal {
         width: parent.width; height: parent.height;

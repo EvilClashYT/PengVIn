@@ -4,6 +4,7 @@ use crate::vk::host::{CompilePolicy, HeadroomRule};
 
 pub(super) const RULES: DriverRules = DriverRules {
     lists_swapchain_images_by_use: true,
+    orders_presents_with_overlay: true,
     headroom: HeadroomRule {
         share: 32,
         clamp: None,

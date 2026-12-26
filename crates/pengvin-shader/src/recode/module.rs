@@ -5,7 +5,7 @@ use crate::spirv::MeshTopology;
 use super::*;
 
 pub const MAGIC: u32 = 0x4343_5650;
-pub const VERSION: u32 = 2;
+pub use pengvin_shader_abi::RECODE_VERSION as VERSION;
 
 pub const HAS_BARRIER: u32 = 1 << 1;
 const NO_STORES: u32 = 1 << 2;

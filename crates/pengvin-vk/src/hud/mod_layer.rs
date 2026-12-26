@@ -662,7 +662,10 @@ impl Controls {
     /// Draws the feedback for this present and records its painting. The slot's fence has been waited for.
     pub(crate) fn prepare(&mut self, pass: Pass, picture: &Picture, layer: &BenchmarkLayer, input: &FrameInput) {
         let output = picture.output();
-        let drawn = match input.controls.as_deref().filter(|_| matches!(layer, BenchmarkLayer::None)) {
+        // The boot screen's hint is a corner of the picture, and the Saves picker opens there; the other layers are
+        // the whole of it.
+        let shown = matches!(layer, BenchmarkLayer::None | BenchmarkLayer::Landing(..));
+        let drawn = match input.controls.as_deref().filter(|_| shown) {
             Some(draw) => Drawn::List(self.canvas.collect(output, draw)),
             None => Drawn::Nothing,
         };

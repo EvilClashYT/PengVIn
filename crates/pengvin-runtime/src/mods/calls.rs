@@ -1,15 +1,17 @@
-//! The calls table (ABI v1.9): one mod's calls on the in-game phone, served by [`crate::phone`].
+//! The calls table (ABI v1.9) and the line table (v1.10): one mod's calls on the in-game phone, and
+//! whether it is on any, served by [`crate::phone`].
 
 use std::sync::Arc;
 
 use pengvin_mod::calls::{
     CALL_ANSWERED, CALL_DECLINED, CALL_HUNG_UP, CALL_MISSED, CALL_OVER, CALL_REFUSED, CALL_RINGS, CallDesc, CallsApi,
+    LINE_FREE, LINE_RINGS, LINE_TALKS, LINE_UNKNOWN, LineApi,
 };
 
 use super::callbacks::{Callbacks, HookKind};
 use super::phone::{face, name};
 use super::{mod_ctx, natives};
-use crate::phone::{self, Asked, CallNews};
+use crate::phone::{self, Asked, Busy, CallNews};
 
 // A grown struct needs a read of only the fields a mod's `size` covers.
 const _: () = assert!(size_of::<CallDesc>() == CallDesc::SIZE_V1_9 as usize);
@@ -48,6 +50,10 @@ pub(super) fn api(ctx: usize) -> CallsApi {
     CallsApi { ctx, start, end }
 }
 
+pub(super) fn line(ctx: usize) -> LineApi {
+    LineApi { ctx, state }
+}
+
 /// Ends every call of the mod's, and refuses it new ones.
 pub(super) fn close_owner(calls: &Callbacks) {
     for id in calls.close(HookKind::Call) {
@@ -81,4 +87,15 @@ unsafe extern "C" fn start(ctx: usize, call: *const CallDesc) -> u32 {
 unsafe extern "C" fn end(ctx: usize, id: u32) -> bool {
     // SAFETY: the table's `ctx`.
     unsafe { mod_ctx(ctx) }.is_some_and(|c| c.calls.owns(HookKind::Call, id.into())) && phone::end_call(id)
+}
+
+unsafe extern "C" fn state(ctx: usize) -> u32 {
+    // SAFETY: the table's `ctx`.
+    let busy = unsafe { mod_ctx(ctx) }.map_or(Busy::Unknown, |_| phone::busy());
+    match busy {
+        Busy::Unknown => LINE_UNKNOWN,
+        Busy::No => LINE_FREE,
+        Busy::Rings => LINE_RINGS,
+        Busy::Talks => LINE_TALKS,
+    }
 }

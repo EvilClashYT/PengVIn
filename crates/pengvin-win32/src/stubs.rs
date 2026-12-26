@@ -359,9 +359,12 @@ fn system_message(code: u32) -> Option<&'static str> {
         121 => "The semaphore timeout period has expired.\r\n",
         122 => "The data area passed to a system call is too small.\r\n",
         123 => "The filename, directory name, or volume label syntax is incorrect.\r\n",
+        126 => "The specified module could not be found.\r\n",
+        127 => "The specified procedure could not be found.\r\n",
         145 => "The directory is not empty.\r\n",
         170 => "The requested resource is in use.\r\n",
         183 => "Cannot create a file when that file already exists.\r\n",
+        193 => "%1 is not a valid Win32 application.\r\n",
         206 => "The filename or extension is too long.\r\n",
         234 => "More data is available.\r\n",
         258 => "The wait operation timed out.\r\n",
@@ -379,6 +382,7 @@ fn system_message(code: u32) -> Option<&'static str> {
         1113 => {
             "No mapping for the Unicode character exists in the target multi-byte code page.\r\n"
         }
+        1114 => "A dynamic link library (DLL) initialization routine failed.\r\n",
         1167 => "The device is not connected.\r\n",
         1168 => "Element not found.\r\n",
         1223 => "The operation was canceled by the user.\r\n",

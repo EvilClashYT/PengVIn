@@ -14,7 +14,7 @@ mod float_mode;
 mod fp_clean;
 mod fuse_waterfalls;
 pub mod fsr4;
-pub mod ftz_probe;
+pub use pengvin_shader_abi::ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 pub(crate) mod facts;
 mod mask_views;
@@ -78,8 +78,11 @@ pub(crate) use mem::gfx10_format_entry;
 pub use table_cbv::{root_views, table_cbv_resources, table_views};
 #[doc(hidden)]
 pub use mirror::census as mirror_census;
-mod target;
-pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, NvkFeatures, RayNodes, Target, Wave64, WholeWaves};
+pub use pengvin_shader_abi::target;
+pub use pengvin_shader_abi::{
+    Addresses, DenormIndependence, Descriptors, LdsLimits, NvkFeatures, RayNodes, Target, Wave64,
+    WholeWaves,
+};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 pub(crate) mod mesh_stream;
@@ -98,17 +101,7 @@ mod wave_plan;
 use crate::ShaderError;
 use crate::native::{HwStage, NativeProgram, StageIo};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShaderStage {
-    Compute,
-    Vertex,
-    Pixel,
-    Mesh,
-    Amplification,
-    Geometry,
-    Hull,
-    Domain,
-}
+pub use pengvin_shader_abi::ShaderStage;
 
 impl From<HwStage> for ShaderStage {
     fn from(s: HwStage) -> Self {
@@ -132,54 +125,7 @@ pub enum MeshTopology {
     Triangles,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum HostGfx {
-    #[default]
-    Gfx10_3,
-    Gfx11,
-    Gfx12,
-    Gfx10_1,
-}
-
-impl HostGfx {
-    pub fn gfx10(self) -> bool {
-        matches!(self, Self::Gfx10_1 | Self::Gfx10_3)
-    }
-
-    pub fn from_version(version: u32) -> Option<Self> {
-        match version {
-            0x0a01 => Some(Self::Gfx10_1),
-            0x0a03 => Some(Self::Gfx10_3),
-            0x0b00 | 0x0b05 | 0x0b07 => Some(Self::Gfx11),
-            0x0c00 => Some(Self::Gfx12),
-            _ => None,
-        }
-    }
-
-    pub fn title_tsharp(self, mut t: [u32; 8]) -> [u32; 8] {
-        if self != Self::Gfx12 {
-            return t;
-        }
-        let base = t[1] >> 25 & 31;
-        let last = t[3] >> 15 & 31;
-        let moved = t[3] >> 12 & 7 | (base >> 4) << 3 | (last >> 4) << 4;
-        t[1] = t[1] & !(31 << 25) | moved << 25;
-        t[3] = t[3] & !(0xff << 12) | (base & 15) << 12 | (last & 15) << 16;
-        t
-    }
-
-    pub fn host_tsharp(self, mut t: [u32; 8]) -> [u32; 8] {
-        if self != Self::Gfx12 {
-            return t;
-        }
-        let moved = t[1] >> 25 & 31;
-        let base = t[3] >> 12 & 15 | (moved >> 3 & 1) << 4;
-        let last = t[3] >> 16 & 15 | (moved >> 4 & 1) << 4;
-        t[1] = t[1] & !(31 << 25) | base << 25;
-        t[3] = t[3] & !(0xff << 12) | (moved & 7) << 12 | last << 15;
-        t
-    }
-}
+pub use pengvin_shader_abi::HostGfx;
 
 pub const DISPATCH_THREADS: u32 = 32;
 pub const DISPATCH_TABLE: u32 = 32;
@@ -297,8 +243,7 @@ impl PixelOffsets {
 }
 
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
-mod mesh_abi;
-pub use mesh_abi::{MESH_GROUPS, MESH_ROW_COUNT};
+pub use pengvin_shader_abi::{MESH_GROUPS, MESH_ROW_COUNT};
 pub const MESH_SHAPE: u32 = 5;
 pub const MESH_SHAPE_WORD: u32 = 32 - MESH_SHAPE;
 pub const CULL_AHEAD: u32 = 1;

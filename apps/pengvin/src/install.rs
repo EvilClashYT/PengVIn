@@ -2,12 +2,16 @@ use std::fs::File;
 use std::io::{self, Seek};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use pengvin_core::paths;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::revision;
 use crate::run::Reporter;
@@ -346,12 +350,13 @@ impl Distrobox {
 }
 
 pub fn from_host(command: &str) -> String {
-    match Distrobox::current() {
-        Some(distrobox) if container_name(&distrobox.name) => {
-            format!("distrobox enter -n {} -- {command}", distrobox.name)
-        }
-        _ => command.to_owned(),
-    }
+    distrobox_command(command).unwrap_or_else(|| command.to_owned())
+}
+
+/// `command` as the host runs it in the distrobox that PengVIn runs in, if that has a usable name.
+pub fn distrobox_command(command: &str) -> Option<String> {
+    let name = Distrobox::current()?.name;
+    container_name(&name).then(|| format!("distrobox enter -n {name} -- {command}"))
 }
 
 fn container_name(name: &str) -> bool {
@@ -585,6 +590,50 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
         command.arg("--refresh");
     }
     let output = command.arg("--history").output().at("update check")?;
+    releases(&output, &current.commit)
+}
+
+/// Asks the network for releases while the player does other things, until `ended`. `timeout` passes a stop on to
+/// everything the check started but Radicle's node, and the kernel stops it when the launcher closes.
+pub fn available_quietly(channel: Channel, source: &UpdateSource, ended: impl Fn() -> bool + Sync) -> Result<Releases, Failure> {
+    let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
+    let check = installer("--check", channel, source)?;
+    let mut command = Command::new("timeout");
+    command.args(["-k", "3", "300"]).arg(check.get_program()).args(check.get_args()).args(["--refresh", "--history"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let launcher = std::process::id();
+    // SAFETY: the calls between fork and exec are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != launcher {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().at("update check")?;
+    // Unlike its number, which is free again once the child is waited for, this only ever means the child.
+    let process = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).map_err(io::Error::from).at("update check")?;
+    let done = AtomicBool::new(false);
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if ended() {
+                    let _ = pidfd_send_signal(&process, Signal::TERM);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let output = child.wait_with_output();
+        done.store(true, Ordering::Relaxed);
+        output
+    });
+    releases(&output.at("update check")?, &current.commit)
+}
+
+fn releases(output: &std::process::Output, current: &str) -> Result<Releases, Failure> {
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) {
@@ -593,7 +642,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
             Failure::Fetch(why)
         });
     }
-    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
+    parse_history(&String::from_utf8_lossy(&output.stdout), current)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

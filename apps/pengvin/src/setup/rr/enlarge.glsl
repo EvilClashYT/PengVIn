@@ -188,44 +188,6 @@ struct Clear {
 // Here each takes the light of what lies on its own. All four go through the pixels around them together.
 // The last is how well it fits.
 void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4], inout Clear clears[4], out vec3 low, out vec3 high, out float beyond, out float flatness, out float curved) {
-    // Everything as if it were as far away as one.
-    vec3 rays[4];
-    float facing[4], least[4], costs[COUNT][4];
-    vec4 clear[4];
-    bool mirrors = false;
-    [[unroll]] for (int i = 0; i < 4; ++i) {
-        rays[i] = rayOf(p * 2 + ivec2(i & 1, i >> 1));
-        facing[i] = dot(tops[i].normal, rays[i]);
-        least[i] = NOTHING;
-        clear[i] = vec4(0.0);
-        mirrors = mirrors || clears[i].share > 0.0;
-    }
-    [[unroll]] for (int n = 0; n < COUNT; ++n) {
-        ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
-        int at = middle + to.y * SIDE + to.x;
-        vec4 plane = planes[at], place = places[at];
-        [[unroll]] for (int i = 0; i < 4; ++i) {
-            vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25);
-            // Seen edge on, a surface has what is far behind it in its plane too.
-            float level = max(abs(dot(tops[i].normal, place.xyz) * tops[i].inverse - facing[i]), abs(plane.w * tops[i].inverse - dot(plane.xyz, rays[i]))) * 200.0;
-            float unlike = max(1.0 - dot(tops[i].normal, plane.xyz), 0.0) * 400.0 + abs(tops[i].roughness - place.w) * 20.0;
-            costs[n][i] = level + unlike;
-            least[i] = min(least[i], costs[n][i] + dot(away, away));
-        }
-    }
-    // Only a mirror shows the rays of its own place.
-    if (mirrors) {
-        [[unroll]] for (int n = 0; n < COUNT; ++n) {
-            ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
-            vec4 color = colors[middle + to.y * SIDE + to.x];
-            uint spot = uint(color.a) - 2u;
-            vec2 beside = vec2(spot & 1u, spot >> 1) * 0.5 - 0.25;
-            [[unroll]] for (int i = 0; i < 4; ++i) {
-                vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25) + beside;
-                clear[i] += vec4(color.rgb, 1.0) * (color.a > 1.0 ? exp2(-SHARP * dot(away, away) - NARROW * costs[n][i]) : 0.0);
-            }
-        }
-    }
     // What the rays around show, for the last frames to be held to.
     vec4 plane = planes[middle], place = places[middle], mean = vec4(0.0);
     float inverse = 1.0 / max(length(place.xyz), 1e-3);
@@ -292,6 +254,44 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
         high = around.rgb + wide;
     }
 #endif
+    // Everything as if it were as far away as one.
+    vec3 rays[4];
+    float facing[4], least[4], costs[COUNT][4];
+    vec4 clear[4];
+    bool mirrors = false;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        rays[i] = rayOf(p * 2 + ivec2(i & 1, i >> 1));
+        facing[i] = dot(tops[i].normal, rays[i]);
+        least[i] = NOTHING;
+        clear[i] = vec4(0.0);
+        mirrors = mirrors || clears[i].share > 0.0;
+    }
+    [[unroll]] for (int n = 0; n < COUNT; ++n) {
+        ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
+        int at = middle + to.y * SIDE + to.x;
+        vec4 plane = planes[at], place = places[at];
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25);
+            // Seen edge on, a surface has what is far behind it in its plane too.
+            float level = max(abs(dot(tops[i].normal, place.xyz) * tops[i].inverse - facing[i]), abs(plane.w * tops[i].inverse - dot(plane.xyz, rays[i]))) * 200.0;
+            float unlike = max(1.0 - dot(tops[i].normal, plane.xyz), 0.0) * 400.0 + abs(tops[i].roughness - place.w) * 20.0;
+            costs[n][i] = level + unlike;
+            least[i] = min(least[i], costs[n][i] + dot(away, away));
+        }
+    }
+    // Only a mirror shows the rays of its own place.
+    if (mirrors) {
+        [[unroll]] for (int n = 0; n < COUNT; ++n) {
+            ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
+            vec4 color = colors[middle + to.y * SIDE + to.x];
+            uint spot = uint(color.a) - 2u;
+            vec2 beside = vec2(spot & 1u, spot >> 1) * 0.5 - 0.25;
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25) + beside;
+                clear[i] += vec4(color.rgb, 1.0) * (color.a > 1.0 ? exp2(-SHARP * dot(away, away) - NARROW * costs[n][i]) : 0.0);
+            }
+        }
+    }
 #ifdef WHOLE
     [[unroll]] for (int i = 0; i < 4; ++i)
         if (place.w < NOTHING && abs(dot(plane.xyz, rays[i]) * tops[i].z - plane.w) <= 0.02 * tops[i].z) among[i] = mirror(roughest);

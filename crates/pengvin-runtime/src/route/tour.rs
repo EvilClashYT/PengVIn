@@ -27,7 +27,7 @@ pub(crate) struct Stop {
 }
 
 impl Stop {
-    fn at(&self) -> [f32; 3] {
+    pub(super) fn at(&self) -> [f32; 3] {
         let z = match self.z {
             Height::Feet(z) => z,
             Height::Air(h) => h.unwrap_or(AIR_M),
@@ -315,10 +315,10 @@ const FIRE_MS: u128 = 120;
 pub(super) const AFTER_TICKS: u32 = 500;
 const AIR_M: f32 = 200.0;
 const STILL_TICKS: u32 = 60;
-const ARRIVE_M: f32 = 5.0;
+pub(super) const ARRIVE_M: f32 = 5.0;
 /// A scene's `go` that ends farther than this from its stop was pulled back by the title, as a save's late
 /// spawn does after the teleport.
-pub(super) const PULLED_M: f32 = 50.0;
+const PULLED_M: f32 = 50.0;
 /// Placings after a pull-back before the route is lost.
 pub(super) const PULLED_TRIES: u8 = 3;
 const TELEPORT_WAIT_MS: u128 = 60_000;

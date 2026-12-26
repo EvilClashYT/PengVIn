@@ -195,7 +195,9 @@ static PLACED: &[Setting] = &[
     percent(SID_MBLUR_SCALE, 0x5056_0405, config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, 0x5056_0415),
-    toggle(SID_WATER_FILTER, 0x5056_0488),
+    toggle(SID_WATER_FILTER, 0x5056_0488).locked(water_lock).then(Then::Dependents),
+    toggle(SID_STRONGER_WATER_REFLECTIONS, 0x5056_049e)
+        .locked(|| water_lock().or((!draft::water_filter()).then_some(H_DIS_NEED_WATER_FILTER))),
     list(SID_FOG_SMOOTHING, 0x5056_048a, FogSmoothing::MENU),
     toggle(SID_RAY_REGENERATION, 0x5056_049c)
         .when(regeneration_offered).locked(regeneration_lock).then(Then::Rebuild).noted(regeneration_note),
@@ -956,6 +958,19 @@ fn reflections_lock() -> Option<u32> {
 /// Why a setting of how filtered reflections look changes nothing.
 fn filtered_reflections_lock() -> Option<u32> {
     regenerated_lock().or_else(reflections_lock)
+}
+
+/// Neither water row changes anything while the title's own filter, or Ray Reconstruction, writes the water.
+fn water_lock() -> Option<u32> {
+    if !rt_part_shown(0) {
+        return None;
+    }
+    if reconstructs_rays() {
+        return Some(H_DIS_RECONSTRUCTION);
+    }
+    let regenerates = regeneration_offered() && draft::ray_regeneration();
+    let full = draft::full_reflections() || crate::settings::get().traces_full_ultra_lighting();
+    (full && !regenerates).then_some(H_DIS_WATER_NEEDS_REGENERATION)
 }
 
 fn full_reflections_note() -> Option<String> {

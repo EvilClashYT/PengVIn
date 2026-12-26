@@ -781,6 +781,15 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::hard_link(from, to)
 }
 
+/// Flushes a folder's entries; a file system that cannot flush a folder must not fail every save.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    match std::fs::File::open(dir)?.sync_all() {
+        Err(e) if matches!(e.kind(), InvalidInput | Unsupported) => Ok(()),
+        synced => synced,
+    }
+}
+
 enum Source<'a> {
     Data(&'a [u8]),
     Kept(PathBuf),
@@ -816,10 +825,18 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    sync_dir(&staged)?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let committed = dir.join(format!("v{number}"));
+    std::fs::rename(&staged, &committed)?;
     step();
-    Ok(())
+    // The rename needs `dir` flushed, and `dir` its parent: a save that failed may have made `dir`.
+    let synced = dir.ancestors().take(2).try_for_each(sync_dir);
+    if synced.is_err() {
+        // The caller keeps the old version, so the failed one must not stay above it.
+        let _ = std::fs::rename(&committed, &staged);
+    }
+    synced
 }
 
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
@@ -833,7 +850,10 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
+            // A save is only ever opened in the folder its name gives; a copy beside it would list the slot twice.
+            if let Ok(Some(v)) = current(&path)
+                && path == container_dir(root, &v.name)
+            {
                 out.push((v.name, path));
             }
         } else if let Some(name) = decode(&file)
@@ -843,13 +863,52 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    // A save moved over in this pass can be in the list twice: from its old folder and its new one.
+    out.dedup();
     out
 }
 
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+    // The old layout wrote plain files only: each blob under its name, the display name, and a
+    // `.new` beside a file it was writing. A folder with anything else in it is the player's own
+    // and stays as it is.
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut staged: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(old).ok()? {
+        let e = e.ok()?;
+        if !e.file_type().ok()?.is_file() {
+            return None;
+        }
+        let file = e.file_name();
+        let file = file.to_str()?;
+        if let Some(of) = file.strip_suffix(".new") {
+            staged.push(of.to_owned());
+        } else if file != ".display" {
+            files.push((decode(file)?, e.path()));
+        }
+    }
+    let known = |of: &String| {
+        of == ".display" || decode(of).is_some_and(|of| files.iter().any(|(blob, _)| *blob == of))
+    };
+    if !staged.iter().all(known) {
+        return None;
+    }
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some();
-    if !done {
+    if let Some(moved) = current_named(&dir, name).ok()? {
+        // Moved before, and the old folder stayed: it goes only while the save still has each of
+        // its blobs unchanged.
+        let kept = |(blob, file): &(String, PathBuf)| {
+            let at = moved.blobs.iter().position(|b| b == blob);
+            at.and_then(|i| std::fs::read(moved.blob(i)).ok())
+                .is_some_and(|now| std::fs::read(file).is_ok_and(|then| then == now))
+        };
+        if !files.iter().all(kept) {
+            return None;
+        }
+    } else {
+        if files.is_empty() {
+            return None;
+        }
         let display = match std::fs::read_to_string(old.join(".display")) {
             Ok(display) => display,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -858,12 +917,8 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
         // A blob that does not read now (another program holds it) keeps the
         // old folder for a later try: it is removed below.
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for e in std::fs::read_dir(old).ok()? {
-            let e = e.ok()?;
-            let Some(blob) = e.file_name().to_str().and_then(decode) else {
-                continue;
-            };
-            blobs.push((blob, std::fs::read(e.path()).ok()?));
+        for (blob, file) in files {
+            blobs.push((blob, std::fs::read(file).ok()?));
         }
         blobs.sort();
         let sources: Vec<_> = blobs

@@ -111,6 +111,10 @@ pub fn modal_open() -> bool {
     MODAL_OPEN.load(Ordering::Acquire)
 }
 
+pub fn closed() -> bool {
+    STATE.load(Ordering::Relaxed) == CLOSED
+}
+
 pub fn first_screen(up: bool) {
     if up {
         arm();

@@ -229,6 +229,10 @@ msgid "Not ready to play."
 msgstr "Aún no sirve para jugar."
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Expect crashes, broken graphics and low frame rates."
+msgstr "Habrá cierres inesperados, gráficos rotos y pocos FPS."
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr "Cambiar a Nightly"
 
@@ -291,14 +295,6 @@ msgstr "Nombre del perfil nuevo"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile name"
 msgstr "Nombre del perfil"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Own saves"
-msgstr "Partidas propias"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Separate from other profiles"
-msgstr "Solo para este perfil"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Shares the default saves"
@@ -893,6 +889,10 @@ msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr "El driver gráfico con el que funciona el juego. Obligatorio en tarjetas AMD."
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "The graphics driver the title runs on. Required on NVIDIA cards."
+msgstr "El driver gráfico con el que funciona el juego. Obligatorio en tarjetas NVIDIA."
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "The kernel side of the NVIDIA preview."
 msgstr "La parte del kernel de la vista previa de NVIDIA."
 
@@ -935,6 +935,10 @@ msgstr "Generación de fotogramas para cualquier tarjeta, en fase beta."
 #: crates/pengvin-gui/ui/app.slint
 msgid "Required on AMD"
 msgstr "Obligatorio en AMD"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Required on NVIDIA"
+msgstr "Obligatorio en NVIDIA"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Welcome"
@@ -1015,6 +1019,10 @@ msgstr "Drivers, escaladores y generación de fotogramas que PengVIn puede insta
 #: crates/pengvin-gui/ui/app.slint
 msgid "On an AMD card the title needs Patched RADV to run. Everything else is optional."
 msgstr "En una tarjeta AMD, el juego necesita el RADV parcheado para funcionar. Todo lo demás es opcional."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On an NVIDIA card the title needs Patched NVK and the Nouveau module to run. Everything else is optional."
+msgstr "En una tarjeta NVIDIA, el juego necesita el NVK parcheado y el módulo Nouveau para funcionar. Todo lo demás es opcional."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Choose the title folder first."
@@ -4365,6 +4373,14 @@ msgid "Longer distances cost more CPU and GPU time on tree-lined roads."
 msgstr "Más distancia cuesta más tiempo de CPU y GPU en calles con árboles."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."
+msgstr "Los edificios y objetos cambian de un nivel de detalle al siguiente en un solo paso, así que el cambio puede notarse más."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The effect on FPS is very small."
+msgstr "El efecto en los FPS es muy pequeño."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Hides small props earlier, so street clutter may pop in as you approach."
 msgstr "Oculta antes los objetos pequeños, así que pueden aparecer de golpe al acercarte."
 
@@ -4397,6 +4413,14 @@ msgid "Disabling the distortion can save a little GPU time in hot scenes."
 msgstr "Quitar la distorsión puede ahorrar un poco de tiempo de GPU en escenas calurosas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Draws raindrops longer, and never too thin to be seen."
+msgstr "Dibuja las gotas de lluvia más largas y nunca tan finas que no se vean."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time in heavy rain."
+msgstr "Gasta un poco de tiempo de GPU con lluvia intensa."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Calms the grain in water reflections, most of all in water far away."
 msgstr "Reduce el grano en los reflejos del agua, sobre todo en la lejana."
 
@@ -4405,12 +4429,28 @@ msgid "Uses a little more GPU time when water fills the screen."
 msgstr "Gasta algo más de tiempo de GPU cuando el agua llena la pantalla."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Makes reflections in water brighter, a little by day and more at night."
+msgstr "Hace más brillantes los reflejos del agua, un poco de día y más de noche."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses no extra GPU time."
+msgstr "No usa más tiempo de GPU."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
 msgstr "Filtro suaviza el patrón en bloques de la niebla y el humo. En tarjetas AMD también los mantiene fuera de los bordes de lo que hay delante, y Completo los renueva en cada fotograma donde cambian para que la luz en movimiento se rompa menos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."
 msgstr "Filtro cuesta muy poco tiempo de GPU. Completo usa más, también con cielo despejado y sobre todo con niebla."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Gives clouds ragged edges and finer folds instead of smooth outlines."
+msgstr "Da a las nubes bordes irregulares y pliegues más finos en lugar de contornos lisos."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses a little GPU time while clouds are in view."
+msgstr "Usa un poco de tiempo de GPU cuando se ven nubes."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Neutralises the yellow-green cast so whites and greys look less warm."
@@ -5187,6 +5227,10 @@ msgstr "Cerró el juego en una prueba en 4K."
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Frame gen"
 msgstr "Gen. de fotogramas"
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Stopped early"
+msgstr "Detenido antes de tiempo"
 
 #: apps/pengvin/src/gui/bindings.rs
 msgid "Unreadable report"
@@ -6291,6 +6335,14 @@ msgstr "Usando la versión {build}"
 #: apps/pengvin/src/gui/mod.rs
 msgid "{unlocked} of {total} unlocked · {score} / {max} G ({percent}%)"
 msgstr "{unlocked} de {total} desbloqueados · {score} / {max} G ({percent}%)"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Not used with DLSS Ray Reconstruction."
+msgstr "No se usa con DLSS Ray Reconstruction."
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Requires AMD Ray Regeneration with full-resolution reflections."
+msgstr "Requiere AMD Ray Regeneration con los reflejos a resolución completa."
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Inactive"
@@ -9661,6 +9713,14 @@ msgid "Controls the atmospheric distortion caused by hot air."
 msgstr "Controla la distorsión del aire caliente."
 
 #: apps/pengvin/src/settings.rs
+msgid "Clearer Rain"
+msgstr "Lluvia más visible"
+
+#: apps/pengvin/src/settings.rs
+msgid "Longer raindrops that stay visible farther away."
+msgstr "Gotas de lluvia más largas que se ven desde más lejos."
+
+#: apps/pengvin/src/settings.rs
 msgid "Water Filter"
 msgstr "Filtro del agua"
 
@@ -9669,12 +9729,28 @@ msgid "Less grain in water reflections."
 msgstr "Menos grano en los reflejos del agua."
 
 #: apps/pengvin/src/settings.rs
+msgid "Stronger Water Reflections"
+msgstr "Reflejos del agua más intensos"
+
+#: apps/pengvin/src/settings.rs
+msgid "Brighter reflections in water, most of all at night."
+msgstr "Reflejos más brillantes en el agua, sobre todo de noche."
+
+#: apps/pengvin/src/settings.rs
 msgid "Fog Smoothing"
 msgstr "Suavizado de niebla"
 
 #: apps/pengvin/src/settings.rs
 msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."
 msgstr "Niebla y humo con menos bloques. Completo se ve mejor, usa más tiempo de GPU y necesita una tarjeta AMD."
+
+#: apps/pengvin/src/settings.rs
+msgid "Detailed Clouds"
+msgstr "Nubes detalladas"
+
+#: apps/pengvin/src/settings.rs
+msgid "Finer shapes and edges in clouds, at a small cost."
+msgstr "Formas y bordes más finos en las nubes, con un coste pequeño."
 
 #: apps/pengvin/src/settings.rs
 msgid "Color Filter"
@@ -9953,8 +10029,8 @@ msgid "DualSense Speaker"
 msgstr "Altavoz del DualSense"
 
 #: apps/pengvin/src/settings.rs
-msgid "Wired controllers only. When off, sounds play through the main audio output."
-msgstr "Solo con cable. Desactivado, el sonido sale por la salida principal."
+msgid "Play voices over USB or Bluetooth, with the main output as a fallback."
+msgstr "Reproduce las voces por USB o Bluetooth; si no, por la salida principal."
 
 #: apps/pengvin/src/settings.rs
 msgid "Speakers"
@@ -10351,10 +10427,6 @@ msgstr "Memoria que se deja libre para otros programas, por ejemplo 8G."
 #: apps/pengvin/src/settings.rs
 msgid "Reserved RAM While Compiling"
 msgstr "RAM reservada al compilar"
-
-#: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."
-msgstr "Memoria reservada para otras aplicaciones mientras `pengvin shaders compile` funciona sin el juego, p. ej. 2G."
 
 #: apps/pengvin/src/settings.rs
 msgid "Swap Limit"
@@ -12292,6 +12364,14 @@ msgid "Fewer and Fewest leave out more small objects."
 msgstr "Las opciones más bajas omiten más objetos pequeños."
 
 #: apps/pengvin/src/settings.rs
+msgid "Clean Detail Changes"
+msgstr "Cambios de detalle limpios"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows no dots on buildings and objects while they change detail."
+msgstr "No muestra puntos en edificios y objetos mientras cambian de detalle."
+
+#: apps/pengvin/src/settings.rs
 msgid "HDR Output"
 msgstr "Salida HDR"
 
@@ -12334,3 +12414,15 @@ msgstr "Hasta qué distancia conservan sus modelos detallados los edificios y ob
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Blurs fast movement of the camera and of objects."
 msgstr "Desenfoca el movimiento rápido de la cámara y de los objetos."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Apart from other profiles"
+msgstr "Solo para este perfil"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Separate saves"
+msgstr "Partidas propias"
+
+#: apps/pengvin/src/settings.rs
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
+msgstr "Memoria reservada para otras aplicaciones mientras los shaders se compilan antes de que arranque el juego, como en un benchmark o un experimento, p. ej. 2G."

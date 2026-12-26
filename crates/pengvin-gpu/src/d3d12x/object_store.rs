@@ -159,17 +159,36 @@ impl ObjectStoreIdentity {
         format!("v2-{hex}")
     }
 
-    pub(crate) fn spirv_dir_name(&self) -> String {
+    pub(super) fn spirv_dir_name_for(
+        vendor: u32,
+        device: u32,
+        uuid: &[u8; 16],
+        version: u32,
+        layout: &[u8; 32],
+    ) -> String {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-spirv-v1");
-        self.hash_device(&mut h);
-        h.update(&self.layout);
+        h.update(&vendor.to_le_bytes());
+        h.update(&device.to_le_bytes());
+        h.update(uuid);
+        h.update(&version.to_le_bytes());
+        h.update(layout);
         let digest = h.finalize();
         let hex: String = digest.as_bytes()[..8]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         format!("spirv-v1-{hex}")
+    }
+
+    pub(crate) fn spirv_dir_name(&self) -> String {
+        Self::spirv_dir_name_for(
+            self.device.0,
+            self.device.1,
+            &self.shader_binary_uuid,
+            self.shader_binary_version,
+            &self.layout,
+        )
     }
 }
 
@@ -314,15 +333,60 @@ impl ObjectStore {
             return;
         };
         let open = self.dir_names();
+        let peers = self.peer_dir_names();
         let budget = crate::settings::settings().shader_cache_bytes;
         let active = budget::Active::of(self);
         let pruned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-objects-prune", 0, move || {
             let _ = pengvin_linux::thread::fall_behind();
-            budget::maintain(&base, &open, budget, active)
+            budget::maintain(&base, &open, &peers, budget, active)
         });
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }
+    }
+
+    /// Runs shutdown-only unreferenced trace/translator cleanup and incremental space reclamation
+    /// after the title or precompile finishes, bounded well within the exit deadline.
+    pub(crate) fn finish_maintenance(&self) {
+        const FINISH_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+        const FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+        struct RestoreShared<'a>(&'a File);
+        impl Drop for RestoreShared<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.lock_shared();
+            }
+        }
+        let Some(root_lease) = self.leases[0].as_ref() else {
+            return;
+        };
+        let Some(base) = self.root.parent() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + FINISH_BUDGET;
+        if !super::pipeline::try_flush_outputs() {
+            return;
+        }
+        let flush_wait = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(FLUSH_BUDGET);
+        if !super::objects::warm::flush_saved(flush_wait) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        let Some(_guard) = idle_directory(base) else {
+            return;
+        };
+        // Non-blocking exclusive upgrade verifies no other process shares the active store, and
+        // stays held across trace cleanup so no concurrent reader can open the store mid-deletion.
+        // Drop guard always restores LOCK_SH (on Linux, a failed LOCK_EX conversion can drop it).
+        let _restore = RestoreShared(root_lease);
+        if root_lease.try_lock().is_err() {
+            return;
+        }
+        let open = self.dir_names();
+        catalog::finish_maintenance(base, &open, deadline);
     }
 
     /// The names of this store's own directories under the store base.
@@ -331,6 +395,37 @@ impl ObjectStore {
             .iter()
             .filter_map(|dir| dir.file_name()?.to_str().map(str::to_owned))
             .collect()
+    }
+
+    /// Up to `KEEP_RECENT_IDLE_STORES` highest-priority peer directories per store kind, preserved
+    /// ahead of older idle stores during whole-store retirement without defeating the byte budget.
+    fn peer_dir_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut v2_count = 0usize;
+        let mut spirv_count = 0usize;
+        for peer in &self.peers {
+            let Some(name) = peer.path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if names.iter().any(|existing| existing == name) {
+                continue;
+            }
+            if name.starts_with("v2-") {
+                if v2_count >= budget::KEEP_RECENT_IDLE_STORES {
+                    continue;
+                }
+                v2_count += 1;
+            } else if name.starts_with("spirv-v1-") {
+                if spirv_count >= budget::KEEP_RECENT_IDLE_STORES {
+                    continue;
+                }
+                spirv_count += 1;
+            } else {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        names
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -881,6 +976,7 @@ impl ObjectStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn entry_count(&self) -> usize {
         let Ok(shards) = std::fs::read_dir(&self.root) else {
             return 0;

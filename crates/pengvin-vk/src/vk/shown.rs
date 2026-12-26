@@ -63,9 +63,9 @@ pub(crate) struct Presenting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refresh {
     /// The refresh period; the shortest one where the refresh is variable.
-    period: Duration,
+    pub(crate) period: Duration,
     /// The screen refreshes when a present comes, within its range.
-    variable: bool,
+    pub(crate) variable: bool,
 }
 
 /// The refresh `vkGetSwapchainTimingPropertiesEXT` gave: `None` while it is not known (`VK_NOT_READY`, or a period of
@@ -510,10 +510,15 @@ fn placed(time: Duration, now: Duration, instant: Instant) -> Option<Instant> {
 /// is read from its first present on, and one whose refresh is not known has none. The window system learns it from
 /// the presents it shows (Mesa's Wayland swapchain from the compositor's feedback), and Mesa reads it back under a
 /// lock, as two values.
-/// The refresh period [`read_refresh`] gives, read under [`presenting`] by a presenter that does not wait on its presents
-/// (frame generation's pacing thread): the shortest period where the refresh is variable.
-pub(crate) fn refresh_period(_: &Presenting, ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Duration> {
-    read_refresh(ctx, swapchain).map(|r| r.period)
+/// The refresh period [`read_refresh`] gives, read under [`presenting`] by a presenter that does not wait on its presents:
+/// the shortest period where the refresh is variable.
+pub(crate) fn refresh_period(guard: &Presenting, ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Duration> {
+    refresh_now(guard, ctx, swapchain).map(|r| r.period)
+}
+
+/// What [`read_refresh`] gives, read under [`presenting`] (frame generation's pacing thread).
+pub(crate) fn refresh_now(_: &Presenting, ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Refresh> {
+    read_refresh(ctx, swapchain)
 }
 
 fn read_refresh(ctx: &VkContext, swapchain: VkSwapchainKHR) -> Option<Refresh> {

@@ -716,6 +716,14 @@ pub extern "win64" fn GetCurrentProcessId() -> u32 {
     std::process::id()
 }
 
+/// The CPU this thread is on, numbered as in the affinity masks and below what
+/// `GetNativeSystemInfo` counts.
+pub extern "win64" fn GetCurrentProcessorNumber() -> u32 {
+    // SAFETY: `sched_getcpu` has no preconditions.
+    let cpu = unsafe { libc::sched_getcpu() }.max(0) as usize;
+    (cpu % online_cpu_count()) as u32
+}
+
 pub extern "win64" fn GetProcessId(Process: HANDLE) -> u32 {
     if Process == CURRENT_PROCESS_HANDLE {
         GetCurrentProcessId()
@@ -4432,7 +4440,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         GetThreadContext, SetThreadContext, OpenProcess, QueryFullProcessImageNameW,
         K32EnumProcessModules, K32GetModuleInformation, K32GetModuleBaseNameW, K32GetModuleBaseNameA,
         K32GetModuleFileNameExW, K32GetModuleFileNameExA,
-        GetCurrentProcess, GetCurrentProcessId, GetProcessId,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessId, GetCurrentProcessorNumber,
         GetCurrentThread, GetCurrentThreadId, GetThreadId, OpenThread,
         SetThreadStackGuarantee, GetCurrentThreadStackLimits,
         CreateThread, CreateRemoteThreadEx, ExitThread, ExitProcess, GetExitCodeThread,

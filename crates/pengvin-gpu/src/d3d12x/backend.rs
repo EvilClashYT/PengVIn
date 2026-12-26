@@ -676,7 +676,6 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     tracing::info!(
         dir = %object_store.root().display(),
         shader_binary_version = ctx.shader_binary_version,
-        entries = object_store.entry_count(),
         "shader object store opened (#1701 D33)"
     );
     object_store.prune_other_identities();
@@ -818,6 +817,12 @@ impl VkBackend {
 
 pub(crate) fn object_store_stats() -> Option<String> {
     Some(initialized()?.object_store.stats().summary())
+}
+
+pub(crate) fn finish_shader_cache() {
+    if let Some(vk) = initialized() {
+        vk.object_store.finish_maintenance();
+    }
 }
 
 pub(crate) fn ready() -> Result<(), String> {
@@ -2332,9 +2337,12 @@ impl<'a> Recipe<'a> {
 
     pub(super) fn use_title(&mut self) {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
+            .or_else(|| super::raindrops::enlarge(&self.code))
             .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
+            .or_else(|| super::cloud_detail::add(&self.code, &self.options))
             .or_else(|| super::hit_cutouts::take_turns(self.id, &self.code))
             .or_else(|| super::fog_tiles::keep_on_screen(self.id, &self.code))
+            .or_else(|| super::water_detail::keep(self.id, &self.code))
             .map_or(Program::Title, Program::Corrected);
     }
 

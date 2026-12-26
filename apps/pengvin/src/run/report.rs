@@ -8,6 +8,7 @@ use super::bench::Benched;
 use super::scene::Scened;
 use super::channel::Progress;
 use super::failure::Failure;
+use crate::setup::Step;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +106,8 @@ impl Event {
 }
 
 pub enum Said {
+    /// Setup turns to this component, which can be one that the component asked for needs first.
+    Step(Step),
     /// A stage in English, with `{name}` standing for the name when there is one.
     Installing { stage: String, name: String },
     /// The running step's text as its progress moves (a download's percent and speed): shown, not logged. `stage` is
@@ -171,6 +174,12 @@ impl Reporter {
 
     pub fn allows_progress_window(&self) -> bool {
         matches!(self.sink, Sink::Terminal { .. })
+    }
+
+    pub fn step(&self, step: Step) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::Step(step));
+        }
     }
 
     pub fn installing(&self, stage: &str) {

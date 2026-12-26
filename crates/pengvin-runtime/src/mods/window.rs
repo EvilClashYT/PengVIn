@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use pengvin_gpu::frame::Samples;
+use pengvin_vk::frame::Samples;
 use pengvin_mod::window::{SAMPLE_SHOWN_MAX, WindowApi, WindowPoint};
 
 use super::input::Client;
@@ -163,7 +163,7 @@ fn sample(points: Vec<[u32; 2]>, window: (u32, u32), patience: Duration) -> Opti
 /// Why a caller may not wait for a present here: it runs on one of the title's threads, or hands
 /// the title's work or a present to the GPU, which would then wait for itself.
 fn may_wait() -> bool {
-    pengvin_loader::title_read::win32_tid() == 0 && !pengvin_gpu::frame::frame_work_here()
+    pengvin_loader::title_read::win32_tid() == 0 && !pengvin_vk::frame::frame_work_here()
 }
 
 unsafe extern "C" fn sample_shown_ffi(

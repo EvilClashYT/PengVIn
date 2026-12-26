@@ -1899,7 +1899,7 @@ impl VkContext {
         }
         let pending_device = Pending(device, dev.destroy_device);
         let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
-        exts.image_numbers &= um_caps.shader_module & 0xffff >= pengvin_shader::NUMBERED_VERSION
+        exts.image_numbers &= um_caps.shader_module & 0xffff >= pengvin_shader_abi::NUMBERED_VERSION
             && dev.get_image_view_handle_nvx.is_some() && dev.get_descriptor_ext.is_some();
         crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
 
@@ -2191,9 +2191,9 @@ impl VkContext {
             },
             max_mesh_lds: mesh_shader_props.max_mesh_shared_memory_size,
             mesh_multi_draw,
-            mesh_grid_limits: mesh_shader_props.max_mesh_work_group_count[0] >= pengvin_shader::spirv::MESH_GROUPS
-                && mesh_shader_props.max_mesh_work_group_count[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
-                && mesh_shader_props.max_mesh_work_group_total_count >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
+            mesh_grid_limits: mesh_shader_props.max_mesh_work_group_count[0] >= pengvin_shader_abi::MESH_GROUPS
+                && mesh_shader_props.max_mesh_work_group_count[1] >= pengvin_shader_abi::MESH_ROW_COUNT
+                && mesh_shader_props.max_mesh_work_group_total_count >= pengvin_shader_abi::MESH_GROUPS * pengvin_shader_abi::MESH_ROW_COUNT,
             max_task_lds: mesh_shader_props.max_task_shared_memory_size,
             descriptor_indexing: DescriptorIndexing {
                 texel_offsets: [

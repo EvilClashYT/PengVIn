@@ -27,7 +27,7 @@ layout(push_constant) uniform Push {
     vec4 right, up, forward;
     Scale scale;
     Weight weight;
-    uint restarted;
+    uint restarted, stronger;
 };
 
 const uint UNTRACED = 1u << 29, NONE = 0xffffffffu;
@@ -54,6 +54,8 @@ const float FLATTEST = 2.5;
 const float ANY = 0.003;
 // How far a wave may move between two frames, in pixels.
 const float FASTEST = 6.0;
+// How much more light than traced the water reflects by day and by night, if it is to.
+const vec2 STRONGER = vec2(1.5, 3.5);
 
 shared uint wet;
 // Where a ray went, from the camera, and which of the pixels that share it sent it. Below 0 it has none.
@@ -146,8 +148,9 @@ void main() {
     barrier();
     if (water) atomicOr(wet, 1u);
     barrier();
-    float k = scale.read * weight.value * texelFetch(adapted, ivec2(0), 0).x;
+    float eye = texelFetch(adapted, ivec2(0), 0).x, k = scale.read * weight.value * eye;
     if (!(k > 0.0 && k < 1e30)) k = 0.0;
+    if (!(eye > 1e-20 && eye < 1e30)) eye = 1e-20;
     if (wet != 0u) {
         ivec2 corner = ivec2(gl_WorkGroupID.xy) * GROUP - REACH;
         for (int i = int(gl_LocalInvocationIndex); i < COUNT; i += 64) load(i, corner + ivec2(i % SIDE.x, i / SIDE.x), k);
@@ -225,5 +228,7 @@ void main() {
     if (!(held > 0.0 && held < 1e30)) held = 1.0;
     vec3 color = letGo(now, k);
     imageStore(after, q, vec4(min(color, vec3(FAR)), sure));
+    // Not in what the next frame reads, or it would add up.
+    if (stronger != 0u) color *= mix(STRONGER.x, STRONGER.y, smoothstep(-11.0, -5.0, log2(eye)));
     imageStore(lit, q, uvec4(rgb9e5(color * held)));
 }

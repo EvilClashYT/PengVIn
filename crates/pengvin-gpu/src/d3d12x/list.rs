@@ -761,11 +761,9 @@ fn absorb_pending_clears(
         return (color_clears, depth_clear);
     }
     let color_count = rtvs.len().min(8);
-    let mut remaining = Vec::new();
-    for pc in pending.drain(..) {
+    pending.retain(|pc| {
         if pc.att.width != w || pc.att.height != h || pc.layers() != layers {
-            remaining.push(pc);
-            continue;
+            return true;
         }
         if !pc.depth {
             let mut matched = None;
@@ -786,18 +784,17 @@ fn absorb_pending_clears(
                 && color_clears[idx].is_none()
             {
                 color_clears[idx] = Some(pc.value);
-                continue;
+                return false;
             }
         } else if let Some(bound) = dsv
             && bound.view == pc.att.view
             && depth_clear.is_none()
         {
             depth_clear = Some((pc.aspect, pc.value));
-            continue;
+            return false;
         }
-        remaining.push(pc);
-    }
-    *pending = remaining;
+        true
+    });
     (color_clears, depth_clear)
 }
 
@@ -2466,7 +2463,13 @@ impl CommandList {
         if self.pending_clears.is_empty() {
             return;
         }
-        let clears = std::mem::take(&mut self.pending_clears);
+        let mut clears = std::mem::take(&mut self.pending_clears);
+        self.record_clears(&clears);
+        clears.clear();
+        self.pending_clears = clears;
+    }
+
+    fn record_clears(&mut self, mut rest: &[PendingClear]) {
         if self.cmd == 0 {
             return;
         }
@@ -2474,7 +2477,6 @@ impl CommandList {
             return;
         };
         self.stray();
-        let mut rest = &clears[..];
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(clears_in_one_pass(rest));
             rest = after;
@@ -3693,7 +3695,7 @@ impl CommandList {
         let DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 } = call else { return false };
         let Some(rows) = &self.mesh_rows else { return false };
         let deferred = self.targets.count == 6;
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         if rows.serial != pso.serial || rows.quad_mask != quad_mask
             || !self.rendering || self.graphics.resolved == UNRESOLVED
             || self.dynamic_dirty & !self.deferred_dynamic(true) != 0
@@ -3896,7 +3898,25 @@ impl CommandList {
         }
     }
 
+    fn quad_mask(&self) -> u64 {
+        if self.pipeline_after_mask {
+            sample_mask::ALL
+        } else if matches!(self.targets.count, 0 | 6) {
+            sample_mask::detail_change(self.sample_mask, self.targets.samples)
+        } else {
+            self.sample_mask
+        }
+    }
+
+    /// The draw is of the level of detail that clean detail changes leave out.
+    fn left_out(&self) -> bool {
+        self.sample_mask != sample_mask::NONE && self.quad_mask() == sample_mask::NONE
+    }
+
     fn draw_bound(&mut self, pso: &pipeline::PipelineState, mesh: bool, call: DrawCall) {
+        if self.left_out() {
+            return;
+        }
         if pso.mesh != mesh {
             if mesh {
                 warn_once!("a mesh dispatch with a vertex pipeline bound is skipped");
@@ -3925,7 +3945,7 @@ impl CommandList {
                 if count.address == 0 && range.size == 12 => Some(range.address),
             _ => None,
         };
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         if mesh && mesh::native(vk) && self.continue_meshes(vk, pso, call, quad_mask) {
             self.note_draw(pso, call);
             return;
@@ -5084,7 +5104,13 @@ impl CommandList {
         let Some(made) = resource::made(res) else {
             return;
         };
-        let layers = super::texture_layers::over(&made.desc);
+        let layers = super::texture_layers::over(
+            made.desc.dimension,
+            made.desc.sample_count,
+            made.desc.format,
+            made.desc.width,
+            made.desc.height,
+        );
         if layers.is_empty() {
             return;
         }

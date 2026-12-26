@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use pengvin_canvas::ModCanvas;
-use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
+use pengvin_vk::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
 use pengvin_mod::overlay::Overlay;
 
 use super::desk::Rows;

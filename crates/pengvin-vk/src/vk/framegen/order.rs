@@ -78,7 +78,7 @@ impl Order {
 }
 
 pub(super) fn active(ctx: &VkContext) -> bool {
-    ctx.driver_id == VK_DRIVER_ID_MESA_RADV
+    super::super::host::driver_orders_presents_with_overlay(ctx.driver_id)
         && ctx.present_overlay()
         && ctx
             .framegen_present_queue()

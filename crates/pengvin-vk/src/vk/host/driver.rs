@@ -29,6 +29,8 @@ impl Driver {
 pub(super) struct DriverRules {
     /// The driver's WSI understands `VkSwapchainImagesListedByUsePENGVIN` (patches/mesa.patch).
     pub lists_swapchain_images_by_use: bool,
+    /// Keep graphics submits in order with AMD's presents while an overlay is loaded (`framegen/order.rs`).
+    pub orders_presents_with_overlay: bool,
     pub headroom: HeadroomRule,
     pub mesh_batches: super::MeshBatches,
     pub spills_to_system_only_memory: bool,

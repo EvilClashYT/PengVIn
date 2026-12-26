@@ -6,7 +6,7 @@ use super::ffi::*;
 use crate::um::SectionPage;
 
 pengvin_core::switch!(SHARE_TARGETS = "dev.gpu.share_targets", NvidiaAndNvk, Launch,
-    "Render targets the title puts on the same pages of its transient pool share card memory too, on cards under 11 GiB, and under 20 GiB at 4K.");
+    "Render targets the title puts on the same pages of its transient pool share card memory too, on cards under 11 GiB, under 13 GiB on NVK, and under 20 GiB at 4K.");
 pengvin_core::switch!(SHARE_STORAGE = "dev.gpu.share_storage", NvidiaAndNvk, Launch,
     "Where render targets share card memory, the transient pool's compute textures do too.");
 pengvin_core::switch!(SHARE_ANY_CARD = "dev.gpu.share_any_card", Never, Launch,
@@ -26,6 +26,7 @@ struct VkMemoryCompressedImagesPENGVIN {
 const PAGE: u64 = 64 << 10;
 const BLOCK: u64 = 128 << 20;
 const SMALL_CARD: u64 = 11 << 30;
+const SMALL_CARD_NVK: u64 = 13 << 30;
 const CARD_AT_4K: u64 = 20 << 30;
 const PIXELS_4K: u64 = 3200 * 1800;
 
@@ -70,15 +71,16 @@ pub fn on(ctx: &VkContext) -> bool {
         let heaps = &memory.memoryHeaps[..memory.memoryHeapCount as usize];
         let card = heaps.iter().filter(|heap| heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|heap| heap.size).max().unwrap_or(0);
         let output = crate::frame::output();
-        let on = shares(card, output);
+        let on = shares(card, output, ctx.driver_id == VK_DRIVER_ID_MESA_NVK);
         tracing::info!(on, card_mb = card >> 20, ?output, "render targets of the title's transient pool share card memory");
         on
     })
 }
 
-fn shares(card: u64, output: Option<(u32, u32)>) -> bool {
+fn shares(card: u64, output: Option<(u32, u32)>, nvk: bool) -> bool {
     let pixels = output.map_or(0, |(width, height)| u64::from(width) * u64::from(height));
-    card < SMALL_CARD || card < CARD_AT_4K && pixels >= PIXELS_4K
+    let small = if nvk { SMALL_CARD_NVK } else { SMALL_CARD };
+    card < small || card < CARD_AT_4K && pixels >= PIXELS_4K
 }
 
 pub fn storage_too() -> bool {

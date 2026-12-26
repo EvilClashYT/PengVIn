@@ -1,4 +1,4 @@
-//! The screens table (ABI v1.4): one mod's watchers and paints, served by [`pengvin_gpu::screens`].
+//! The screens table (ABI v1.4): one mod's watchers and paints, served by [`pengvin_vk::screens`].
 
 use std::sync::Arc;
 use super::callbacks::{Callbacks, HookKind};
@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pengvin_mod::screens::{ScreenPaint, ScreenPoint, ScreenReadFn, ScreenWatcher, ScreensApi};
 
-use pengvin_gpu::screens::{self, Paint, Point, Rect, ScreenWatch, Style, Wanted};
+use pengvin_vk::screens::{self, Paint, Point, Rect, ScreenWatch, Style, Wanted};
 
 /// A mod's read callback, copied out of its watcher at `watch`.
 struct Ffi {
