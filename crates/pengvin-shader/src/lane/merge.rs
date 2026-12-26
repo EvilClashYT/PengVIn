@@ -968,7 +968,7 @@ impl<'s> Weave<'s> {
         }
     }
 
-    fn survey(&mut self) {
+    fn survey(&mut self) -> Result<(), Refused> {
         self.g = Graph::of(&self.m);
         self.fronts = vec![Vec::new(); self.m.blocks.len()];
         for &b in &self.g.order {
@@ -995,18 +995,37 @@ impl<'s> Weave<'s> {
                     loose[k] = !self.fronts[at as usize].is_empty();
                 }
             }
-            let mut again = true;
-            while again {
-                again = false;
-                for (k, inst) in side.f.insts.iter().enumerate() {
-                    if side.live[k] && !loose[k] && inst.home == NOWHERE && inst.args.iter().any(|a| loose[a.0 as usize]) {
-                        loose[k] = true;
-                        again = true;
+            let mut seen = vec![false; side.f.insts.len()];
+            let mut active = vec![false; side.f.insts.len()];
+            let mut stack = Vec::new();
+            for (k, inst) in side.f.insts.iter().enumerate() {
+                if !side.live[k] || inst.home != NOWHERE || seen[k] {
+                    continue;
+                }
+                stack.push((k, 0));
+                while let Some((v, next)) = stack.last_mut() {
+                    let args = &side.f.insts[*v].args;
+                    active[*v] = true;
+                    if let Some(a) = args.get(*next) {
+                        *next += 1;
+                        let i = a.0 as usize;
+                        if active[i] {
+                            return refuse("a ray hit value depends on itself");
+                        }
+                        if !seen[i] && side.f.insts[i].home == NOWHERE {
+                            stack.push((i, 0));
+                        }
+                    } else {
+                        loose[*v] = args.iter().any(|a| loose[a.0 as usize]);
+                        active[*v] = false;
+                        seen[*v] = true;
+                        stack.pop();
                     }
                 }
             }
             self.loose[way as usize] = loose;
         }
+        Ok(())
     }
 
     fn home(&self, way: Way, v: V) -> At {
@@ -1565,7 +1584,7 @@ fn weave(
     if !close {
         w.marry_phis(&twins);
     }
-    w.survey();
+    w.survey()?;
     if !w.g.reducible(&w.m) {
         return refuse("two programs whose loops cross");
     }
@@ -1935,6 +1954,7 @@ impl Shared {
 }
 
 fn after_first(f: &mut Func, count: u32) {
+    let mut shifted = None;
     for k in 0..f.insts.len() {
         let inst = &f.insts[k];
         let Some(n) = inst.args.iter().position(|&a| f.op(a) == Op::Push(WHICH)) else { continue };
@@ -1946,9 +1966,11 @@ fn after_first(f: &mut Func, count: u32) {
                 f.insts[k].args[1 - n] = bits;
             }
             _ => {
-                let less = f.word(count.wrapping_neg());
-                let own = f.u(Op::IAdd, &[which, less]);
-                f.insts[k].args[n] = own;
+                let own = shifted.get_or_insert_with(|| {
+                    let less = f.word(count.wrapping_neg());
+                    f.raw(Op::IAdd, Ty::U32, Args::from_slice(&[which, less]), NOWHERE)
+                });
+                f.insts[k].args[n] = *own;
             }
         }
     }
