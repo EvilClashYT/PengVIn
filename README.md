@@ -13,7 +13,9 @@
 
 ## Note
 
-Windows is not and will not be supported. Nvidia support will come later.
+Windows is not and will not be supported.
+
+NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 cards. It is not ready to play: it can freeze or restart the whole PC.
 
 
 ## Requirements
@@ -59,7 +61,7 @@ pengvin setup dlssnr
 pengvin run --set display.neural_rendering=true
 ```
 
-When both models are installed, you can choose `CC_SMALL_FP8` or `CC_SILVER_AARDWOLD` for the next launch. PengVIn selects the available model automatically if only one is installed. See the [DLSSNR-AMD release](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) for model and driver details.
+You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of either for the next launch. Setup makes the optimized models from the ones in your DLL. **Model quality** sets how much of an optimized model runs in its faster form. PengVIn selects an available model automatically if the chosen one is not installed. See the [DLSSNR-AMD release](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) for model and driver details.
 
 ## Credits
 
