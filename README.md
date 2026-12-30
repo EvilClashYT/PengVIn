@@ -29,9 +29,7 @@ NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 ca
 
 In the file’s properties, allow `PengVIn.AppImage` to run as a program.
 
-### BitTorrent
-
-[PengVIn.torrent](./PengVIn.torrent) (select **Raw** to download)
+**Magnet link**
 
 ```text
 magnet:?xt=urn:btih:452a6db9eb6e3d14f16aad785187564c57ed42b2&dn=PengVIn.AppImage
