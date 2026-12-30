@@ -23,9 +23,10 @@ let
     version = (pkgs.lib.importTOML ../apps/pengvin-installer/Cargo.toml).package.version;
     src = source;
     inherit cargoDeps;
+    buildType = "installer";
     cargoBuildFlags = [ "-p" "pengvin-installer" ];
     doCheck = false;
-    env.RUSTFLAGS = "-C target-cpu=x86-64 -L native=${math}";
+    env.RUSTFLAGS = "-C target-cpu=x86-64 -C force-unwind-tables=no -C link-arg=-Wl,-z,pack-relative-relocs -L native=${math}";
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [ pkgs.fontconfig ];
   };

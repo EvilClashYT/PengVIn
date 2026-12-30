@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-exe=${1:-target/release/pengvin-installer}
+exe=${1:-target/installer/pengvin-installer}
 output=${2:-target/PengVIn.AppImage}
 mkdir -p "$(dirname "$output")"
 work=$(mktemp -d "$(dirname "$output")/.installer.XXXXXXXX")
@@ -10,9 +10,9 @@ trap 'rm -rf -- "$work"' EXIT
 app=$work/AppDir
 runtime=${3:-$work/runtime}
 license=${4:-$work/runtime-license}
-if [[ $# == 0 ]]; then
-  RUSTFLAGS="-Ctarget-cpu=x86-64 --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/home/build" \
-    cargo build --locked --profile quick -p pengvin-installer
+if [[ -z ${1:-} ]]; then
+  RUSTFLAGS="-Ctarget-cpu=x86-64 -Cforce-unwind-tables=no -Clink-arg=-Wl,-z,pack-relative-relocs --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/home/build" \
+    cargo build --locked --profile installer -p pengvin-installer
 fi
 if [[ $# -lt 3 ]]; then
   curl -qfsSL --proto '=https' --max-time 90 -o "$runtime" https://github.com/VHSgunzo/uruntime/releases/download/v0.8.5/uruntime-appimage-squashfs-lite-x86_64
@@ -57,7 +57,7 @@ if grep 'not found' "$work/dependencies"; then exit 1; fi
 done
 patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --set-rpath '$ORIGIN/lib' "$app/AppRun"
 image=$work/installer.AppImage
-env -u SOURCE_DATE_EPOCH mksquashfs "$app" "$image" -offset "$(stat -Lc%s "$runtime")" -all-root -noappend -no-xattrs -processors 2 -comp zstd -Xcompression-level 12 -all-time 0 -mkfs-time 0 -no-progress -quiet
+env -u SOURCE_DATE_EPOCH mksquashfs "$app" "$image" -offset "$(stat -Lc%s "$runtime")" -all-root -noappend -no-xattrs -processors 2 -b 1M -comp xz -Xbcj x86 -all-time 0 -mkfs-time 0 -no-progress -quiet
 dd if="$runtime" of="$image" conv=notrunc status=none
 chmod 755 "$image"
 mv -T "$image" "$output"

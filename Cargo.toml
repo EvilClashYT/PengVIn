@@ -264,6 +264,25 @@ incremental = true
 [profile.quick.package.pengvin-gui]
 opt-level = 1
 
+[profile.installer]
+inherits = "dev"
+opt-level = "z"
+lto = true
+codegen-units = 1
+incremental = false
+debug = false
+debug-assertions = false
+overflow-checks = false
+panic = "abort"
+strip = "symbols"
+
+[profile.installer.package."*"]
+opt-level = "z"
+
+[profile.installer.build-override]
+opt-level = 0
+codegen-units = 16
+
 [profile.priority]
 inherits = "release"
 opt-level = "s"

@@ -33,7 +33,7 @@ Select **Raw** to save the torrent. Open it in your torrent client, then run `Pe
 Or paste this magnet into your torrent client:
 
 ```text
-magnet:?xt=urn:btih:b19fab1460300031fe96edc793d8324c41b81f13&dn=PengVIn.AppImage
+magnet:?xt=urn:btih:452a6db9eb6e3d14f16aad785187564c57ed42b2&dn=PengVIn.AppImage
 ```
 
 From a local checkout, run `./install.sh` instead.
