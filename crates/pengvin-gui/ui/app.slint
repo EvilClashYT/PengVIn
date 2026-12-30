@@ -284,6 +284,7 @@ export global App {
     in property <string> update-message;
     in property <bool> notify-updates;
     in property <bool> auto-update;
+    in property <bool> seed-releases;
     in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <string> update-notes;
@@ -439,8 +440,9 @@ export global App {
     callback restart();
     callback set-update-notice(bool);
     callback set-auto-update(bool);
+    callback set-seed-releases(bool);
     callback set-unstable-updates(bool);
-    // Where updates come from: host Radicle, GitHub, GitLab or custom; fetch with git, gh or a command.
+    // Where updates come from: BitTorrent (signed), GitHub, GitLab or custom; fetch with git, gh or a command.
     in property <int> update-host;
     in property <string> update-address;
     in property <int> update-fetch;
@@ -3606,6 +3608,26 @@ component UpdatesPage inherits ScrollView {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: root.has-notes && root.height < 920px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: Locale.t("Updates");
+            if App.has-install && App.update-host == 0: Rectangle {
+                width: seed-row.preferred-width;
+                seed-row := HorizontalLayout {
+                    spacing: Ink.space-3;
+                    TouchArea {
+                        width: seed-label.preferred-width;
+                        enabled: seed.enabled; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { seed.activate(); }
+                        seed-label := Text {
+                            text: Locale.t("Help seed PengVIn"); color: seed.enabled ? Ink.text : Ink.muted;
+                            font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout { alignment: center;
+                        seed := Toggle { label: seed-label.text; checked: App.seed-releases; enabled: !root.busy;
+                            toggled(value) => { App.set-seed-releases(value); } }
+                    }
+                }
+                Tooltip { text: @markdown("\{Locale.t("Others can download PengVIn from your PC while the launcher is open.")}"); }
+            }
         }
         Card {
             vertical-stretch: 0;
@@ -3695,9 +3717,10 @@ component UpdatesPage inherits ScrollView {
                     }
                 }
                 Row { title: Locale.t("Update source"); control-width: 200px;
-                    help: App.update-host == 0 ? Locale.t("Only change this if you know what you’re doing.") : Locale.t("Updates from here aren’t signed. Only use this if you know what you’re doing.");
+                    help: App.update-host == 0 ? Locale.t("Other players can see your IP address during downloads and uploads.") : Locale.t("PengVIn can’t verify updates from this source.");
                     Select {
-                        model: ["Radicle", "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
+                        accessible-label: Locale.t("Update source");
+                        model: [Locale.t("Default"), "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
                         picked(index) => { App.set-update-source(index, App.update-address, App.update-fetch, App.update-command); }
                     }
                 }

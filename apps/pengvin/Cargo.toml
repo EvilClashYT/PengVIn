@@ -27,6 +27,7 @@ pengvin-linux.workspace = true
 pengvin-probe.workspace = true
 pengvin-profile.workspace = true
 pengvin-gui = { workspace = true, optional = true }
+pengvin-dist = { workspace = true, optional = true }
 pengvin-experiments = { workspace = true, optional = true }
 anyhow.workspace = true
 blake3.workspace = true
@@ -63,7 +64,7 @@ walkdir.workspace = true
 
 [features]
 default = ["launcher", "interpreted"]
-launcher = ["dep:pengvin-gui", "dep:pengvin-experiments", "dep:pulldown-cmark", "frame-work"]
+launcher = ["dep:pengvin-gui", "dep:pengvin-dist", "dep:pengvin-experiments", "dep:pulldown-cmark", "frame-work"]
 interpreted = ["pengvin-gui?/interpreted"]
 frame-work = ["dep:rustc-demangle", "pengvin-gpu/frame-work"]
 # The debugging switches (frame capture, stack dumps, the host debug layer).

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-exe=${1:-target/quick/pengvin-installer}
-output=${2:-target/PengVIn-Installer-x86_64.AppImage}
+exe=${1:-target/release/pengvin-installer}
+output=${2:-target/PengVIn.AppImage}
 mkdir -p "$(dirname "$output")"
 work=$(mktemp -d "$(dirname "$output")/.installer.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -33,7 +33,7 @@ ln -s pengvin.png "$app/.DirIcon"
 cat >"$app/pengvin.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Install PengVIn
+Name=PengVIn
 Exec=AppRun
 Icon=pengvin
 Terminal=false

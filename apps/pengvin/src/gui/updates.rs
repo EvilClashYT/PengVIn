@@ -13,7 +13,6 @@ impl App {
     pub(super) fn start_update(&self, restore: Option<&str>) {
         let app = self.app();
         app.set_update_progress(UpdateProgress {
-            detail: s(en("Checking the signed release")),
             target: s(restore.map_or("", crate::install::short)),
             ..Default::default()
         });
@@ -45,45 +44,48 @@ pub(super) fn keep_line(app: &Ui<'_>, line: &str) -> bool {
     let mut progress = app.get_update_progress();
     if let Some(event) = line.strip_prefix("::pengvin::") {
         let (event, value) = event.split_once(' ').unwrap_or((event, ""));
-        let (stage, job, detail) = match event {
-            "sync" => (
-                UpdateStage::Sync,
-                en("Syncing with Radicle"),
-                en("Fetching the latest signed release"),
-            ),
+        let (stage, job) = match event {
+            "sync" => (UpdateStage::Sync, en("Checking for updates")),
+            "download" => (UpdateStage::Sync, en("Downloading PengVIn")),
+            "cached" => (UpdateStage::Sync, en("Checking the local copy")),
             "verify" => {
                 progress.target = s(value);
-                (
-                    UpdateStage::Verify,
-                    en("Verifying the release"),
-                    en("Checking the signed source and local changes"),
-                )
+                (UpdateStage::Verify, en("Checking files"))
             }
-            "build" => (
-                UpdateStage::Build,
-                en("Building PengVIn"),
-                en("Preparing the local build"),
-            ),
-            "install" => (
-                UpdateStage::Install,
-                en("Installing PengVIn"),
-                en("Switching to the new build"),
-            ),
-            "confirm" => (
-                UpdateStage::Install,
-                en("Checking the installation"),
-                en("Matching the installed build to the signed release"),
-            ),
+            "build" => (UpdateStage::Build, en("Building PengVIn")),
+            "install" => (UpdateStage::Install, en("Installing PengVIn")),
+            "confirm" => (UpdateStage::Install, en("Checking the installation")),
             _ => return false,
         };
         app.set_job(s(job));
         app.set_job_progress(0.0);
         progress.stage = stage;
-        progress.detail = s(detail);
+        progress.detail = s("");
         progress.detail_value = s("");
         progress.count = s("");
         app.set_update_progress(progress);
         return false;
+    }
+    if progress.stage == UpdateStage::Sync {
+        if let Some((percent, rest)) = line
+            .strip_prefix("Receiving objects:")
+            .and_then(|s| s.split_once('%'))
+        {
+            if let Ok(pct) = percent.trim().parse::<u32>() {
+                app.set_job_progress((pct.min(100) as f32) / 100.0);
+            }
+            let transfer = rest
+                .trim_end_matches(", done.")
+                .split_once(", ")
+                .map_or("", |(_, tail)| tail);
+            if !transfer.is_empty() {
+                progress.detail = s(transfer);
+                progress.detail_value = s("");
+                app.set_update_progress(progress);
+            }
+            return false;
+        }
+        return !line.is_empty();
     }
     if progress.stage != UpdateStage::Build {
         return true;

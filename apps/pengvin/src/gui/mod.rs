@@ -220,6 +220,8 @@ struct App {
     transfer: RefCell<transfer::TransferState>,
     optimizer: RefCell<Option<optimizer::Dialog>>,
     desk: RefCell<reports::Desk>,
+    /// Ephemeral BitTorrent seeder spawned when "Help seed releases" is enabled; stops when the launcher exits.
+    seeder: RefCell<Option<std::process::Child>>,
 }
 
 thread_local! {
@@ -1401,6 +1403,7 @@ impl App {
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
         app.set_auto_update(state.preferences.auto_update());
+        app.set_seed_releases(state.preferences.seed_releases());
         app.set_unstable_updates(state.notices.channel == Channel::Unstable);
         let (commit, notes) = match &state.notices.check {
             Check::Available(offer) if !app.get_restart_offered() && state.activity != Activity::Updating => {
@@ -1427,7 +1430,7 @@ impl App {
             Activity::Playing => (Shown::Playing, en("Starting…"), "pengvin run".to_owned()),
             Activity::SettingUp(step) => (Shown::SettingUp, en("Installing…"), format!("pengvin setup {}", step.name())),
             Activity::Removing(step) => (Shown::SettingUp, en("Removing…"), format!("pengvin setup --remove {}", step.name())),
-            Activity::Updating => (Shown::Updating, en("Syncing with Radicle"), "pengvin update".to_owned()),
+            Activity::Updating => (Shown::Updating, en("Checking for updates"), "pengvin update".to_owned()),
             Activity::Benchmarking(_) => (Shown::Benchmarking, en("Starting benchmark…"), "pengvin benchmark".to_owned()),
         };
         app.set_stopping(false);
@@ -1584,6 +1587,7 @@ impl App {
         let app = self.app();
         app.set_message(s(""));
         if activity == Activity::Updating {
+            self.stop_seeder(false);
             app.set_previous_builds(Default::default());
             app.set_installed_notes(s(""));
             self.start_update(restore.as_deref());
@@ -1956,6 +1960,8 @@ impl App {
         } else {
             if saved && restart && app.get_restart_offered() {
                 self.restart();
+            } else {
+                self.sync_seeder();
             }
             self.refresh();
         }
@@ -2607,6 +2613,79 @@ impl App {
             self.check_updates(if switched { CheckMode::Manual } else { CheckMode::Notify });
         }
         self.fill_notices();
+        self.sync_seeder();
+    }
+
+    fn stop_seeder(&self, wait: bool) {
+        let Some(mut child) = self.seeder.borrow_mut().take() else { return };
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        let mut reap = move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        };
+        if wait {
+            reap();
+        } else {
+            std::thread::spawn(reap);
+        }
+    }
+
+    fn sync_seeder(&self) {
+        let want = {
+            let state = self.state.borrow();
+            state.preferences.seed_releases()
+                && !state.closing
+                && state.activity != Activity::Updating
+                && state.preferences.update_source().host == install::Host::BitTorrent
+                && install::installed().is_some()
+                && pengvin_dist::paths::latest_record_path().is_file()
+        };
+        if !want {
+            self.stop_seeder(false);
+            return;
+        }
+        let mut slot = self.seeder.borrow_mut();
+        if let Some(child) = slot.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            return;
+        }
+        *slot = None;
+        let Ok(exe) = std::env::current_exe() else { return };
+        let launcher_pid = std::process::id();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["dist", "seed", "--watch-pid", &launcher_pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        use std::os::unix::process::CommandExt;
+        // SAFETY: async-signal-safe calls only between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() as u32 != launcher_pid {
+                    libc::raise(libc::SIGTERM);
+                }
+                Ok(())
+            });
+        }
+        match cmd.spawn() {
+            Ok(child) => *slot = Some(child),
+            Err(error) => tracing::warn!(%error, "could not start BitTorrent release seeder"),
+        }
     }
 
     fn wire(self: &Rc<Self>) {
@@ -2860,6 +2939,11 @@ impl App {
             me.preference_saved(saved);
         });
         let me = self.clone();
+        app.on_set_seed_releases(move |enabled| {
+            let saved = me.state.borrow_mut().preferences.set_seed_releases(enabled);
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
         app.on_set_unstable_updates(move |unstable| {
             let channel = if unstable { Channel::Unstable } else { Channel::Stable };
             if !me.app().get_free() || me.state.borrow().notices.channel == channel {
@@ -2880,7 +2964,7 @@ impl App {
         app.on_set_update_source(move |host, address, fetch, command| {
             use install::{Fetch, Host};
             let source = install::UpdateSource {
-                host: [Host::Radicle, Host::GitHub, Host::GitLab, Host::Custom].get(host as usize).copied().unwrap_or_default(),
+                host: [Host::BitTorrent, Host::GitHub, Host::GitLab, Host::Custom].get(host as usize).copied().unwrap_or_default(),
                 address: address.to_string(),
                 fetch: [Fetch::Git, Fetch::Gh, Fetch::Custom].get(fetch as usize).copied().unwrap_or_default(),
                 command: command.to_string(),
@@ -3594,7 +3678,7 @@ fn show_update_source(ui: &AppWindow, source: &install::UpdateSource) {
     use install::{Fetch, Host};
     let app = ui.global::<Ui>();
     app.set_update_host(match source.host {
-        Host::Radicle => 0,
+        Host::BitTorrent => 0,
         Host::GitHub => 1,
         Host::GitLab => 2,
         Host::Custom => 3,
@@ -3697,6 +3781,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         transfer: RefCell::default(),
         optimizer: RefCell::default(),
         desk: RefCell::default(),
+        seeder: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
         replay: RefCell::default(),
@@ -3878,13 +3963,9 @@ fn opened(args: Args) -> Result<(), String> {
         return screenshots(&app, surface, folder).map_err(|error| format!("{}: {error}", folder.display()));
     }
     app.refresh();
+    app.sync_seeder();
     let auto_update = !args.report_opened && app.state.borrow().preferences.auto_update();
     app.check_updates(if auto_update { CheckMode::AutoUpdate } else { CheckMode::Notify });
-    let show_fluxer = !app.state.borrow().preferences.fluxer_dismissed();
-    if show_fluxer {
-        app.ui.invoke_skip_intro();
-        app.app().set_fluxer_open(true);
-    }
     // The opening starts once the first frame is on screen, so a slow first frame does not eat into it.
     let window = app.ui.as_weak();
     let mut waiting = true;
@@ -3897,16 +3978,12 @@ fn opened(args: Args) -> Result<(), String> {
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = window.upgrade() {
                     pengvin_gui::window::fit_monitor(&ui);
-                    if !show_fluxer { ui.invoke_play_intro(); }
+                    if !ui.get_intro_over() { ui.invoke_play_intro(); }
                 }
             });
         }
     });
     app.ui.show().map_err(failed)?;
-    if show_fluxer {
-        let saved = app.state.borrow_mut().preferences.dismiss_fluxer();
-        app.preference_saved(saved);
-    }
     // A renderer without frame notifications plays it straight away.
     if notified.is_err() {
         if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
@@ -3914,7 +3991,7 @@ fn opened(args: Args) -> Result<(), String> {
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             if let Some(ui) = window.upgrade() { pengvin_gui::window::fit_monitor(&ui); }
         });
-        if !show_fluxer { app.ui.invoke_play_intro(); }
+        if !app.ui.get_intro_over() { app.ui.invoke_play_intro(); }
     }
     app.desk.borrow_mut().live = true;
     app.read_diagnostics(true);
@@ -3932,6 +4009,7 @@ fn opened(args: Args) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let ran = slint::run_event_loop_until_quit().map_err(failed);
+    app.stop_seeder(true);
     app.close_experiments();
     app.shutdown_browser();
     startup.abort();

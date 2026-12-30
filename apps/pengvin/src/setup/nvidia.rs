@@ -19,7 +19,7 @@ const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/5f64897f7
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
-const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
+const NVXRT: &[u8] = include_bytes!("../../../../vendor/dlssg-amd-784abb8c43f1.tar.gz");
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
 
 struct SdkLibrary {
@@ -426,17 +426,20 @@ fn run(cmd: &mut Command, reporter: &Reporter) -> Result<(), Failure> {
 fn unpack(work: &Path, url: &str, sha: &str, name: &str, reporter: &Reporter) -> Result<PathBuf, Failure> {
     let archive = work.join(format!("{name}.tar.gz"));
     fetch(url, sha, &archive, reporter)?;
-    let dir = work.join(name);
-    fs::create_dir(&dir).at(dir.display())?;
+    extract(&archive, &work.join(name), reporter)
+}
+
+fn extract(archive: &Path, dir: &Path, reporter: &Reporter) -> Result<PathBuf, Failure> {
+    fs::create_dir(dir).at(dir.display())?;
     run(
         Command::new("tar")
             .args(["-xzf"])
             .arg(archive)
             .args(["--strip-components=1", "-C"])
-            .arg(&dir),
+            .arg(dir),
         reporter,
     )?;
-    Ok(dir)
+    Ok(dir.to_owned())
 }
 
 fn model_needs(sr: bool) -> Vec<tool::Need> {
@@ -967,20 +970,10 @@ pub fn native_downloads(files: &Files) -> Vec<Download> {
     downloads
 }
 
-fn nvxrt() -> Download {
-    Download {
-        name: "dlssg-amd.tar.gz".to_owned(),
-        url: NVXRT.to_owned(),
-        sha256: "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
-    }
-}
-
 pub fn dlssg_downloads(kernels: FrameGenerationKernels) -> Vec<Download> {
     let mut downloads = vec![sdk_license(), FG.download()];
-    match kernels {
-        FrameGenerationKernels::Driver => {}
-        FrameGenerationKernels::Compiled(_) => downloads.push(kernels::download()),
-        FrameGenerationKernels::Nvxrt => downloads.push(nvxrt()),
+    if matches!(kernels, FrameGenerationKernels::Compiled(_)) {
+        downloads.push(kernels::download());
     }
     downloads
 }
@@ -1029,8 +1022,9 @@ fn build_nvxrt(dir: &Path, work: &Path, stage: &Path, reporter: &Reporter) -> Re
     let mma = Mma::of(&gpus());
     let layer = stage.join("nvxrt");
     fs::create_dir(&layer).at(layer.display())?;
-    let source = nvxrt();
-    let src = unpack(work, &source.url, source.sha256, "source", reporter)?;
+    let archive = work.join("source.tar.gz");
+    fs::write(&archive, NVXRT).at(archive.display())?;
+    let src = extract(&archive, &work.join("source"), reporter)?;
     if !mma.scalar.is_empty() {
         let patch = work.join("scalar-mma.patch");
         fs::write(&patch, SCALAR_MMA).at(patch.display())?;

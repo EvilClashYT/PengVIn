@@ -67,29 +67,38 @@ impl Welcome {
 impl App {
     /// Opens the first run when the settings hold no title folder: only on the very first startup.
     pub(super) fn welcome_if_new(&self) {
-        let new = {
+        let welcome = {
             let mut state = self.state.borrow_mut();
-            // Only run on the first launch; after that, clearing `game` in Settings should not reopen the wizard.
-            if !state.first_run {
+            if !state.first_run || state.welcome.is_some() {
                 return;
             }
             state.first_run = false;
-            state.welcome.is_none()
-                && state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()).is_some_and(|loaded| loaded.resolved.settings.game.is_none())
+            let Some(snapshot) = &state.snapshot else { return };
+            let Ok(loaded) = &snapshot.loaded else { return };
+            let settings = &loaded.resolved.settings;
+            if settings.game.is_some() {
+                None
+            } else {
+                let series_x = settings.title.console == Console::SeriesX;
+                let set = snapshot.entry("title.console").is_some_and(|entry| entry.source != Source::Default);
+                Some(Welcome { gpu: state.gpu, saved_series_x: series_x, picked_series_x: set.then_some(series_x), ..Welcome::default() })
+            }
         };
-        if new {
-            let welcome = {
-                let state = self.state.borrow();
-                let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
-                let series_x = loaded.is_none_or(|loaded| loaded.resolved.settings.title.console == Console::SeriesX);
-                let set = state.snapshot.as_ref().and_then(|snapshot| snapshot.entry("title.console")).is_some_and(|entry| entry.source != Source::Default);
-                Welcome { gpu: state.gpu, saved_series_x: series_x, picked_series_x: set.then_some(series_x), ..Welcome::default() }
-            };
-            self.state.borrow_mut().welcome = Some(welcome);
-            self.app().set_welcome_step(0);
-            self.app().set_welcome_open(true);
-            self.fill_welcome();
+        let Some(welcome) = welcome else { return self.offer_fluxer() };
+        self.state.borrow_mut().welcome = Some(welcome);
+        self.app().set_welcome_step(0);
+        self.app().set_welcome_open(true);
+        self.fill_welcome();
+    }
+
+    fn offer_fluxer(&self) {
+        if self.state.borrow().preferences.fluxer_dismissed() {
+            return;
         }
+        self.ui.invoke_skip_intro();
+        self.app().set_fluxer_open(true);
+        let saved = self.state.borrow_mut().preferences.dismiss_fluxer();
+        self.preference_saved(saved);
     }
 
     pub(super) fn fill_welcome(&self) {
@@ -195,6 +204,7 @@ impl App {
             self.import_welcome_saves(&game, &welcome.saves);
         }
         self.refresh();
+        self.offer_fluxer();
     }
 
     fn import_welcome_saves(&self, game: &std::path::Path, folders: &[PathBuf]) {

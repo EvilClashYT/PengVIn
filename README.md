@@ -22,33 +22,21 @@ NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 ca
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- Git, [Rustup](https://rustup.rs), a C compiler and glslang.
-- Radicle.
+- A BitTorrent client, such as [qBittorrent](https://www.qbittorrent.org/).
 
 ## Install
 
-PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.dev). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
+[Download for Linux](https://oak.radicle.garden/raw/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/6a40d96c5f27d217db3d8c8c889c7b5cd02bbd92/PengVIn.torrent)
 
-Install Radicle:
+Open the torrent, then open `PengVIn.AppImage` when the download finishes.
 
-```sh
-curl -sSfL https://radicle.dev/install | sh
+Or paste this magnet into your torrent client:
+
+```text
+magnet:?xt=urn:btih:b19fab1460300031fe96edc793d8324c41b81f13&dn=PengVIn.AppImage
 ```
 
-In a new terminal, create your Radicle identity and start its node:
-
-```sh
-rad auth
-rad node start
-```
-
-Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
-
-```sh
-PATH="$HOME/.radicle/bin:$PATH" rad node connect --timeout 4s z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP@hkm0b4ywrts.sn.mynetname.net:8776 || :
-PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
-  ./PengVIn/install.sh
-```
+From a local checkout, run `./install.sh` instead.
 
 ## DLSSNR-AMD
 

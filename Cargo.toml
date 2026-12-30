@@ -28,6 +28,7 @@ publish = false
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
 # Internal crates
 pengvin-link = { path = "crates/pengvin-link", default-features = false }
+pengvin-dist = { path = "crates/pengvin-dist" }
 pengvin-experiments = { path = "crates/pengvin-experiments" }
 pengvin-canvas = { path = "crates/pengvin-canvas" }
 pengvin-core = { path = "crates/pengvin-core" }
@@ -130,6 +131,9 @@ codegen-units = 1
 [profile.release.package.libsqlite3-sys]
 opt-level = 1
 
+[profile.release.package.pengvin-dist]
+opt-level = 0
+debug = 0
 [profile.release.package.pengvin-experiments]
 opt-level = 1
 
@@ -139,6 +143,118 @@ debug = false
 
 [profile.release.package.pengvin-link]
 opt-level = 1
+
+[profile.release.package.clap_builder]
+opt-level = 0
+[profile.release.package.h2]
+opt-level = 0
+[profile.release.package.hyper]
+opt-level = 0
+[profile.release.package.i-slint-backend-winit]
+opt-level = 0
+[profile.release.package.i-slint-compiler]
+opt-level = 0
+codegen-units = 64
+[profile.release.package.icu_decimal]
+opt-level = 0
+[profile.release.package.icu_locale_core]
+opt-level = 0
+[profile.release.package.icu_normalizer]
+opt-level = 0
+[profile.release.package.icu_properties]
+opt-level = 0
+[profile.release.package.icu_provider]
+opt-level = 0
+[profile.release.package.idna]
+opt-level = 0
+[profile.release.package.igd-next]
+opt-level = 0
+[profile.release.package.iroh]
+opt-level = 0
+codegen-units = 64
+[profile.release.package.iroh-relay]
+opt-level = 0
+[profile.release.package.librqbit]
+opt-level = 0
+[profile.release.package.librqbit-bencode]
+opt-level = 0
+[profile.release.package.librqbit-core]
+opt-level = 0
+[profile.release.package.librqbit-dht]
+opt-level = 0
+[profile.release.package.librqbit-peer-protocol]
+opt-level = 0
+[profile.release.package.librqbit-tracker-comms]
+opt-level = 0
+[profile.release.package.librqbit-upnp]
+opt-level = 0
+[profile.release.package.librqbit-utp]
+opt-level = 0
+[profile.release.package.mainline]
+opt-level = 0
+[profile.release.package.moxcms]
+opt-level = 0
+[profile.release.package.n0-dns-resolver]
+opt-level = 0
+[profile.release.package.netdev]
+opt-level = 0
+[profile.release.package.netlink-packet-route]
+opt-level = 0
+[profile.release.package.netwatch]
+opt-level = 0
+[profile.release.package.noq]
+opt-level = 0
+[profile.release.package.noq-proto]
+opt-level = 0
+[profile.release.package.portmapper]
+opt-level = 0
+[profile.release.package.pulldown-cmark]
+opt-level = 0
+[profile.release.package.pxfm]
+opt-level = 0
+[profile.release.package.read-fonts]
+opt-level = 0
+[profile.release.package.reqwest]
+opt-level = 0
+[profile.release.package.rustls]
+opt-level = 0
+[profile.release.package.schemars]
+opt-level = 0
+[profile.release.package.serde_json]
+opt-level = 0
+[profile.release.package.simple-dns]
+opt-level = 0
+[profile.release.package.slint-interpreter]
+opt-level = 0
+codegen-units = 64
+[profile.release.package.smithay-client-toolkit]
+opt-level = 0
+[profile.release.package.syn]
+opt-level = 0
+[profile.release.package.tokio]
+opt-level = 0
+[profile.release.package.toml]
+opt-level = 0
+[profile.release.package.toml_edit]
+opt-level = 0
+[profile.release.package.url]
+opt-level = 0
+[profile.release.package.wayland-protocols]
+opt-level = 0
+[profile.release.package.wayland-protocols-plasma]
+opt-level = 0
+[profile.release.package.winit]
+opt-level = 0
+[profile.release.package.winnow]
+opt-level = 0
+[profile.release.package.x11-dl]
+opt-level = 0
+[profile.release.package.x11rb-protocol]
+opt-level = 0
+[profile.release.package.zbus]
+opt-level = 0
+[profile.release.package.zvariant]
+opt-level = 0
 
 [profile.quick]
 inherits = "release"

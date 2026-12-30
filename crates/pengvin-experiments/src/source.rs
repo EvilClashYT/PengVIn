@@ -88,6 +88,11 @@ async fn releases(refresh: bool) -> Vec<(PathBuf, String)> {
         ])
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe) = exe.to_str()
+    {
+        installer.arg(format!("--dist-bin={exe}"));
+    }
     if refresh {
         installer.arg("--refresh");
     }

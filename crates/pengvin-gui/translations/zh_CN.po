@@ -1182,12 +1182,12 @@ msgid "Update source"
 msgstr "更新源"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Only change this if you know what you’re doing."
-msgstr "除非你清楚自己在做什么，否则不要修改此项。"
+msgid "Other players can see your IP address during downloads and uploads."
+msgstr "下载和上传时，其他玩家可以看到你的 IP 地址。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Updates from here aren’t signed. Only use this if you know what you’re doing."
-msgstr "来自这里的更新没有签名。除非你清楚自己在做什么，否则不要使用。"
+msgid "PengVIn can’t verify updates from this source."
+msgstr "PengVIn 无法验证此来源的更新。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Custom"
@@ -3670,10 +3670,6 @@ msgid "Setting up Rust"
 msgstr "正在设置 Rust"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Setting up Radicle"
-msgstr "正在设置 Radicle"
-
-#: apps/pengvin-installer/installer.slint
 msgid "Downloading PengVIn"
 msgstr "正在下载 PengVIn"
 
@@ -3682,8 +3678,8 @@ msgid "Building PengVIn"
 msgstr "正在构建 PengVIn"
 
 #: apps/pengvin-installer/installer.slint
-msgid "The stable release will be built on this computer and added to your applications."
-msgstr "稳定版将在此计算机上构建，并添加到你的应用程序中。"
+msgid "Installation can take several minutes."
+msgstr "安装可能需要几分钟。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Open PengVIn here or from your applications menu."
@@ -3696,22 +3692,6 @@ msgstr "你可以重复使用已下载的文件。"
 #: apps/pengvin-installer/installer.slint
 msgid "Your system may ask for permission to install missing packages."
 msgstr "系统可能会请求安装缺失软件包的权限。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The build uses the Rust version selected by PengVIn."
-msgstr "构建将使用 PengVIn 选定的 Rust 版本。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will keep the signed source available for updates."
-msgstr "Radicle 会保留已签名的源代码以供更新。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "PengVIn checks the maintainer’s signature before building the downloaded source."
-msgstr "PengVIn 会在构建下载的源代码前检查维护者的签名。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The first build can take several minutes. You can leave this window in the background."
-msgstr "首次构建可能需要几分钟。你可以将此窗口置于后台。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Installer"
@@ -3734,20 +3714,12 @@ msgid "Build and install"
 msgstr "构建并安装"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Identity and node ready"
-msgstr "身份和节点已就绪"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signature verified"
-msgstr "签名已验证"
-
-#: apps/pengvin-installer/installer.slint
 msgid "Added to applications"
 msgstr "已添加到应用程序"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Install PengVIn adds the missing system packages with your password."
-msgstr "“安装 PengVIn”会使用你的密码添加缺失的系统软件包。"
+msgid "You may need your password to install missing packages."
+msgstr "安装缺少的软件包时可能需要输入密码。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Run it yourself"
@@ -3756,46 +3728,6 @@ msgstr "手动运行"
 #: apps/pengvin-installer/installer.slint
 msgid "Run this in a terminal, then check again."
 msgstr "在终端中运行此命令，然后重新检查。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Local build"
-msgstr "本地构建"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Installing the build tools and compiling PengVIn can take several minutes."
-msgstr "安装构建工具并编译 PengVIn 可能需要几分钟。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signed updates"
-msgstr "签名更新"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The launcher gets future releases directly from Radicle."
-msgstr "启动器将直接从 Radicle 获取后续版本。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Peer connections"
-msgstr "对等连接"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will use your existing identity. Peers can see your IP address."
-msgstr "Radicle 将使用你现有的身份。对等节点可以看到你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will create a random alias on this computer. Peers can see your IP address."
-msgstr "Radicle 将在此计算机上创建一个随机别名。对等节点可以看到你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see your existing identity and IP address."
-msgstr "Radicle 对等节点可以看到你现有的身份和 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see a new random alias and your IP address."
-msgstr "Radicle 对等节点可以看到一个新的随机别名和你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Step {step} of 6"
-msgstr "第 {step} 步，共 6 步"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Open PengVIn"
@@ -6366,10 +6298,6 @@ msgid "Installing…"
 msgstr "正在安装…"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Syncing with Radicle"
-msgstr "正在与 Radicle 同步"
-
-#: apps/pengvin/src/gui/mod.rs
 msgid "Starting benchmark…"
 msgstr "正在启动基准测试…"
 
@@ -7906,40 +7834,12 @@ msgid "Couldn’t export settings: {error}"
 msgstr "无法导出设置：{error}"
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed release"
-msgstr "正在检查签名版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Fetching the latest signed release"
-msgstr "正在获取最新签名版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Verifying the release"
-msgstr "正在验证版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed source and local changes"
-msgstr "正在检查签名源码和本地更改"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Preparing the local build"
-msgstr "正在准备本地构建"
-
-#: apps/pengvin/src/gui/updates.rs
 msgid "Installing PengVIn"
 msgstr "正在安装 PengVIn"
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Switching to the new build"
-msgstr "正在切换到新构建版本"
-
-#: apps/pengvin/src/gui/updates.rs
 msgid "Checking the installation"
 msgstr "正在检查安装"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Matching the installed build to the signed release"
-msgstr "正在将已安装的构建版本与签名版本对齐"
 
 #: apps/pengvin/src/gui/updates.rs
 msgid "{done} of {total} tasks"
@@ -11058,24 +10958,12 @@ msgid "Checking the toolchain"
 msgstr "正在检查工具链"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Checking the local node"
-msgstr "正在检查本地节点"
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching from Radicle"
-msgstr "正在从 Radicle 获取"
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching over HTTPS"
-msgstr "正在通过 HTTPS 获取"
-
-#: apps/pengvin-installer/src/main.rs
 msgid "Checking the local copy"
 msgstr "正在检查本地副本"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Checking the signed source"
-msgstr "正在检查已签名的源代码"
+msgid "Checking files"
+msgstr "正在检查文件"
 
 #: apps/pengvin-installer/src/main.rs
 msgid "Preparing the build"
@@ -11086,8 +10974,8 @@ msgid "Installing the launcher"
 msgstr "正在安装启动器"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Unpacking source"
-msgstr "正在解包源代码"
+msgid "Unpacking files"
+msgstr "正在解压文件"
 
 #: apps/pengvin-installer/src/main.rs
 msgid "Compiling {name}"
@@ -12094,18 +11982,6 @@ msgid "Rust {version} could not be installed."
 msgstr "无法安装 Rust {version}。"
 
 #: apps/pengvin-installer/setup.sh
-msgid "Could not unpack Radicle."
-msgstr "无法解压 Radicle。"
-
-#: apps/pengvin-installer/setup.sh
-msgid "Run rad auth to unlock your existing identity, then try again."
-msgstr "请运行 rad auth 解锁你现有的身份，然后重试。"
-
-#: apps/pengvin-installer/setup.sh
-msgid "Could not create a Radicle identity."
-msgstr "无法创建 Radicle 身份。"
-
-#: apps/pengvin-installer/setup.sh
 msgid "Radicle could not start. Run rad auth if your key is locked."
 msgstr "Radicle 无法启动。如果你的密钥已锁定，请运行 rad auth。"
 
@@ -12246,3 +12122,15 @@ msgstr "关闭游戏的所有声音。"
 
 msgid "How far buildings and objects keep their detailed models."
 msgstr "设置建筑和物体保留精细模型的距离。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Help seed PengVIn"
+msgstr "为 PengVIn 做种"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Others can download PengVIn from your PC while the launcher is open."
+msgstr "启动器运行时，其他人可以从你的电脑下载 PengVIn。"
+
+#: apps/pengvin-installer/src/main.rs
+msgid "Finding the latest release"
+msgstr "正在查找最新版本"

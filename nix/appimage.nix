@@ -20,7 +20,7 @@ let
   '';
   installer = rustPlatform.buildRustPackage {
     pname = "pengvin-installer";
-    version = (pkgs.lib.importTOML ../Cargo.toml).workspace.package.version;
+    version = (pkgs.lib.importTOML ../apps/pengvin-installer/Cargo.toml).package.version;
     src = source;
     inherit cargoDeps;
     cargoBuildFlags = [ "-p" "pengvin-installer" ];
@@ -49,5 +49,5 @@ pkgs.runCommand "pengvin-installer-appimage"
   }
   ''
     bash ${source}/scripts/installer-appimage.sh ${installer}/bin/pengvin-installer \
-      "$out/PengVIn-Installer-x86_64.AppImage" ${runtime} ${license} ${pkgs.lib.escapeShellArgs libraries}
+      "$out/PengVIn.AppImage" ${runtime} ${license} ${pkgs.lib.escapeShellArgs libraries}
   ''

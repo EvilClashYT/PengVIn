@@ -1,15 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
-rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
-delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=7bf05fe29c859a3594d4ae17f5a37a956298c413
-unstable_base=3404cf7022384c06ad797795dfcdfcc56ce9f857
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
 box_packages=(base-devel git python python-numpy rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
-  libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
+  libxcb libx11 libxshmfence libxrandr wayland libpipewire pipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
   alsa-lib libpulse mesa)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
@@ -45,9 +41,11 @@ box_needed() {
 enter_box() {
   command -v distrobox >/dev/null ||
     stop "Install Distrobox first: on this system PengVIn builds in a box of its own."
-  local script reply reported code=0
+  local script reply reported code=0 helper= arg src_dir= has_dist_bin=false has_checkout=false
+  local -a box_args=()
   if [[ -f ${BASH_SOURCE[0]:-} ]]; then
     script=$(<"${BASH_SOURCE[0]}")
+    src_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
   elif [[ -n ${BASH_EXECUTION_STRING:-} ]]; then
     script=$BASH_EXECUTION_STRING
   else
@@ -55,16 +53,54 @@ enter_box() {
   fi
   if ! distrobox list --no-color | awk -F'|' -v box="$box" '{ gsub(/ /, "", $2) } $2 == box { found = 1 } END { exit !found }'; then
     step "Setting up the $box Distrobox to build in"
-    distrobox create --yes --name "$box" --image "$box_image" --init-hooks "touch $box_mark" >&2 ||
+    local nvidia=()
+    # Without /usr/lib32, Distrobox 1 puts the 32-bit libraries where the 64-bit ones belong.
+    ! compgen -G '/usr/lib*/libGLX_nvidia.so.0' >/dev/null || nvidia=(--nvidia --pre-init-hooks 'mkdir -p /usr/lib32')
+    distrobox create --yes --name "$box" --image "$box_image" "${nvidia[@]}" --init-hooks "touch $box_mark" >&2 ||
       stop "Could not create the $box Distrobox."
   fi
+  # Copy a host-only --dist-bin (e.g. an AppImage FUSE mount under /tmp) into $HOME so the box can execute it.
+  for arg in "$@"; do
+    if [[ $arg == --dist-bin=* ]]; then
+      has_dist_bin=true
+      local src_bin=${arg#*=}
+      if [[ -x $src_bin && $src_bin != "$HOME"/* ]]; then
+        mkdir -p "$data/staging"
+        helper=$(mktemp "$data/staging/dist-helper.XXXXXXXX")
+        cp -f -- "$src_bin" "$helper" && chmod 755 "$helper" || stop "Could not stage distribution helper for Distrobox."
+        box_args+=("--dist-bin=$helper")
+        continue
+      fi
+    elif [[ $arg == --checkout=* ]]; then
+      has_checkout=true
+    fi
+    box_args+=("$arg")
+  done
+  # Preserve the checkout path across `bash -c "$script"` so `./PengVIn/install.sh` run outside the checkout still finds it.
+  if [[ -n $src_dir && -f $src_dir/crates/pengvin-dist/Cargo.toml ]]; then
+    if [[ $has_checkout == false ]]; then
+      box_args+=("--checkout=$src_dir")
+    fi
+    if [[ $has_dist_bin == false && $src_dir != "$HOME"/* ]]; then
+      local prebuilt
+      for prebuilt in "$src_dir/target/release/pengvin-dist" "$src_dir/target/quick/pengvin-dist"; do
+        if [[ -x $prebuilt ]]; then
+          mkdir -p "$data/staging"
+          helper=$(mktemp "$data/staging/dist-helper.XXXXXXXX")
+          cp -f -- "$prebuilt" "$helper" && chmod 755 "$helper" || stop "Could not stage distribution helper for Distrobox."
+          box_args+=("--dist-bin=$helper")
+          break
+        fi
+      done
+    fi
+  fi
   reply=$(mktemp "$HOME/.pengvin-install.XXXXXXXX")
-  trap 'rm -f -- "$reply"' EXIT
+  trap 'rm -f -- "$reply" "${helper:-}"' EXIT
   distrobox enter -n "$box" -- /bin/bash -c '
     reply=$1; shift
     report_exit() { echo "$?" >"$reply"; }
     trap report_exit EXIT
-  '"$script" install.sh "$reply" "$@" || code=$?
+  '"$script" install.sh "$reply" "${box_args[@]}" || code=$?
   if [[ $code == 1 ]] && read -r reported <"$reply"; then
     case $reported in 12|14|20|30|40) code=$reported ;; esac
   fi
@@ -86,24 +122,48 @@ box_tools() {
   sudo -n pacman -Syu --needed --noconfirm "${lacking[@]}" >&2 || stop "Could not install the build tools."
 }
 
-find_radicle() {
-  local folder folders
-  if ! rad=$(command -v rad); then
-    # The box sees the host's home folder, not Homebrew's or the system's programs.
-    [[ ${CONTAINER_ID:-} != "$box" ]] || ! contained ||
-      stop "Radicle is not visible in the $box Distrobox: install it with the command in the README, which puts it in ~/.radicle/bin."
-    stop "Install Radicle to get PengVIn updates."
+resolve_dist_bin() {
+  if [[ -n $dist_bin ]]; then
+    [[ -x $dist_bin ]] || stop "Distribution helper not executable: $dist_bin"
+    return 0
   fi
-  IFS=: read -ra folders <<<"$PATH"
-  for folder in "${folders[@]}"; do
-    if [[ $folder == /* && -x $folder/rad && -x $folder/git-remote-rad ]]; then
-      rad=$folder/rad
-      break
+  if [[ -x $pengvin ]] && "$pengvin" dist --help >/dev/null 2>&1; then
+    dist_bin=$pengvin
+    return 0
+  fi
+  if command -v pengvin-dist >/dev/null 2>&1; then
+    dist_bin=$(command -v pengvin-dist)
+    return 0
+  fi
+  if command -v pengvin >/dev/null 2>&1 && pengvin dist --help >/dev/null 2>&1; then
+    dist_bin=$(command -v pengvin)
+    return 0
+  fi
+  local script_dir=$checkout_dir
+  if [[ -z $script_dir && -f ${BASH_SOURCE[0]:-} ]]; then
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  fi
+  if [[ -n $script_dir && -f $script_dir/crates/pengvin-dist/Cargo.toml ]]; then
+    local candidate
+    for candidate in \
+      "$script_dir/target/release/pengvin-dist" \
+      "$script_dir/target/quick/pengvin-dist" \
+      "$data/staging/dist-target/release/pengvin-dist"; do
+      if [[ -x $candidate ]]; then
+        dist_bin=$candidate
+        return 0
+      fi
+    done
+    if command -v cargo >/dev/null 2>&1; then
+      step "Preparing the installer"
+      mkdir -p "$data/staging"
+      (cd "$script_dir" && CARGO_TARGET_DIR="$data/staging/dist-target" cargo build --release --locked -p pengvin-dist) >&2 ||
+        stop "Could not prepare the installer." 40
+      dist_bin=$data/staging/dist-target/release/pengvin-dist
+      return 0
     fi
-  done
-  rad_shown=rad
-  [[ $rad -ef $1 ]] || rad_shown=$rad
-  [[ $rad_shown != "$HOME"/* ]] || rad_shown="~${rad_shown#"$HOME"}"
+  fi
+  stop "Run the PengVIn installer or start ./install.sh from the PengVIn folder."
 }
 
 require_build_tools() {
@@ -134,13 +194,7 @@ require_build_tools() {
   fi
 }
 
-start_node() {
-  [[ $sources == false && $started == false ]] || return 1
-  started=true
-  setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1 9>&-
-}
-
-# A developer's own host instead of Radicle: its main and unstable branches are kept in a bare mirror, unsigned.
+# A developer's own host instead of signed BitTorrent releases: main and unstable are kept in a bare mirror, unsigned.
 sync_mirror() {
   progress sync
   [[ -d $store ]] || git init -q --bare "$store" || stop "Cannot create $store" 30
@@ -167,120 +221,24 @@ sync_mirror() {
   done
 }
 
-fetch_signed_http() {
-  local url=$1 prefix=refs/namespaces/$delegate/refs tip parent release_id identity
-  git init -q --bare --initial-branch=main --template= "$store" || return 1
-  LC_ALL=C timeout --foreground -k 3 1200 git -C "$store" -c credential.helper= -c fetch.fsckObjects=true \
-    -c http.lowSpeedLimit=512 -c http.lowSpeedTime=20 fetch --progress --no-tags --no-write-fetch-head \
-    --no-recurse-submodules --no-auto-maintenance "$url" "+$prefix/*:$prefix/*" || return 1
-  tip=$(git -C "$store" rev-parse --verify "$prefix/rad/sigrefs^{commit}") || return 1
-  git -C "$store" cat-file blob "$tip:refs" >"$mirror/refs" &&
-    git -C "$store" cat-file blob "$tip:signature" >"$mirror/signature" &&
-    openssl pkeyutl -verify -pubin -rawin -inkey "$mirror/delegate.pem" -sigfile "$mirror/signature" -in "$mirror/refs" || return 1
-  [[ $(awk '$2 == "refs/rad/root" {print $1}' "$mirror/refs") == d46a0e37432b76d7589eca41e84a4f349a6ab68d ]] || return 1
-  parent=$(awk '$2 == "refs/rad/sigrefs-parent" {print $1}' "$mirror/refs")
-  [[ $parent =~ ^[0-9a-f]{40}$ && $parent == "$(git -C "$store" rev-parse "$tip^")" ]] || return 1
-  git -C "$store" for-each-ref --format='%(objectname) %(refname:strip=3)' "$prefix/" | \
-    awk '$2 != "refs/rad/sigrefs"' | sort >"$mirror/actual" || return 1
-  awk '$2 != "refs/rad/sigrefs-parent"' "$mirror/refs" | sort >"$mirror/signed" || return 1
-  cmp -s "$mirror/signed" "$mirror/actual" || return 1
-  release_id=$(git -C "$store" rev-parse --verify "$prefix/heads/main^{commit}") || return 1
-  identity=$(git -C "$store" rev-parse --verify "$prefix/rad/id^{commit}") || return 1
-  git -C "$store" merge-base --is-ancestor "$stable_base" "$release_id" &&
-    git -C "$store" update-ref refs/heads/main "$release_id" &&
-    git -C "$store" update-ref refs/rad/id "$identity" || return 1
-  signed=$tip
-}
-
-sync_installer() {
-  local server seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP peers=()
-  stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
-  if [[ ! -d $store ]]; then
-    timeout --foreground 20 "$rad" seed --no-fetch --scope followed "rad:$rid" >&2 || :
-  fi
-  if timeout --foreground 4 "$rad" node connect --timeout 3s "$seed@seed.pengvin.dev:8776" 2>/dev/null | grep '^✓' >/dev/null; then
-    peers=(--seed "$seed")
-  fi
-  if timeout --foreground -k 3 45 "$rad" sync --fetch --replicas 1 --max-replicas 3 "${peers[@]}" --timeout 30s --signed-refs-feature-level parent "rad:$rid" >&2 &&
-    [[ -d $store ]] && (read_signed && revision main >/dev/null); then
-    return
-  fi
-  if [[ -d $store ]] && (read_signed && revision main >/dev/null); then
-    progress cached
-    return
-  fi
-  progress https
-  rad_store=$store
-  mirror=$(mktemp -d "${rad_store%/*}/../.pengvin.XXXXXXXX")
-  trap "$(printf 'rm -rf -- %q' "$mirror")" EXIT
-  printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=' '-----END PUBLIC KEY-----' >"$mirror/delegate.pem"
-  for server in iris.radicle.network seed.radicle.garden seed.pipapo.org; do
-    store=$mirror/$server
-    step "Fetching signed source from $server"
-    if fetch_signed_http "https://$server/$rid.git"; then return; fi
-  done
-  stop "No Radicle node supplied a verified release. Check your connection and try again." 20
-}
-
 sync_release() {
   if [[ -n $host ]]; then sync_mirror; return; fi
-  progress sync
-  if [[ $installer == true ]]; then sync_installer; return; fi
-  # A node that was offline works through the network's backlog first, and answers nothing until it is done.
-  # A stopped node refuses at once.
-  local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
-  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
-  if [[ $sources == true ]]; then
-    limit=45 give_up=0 peers=(--max-replicas 3)
-  elif [[ ${1:-} == retry ]]; then
-    limit=15 give_up=0 peers=(--max-replicas 3)
-  fi
-  until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
-    if ((SECONDS - asked < 5)); then
-      start_node || stop "Start Radicle with '$rad_shown node start'."
-      continue
-    fi
-    ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
-  done
-  if [[ ! -d $store ]]; then
-    [[ $sources == false ]] || return 0
-    until asked=$SECONDS; "$rad" seed --no-fetch --scope followed "rad:$rid" >&2; do
-      ((SECONDS - asked >= 5)) || stop "Could not add PengVIn to Radicle." 20
-      ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
-    done
-  fi
-  if [[ ${1:-} != retry && $nid != "$seed" ]] &&
-    connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
-    [[ $connection == ✓* ]]; then
-    peers=(--seed "$seed")
-  fi
-  # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
-  # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
-    peers=()
-    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
-    sleep 3
-  done
-}
-
-read_signed() {
-  [[ -z $host && -z $mirror ]] || return 0
-  signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
-    [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
+  local -a dist_args=()
+  [[ -z $report ]] || dist_args+=(--progress)
+  [[ $installer != true ]] || dist_args+=(--installer)
+  [[ $mode != --check ]] || dist_args+=(--quiet)
+  "$dist_bin" dist sync "${dist_args[@]}" || exit 20
 }
 
 revision() {
-  local commit base=$stable_base
-  if [[ $1 == unstable ]]; then base=$unstable_base; fi
   if [[ -n $host ]]; then
-    commit=$(git -C "$store" rev-parse --verify -q "refs/heads/$1^{commit}") || return 20
-  else
-    commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
-      [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
+    git -C "$store" rev-parse --verify -q "refs/heads/$1^{commit}" || return 20
+    return 0
   fi
-  # Another host's history need not share Radicle's signed releases.
-  [[ -n $host ]] || git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
-  echo "$commit"
+  local -a verify_args=()
+  [[ $1 != unstable ]] || verify_args+=(--unstable)
+  [[ $installer != true ]] || verify_args+=(--installer)
+  "$dist_bin" dist verify "${verify_args[@]}" 2>/dev/null || return 20
 }
 
 check_revision() {
@@ -294,8 +252,7 @@ check_revision() {
   for attempt in first retry; do
     if [[ $attempt == retry ]]; then
       [[ $sources == false && $synced == true ]] || break
-      sync_release retry
-      read_signed
+      sync_release
     fi
     release=$(revision "$branch") || continue
     if [[ -z $previous ]] || git -C "$store" merge-base --is-ancestor "$previous" "$release" 2>/dev/null; then
@@ -326,13 +283,8 @@ prepare_source() {
 
 fetch_commit() {
   git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
-  if [[ -n $host || -n $mirror ]]; then
-    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head "$store" "$1" ||
-      stop "Could not read the source from ${host:-Radicle}." 20
-    return
-  fi
-  git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
-    "rad://$rid/$delegate" "$1" || stop "Could not read the signed source from Radicle." 20
+  git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head "$store" "$1" ||
+    stop "Could not read the downloaded files." 20
 }
 
 fetch_source() {
@@ -342,7 +294,7 @@ fetch_source() {
   [[ -z $host ]] || return 0
   local head other channel=main
   head=$(installed_commit) || return 0
-  # A build installed from another host need not be in Radicle's history: the release replaces it.
+  # A build installed from another host need not be in the signed history: the release replaces it.
   [[ -z $(git -C "$src" for-each-ref --points-at "$head" refs/pengvin-host/) ]] || return 0
   if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
     return
@@ -391,8 +343,9 @@ install_release() {
   local kept current=$data/current code=0 previous= legacy=false
   kept=$(readlink "$current") || kept=
   rm -rf -- "$build"
-  git clone -q --local --no-checkout "$src" "$build" && git -C "$build" checkout -q --detach "$release" ||
-    stop "Cannot check out the signed source." 30
+  git clone -q --local --no-checkout --branch "$branch" "$store" "$build" &&
+    git -C "$build" checkout -q --detach "$release" ||
+    stop "Could not prepare the downloaded files." 30
   require_build_tools
   [[ $clean == false ]] || clean_builds
   if [[ -f $build/scripts/install-release.sh ]]; then
@@ -524,15 +477,16 @@ installed_commit() {
 }
 
 record_channel() {
-  local folder
+  local folder channel=$branch
   folder=$(readlink -f "$data/current") || return 0
-  printf '%s %s\n' "$branch" "$release" >"$folder/.channel" && mv -f "$folder/.channel" "$folder/channel" || :
+  [[ -z $host || $branch != main ]] || channel=host
+  printf '%s %s\n' "$channel" "$release" >"$folder/.channel" && mv -f "$folder/.channel" "$folder/channel" || :
 }
 
 installed() {
   local current
   current=$(readlink -f "$data/current") || return 1
-  [[ -x $pengvin && ${current##*/} == "${release:0:12}-"* ]]
+  [[ -x $pengvin && -s $pengvin && ${current##*/} == "${release:0:12}-"* ]]
 }
 
 main() {
@@ -542,8 +496,8 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
-  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin installer=false mirror= rad_store=
+  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store previous
+  local clean=false host= fetch=git refs=refs/pengvin installer=false dist_bin= checkout_dir=
   local args=("$@") boxed=false
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -557,6 +511,8 @@ main() {
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
+      --dist-bin=*) dist_bin=${option#*=}; [[ -n $dist_bin ]] || stop "Invalid distribution helper path." ;;
+      --checkout=*) checkout_dir=${option#*=}; [[ -n $checkout_dir ]] || stop "Invalid checkout path." ;;
       --host=*)
         host=${option#*=}
         [[ $host =~ ^[A-Za-z0-9/] && $host != *[[:space:]]* ]] || stop "Invalid update address."
@@ -570,15 +526,14 @@ main() {
     esac
   done
   if [[ $installer == true ]]; then
-    [[ $mode == --update && -z $host && -z $restore && $branch == main ]] || stop "The installer requires the signed stable channel."
+    [[ $mode == --update && -z $host && -z $restore && $branch == main ]] || stop "The installer only supports Stable."
   fi
-  typed=$(command -v rad) || typed=
-  PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+  PATH=${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
   if [[ $mode != --check ]] && box_needed; then
     enter_box "${args[@]}"
   fi
   if [[ $mode != --check ]] && own_box; then
-    PATH=${RAD_HOME:-$HOME/.radicle}/bin:/usr/local/bin:/usr/bin:${CARGO_HOME:-$HOME/.cargo}/bin
+    PATH=/usr/local/bin:/usr/bin:${CARGO_HOME:-$HOME/.cargo}/bin
     unset CC CXX CPATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH LIBRARY_PATH LD_LIBRARY_PATH
     box_tools
     boxed=true
@@ -590,8 +545,8 @@ main() {
     # Each host has its own mirror, so switching hosts never answers with another host's release.
     store=$data/mirrors/$(printf %s "$host" | git hash-object --stdin) refs=refs/pengvin-host
   else
-    find_radicle "$typed"
-    store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
+    resolve_dist_bin
+    store=$data/mirrors/dist
   fi
   if [[ $mode != --check ]]; then
     mkdir -p "$data/staging"
@@ -601,13 +556,13 @@ main() {
       mv -T "$src/target" "$target" 2>/dev/null || :
     fi
   fi
-  [[ $mode != install ]] || step "Looking for the latest signed release"
-  if [[ $refresh == true || $mode == --update && -z $restore || $mode == install && ! -d $store ]]; then
+  [[ $mode != install ]] || step "Checking for updates"
+  if [[ $refresh == true || $mode == --update && -z $restore ]] ||
+    { [[ $mode == install ]] && { [[ ! -d $store ]] || ! revision "$branch" >/dev/null 2>&1; }; }; then
     sync_release
     synced=true
   fi
   [[ -d $store ]] || stop "Check for updates to download PengVIn." 20
-  read_signed
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"
     for branch in main unstable; do
@@ -632,16 +587,11 @@ main() {
       stop "That build is not in the $branch history." 30
     release=$restore
   fi
-  if [[ -n $rad_store && ! -e $rad_store && ! -L $rad_store ]]; then
-    mv -nT "$store" "$rad_store" || stop "Cannot save PengVIn in Radicle." 30
-  fi
   save_revision
-  if ! installed; then
+  if ! installed || ! "$pengvin" --version >/dev/null; then
     install_release
   elif [[ $installer == true || $boxed == true && $mode == install ]]; then
-    if ! "$pengvin" --version >/dev/null; then
-      install_release
-    elif [[ $boxed == true || ! -f ${data%/*}/applications/pengvin.desktop ]]; then
+    if [[ $boxed == true || ! -f ${data%/*}/applications/pengvin.desktop ]]; then
       progress install
       "$pengvin" install || stop "Installation failed." 40
     fi

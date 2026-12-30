@@ -101,11 +101,14 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
     #[cfg(feature = "launcher")]
     Install(install::Args),
-    #[command(about = "Build and install the latest signed source from Radicle.")]
+    #[command(about = "Install the latest version of PengVIn.")]
     #[command(after_help = "\
 Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
     #[cfg(feature = "launcher")]
     Update,
+    #[command(about = "Manage PengVIn releases.")]
+    #[cfg(feature = "launcher")]
+    Dist(pengvin_dist::cli::Cli),
     /// What a run recorded with --profiling: with no command, the recordings there are.
     #[cfg(feature = "profiling")]
     Profiling(profiling::Cli),
@@ -254,6 +257,19 @@ fn main() -> ExitCode {
         let offline = offline.is_some_and(|o| o == pengvin_linux::programs::OFFLINE);
         pengvin_linux::programs::serve(offline);
     }
+    #[cfg(feature = "launcher")]
+    if std::env::args_os().nth(1).is_some_and(|command| command == "dist") {
+        let Command::Dist(cli) = Cli::parse().command else {
+            unreachable!();
+        };
+        return match pengvin_dist::cli::run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("pengvin dist: {error:#}");
+                ExitCode::from(20)
+            }
+        };
+    }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
     #[cfg(feature = "launcher")]
@@ -367,6 +383,8 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 fn dispatch(command: Command) -> Result<ExitCode> {
     match &command {
         Command::Title { .. } | Command::Step { .. } | Command::FgReplay(_) => {}
+        #[cfg(feature = "launcher")]
+        Command::Dist(_) => {}
         #[cfg(feature = "frame-work")]
         Command::FrameWork(_) => {}
         _ => { crate::logging::start_writer(); }
@@ -444,6 +462,16 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
                 });
             return Ok(installed(updated));
+        }
+        #[cfg(feature = "launcher")]
+        Command::Dist(cli) => {
+            return Ok(match pengvin_dist::cli::run(cli) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("pengvin dist: {error:#}");
+                    ExitCode::from(20)
+                }
+            });
         }
         #[cfg(feature = "profiling")]
         Command::Profiling(cli) => return profiling::run(cli),

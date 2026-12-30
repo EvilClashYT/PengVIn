@@ -11,7 +11,10 @@ use crate::run::failure::{At, Failure};
 #[serde(default)]
 struct Stored {
     notify_updates: bool,
+    #[serde(default)]
     auto_update: bool,
+    /// Opt-in: share downloaded signed release bundles over BitTorrent while the launcher stays open.
+    seed_releases: bool,
     /// The release commit whose last automatic update failed to install or open; skipped until a newer one is offered.
     auto_update_failed: Option<String>,
     update_channel: Channel,
@@ -54,7 +57,8 @@ impl Default for Stored {
     fn default() -> Self {
         Self {
             notify_updates: true,
-            auto_update: false,
+            auto_update: true,
+            seed_releases: false,
             auto_update_failed: None,
             update_channel: Channel::Stable,
             theme: String::new(),
@@ -273,6 +277,14 @@ impl Preferences {
 
     pub fn set_notify_updates(&mut self, enabled: bool) -> Result<(), Failure> {
         self.update(|stored| stored.notify_updates = enabled)
+    }
+
+    pub fn seed_releases(&self) -> bool {
+        self.stored.seed_releases
+    }
+
+    pub fn set_seed_releases(&mut self, enabled: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_releases = enabled)
     }
 
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), Failure> {

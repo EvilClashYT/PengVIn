@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::env;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -40,19 +39,16 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 fn setup(check: bool) -> Command {
     let mut cmd = command("/bin/bash");
     let mode = if check { "check" } else { "install" };
+    let dist_bin = env::current_exe().unwrap_or_default();
     cmd.args(["-c", SETUP, "setup.sh", mode, INSTALL, TOOLCHAIN]);
+    cmd.arg(dist_bin);
     cmd
 }
 
 fn open() -> io::Result<()> {
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
-    let exe = data.join("PengVIn/current/pengvin");
-    let entry = std::fs::read_to_string(data.join("applications/pengvin.desktop"))?;
+    let data = pengvin_dist::paths::data_home();
+    let exe = data.join("current/pengvin");
+    let entry = std::fs::read_to_string(data.with_file_name("applications").join("pengvin.desktop"))?;
     let mut cmd = if entry
         .lines()
         .any(|l| l.starts_with("Exec=") && l.contains("distrobox"))
@@ -88,7 +84,6 @@ fn progress(ui: &Installer, event: &str) {
             stage(ui, 1, en("Checking packages"));
         }
         "warning" => ui.set_warning(text.into()),
-        "existing" => ui.set_existing(true),
         "command" => ui.set_command(value.into()),
         "packages" => {
             ui.set_packages(text.into());
@@ -104,15 +99,14 @@ fn progress(ui: &Installer, event: &str) {
             ui.set_rust(text.into());
             ui.set_rust_value(filler.into());
         }
-        "radicle" => stage(ui, 3, en("Checking the local node")),
-        "sync" => stage(ui, 4, en("Fetching from Radicle")),
-        "https" => stage(ui, 4, en("Fetching over HTTPS")),
-        "cached" => stage(ui, 4, en("Checking the local copy")),
-        "verify" => stage(ui, 4, en("Checking the signed source")),
-        "build" => stage(ui, 5, en("Preparing the build")),
+        "sync" => stage(ui, 3, en("Finding the latest release")),
+        "download" => stage(ui, 3, ""),
+        "cached" => stage(ui, 3, en("Checking the local copy")),
+        "verify" => stage(ui, 3, en("Checking files")),
+        "build" => stage(ui, 4, en("Preparing the build")),
         "install" | "confirm" => {
             ui.set_can_stop(false);
-            stage(ui, 5, en("Installing the launcher"));
+            stage(ui, 4, en("Installing the launcher"));
         }
         "error" => {
             ui.set_failure(text.into());
@@ -141,10 +135,10 @@ fn log_line(ui: &Installer, raw: &[u8], log: &mut String) {
     if text.is_empty() {
         return;
     }
-    if ui.get_step() == 4 {
+    if ui.get_step() == 3 {
         for (prefix, detail) in [
-            ("Receiving objects:", en("Fetching over HTTPS")),
-            ("Resolving deltas:", en("Unpacking source")),
+            ("Receiving objects:", ""),
+            ("Resolving deltas:", en("Unpacking files")),
         ] {
             if let Some((percent, rest)) = text.strip_prefix(prefix).and_then(|s| s.split_once('%'))
             {
@@ -160,7 +154,7 @@ fn log_line(ui: &Installer, raw: &[u8], log: &mut String) {
                 ui.set_speed(speed.into());
             }
         }
-    } else if ui.get_step() == 5 && text.starts_with("Compiling ") {
+    } else if ui.get_step() == 4 && text.starts_with("Compiling ") {
         if let Some(name) = text.split_whitespace().nth(1) {
             ui.set_detail(en("Compiling {name}").into());
             ui.set_detail_value(name.into());
@@ -289,7 +283,7 @@ impl Run {
         } else if self.check {
             ui.set_state(State::Ready);
         } else {
-            ui.set_step(6);
+            ui.set_step(5);
             ui.set_state(State::Installed);
         }
         Ok(true)
@@ -321,7 +315,6 @@ impl Controller {
         ui.set_elapsed("0:00".into());
         ui.set_show_log(!check);
         ui.set_can_stop(false);
-        ui.set_existing(false);
         ui.set_rust("".into());
         ui.set_rust_value("".into());
         ui.set_packages("".into());
@@ -372,17 +365,6 @@ impl Controller {
     }
 }
 
-// COMMIT: the commit the installer is built from, written by build.rs.
-include!(concat!(env!("OUT_DIR"), "/commit.rs"));
-
-/// The release and the commit the installer is built from, as `v0.3.1 · 2fcd3478`; the release alone without a commit.
-fn version() -> String {
-    match COMMIT {
-        "" => format!("v{}", env!("CARGO_PKG_VERSION")),
-        commit => format!("v{} · {commit}", env!("CARGO_PKG_VERSION")),
-    }
-}
-
 /// Shows the window in the desktop's language, and in another one picked from the title bar.
 fn languages(ui: &Installer) {
     let languages = locale::languages();
@@ -408,21 +390,40 @@ fn languages(ui: &Installer) {
     ui.on_pick_language(choose);
 }
 
+#[derive(clap::Parser)]
+#[command(name = "pengvin-installer dist")]
+struct DistCli {
+    #[command(flatten)]
+    cli: pengvin_dist::cli::Cli,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
+        None if pengvin_dist::paths::latest_record_path().is_file() && open().is_ok() => return Ok(()),
         None | Some("install") => {}
+        Some("dist") => {
+            use clap::Parser;
+            let parsed = DistCli::parse_from(
+                std::iter::once(std::ffi::OsString::from("pengvin-installer dist"))
+                    .chain(env::args_os().skip(2)),
+            );
+            if let Err(error) = pengvin_dist::cli::run(parsed.cli) {
+                eprintln!("pengvin-installer dist: {error:#}");
+                std::process::exit(20);
+            }
+            return Ok(());
+        }
         Some("--check") => std::process::exit(setup(true).status()?.code().unwrap_or(1)),
         Some("--version") => {
-            println!("PengVIn Installer {}", version());
+            println!("PengVIn Installer v{}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {
-            eprintln!("Usage: PengVIn-Installer-x86_64.AppImage [--check | --version]");
+            eprintln!("Usage: PengVIn.AppImage [install | --check | --version | dist <command>]");
             std::process::exit(2);
         }
     }
     let ui = Installer::new()?;
-    ui.set_version(version().into());
     languages(&ui);
     ui.on_minimize_requested(window::minimize(ui.as_weak()));
     let controller = Rc::new(Controller::default());
@@ -478,6 +479,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CloseRequestResponse::HideWindow
     });
     controller.begin(&ui, true);
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::ZERO, move || {
+        if let Some(ui) = weak.upgrade() {
+            window::fit_monitor(&ui);
+        }
+    });
     if let Err(error) = ui.run() {
         if controller.approved.get() || env::var_os("SLINT_BACKEND").is_some() {
             return Err(error.into());
