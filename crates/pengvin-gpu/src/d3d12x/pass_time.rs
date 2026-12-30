@@ -127,7 +127,7 @@ struct Tag {
     path: u8,
 }
 
-const PATHS: [&str; 10] = ["all", "draw", "mesh", "stream", "dispatch", "native", "merged", "grid", "materials", "held"];
+const PATHS: [&str; 9] = ["all", "draw", "mesh", "stream", "dispatch", "native", "merged", "grid", "materials"];
 
 static SELECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static ENTRIES: [AtomicU64; PATHS.len()] = [const { AtomicU64::new(0) }; PATHS.len()];
@@ -510,7 +510,6 @@ fn time_planned(cmd: VkCommandBuffer, kind: Kind, program: u32) {
 pub(super) enum Group {
     Grid = 7,
     Materials = 8,
-    Held = 9,
 }
 
 #[inline]

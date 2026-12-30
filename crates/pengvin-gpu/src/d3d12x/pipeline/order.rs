@@ -28,7 +28,7 @@ impl Worth {
     const FIRST: u32 = 512;
 
     fn now(&self) -> bool {
-        self.rest.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rest| rest.checked_sub(1)).is_err()
+        self.rest.try_update(Ordering::Relaxed, Ordering::Relaxed, |rest| rest.checked_sub(1)).is_err()
     }
 
     pub(in crate::d3d12x) fn windows(&self) -> u32 {

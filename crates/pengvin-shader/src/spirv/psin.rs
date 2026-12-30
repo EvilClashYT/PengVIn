@@ -184,13 +184,6 @@ pub(crate) struct Linked {
     pub half_splits: BTreeMap<(u8, u8), [u32; 2]>,
 }
 
-impl Linked {
-    pub fn end(&self) -> u32 {
-        let pairs = self.halves.values().chain(self.half_splits.values()).flatten();
-        pairs.chain(self.splits.values()).fold(self.prim_at + self.prims, |end, &at| end.max(at + 1))
-    }
-}
-
 fn param_of(c: u32, attr: usize) -> Option<u8> {
     let o = c & PS_INPUT_OFFSET;
     (o & PS_INPUT_DEFAULT == 0).then_some(o as u8).or(u8::try_from(attr).ok())

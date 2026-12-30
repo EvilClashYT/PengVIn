@@ -171,7 +171,6 @@ impl<'a> Parts<'a> {
 }
 
 struct Buffer {
-    pool: VkCommandPool,
     cmd: VkCommandBuffer,
     family: u32,
 }
@@ -350,7 +349,7 @@ impl Drop for Lease {
 fn buffer(vk: &VkBackend, family: u32) -> Option<Buffer> {
     let pool = vk.create_family_pool(family)?;
     match vk.allocate_command_buffer(pool, false) {
-        Some(cmd) => Some(Buffer { pool, cmd, family }),
+        Some(cmd) => Some(Buffer { cmd, family }),
         None => {
             vk.destroy_command_pool(pool);
             None

@@ -1347,7 +1347,7 @@ fn units(f: &Func) -> (Vec<(u32, u32)>, u32) {
                 let count = match inst.ty {
                     Ty::None | Ty::Bool => 0,
                     Ty::U32 | Ty::F32 | Ty::Half => 1,
-                    Ty::U64 | Ty::F64 => 2,
+                    Ty::U64 => 2,
                     Ty::Words(n) | Ty::Floats(n) => u32::from(n),
                 };
                 next += count;

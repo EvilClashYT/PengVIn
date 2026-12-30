@@ -69,7 +69,6 @@ pub(super) enum Takes {
     Number,
     Word,
     Long,
-    Flag,
     WordOrNone,
     FlagOrNone,
     Data,
