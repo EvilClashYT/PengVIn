@@ -4,3 +4,4 @@
 *.ps1 text eol=crlf
 patches/nvidia/*.patch whitespace=-space-before-tab
 patches/mesa.patch whitespace=-space-before-tab
+PengVIn.torrent binary
