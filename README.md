@@ -26,7 +26,7 @@ NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 ca
 
 ## Install
 
-[Download for Linux](https://oak.radicle.garden/raw/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/6a40d96c5f27d217db3d8c8c889c7b5cd02bbd92/PengVIn.torrent)
+[Download for Linux](https://radicle.jobby.work/raw/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/6a40d96c5f27d217db3d8c8c889c7b5cd02bbd92/PengVIn.torrent)
 
 Open the torrent, then open `PengVIn.AppImage` when the download finishes.
 
