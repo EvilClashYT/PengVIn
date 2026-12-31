@@ -15,13 +15,11 @@
 
 Windows is not and will not be supported.
 
-NVIDIA is a preview on Nightly, for GTX 16, RTX 20, RTX 30, RTX 40 and RTX 50 cards. It is not ready to play: it can freeze or restart the whole PC.
-
-
 ## Requirements
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
+- NVIDIA, GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50. Only on Nightly for now.
 
 ## Install
 
@@ -39,9 +37,9 @@ From a local checkout, run `./install.sh` instead.
 
 ## DLSSNR-AMD
 
-PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
+PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. Nightly also supports RDNA 3 desktop cards. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
 
-In **Graphics Components → Neural rendering**, click **Install**. It downloads NVIDIA's `nvngx_dlssnr.dll` 310.9.16 from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo/releases/tag/dlssnr-310.9.16-nvidia) and checks it against a known SHA-256. **Choose file…** uses your own copy instead (310.9.16 or 310.8.0), or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3.
+In **Graphics Components → Neural rendering**, click **Install**. It downloads NVIDIA's `nvngx_dlssnr.dll` 310.9.16 from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo/releases/tag/dlssnr-310.9.16-nvidia) and checks it against a known SHA-256. **Choose file…** uses your own copy instead (310.9.16 or 310.8.0), or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3; for an RDNA 3 card also `patch` and glslang 15 or newer.
 
 ```sh
 pengvin setup dlssnr
@@ -55,6 +53,7 @@ You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of
 - 2SHY
 - AnitaNothahit
 - Arisechikun
+- BigMac
 - Boobaloo
 - Cadyx
 - cbd
@@ -66,19 +65,23 @@ You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of
 - Dazd
 - deadkid14
 - Dot
-- ę
 - eryk (larp)
+- Evil-Emps
 - Exo
 - FLOPPY
 - Florens
 - Freaknd
+- freaky
 - Fufunatorious
 - goldfishdev
 - Hellbound
 - HeroOfOlympus
 - Hufflez
 - igotinfected
+- Its-J
+- Kasper
 - Keldix
+- Kix
 - Kroete
 - ligmaballs
 - lobomfz
@@ -87,6 +90,8 @@ You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of
 - Noranumi
 - owlw
 - P@bc
+- packofmilk
+- PassiverMenis
 - post
 - Raptorbk45
 - Rollins
@@ -94,13 +99,21 @@ You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of
 - Semog
 - SenNerd
 - Smimo
+- songbrd
 - tav5c
+- TheAndyyManCan
+- tupacfan04
 - umceko
 - v.v
 - Valak
 - VC12
 - volcie
+- Yasir
+- Zaphod B.
 - zocram
+- ZOLDYCK1997
+- zzd
+- 私
 
 ## Extra credits
 
