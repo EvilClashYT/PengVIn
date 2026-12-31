@@ -8,6 +8,8 @@ import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoi
 export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { LogPane } from "log.slint";
+import { NewYear, NewYearFrame, NewYearScene, NewYearCountdown, NewYearShow } from "new-year.slint";
+export { NewYear, NewYearFrame }
 import { FramedWindow, TitleBar, WindowAction } from "window.slint";
 import { Replay, ReplayArg, ReplayFigure, ReplayMetric, ReplayScene } from "replay.slint";
 export { Replay, ReplayArg, ReplayFigure, ReplayMetric, ReplayScene }
@@ -111,6 +113,7 @@ export global App {
     out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home || root.page == Page.photos ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
+    out property <bool> title-running: root.activity == Activity.playing || root.activity == Activity.benchmarking;
     out property <bool> free: root.activity == Activity.idle && !Replay.busy && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
     // What earlier builds and old run logs take on disk, as "18.1 GB"; "" when there is nothing to remove.
     in property <string> space-builds;
@@ -522,6 +525,7 @@ export global App {
     callback set-language(int);
     callback set-snow(bool);
     callback set-christmas-splash(bool);
+    callback set-fireworks(bool);
     callback open-run-log();
     callback edit-setting(string);
 }
@@ -805,8 +809,8 @@ component Wordmark inherits Rectangle {
     height: self.size; width: self.size * 2166 / 577;
     preferred-width: self.width; preferred-height: self.height;
     Image {
-        // Under the Christmas wordmark, which fades over it: crossfading both would show the page through them.
-        width: parent.width; height: parent.height; opacity: Ink.festive >= 1 ? 0 : 1;
+        // Under the Christmas or New Year wordmark, which fades over it: crossfading both would show the page through them.
+        width: parent.width; height: parent.height; opacity: Ink.festive >= 1 || Ink.gala >= 1 ? 0 : 1;
         source: Ink.theme == Theme.light || (Ink.fade < 1 && Ink.from-theme == Theme.light) ? @image-url("../assets/pengvin-wordmark-ink.svg") : @image-url("../assets/brand/wordmark-pengvin.svg");
         image-fit: contain; accessible-role: AccessibleRole.none;
     }
@@ -814,6 +818,12 @@ component Wordmark inherits Rectangle {
     if Ink.festive > 0: Image {
         width: parent.width; height: parent.height; opacity: Ink.festive;
         source: @image-url("../assets/brand/wordmark-pengvin-xmas.svg");
+        image-fit: contain; accessible-role: AccessibleRole.none;
+    }
+    // New Year: the V and the I turn gold.
+    if Ink.gala > 0: Image {
+        width: parent.width; height: parent.height; opacity: Ink.gala;
+        source: @image-url("../assets/brand/wordmark-pengvin-new-year.svg");
         image-fit: contain; accessible-role: AccessibleRole.none;
     }
 }
@@ -1525,6 +1535,7 @@ component HomePage inherits Rectangle {
             // bands, then the penguin on it. The sun rises into place first in the opening.
             Rectangle {
                 y: (1 - root.sun) * Motion.intro-rise; width: parent.width; height: parent.height;
+                visible: Ink.gala < 1;
                 Image {
                     x: scene.art-x; y: scene.art-y; width: scene.art-width; height: scene.art-height;
                     // The moon keeps the sun's outline, so the horizon and the wash fit either.
@@ -1564,6 +1575,7 @@ component HomePage inherits Rectangle {
                 x: self.from * (1 - root.bands); width: bands.width - self.x;
                 y: 0; height: parent.height;
                 clip: true;
+                visible: Ink.gala < 1;
                 bands := Path {
                     property <float> x0: 480 - scene.art-x / scene.art-width * 1860;
                     // The sun's circle, fitted to the lockup's outline to within two units.
@@ -1619,6 +1631,8 @@ component HomePage inherits Rectangle {
                 background: Ink.page;
                 opacity: 1 - root.sun;
             }
+            // New Year: its own scene in place of the sun and its horizon.
+            if Ink.gala > 0: NewYearScene { width: parent.width; height: parent.height; opacity: root.sun * Ink.gala; }
             // The penguin lands on the sun a moment later: it drops a few pixels into place, grows to full size from
             // its feet and fades in, as one image.
             Image {
@@ -1628,7 +1642,7 @@ component HomePage inherits Rectangle {
                 source: Ink.theme == Theme.light ? @image-url("../assets/pengvin-penguin-inverse.svg") : @image-url("../assets/brand/lockup-penguin.svg");
                 image-fit: contain;
                 // Under the penguin in the hat, which fades over it: crossfading both would show the sun through him.
-                opacity: root.penguin * root.enter * (Ink.festive >= 1 ? 0 : 1);
+                opacity: root.penguin * root.enter * (Ink.festive >= 1 || Ink.gala >= 1 ? 0 : 1);
                 transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
                 transform-origin: { x: self.width * 0.5, y: self.height };
                 accessible-role: AccessibleRole.none;
@@ -1644,14 +1658,37 @@ component HomePage inherits Rectangle {
                 transform-origin: { x: self.width * 0.5, y: self.height };
                 accessible-role: AccessibleRole.none;
             }
+            // New Year: the penguin in a top hat and a bow tie, in the same place. Its picture reaches 138 units higher for the
+            // hat and 35 lower for the feet, of the lockup's 1274.
+            if Ink.gala > 0: Image {
+                x: scene.art-x; y: scene.art-y - scene.art-height * 138 / 1274 - (1 - root.penguin) * Motion.intro-penguin-rise;
+                width: scene.art-width; height: scene.art-height * 1447 / 1274;
+                source: @image-url("../assets/brand/lockup-penguin-new-year.svg");
+                image-fit: contain;
+                opacity: root.penguin * root.enter * Ink.gala;
+                transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
+                transform-origin: { x: self.width * 0.5, y: self.height };
+                accessible-role: AccessibleRole.none;
+            }
             VerticalLayout {
                 x: Ink.page-padding;
                 y: max(Ink.space-4, round((scene.band-top - self.preferred-height - Ink.space-3) / 1px) * 1px);
                 width: min(480px, parent.width - Ink.page-padding * 2);
                 height: self.preferred-height;
                 spacing: 0px;
+                if Ink.gala > 0: Rise { t: root.words;
+                    VerticalLayout { padding-bottom: Ink.space-4;
+                        Text {
+                            text: Locale.fill(Locale.t("NEW YEAR / {year}"), "year", Ink.greeted-year);
+                            color: Ink.accent; opacity: Ink.gala; font-size: Ink.section-size; font-weight: Ink.semibold; letter-spacing: 4px;
+                        }
+                    }
+                }
                 Rise { t: root.words;
                     HorizontalLayout { alignment: start; Wordmark { accessible-role: AccessibleRole.none; } }
+                }
+                if Ink.gala > 0 && NewYear.countdown > 0: Rise { t: root.words;
+                    VerticalLayout { padding-top: Ink.space-5; HorizontalLayout { alignment: start; NewYearCountdown { opacity: Ink.gala; } } }
                 }
                 Rectangle { height: Ink.space-5; }
                 if App.preview != PreviewStage.none: Rise { t: root.actions; PreviewNote {} }
@@ -2293,16 +2330,25 @@ component SettingsPage inherits Rectangle {
                 Row { title: Locale.t("Language"); control-width: 360px;
                     Select { model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
                 }
-                Row { title: Locale.t("Theme"); control-width: 360px; divider: App.has-install || Ink.theme == Theme.christmas;
+                Row { title: Locale.t("Theme"); control-width: 440px; divider: App.has-install || Ink.theme == Theme.christmas || Ink.theme == Theme.new-year;
                     Segmented {
                         label: Locale.t("Theme");
-                        model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas")];
-                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : 0;
-                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : Theme.original); }
+                        model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas"), Locale.t("New Year")];
+                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : Ink.theme == Theme.new-year ? 4 : 0;
+                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : index == 4 ? Theme.new-year : Theme.original); }
                     }
                 }
                 if Ink.theme == Theme.christmas: Row { title: Locale.t("Falling snow");
                     HorizontalLayout { alignment: end; Toggle { checked: Ink.snow; label: Locale.t("Falling snow"); toggled(on) => { App.set-snow(on); } } }
+                }
+                if Ink.theme == Theme.new-year: Row { title: Locale.t("Moving fireworks"); help: Locale.t("On the home page. The midnight show still plays."); divider: !Ink.by-processor || App.has-install;
+                    HorizontalLayout { alignment: end; Toggle { checked: Ink.fireworks; label: Locale.t("Moving fireworks"); toggled(on) => { App.set-fireworks(on); } } }
+                }
+                if Ink.theme == Theme.new-year && !Ink.by-processor: Row { title: Locale.t("Midnight show"); help: Locale.t("Starts by itself at midnight on New Year’s Eve."); divider: true;
+                    HorizontalLayout { alignment: end; VerticalLayout { alignment: center; Action { label: Locale.t("Watch"); icon: "play"; enabled: App.free; activate => { NewYear.watch(); } } } }
+                }
+                if Ink.theme == Theme.new-year && !Ink.by-processor: Row { title: Locale.t("Show sound"); help: Locale.t("Music, the cannon and the fireworks of the midnight show."); divider: App.has-install;
+                    HorizontalLayout { alignment: end; Toggle { checked: NewYear.sound; label: Locale.t("Show sound"); toggled(on) => { NewYear.set-sound(on); } } }
                 }
                 if Ink.theme == Theme.christmas: Row { title: Locale.t("Christmas splash screen"); help: Locale.t("The title opens with the Christmas logo."); divider: App.has-install;
                     HorizontalLayout { alignment: end; Toggle { checked: Ink.christmas-splash; label: Locale.t("Christmas splash screen"); toggled(on) => { App.set-christmas-splash(on); } } }
@@ -2492,20 +2538,35 @@ component NavItem inherits Pressable {
     feedback: false; focus-ring: false;
     accessible-role: AccessibleRole.list-item; accessible-label: root.title; accessible-item-selected: root.selected;
     Rectangle {
-        border-radius: Ink.control-radius;
+        border-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
         background: !root.selected && root.hovered ? Ink.control : transparent;
         border-width: Ink.focus-visible && root.has-focus ? 2px : 0px; border-color: Ink.focus;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         HorizontalLayout {
-            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+            padding-left: Ink.rounded ? Ink.space-5 : Ink.space-3; padding-right: self.padding-left; spacing: Ink.rounded ? Ink.space-4 : Ink.space-3;
             VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.selected ? Ink.accent : Ink.muted; } }
             Text {
-                text: root.title; color: root.selected || root.hovered ? Ink.text : Ink.muted;
+                text: root.title; color: root.selected || root.hovered || Ink.rounded ? Ink.text : Ink.muted;
                 font-size: Ink.label-size; font-weight: root.selected ? Ink.semibold : Ink.medium;
                 vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                 animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
             }
-            if root.dot: VerticalLayout { alignment: center; Dot { colour: Ink.accent; width: 6px; height: 6px; border-radius: 3px; } }
+            if root.dot && !(Ink.rounded && root.selected): VerticalLayout { alignment: center; Dot { colour: Ink.accent; width: 6px; height: 6px; border-radius: 3px; } }
+        }
+    }
+}
+
+// The name over a group of entries in the Settings sidebar.
+component NavHeading inherits Rectangle {
+    in property <string> text;
+    HorizontalLayout {
+        padding-left: Ink.rounded ? Ink.space-2 : Ink.space-3; spacing: Ink.space-3;
+        Text {
+            text: root.text; color: Ink.rounded ? Ink.muted : Ink.disabled; font-size: Ink.rounded ? Ink.body-size : Ink.caption-size;
+            font-weight: Ink.semibold; vertical-alignment: center;
+        }
+        VerticalLayout { alignment: center; horizontal-stretch: 1;
+            Rectangle { height: 1px; background: Ink.rounded ? @linear-gradient(90deg, Ink.line 0%, Ink.line.transparentize(1) 100%) : transparent; }
         }
     }
 }
@@ -2544,18 +2605,20 @@ component SettingsNav inherits Rectangle {
         x: 0px; width: parent.width; height: root.pitch - 2px;
         y: root.game >= root.games ? root.dev-top + (root.game - root.games) * root.pitch
             : root.game >= 0 ? root.label + root.game * root.pitch : root.own-top + max(0, root.own) * root.pitch;
-        border-radius: Ink.control-radius;
+        border-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
         background: Ink.selected;
         animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-        Rectangle { x: 0px; y: Ink.space-2; width: 3px; height: parent.height - Ink.space-2 * 2; border-radius: 1.5px; background: Ink.accent; }
+        if !Ink.rounded: Rectangle { x: 0px; y: Ink.space-2; width: 3px; height: parent.height - Ink.space-2 * 2; border-radius: 1.5px; background: Ink.accent; }
+        if Ink.rounded: Rectangle { x: Ink.space-5 + (Ink.icon-size - self.width) / 2; width: 30px; height: 30px; border-radius: 15px; background: Ink.page.transparentize(0.55); }
+        if Ink.rounded: Dot { x: parent.width - self.width - Ink.space-4; y: (parent.height - self.height) / 2; colour: Ink.accent; width: 8px; height: 8px; border-radius: 4px; }
     }
-    Text { x: Ink.space-3; y: 0px; height: root.label; text: Locale.t("Title"); color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    NavHeading { x: 0px; y: 0px; width: parent.width; height: root.label; text: Locale.t("Title"); }
     if App.config-error != "": NavItem { x: 0px; y: root.label; width: parent.width; title: Locale.t("Configuration"); icon: "alert"; selected: root.settings && App.settings-section == 0;
         activate => { root.go(0); } }
     Rectangle {
         x: 0px; y: root.own-top + root.owns * root.pitch; width: parent.width; height: root.dev-block * root.dev-open;
         clip: true;
-        if root.devs > 0: Text { x: Ink.space-3; y: root.gap; height: root.label; text: Locale.t("Developer"); color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+        if root.devs > 0: NavHeading { x: 0px; y: root.gap; width: parent.width; height: root.label; text: Locale.t("Developer"); }
         for g[i] in App.config-error == "" ? App.groups : []: NavItem {
             x: 0px; y: root.gap + root.label + (i - root.games) * root.pitch; width: parent.width; visible: i >= root.games;
             title: Locale.t(g); selected: i == root.game;
@@ -2575,9 +2638,9 @@ component SettingsNav inherits Rectangle {
     Rectangle {
         x: 0px; y: root.switch-y; width: parent.width; height: root.pitch - 2px;
         HorizontalLayout {
-            padding-left: Ink.space-3; padding-right: Ink.space-2; spacing: Ink.space-3;
+            padding-left: Ink.rounded ? Ink.space-5 : Ink.space-3; padding-right: Ink.space-2; spacing: Ink.rounded ? Ink.space-4 : Ink.space-3;
             VerticalLayout { alignment: center; Glyph { name: "code"; colour: Ink.muted; } }
-            Text { text: Locale.t("Dev options"); color: Ink.muted; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            Text { text: Locale.t("Dev options"); color: Ink.rounded ? Ink.text : Ink.muted; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
             VerticalLayout { alignment: center; Toggle { checked: App.show-diagnostics && !root.closing; label: Locale.t("Dev options");
                 toggled(v) => {
                     if v { root.closing = false; collapse.running = false; App.toggle-diagnostics(true); }
@@ -2586,7 +2649,7 @@ component SettingsNav inherits Rectangle {
                 } } }
         }
     }
-    Text { x: Ink.space-3; y: root.own-top - root.label; height: root.label; text: "PengVIn"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    NavHeading { x: 0px; y: root.own-top - root.label; width: parent.width; height: root.label; text: "PengVIn"; }
     NavItem { x: 0px; y: root.own-top; width: parent.width; title: Locale.t("Profiles"); icon: "list"; selected: root.own == 0; activate => { Nav.go(Page.profiles); } }
     NavItem { x: 0px; y: root.own-top + root.pitch; width: parent.width; title: Locale.t("Appearance"); icon: "contrast"; selected: root.own == 1; activate => { root.go(1); } }
     NavItem { x: 0px; y: root.own-top + root.pitch * 2; width: parent.width; title: Locale.t("Import and export"); icon: "save"; selected: root.own == 2; activate => { root.go(2); } }
@@ -4006,6 +4069,7 @@ component SettingsShell inherits Rectangle {
             width: Nav.sidebar-width; padding-left: Ink.page-padding - Ink.space-2; padding-top: Ink.space-6; padding-bottom: Ink.space-5; spacing: Ink.space-3;
             TextField {
                 text <=> App.settings-query; placeholder: Locale.t("Search settings"); label: Locale.t("Search settings"); search: true;
+                corner-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
                 edited(text) => {
                     App.settings-section = 0;
                     if App.page != Page.settings { Nav.go(Page.settings); }
@@ -4016,11 +4080,13 @@ component SettingsShell inherits Rectangle {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
                 content-height: nav.height;
-                nav := SettingsNav { width: parent.width - 16px; }
+                nav := SettingsNav { x: Ink.rounded ? 0px : 8px; width: parent.width - (Ink.rounded ? Ink.space-5 : Ink.space-4); }
             }
         }
-        Rectangle {
-            horizontal-stretch: 1;
+        Rectangle { horizontal-stretch: 1; Rectangle {
+            // Well clear of the sidebar where the window has the room.
+            x: Ink.rounded ? clamp(parent.width - 800px, 0px, 30px) : 0px;
+            width: parent.width - self.x;
             if App.page == Page.settings: PageIn { SettingsPage {} }
             if App.page == Page.profiles: PageIn { ProfilesPage {} }
             if App.page == Page.logs: PageIn { LogsPage {} }
@@ -4031,7 +4097,7 @@ component SettingsShell inherits Rectangle {
                 back => { Nav.go(Page.settings); }
                 erased => { Reports.clear-draft(); }
             } }
-        }
+        } }
     }
 }
 
@@ -5107,7 +5173,9 @@ export component AppWindow inherits FramedWindow {
     // Each part's progress, 1 once the opening is over. On another page only the shell's fade counts.
     pure function part(run: float) -> float { root.intro-done ? 1 : root.intro-home ? run : root.shell-run }
     property <float> shell: root.intro-done ? 1 : root.intro-home ? 1 : root.shell-run;
-    property <bool> notices: !Privacy.blocked && App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
+    // Notices make way for the midnight show, so the bay stands where the show takes over from it.
+    property <bool> show-near: NewYear.showing || (Ink.gala > 0 && NewYear.countdown > 0 && NewYear.countdown <= 13);
+    property <bool> notices: !root.show-near && !Privacy.blocked && App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
     property <bool> notice-changed: root.notices && Privacy.changed && !Privacy.notice-hidden;
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
@@ -5151,10 +5219,11 @@ export component AppWindow inherits FramedWindow {
             if p >= 1 { self.running = false; }
         }
     }
-    // The Christmas clock: smooth enough for snow while it falls, slower when only the lights glow.
+    // The holiday clock: smooth enough for snow and fireworks, slower when only the Christmas lights glow. New Year moves
+    // on the home page alone.
     Timer {
-        interval: 50ms; running: Ink.festive > 0 && Ink.motion;
-        triggered => { Ink.clock += 0.05; }
+        interval: Ink.snow || Ink.gala > 0 ? 33ms : 50ms; running: (Ink.festive > 0 || (Ink.gala > 0 && Ink.fireworks && App.page == Page.home)) && Ink.motion && Ink.focused && !Ink.by-processor && !App.title-running;
+        triggered => { Ink.clock += self.interval / 1s; }
     }
     // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { blur.focus(); } } }
@@ -5223,7 +5292,7 @@ export component AppWindow inherits FramedWindow {
         }
         if App.card-warning != "": CardWarning { opacity: root.shell; }
         // The header's update button stands for it when it shows.
-        if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings
+        if !root.show-near && App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings
             && !(App.has-install && (App.update-offer != "" || App.restart-offered)): Banner {
             icon: "download"; tone: Ink.accent; title: App.unstable-updates ? Locale.t("Nightly update available") : Locale.t("Update available"); detail: Locale.fill(Locale.t("Build {build}"), "build", App.update-offer);
             if App.update-notes != "": VerticalLayout { alignment: center;
@@ -5363,6 +5432,7 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
     }
     if GraphicsHelp.active > 0 && Ink.active-popup == 0: ImpactCard {}
+    if NewYear.showing: NewYearShow { width: parent.width; height: parent.height; }
     // Holds the focus after a click on empty space; it takes no keys of its own.
     blur := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

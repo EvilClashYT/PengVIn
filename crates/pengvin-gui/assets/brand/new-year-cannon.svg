@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 300">
+<defs>
+<linearGradient id="brass" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#a66118"/><stop offset=".08" stop-color="#ffd375"/><stop offset=".19" stop-color="#fff4c4"/><stop offset=".34" stop-color="#fcc661"/><stop offset=".57" stop-color="#c27921"/><stop offset=".78" stop-color="#f7b947"/><stop offset=".93" stop-color="#a65710"/><stop offset="1" stop-color="#613014"/></linearGradient>
+<linearGradient id="enamel" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#04142e"/><stop offset=".08" stop-color="#2d5c96"/><stop offset=".24" stop-color="#4482c6"/><stop offset=".42" stop-color="#173c70"/><stop offset=".6" stop-color="#0a1f42"/><stop offset=".86" stop-color="#0b2a58"/><stop offset="1" stop-color="#04102a"/></linearGradient>
+</defs>
+<circle cx="604" cy="150" r="24" fill="url(#brass)"/><rect x="566" y="134" width="30" height="32" fill="url(#brass)"/>
+<path fill="url(#enamel)" d="M560 72Q582 150 560 228L70 212Q58 150 70 88z"/>
+<rect x="540" y="64" width="26" height="172" rx="8" fill="url(#brass)"/>
+<rect x="382" y="67" width="18" height="166" rx="8" fill="url(#brass)"/>
+<rect x="352" y="70" width="10" height="160" rx="5.0" fill="url(#brass)"/>
+<rect x="130" y="78" width="16" height="144" rx="8" fill="url(#brass)"/>
+<rect x="100" y="80" width="10" height="140" rx="5.0" fill="url(#brass)"/>
+<path fill="url(#brass)" d="M22 44Q60 74 92 80L92 220Q60 226 22 256z"/>
+<ellipse cx="22" cy="150" rx="20" ry="106" fill="url(#brass)"/><ellipse cx="18" cy="150" rx="14" ry="88" fill="#070c18"/>
+<circle cx="466" cy="150" r="60" fill="url(#brass)"/><circle cx="466" cy="150" r="50" fill="#0a2346"/><polygon fill="url(#brass)" points="516.0,150.0 479.9,155.7 487.2,171.2 471.7,163.9 466.0,200.0 460.3,163.9 444.8,171.2 452.1,155.7 416.0,150.0 452.1,144.3 444.8,128.8 460.3,136.1 466.0,100.0 471.7,136.1 487.2,128.8 479.9,144.3"/><circle cx="466" cy="150" r="7" fill="#fff4c4"/>
+<path fill="url(#brass)" d="M210 98h20L200 150l30 52h-20l-30 -52z"/>
+<path fill="url(#brass)" d="M262 98h20L252 150l30 52h-20l-30 -52z"/>
+<path fill="url(#brass)" d="M314 98h20L304 150l30 52h-20l-30 -52z"/>
+<path fill="#fff" opacity=".28" d="M100 96L540 82V90L100 103z"/>
+</svg>

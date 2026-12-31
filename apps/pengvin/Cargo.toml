@@ -35,6 +35,8 @@ object = { workspace = true, features = ["elf"] }
 rustix = { version = "1", features = ["fs"] }
 # A mod's README on the Mods page.
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+# The New Year show draws in the launcher's own OpenGL context.
+glow = { version = "0.18", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 clap.workspace = true
 walkdir.workspace = true
@@ -64,7 +66,7 @@ walkdir.workspace = true
 
 [features]
 default = ["launcher", "interpreted"]
-launcher = ["dep:pengvin-gui", "dep:pengvin-dist", "dep:pengvin-experiments", "dep:pulldown-cmark", "frame-work"]
+launcher = ["dep:pengvin-gui", "dep:pengvin-dist", "dep:pengvin-experiments", "dep:pulldown-cmark", "dep:glow", "frame-work"]
 interpreted = ["pengvin-gui?/interpreted"]
 frame-work = ["dep:rustc-demangle", "pengvin-gpu/frame-work"]
 # The debugging switches (frame capture, stack dumps, the host debug layer).

@@ -12134,3 +12134,69 @@ msgstr "启动器运行时，其他人可以从你的电脑下载 PengVIn。"
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
 msgstr "正在查找最新版本"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr "新年"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr "动态烟花"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr "新年 / {year}"
+
+msgid "Midnight show"
+msgstr "午夜表演"
+
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr "除夕（12 月 31 日）午夜自动开始。"
+
+msgid "Watch"
+msgstr "观看"
+
+msgid "Time to {year}"
+msgstr "距 {year} 年"
+
+msgid "hours"
+msgstr "时"
+
+msgid "minutes"
+msgstr "分"
+
+msgid "seconds"
+msgstr "秒"
+
+msgid "HAPPY NEW YEAR"
+msgstr "新年快乐"
+
+msgid "DEVELOPERS"
+msgstr "开发者"
+
+msgid "SUPPORTERS"
+msgstr "支持者"
+
+msgid "PLAYERS"
+msgstr "玩家"
+
+msgid "Thank you"
+msgstr "谢谢"
+
+msgid "For every line of code and every late-night fix."
+msgstr "感谢每一行代码和每一次深夜修复。"
+
+msgid "For believing in PengVIn and helping it grow."
+msgstr "感谢你们相信 PengVIn，助它成长。"
+
+msgid "For every report and every hour you play."
+msgstr "感谢每一份反馈和每一小时的游玩。"
+
+msgid "Show sound"
+msgstr "表演声音"
+
+msgid "Music, the cannon and the fireworks of the midnight show."
+msgstr "午夜表演中的音乐、礼炮和烟花声。"
+
+msgid "On the home page. The midnight show still plays."
+msgstr "用于主页。午夜表演仍会播放。"

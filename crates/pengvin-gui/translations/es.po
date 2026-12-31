@@ -12222,3 +12222,69 @@ msgstr "Otras personas pueden descargar PengVIn desde tu PC mientras el lanzador
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
 msgstr "Buscando la versión más reciente"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr "Año Nuevo"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr "Fuegos artificiales en movimiento"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr "AÑO NUEVO / {year}"
+
+msgid "Midnight show"
+msgstr "Espectáculo de medianoche"
+
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr "Empieza solo en Nochevieja, a medianoche."
+
+msgid "Watch"
+msgstr "Ver"
+
+msgid "Time to {year}"
+msgstr "Tiempo hasta {year}"
+
+msgid "hours"
+msgstr "horas"
+
+msgid "minutes"
+msgstr "minutos"
+
+msgid "seconds"
+msgstr "segundos"
+
+msgid "HAPPY NEW YEAR"
+msgstr "FELIZ AÑO NUEVO"
+
+msgid "DEVELOPERS"
+msgstr "DESARROLLADORES"
+
+msgid "SUPPORTERS"
+msgstr "COLABORADORES"
+
+msgid "PLAYERS"
+msgstr "JUGADORES"
+
+msgid "Thank you"
+msgstr "Gracias"
+
+msgid "For every line of code and every late-night fix."
+msgstr "Por cada línea de código y cada arreglo de madrugada."
+
+msgid "For believing in PengVIn and helping it grow."
+msgstr "Por creer en PengVIn y ayudarlo a crecer."
+
+msgid "For every report and every hour you play."
+msgstr "Por cada informe y cada hora de juego."
+
+msgid "Show sound"
+msgstr "Sonido del espectáculo"
+
+msgid "Music, the cannon and the fireworks of the midnight show."
+msgstr "La música, el cañón y los fuegos artificiales del espectáculo de medianoche."
+
+msgid "On the home page. The midnight show still plays."
+msgstr "En la página de inicio. El espectáculo de medianoche se sigue viendo."

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 560">
+<defs><linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ffd27c"/><stop offset=".5" stop-color="#f3b14a"/><stop offset="1" stop-color="#c9822a"/></linearGradient></defs>
+<path fill="#0c0d11" stroke="url(#gold)" stroke-width="9" stroke-linejoin="round" d="M238 22L366 130L322 306L192 470L84 512L56 462L118 416L150 268z"/>
+<polygon fill="#fff" opacity=".12" points="238,22 366,130 246,262 192,470 118,416 150,268"/>
+<polygon fill="#fff" opacity=".07" points="246,262 366,130 322,306 192,470"/>
+</svg>

@@ -242,6 +242,10 @@ msgid "Not ready to play."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr ""
 
@@ -546,7 +550,39 @@ msgid "Christmas"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Falling snow"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On the home page. The midnight show still plays."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Midnight show"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Watch"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Show sound"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Music, the cannon and the fireworks of the midnight show."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2691,6 +2727,54 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Settings are kept for the next install."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "Time to {year}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "hours"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "minutes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "seconds"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "Thank you"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "HAPPY NEW YEAR"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "DEVELOPERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "SUPPORTERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "PLAYERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For every line of code and every late-night fix."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For believing in PengVIn and helping it grow."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For every report and every hour you play."
 msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint

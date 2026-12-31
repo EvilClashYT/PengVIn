@@ -1,0 +1,314 @@
+// The launcher's New Year: the lit bay behind the home page, the countdown to midnight, and the show that starts there.
+import { Ink, Locale, Action } from "kit.slint";
+
+// One moment of the midnight show, worked out in Rust. Lengths are parts of the window's height.
+export struct NewYearFrame {
+    // How much of the show covers the launcher.
+    shown: float,
+    // The camera: how close it is to the bay, and how far up it looks.
+    zoom: float,
+    rise: float,
+    // The penguin leans back by degrees as the cannon fires.
+    lean: float,
+    // The cannon: 0 below the page to 1 in the penguin's wings, its aim in degrees above level, and its recoil.
+    cannon: float,
+    aim: float,
+    recoil: float,
+    // The last ten seconds.
+    count: int,
+    count-shown: float,
+    count-size: float,
+    greeting: float,
+    farewell: float,
+    thanks: float,
+    // The three thanks under the Earth's own light, one after another.
+    developers: float,
+    supporters: float,
+    players: float,
+}
+
+export global NewYear {
+    // Seconds left in the year on December 31 by the player's clock, else 0.
+    in property <int> countdown;
+    in property <bool> showing;
+    in property <NewYearFrame> frame;
+    // The sky's own light, drawn by the graphics card.
+    in property <image> light;
+    // The home page's own fireworks are in `light` too.
+    in property <bool> live;
+    // How high the bay stands on the home page, for Rust.
+    in-out property <length> bay-height;
+    // Whether the show is heard.
+    in property <bool> sound: true;
+    callback set-sound(bool);
+    callback watch();
+    callback skip();
+}
+
+// A firework of the still picture, for a launcher whose fireworks do not move.
+component Firework inherits Image {
+    in property <length> centre-x;
+    in property <length> centre-y;
+    in property <length> radius;
+    x: root.centre-x - self.width / 2; y: root.centre-y - self.height / 2; width: root.radius * 2.6; height: self.width;
+    image-fit: contain; accessible-role: AccessibleRole.none;
+}
+
+// The New Year page: a lit bay under fireworks. It covers the page at every size and keeps its lower right corner, where
+// the penguin stands. Everything is placed in the picture's own 1581 x 923 units.
+export component NewYearScene inherits Rectangle {
+    // The midnight show opens fireworks of its own.
+    in property <bool> fireworks: true;
+    // How much of the top the picture leaves to the sky above it: the show's covers the header too.
+    in property <length> above;
+    property <bool> moving: Ink.motion && Ink.fireworks && !Ink.by-processor;
+    property <length> unit: max(self.width / 1581, (self.height - root.above) / 923);
+    property <length> left: self.width - 1581 * self.unit;
+    property <length> top: self.height - 923 * self.unit;
+    // Between 0 and 1 and back, `pace` times a second.
+    pure function wave(pace: float, at: float) -> float { root.moving ? 0.5 + 0.5 * sin((Ink.clock * pace + at) * 360deg) : 1 }
+    clip: true;
+    Image {
+        x: root.left; y: root.top; width: 1581 * root.unit; height: 923 * root.unit;
+        source: @image-url("../assets/brand/new-year-scene.svg"); image-fit: fill; accessible-role: AccessibleRole.none;
+    }
+    Image {
+        x: root.left + 170 * root.unit; y: root.top + 480 * root.unit; width: 1360 * root.unit; height: 200 * root.unit;
+        source: @image-url("../assets/brand/new-year-lights.svg"); image-fit: fill; accessible-role: AccessibleRole.none;
+        opacity: 0.45 + 0.4 * root.wave(0.31, 0) + 0.15 * root.wave(1.7, 0.4);
+    }
+    Image {
+        x: root.left + (290 + (root.moving ? 2.2 * sin(Ink.clock * 100deg) : 0)) * root.unit; y: root.top + 670 * root.unit; width: 1220 * root.unit; height: 200 * root.unit;
+        source: @image-url("../assets/brand/new-year-water-a.svg"); image-fit: fill; accessible-role: AccessibleRole.none;
+        opacity: 0.55 + 0.45 * root.wave(0.42, 0);
+    }
+    Image {
+        x: root.left + (290 - (root.moving ? 2.2 * sin(Ink.clock * 80deg) : 0)) * root.unit; y: root.top + 670 * root.unit; width: 1220 * root.unit; height: 200 * root.unit;
+        source: @image-url("../assets/brand/new-year-water-b.svg"); image-fit: fill; accessible-role: AccessibleRole.none;
+        opacity: 0.55 + 0.45 * root.wave(0.42, 0.5);
+    }
+    for star[i] in [{x: 62, y: 73, r: 10}, {x: 434, y: 66, r: 10}, {x: 728, y: 93, r: 14}, {x: 1155, y: 47, r: 11}, {x: 1511, y: 382, r: 11}]: Path {
+        x: root.left + (star.x - star.r) * root.unit; y: root.top + (star.y - star.r) * root.unit; width: star.r * 2 * root.unit; height: self.width;
+        viewbox-width: 20; viewbox-height: 20;
+        commands: "M10 0L11.3 8.7L18 10L11.3 11.3L10 20L8.7 11.3L2 10L8.7 8.7Z";
+        fill: #ffce78; opacity: 0.35 + 0.65 * root.wave(0.23 + i * 0.05, i * 0.27);
+    }
+    if root.fireworks && !NewYear.live: Firework {
+        centre-x: root.left + 585 * root.unit; centre-y: root.top + 250 * root.unit; radius: 118 * root.unit;
+        source: @image-url("../assets/brand/new-year-firework-a.svg");
+    }
+    if root.fireworks && !NewYear.live: Firework {
+        centre-x: root.left + 1397 * root.unit; centre-y: root.top + 150 * root.unit; radius: 176 * root.unit;
+        source: @image-url("../assets/brand/new-year-firework-b.svg");
+    }
+    if root.fireworks && !NewYear.live: Firework {
+        centre-x: root.left + 1231 * root.unit; centre-y: root.top + 374 * root.unit; radius: 62 * root.unit;
+        source: @image-url("../assets/brand/new-year-firework-a.svg");
+    }
+    // The moving ones are drawn for the whole window, from under the header.
+    if root.fireworks && NewYear.live: Image {
+        y: -Ink.header-height; width: Ink.window-width; height: Ink.window-height;
+        source: NewYear.light; image-fit: fill; accessible-role: AccessibleRole.none;
+    }
+    init => { if root.fireworks { NewYear.bay-height = root.height; } }
+    changed height => { if root.fireworks { NewYear.bay-height = root.height; } }
+}
+
+component CountdownPart inherits VerticalLayout {
+    in property <int> value;
+    in property <string> name;
+    spacing: 2px;
+    HorizontalLayout {
+        alignment: center;
+        // Each digit keeps its place, whatever its own width.
+        for place in 2: Text {
+            width: 21px; horizontal-alignment: center;
+            text: place == 0 ? floor(root.value / 10) : mod(root.value, 10);
+            color: Ink.text; font-size: 32px; font-weight: Ink.semibold;
+        }
+    }
+    Text { text: root.name; color: Ink.muted; font-size: Ink.caption-size; horizontal-alignment: center; }
+}
+
+component CountdownMark inherits Text {
+    text: ":"; color: Ink.accent; font-size: 28px; font-weight: Ink.semibold; height: 38px; vertical-alignment: center;
+}
+
+// The time left to midnight, on December 31.
+export component NewYearCountdown inherits Rectangle {
+    width: self.preferred-width; height: self.preferred-height;
+    preferred-width: parts.preferred-width; preferred-height: parts.preferred-height;
+    border-radius: Ink.control-radius + 2px;
+    background: @linear-gradient(180deg, Ink.control.transparentize(28%) 0%, Ink.raised.transparentize(38%) 100%);
+    border-width: 1px; border-color: Ink.accent.transparentize(62%);
+    accessible-role: AccessibleRole.text;
+    accessible-label: Locale.fill(Locale.t("Time to {year}"), "year", Ink.greeted-year);
+    parts := HorizontalLayout {
+        padding-left: Ink.space-4; padding-right: Ink.space-4; padding-top: 8px; padding-bottom: 10px; spacing: Ink.space-3;
+        CountdownPart { value: floor(NewYear.countdown / 3600); name: Locale.t("hours"); }
+        CountdownMark {}
+        CountdownPart { value: mod(floor(NewYear.countdown / 60), 60); name: Locale.t("minutes"); }
+        CountdownMark {}
+        CountdownPart { value: mod(NewYear.countdown, 60); name: Locale.t("seconds"); }
+    }
+}
+
+component Gilded inherits Text {
+    color: @linear-gradient(180deg, #fff6d6 0%, #ffda88 38%, #ffb541 72%, #ffe3a0 100%);
+    font-weight: Ink.bold; horizontal-alignment: center; vertical-alignment: center;
+}
+
+component Glint inherits Path {
+    height: self.width; viewbox-width: 20; viewbox-height: 20;
+    commands: "M10 0L11.3 8.7L20 10L11.3 11.3L10 20L8.7 11.3L0 10L8.7 8.7Z"; fill: #fff0c8;
+}
+
+// The words over the constellations, between two fine lines. They are drawn letters where the language has them.
+component ThankYou inherits Rectangle {
+    in property <float> shown;
+    property <string> said: Locale.t("Thank you");
+    property <bool> drawn: root.said == "Thank you" || root.said == "Gracias" || root.said == "Obrigado";
+    property <image> letters: root.said == "Gracias" ? @image-url("../assets/brand/new-year-gracias.svg") : root.said == "Obrigado" ? @image-url("../assets/brand/new-year-obrigado.svg") : @image-url("../assets/brand/new-year-thank-you.svg");
+    property <length> long: root.drawn ? root.height * 0.84 * root.letters.width / root.letters.height : words.preferred-width;
+    property <length> line: self.width * 0.1;
+    property <length> side: (self.width - self.long) / 2 - self.height * 0.12;
+    opacity: root.shown;
+    if root.drawn: Image {
+        x: (root.width - self.width) / 2; y: root.height * 0.1; width: root.long; height: root.height * 0.84;
+        source: root.letters; image-fit: contain; accessible-role: AccessibleRole.image; accessible-label: root.said;
+    }
+    words := Gilded {
+        visible: !root.drawn; y: 0px; width: 100%; height: 100%; text: root.said; font-size: root.height * 0.7;
+    }
+    for right in [false, true]: Rectangle {
+        property <length> long: root.line * root.shown;
+        x: right ? root.width - root.side : root.side - self.long; y: root.height * 0.55; width: self.long; height: 1.5px;
+        background: right ? @linear-gradient(90deg, #ffce78 0%, #ffce7800 100%) : @linear-gradient(90deg, #ffce7800 0%, #ffce78 100%);
+        Glint { x: right ? -self.width / 2 : parent.width - self.width / 2; y: (parent.height - self.height) / 2; width: root.height * 0.15; }
+    }
+}
+
+component Thanks inherits Rectangle {
+    in property <float> shown;
+    in property <string> who;
+    in property <string> why;
+    in property <color> colour;
+    // The window's height, which the words grow with.
+    in property <length> tall;
+    opacity: root.shown;
+    VerticalLayout {
+        y: (1 - root.shown) * 16px; width: parent.width; height: self.preferred-height;
+        spacing: root.tall * 0.012;
+        Text { text: root.who; color: root.colour; font-size: root.tall * 0.028; font-weight: Ink.bold; letter-spacing: self.font-size * 0.16; horizontal-alignment: center; }
+        Text { text: root.why; color: #f1f5ff; font-size: root.tall * 0.027; font-weight: Ink.medium; horizontal-alignment: center; wrap: word-wrap; }
+    }
+}
+
+// The show at midnight, over the whole launcher. Rust sets `NewYear.frame` and draws `NewYear.light` before every frame.
+export component NewYearShow inherits Rectangle {
+    property <NewYearFrame> now: NewYear.frame;
+    property <length> up: self.now.rise * self.height;
+    // The home page's own measures, so the picture does not jump as the show starts.
+    property <length> page: self.height - Ink.header-height;
+    property <length> art-height: round(min(self.page * 0.81, self.width * 0.56) / 1px) * 1px;
+    property <length> art-width: self.art-height * 1860 / 1274;
+    property <length> art-x: round((self.width - self.art-width - Ink.space-5) / 1px) * 1px;
+    property <length> art-y: Ink.header-height + round((self.page - self.art-height - Ink.space-5) / 1px) * 1px;
+    // How close the camera ever comes. The pictures are laid out as large as that and drawn smaller, as a picture that a
+    // transform makes larger is drawn anew in the middle of the show.
+    property <float> near: 1.13;
+    property <length> art: self.art-height / 1274 * self.near;
+    property <length> penguin-x: self.art-x * self.near;
+    property <length> penguin-y: self.art-y * self.near;
+    property <bool> pointed;
+    opacity: self.now.shown;
+    clip: true;
+    border-radius: Ink.window-radius;
+    background: @linear-gradient(180deg, #010b22 0%, #04122b 30%, #04122b 100%);
+    TouchArea { clicked => { NewYear.skip(); } moved => { root.pointed = true; } mouse-cursor: default; }
+    keys := FocusScope {
+        width: 0px; height: 0px;
+        key-pressed => { NewYear.skip(); accept }
+        init => { self.focus(); }
+    }
+    // The bay and the penguin, kept ready while the camera is away from them.
+    Rectangle {
+        visible: root.now.rise < 1.2;
+        x: root.width * 0.5 * (1 - root.near); y: root.up + root.height * 0.62 * (1 - root.near);
+        width: root.width * root.near; height: root.height * root.near;
+        transform-scale: root.now.zoom / root.near;
+        transform-origin: { x: self.width * 0.5, y: self.height * 0.62 };
+        NewYearScene { width: parent.width; height: parent.height; above: Ink.header-height * root.near; fireworks: false; }
+    }
+    Image {
+        width: root.width; height: root.height; source: NewYear.light; image-fit: fill; accessible-role: AccessibleRole.none;
+    }
+    Rectangle {
+        visible: root.now.rise < 1.2;
+        x: root.width * 0.5 * (1 - root.near); y: root.up + root.height * 0.62 * (1 - root.near);
+        width: root.width * root.near; height: root.height * root.near;
+        transform-scale: root.now.zoom / root.near;
+        transform-origin: { x: self.width * 0.5, y: self.height * 0.62 };
+        Rectangle {
+            width: parent.width; height: parent.height;
+            transform-rotation: root.now.lean * 1deg;
+            transform-origin: { x: root.penguin-x + (1370 - 480) * root.art, y: root.penguin-y + (1352 - 78) * root.art };
+            Image {
+                x: root.penguin-x; y: root.penguin-y - 138 * root.art; width: 1860 * root.art; height: 1447 * root.art;
+                source: @image-url("../assets/brand/lockup-penguin-new-year.svg"); image-fit: contain; accessible-role: AccessibleRole.none;
+            }
+            // Turned about the middle of its breech, which the penguin holds.
+            Image {
+                width: 640 * root.art; height: 300 * root.art;
+                x: root.penguin-x + (1240 - 480 - 440) * root.art + root.now.recoil * cos(root.now.aim * 1deg) * root.art;
+                y: root.penguin-y + (900 - 78 - 150) * root.art + root.now.recoil * sin(root.now.aim * 1deg) * root.art + (1 - root.now.cannon) * 760 * root.art;
+                transform-rotation: root.now.aim * 1deg;
+                transform-origin: { x: 440 * root.art, y: 150 * root.art };
+                source: @image-url("../assets/brand/new-year-cannon.svg"); image-fit: contain; accessible-role: AccessibleRole.none;
+            }
+            Image {
+                x: root.penguin-x + (1180 - 480) * root.art; y: root.penguin-y + (500 - 78) * root.art; width: 400 * root.art; height: 560 * root.art;
+                transform-rotation: (1 - root.now.cannon) * -24deg;
+                transform-origin: { x: 300 * root.art, y: 90 * root.art };
+                opacity: min(1, root.now.cannon * 4);
+                source: @image-url("../assets/brand/new-year-flipper.svg"); image-fit: contain; accessible-role: AccessibleRole.none;
+            }
+        }
+    }
+    if root.now.count-shown > 0: Gilded {
+        x: root.width * 0.27 - self.width / 2; y: root.height * 0.33 - self.height / 2; width: root.height * 0.5; height: root.height * 0.3;
+        text: root.now.count; font-size: root.height * 0.19; opacity: root.now.count-shown; transform-scale: root.now.count-size;
+    }
+    if root.now.greeting > 0: Text {
+        x: root.width * 0.27 - self.width / 2; y: root.height * 0.135 - (1 - root.now.greeting) * 14px; width: root.width * 0.6;
+        text: Locale.t("HAPPY NEW YEAR"); color: #fff5db; opacity: root.now.greeting; horizontal-alignment: center;
+        font-size: root.height * 0.036; font-weight: Ink.semibold; letter-spacing: self.font-size * 0.28;
+    }
+    if root.now.farewell > 0: Image {
+        height: root.height * 0.058; width: self.height * 2166 / 577; x: root.width * 0.27 - self.width / 2; y: root.height * 0.52 + (1 - root.now.farewell) * 14px;
+        source: @image-url("../assets/brand/wordmark-pengvin-new-year.svg"); image-fit: contain; opacity: root.now.farewell; accessible-role: AccessibleRole.none;
+    }
+    if root.now.thanks > 0: Image {
+        height: root.height * 0.042; width: self.height * 2166 / 577; x: (root.width - self.width) / 2; y: root.height * 0.045;
+        source: @image-url("../assets/brand/wordmark-pengvin-new-year.svg"); image-fit: contain; opacity: root.now.thanks; accessible-role: AccessibleRole.none;
+    }
+    if root.now.thanks > 0: ThankYou { x: 0px; y: root.height * 0.085; width: root.width; height: root.height * 0.19; shown: root.now.thanks; }
+    for shown[i] in [root.now.supporters, root.now.players]: Rectangle {
+        x: root.width * (0.36 + i * 0.28); y: root.height * (0.51 - 0.15 * shown); width: 1px; height: root.height * 0.3 * shown;
+        background: @linear-gradient(180deg, #ffce7800 0%, #ffce7899 50%, #ffce7800 100%); opacity: shown;
+        Glint { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: root.height * 0.016; }
+    }
+    for shown[i] in [root.now.developers, root.now.supporters, root.now.players]: Thanks {
+        x: root.width * (0.22 + i * 0.28) - self.width / 2; y: root.height * 0.55; width: root.width * 0.235; height: root.height * 0.16; tall: root.height;
+        shown: shown;
+        who: i == 0 ? Locale.t("DEVELOPERS") : i == 1 ? Locale.t("SUPPORTERS") : Locale.t("PLAYERS");
+        why: i == 0 ? Locale.t("For every line of code and every late-night fix.") : i == 1 ? Locale.t("For believing in PengVIn and helping it grow.") : Locale.t("For every report and every hour you play.");
+        colour: i == 0 ? #52e3ff : i == 1 ? #ff8fae : #ffc45a;
+    }
+    Rectangle {
+        x: root.width - self.width - Ink.space-5; y: Ink.space-4; width: self.preferred-width; height: self.preferred-height;
+        opacity: root.pointed ? 1 : 0;
+        animate opacity { duration: 200ms; }
+        Action { label: Locale.t("Skip"); activate => { NewYear.skip(); } }
+    }
+}

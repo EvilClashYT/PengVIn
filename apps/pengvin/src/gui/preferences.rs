@@ -41,8 +41,15 @@ struct Stored {
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
     christmas_splash: bool,
+    /// The New Year scene moves.
+    fireworks: bool,
+    new_year_sound: bool,
     /// The last year the Christmas theme turned itself on, on December 25.
     christmas_year: i32,
+    /// The last year the New Year theme turned itself on for.
+    new_year: i32,
+    /// The last new year the midnight show played for.
+    new_year_show: i32,
     /// Where updates come from.
     update_source: UpdateSource,
     /// The starred mods, by id: the same mod is starred in the mods folder and in the catalog.
@@ -51,6 +58,10 @@ struct Stored {
     enabled_mods_first: bool,
     /// The catalog shows what was updated last first, rather than its own order.
     newest_mods_first: bool,
+}
+
+pub fn greeted_year((year, month, _): (i32, u32, u32)) -> i32 {
+    if month == 12 { year + 1 } else { year }
 }
 
 impl Default for Stored {
@@ -75,7 +86,11 @@ impl Default for Stored {
             nvidia_preview: false,
             snow: true,
             christmas_splash: true,
+            fireworks: true,
+            new_year_sound: true,
             christmas_year: 0,
+            new_year: 0,
+            new_year_show: 0,
             update_source: UpdateSource::default(),
             favorite_mods: std::collections::BTreeSet::new(),
             enabled_mods_first: false,
@@ -271,6 +286,7 @@ impl Preferences {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
             "original" => Theme::Original,
+            "new-year" => Theme::NewYear,
             _ => Theme::Christmas,
         }
     }
@@ -292,6 +308,7 @@ impl Preferences {
             Theme::Light => "light",
             Theme::Dark => "dark",
             Theme::Christmas => "christmas",
+            Theme::NewYear => "new-year",
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
@@ -344,6 +361,22 @@ impl Preferences {
         self.update(|stored| stored.snow = on)
     }
 
+    pub fn fireworks(&self) -> bool {
+        self.stored.fireworks
+    }
+
+    pub fn set_fireworks(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.fireworks = on)
+    }
+
+    pub fn new_year_sound(&self) -> bool {
+        self.stored.new_year_sound
+    }
+
+    pub fn set_new_year_sound(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.new_year_sound = on)
+    }
+
     /// Whether the title's splash screen shows the Christmas logo: with the Christmas theme, unless turned off.
     pub fn christmas_splash(&self) -> bool {
         self.theme() == Theme::Christmas && self.stored.christmas_splash
@@ -372,6 +405,36 @@ impl Preferences {
             }
         })?;
         Ok(true)
+    }
+
+    /// Whether `new_year_day` would turn the theme on today, as this window last read the file.
+    pub fn new_year_due(&self, date: (i32, u32, u32)) -> bool {
+        matches!((date.1, date.2), (12, 31) | (1, 1)) && self.stored.new_year != greeted_year(date)
+    }
+
+    /// On December 31 or January 1, puts on the New Year theme once for that new year, as `christmas_day` does.
+    /// Whether it did.
+    pub fn new_year_day(&mut self, date: (i32, u32, u32)) -> Result<bool, Failure> {
+        if !self.new_year_due(date) {
+            return Ok(false);
+        }
+        let year = greeted_year(date);
+        self.update(|stored| {
+            if stored.new_year != year {
+                stored.new_year = year;
+                stored.theme = "new-year".to_owned();
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// Whether the midnight show has yet to play for this new year.
+    pub fn show_due(&self, date: (i32, u32, u32)) -> bool {
+        self.stored.new_year_show != greeted_year(date)
+    }
+
+    pub fn show_seen(&mut self, date: (i32, u32, u32)) -> Result<(), Failure> {
+        self.update(|stored| stored.new_year_show = greeted_year(date))
     }
 
     /// One change, made to what the file holds now rather than to what this window read before, so a change from

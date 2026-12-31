@@ -12,6 +12,7 @@ pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod neural;
+mod new_year;
 mod notices;
 mod optimizer;
 mod photos;
@@ -40,7 +41,7 @@ use pengvin_gpu::console::Console;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, PreviewStage, RunFact,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, NewYear, Page, PreviewStage, RunFact,
     RunScene, RunStat, SettingItem, StepState, Theme, locale::{self, en}, Locale,
 };
 
@@ -208,7 +209,9 @@ struct App {
     update_timer: slint::Timer,
     experiment_timer: slint::Timer,
     popup_timer: slint::Timer,
-    christmas_timer: slint::Timer,
+    holiday_timer: slint::Timer,
+    new_year_timer: slint::Timer,
+    show: new_year::Show,
     experiment_shaders: std::cell::RefCell<shaders::Preparation>,
     experiments: RefCell<Option<Arc<experiments::Session>>>,
     studio_data: RefCell<experiments::Studio>,
@@ -1971,6 +1974,10 @@ impl App {
     }
 
     fn window_event(&self, event: &winit::event::WindowEvent) {
+        if let winit::event::WindowEvent::Focused(focused) = event {
+            self.ui.global::<Ink>().set_focused(*focused);
+            self.new_year_check();
+        }
         if matches!(event, winit::event::WindowEvent::Focused(true)) && self.state.borrow().pending_quick.is_empty() {
             self.refresh();
         }
@@ -2516,29 +2523,73 @@ impl App {
         });
     }
 
-    fn christmas_check(&self) {
-        self.christmas_on(local_date());
+    /// On December 25 the theme turns Christmas, and on December 31 or January 1 New Year, in a slow fade.
+    fn holiday_check(&self) {
+        let date = local_date();
+        self.ui.global::<Ink>().set_greeted_year(preferences::greeted_year(date));
+        let (christmas, new_year) = {
+            let preferences = &self.state.borrow().preferences;
+            (preferences.christmas_due(date), preferences.new_year_due(date))
+        };
+        self.holiday(Theme::Christmas, christmas, |preferences| preferences.christmas_day(date));
+        self.holiday(Theme::NewYear, new_year, |preferences| preferences.new_year_day(date));
     }
 
-    /// On December 25 the theme turns Christmas in a slow fade. The fade starts before the choice is saved, so the
-    /// save never holds it up; with the Christmas theme already on, nothing changes on screen.
-    fn christmas_on(&self, date: (i32, u32, u32)) {
-        let shown = self.state.borrow().preferences.christmas_due(date);
-        if shown {
-            show_theme(&self.ui, Theme::Christmas, CHRISTMAS_FADE);
+    /// The fade starts before the choice is saved, so the save never holds it up; with the theme already on, nothing
+    /// changes on screen.
+    fn holiday(&self, theme: Theme, due: bool, save: impl FnOnce(&mut Preferences) -> Result<bool, Failure>) {
+        if !due {
+            return;
         }
-        let switched = self.state.borrow_mut().preferences.christmas_day(date);
-        if let Err(failure) = &switched {
-            tracing::warn!(why = %failure.message(), "christmas theme not saved");
+        show_theme(&self.ui, theme, HOLIDAY_FADE);
+        let saved = save(&mut self.state.borrow_mut().preferences);
+        if let Err(failure) = &saved {
+            tracing::warn!(why = %failure.message(), "holiday theme not saved");
         }
         // Another window may have turned it on, and the player off again, first: then the saved theme comes back.
-        if switched.as_ref().is_ok_and(|&on| on) || shown {
-            self.take_preferences();
+        self.take_preferences();
+    }
+
+    /// Counts down on December 31 by the player's clock and starts the show for midnight. A player who is in the title or
+    /// away then sees it on coming back to the launcher during January 1.
+    fn new_year_check(&self) {
+        let date = local_date();
+        let left = new_year::seconds_left();
+        let ink = self.ui.global::<Ink>();
+        let on = ink.get_theme() == Theme::NewYear;
+        self.ui.global::<NewYear>().set_countdown(left.filter(|_| on).map_or(0, |left| left.ceil() as i32));
+        let from = match left {
+            Some(left) => (left <= new_year::COUNTDOWN).then_some(-left),
+            None => ((date.1, date.2) == (1, 1)).then_some(new_year::LATE),
+        };
+        let free = ink.get_focused() && ink.get_motion() && !ink.get_by_processor() && self.app().get_free()
+            && self.ui.get_intro_over() && !self.ui.get_modal_open();
+        let from = from.filter(|_| on && self.state.borrow().preferences.show_due(date));
+        if let Some(from) = from && free && !self.show.running() {
+            self.show.begin(&self.ui, from);
+            let saved = self.state.borrow_mut().preferences.show_seen(date);
+            if let Err(failure) = saved {
+                tracing::warn!(why = %failure.message(), "new year show not saved");
+            }
         }
+        // On the second while it counts, soon while the show waits for the player, and otherwise often enough to notice the
+        // day or a clock set anew.
+        let next = left.filter(|_| on).map_or(if from.is_some() { 1.0 } else { 60.0 }, |left| left.fract() + 0.002);
+        self.new_year_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_secs_f32(next.max(0.02)), || post(App::new_year_check));
     }
 
     fn set_snow(&self, on: bool) {
         let saved = self.state.borrow_mut().preferences.set_snow(on);
+        self.preference_saved(saved);
+    }
+
+    fn set_fireworks(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_fireworks(on);
+        self.preference_saved(saved);
+    }
+
+    fn set_new_year_sound(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_new_year_sound(on);
         self.preference_saved(saved);
     }
 
@@ -2575,6 +2626,7 @@ impl App {
             (p.theme(), p.notify_updates(), p.update_channel(), p.update_source().clone())
         };
         show_theme(&self.ui, theme, THEME_FADE);
+        self.new_year_check();
         let spoken = self.ui.global::<Locale>().get_language();
         show_language(&self.ui, self.state.borrow().preferences.language());
         // The welcome's lists, the pages and the notices about reports hold words filled in Rust: a new language fills
@@ -2585,6 +2637,8 @@ impl App {
             self.show_reports();
         }
         self.ui.global::<Ink>().set_snow(self.state.borrow().preferences.snow());
+        self.ui.global::<Ink>().set_fireworks(self.state.borrow().preferences.fireworks());
+        self.ui.global::<NewYear>().set_sound(self.state.borrow().preferences.new_year_sound());
         self.ui.global::<Ink>().set_christmas_splash(self.state.borrow().preferences.christmas_splash());
         show_update_source(&self.ui, &source);
         let mut state = self.state.borrow_mut();
@@ -2960,6 +3014,8 @@ impl App {
         app.on_set_snow(move |on| me.set_snow(on));
         let me = self.clone();
         app.on_set_christmas_splash(move |on| me.set_christmas_splash(on));
+        let me = self.clone();
+        app.on_set_fireworks(move |on| me.set_fireworks(on));
         let me = self.clone();
         app.on_set_update_source(move |host, address, fetch, command| {
             use install::{Fetch, Host};
@@ -3757,15 +3813,28 @@ fn show_language(ui: &AppWindow, code: &str) {
     app.set_language_index(index.map_or(0, |index| index as i32 + 1));
 }
 
-/// How long a theme picked by hand takes to fade in, and the Christmas theme turning itself on.
+fn renderer(api: &slint::GraphicsAPI<'_>) -> String {
+    const RENDERER: u32 = 0x1f01;
+    let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api else { return String::new() };
+    let get_string = get_proc_address(c"glGetString");
+    if get_string.is_null() {
+        return String::new();
+    }
+    let get_string: extern "system" fn(u32) -> *const std::ffi::c_char = unsafe { std::mem::transmute(get_string) };
+    let renderer = get_string(RENDERER);
+    if renderer.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(renderer) }.to_string_lossy().into_owned() }
+}
+
 const THEME_FADE: std::time::Duration = std::time::Duration::from_millis(450);
-const CHRISTMAS_FADE: std::time::Duration = std::time::Duration::from_secs(5);
+const HOLIDAY_FADE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
 fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, profile: Option<String>, group: Option<String>) -> Rc<App> {
     show_language(&ui, preferences.language());
     ui.global::<Ink>().set_theme(preferences.theme());
     ui.global::<Ink>().set_snow(preferences.snow());
+    ui.global::<Ink>().set_fireworks(preferences.fireworks());
+    ui.global::<NewYear>().set_sound(preferences.new_year_sound());
     ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
     show_update_source(&ui, preferences.update_source());
     ui.global::<Ui>().set_version(s(env!("CARGO_PKG_VERSION")));
@@ -3841,7 +3910,9 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         update_timer: slint::Timer::default(),
         experiment_timer: slint::Timer::default(),
         popup_timer: slint::Timer::default(),
-        christmas_timer: slint::Timer::default(),
+        holiday_timer: slint::Timer::default(),
+        new_year_timer: slint::Timer::default(),
+        show: Default::default(),
         experiment_shaders: Default::default(),
         experiments: RefCell::new(None),
         studio_data: Default::default(),
@@ -3853,14 +3924,33 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     shown.set_fluxer_url(s(FLUXER_URL));
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
-    // December 25 puts on the Christmas theme once, also when it comes while the launcher is open.
-    app.christmas_check();
+    // A holiday puts on its theme once, also when it comes while the launcher is open.
+    app.holiday_check();
     let me = Rc::downgrade(&app);
-    app.christmas_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
+    app.holiday_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
         if let Some(app) = me.upgrade() {
-            app.christmas_check();
+            app.holiday_check();
         }
     });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_watch(move || {
+        if let Some(app) = me.upgrade() {
+            app.show.begin(&app.ui, -new_year::COUNTDOWN);
+        }
+    });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_set_sound(move |on| {
+        if let Some(app) = me.upgrade() {
+            app.set_new_year_sound(on);
+        }
+    });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_skip(move || {
+        if let Some(app) = me.upgrade() {
+            app.show.skip();
+        }
+    });
+    app.new_year_check();
     app
 }
 
@@ -3970,7 +4060,18 @@ fn opened(args: Args) -> Result<(), String> {
     let window = app.ui.as_weak();
     let mut waiting = true;
     let report = args.report_opened;
-    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+    let show = Rc::downgrade(&app);
+    let notified = app.ui.window().set_rendering_notifier(move |state, api| {
+        if matches!(state, slint::RenderingState::RenderingSetup) {
+            let name = renderer(api);
+            if name.is_empty() || name.contains("llvmpipe") || name.contains("softpipe") {
+                post(|app| app.ui.global::<Ink>().set_by_processor(true));
+            }
+        }
+        if let Some(app) = show.upgrade() && app.show.paint(&state, api, &app.ui) {
+            // Not while the window is being drawn.
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || app.show.end(&app.ui));
+        }
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
             if report { report_opened(); }
@@ -3986,6 +4087,7 @@ fn opened(args: Args) -> Result<(), String> {
     app.ui.show().map_err(failed)?;
     // A renderer without frame notifications plays it straight away.
     if notified.is_err() {
+        app.ui.global::<Ink>().set_by_processor(true);
         if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
         let window = app.ui.as_weak();
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {

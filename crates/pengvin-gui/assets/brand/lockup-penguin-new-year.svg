@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="480 -60 1860 1447">
+<defs>
+<linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ffd27c"/><stop offset=".5" stop-color="#f3b14a"/><stop offset="1" stop-color="#c9822a"/></linearGradient>
+<linearGradient id="band" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#c47c26"/><stop offset=".22" stop-color="#ffd98d"/><stop offset=".42" stop-color="#e9a23c"/><stop offset=".6" stop-color="#ffcb6d"/><stop offset="1" stop-color="#b56f1f"/></linearGradient>
+</defs>
+<path fill="none" stroke="#f0b452" stroke-width="5" stroke-linecap="round" d="M650.9 764.2A692 692 0 1 1 2027.3 824.3"/>
+<polyline fill="none" stroke="url(#gold)" stroke-width="13" stroke-linejoin="miter" stroke-miterlimit="8" points="1728,1387 1695.8,1352 1603,1252.7 1782.6,1170.2 1717.8,1070.1 1719.3,997.9 1707.5,838.9 1694.3,719.6 1656,562 1580.9,260.1 1463,160 1280.4,180.6 1195,280.7 1047.8,329.3 1209.8,379.4 1218.6,417.7 1072.8,666.6 1072.8,728.4 1005,831.5 962.3,1027.4 1077.2,949.3 1072.8,1101 1202.4,1243.9 1048.7,1352 998,1387"/>
+<polygon fill="#08090c" points="1048.66 1352 1695.85 1352 1602.96 1252.69 1782.62 1170.22 1717.83 1070.08 1719.3 997.92 1707.52 838.87 1694.26 719.59 1655.98 562.01 1580.87 260.11 1463.05 159.97 1280.44 180.59 1195.03 280.73 1047.76 329.33 1209.75 379.4 1218.59 417.69 1072.8 666.57 1072.8 728.42 1005.05 831.51 962.34 1027.37 1077.21 949.32 1072.8 1101.01 1202.39 1243.86 1048.66 1352"/><polygon fill="#08090c" points="1048.66,1351 1695.85,1351 1728,1387 998,1387"/>
+<g fill="#fbf6ee">
+<polygon points="1210.25 508.13 1411.63 558.2 1313.7 758.12 1401.69 1080.27 1515.46 946.62 1586.51 1194.03 1351.25 1321.79 1116.36 1084.69 1116.36 668.66 1210.25 508.13"/>
+<polygon points="1247.31 396.21 1320.2 299.01 1423.66 272.87 1513.86 358.29 1431.39 518.07 1247.31 396.21"/></g>
+<g fill="#231f20">
+<polygon opacity=".15" points="1116.36 1084.69 1418.26 1193.05 1351.25 1321.79 1116.36 1084.69"/>
+<polygon opacity=".25" points="1418.26 1193.05 1474.96 1092.17 1418.26 1124.57 1401.69 1080.27 1515.46 946.62 1586.51 1194.03 1351.25 1321.79 1418.26 1193.05"/>
+<polygon opacity=".25" points="1247.31 396.21 1431.39 518.07 1384.39 424.44 1247.31 396.21"/>
+<polygon opacity=".15" points="1384.39 424.44 1513.86 358.29 1431.39 518.07 1384.39 424.44"/></g>
+<g fill="#fff">
+<polygon opacity=".1" points="1401.69 1080.27 1313.7 758.12 1431.39 518.07 1549.45 631.59 1418.26 799.17 1401.69 1080.27"/>
+<polygon opacity=".2" points="1195.03 280.73 1268.52 334.74 1047.76 329.33 1195.03 280.73"/>
+<polygon opacity=".1" points="1268.52 334.74 1293.41 334.74 1320.2 299.01 1423.66 272.87 1463.05 159.97 1280.44 180.59 1195.03 280.73 1268.52 334.74"/></g>
+<g id="bow" transform="translate(1302 536) rotate(9)">
+<polygon fill="#0b1c38" opacity=".85" points="-96,-34 -24,2 24,2 98,-34 104,84 30,40 -26,40 -92,76"/>
+<polygon fill="#f0ad45" points="-100,-62 -18,-22 -18,24 -92,62"/><polygon fill="#ffd27c" points="-100,-62 -18,-22 -58,-4"/><polygon fill="#d18a2f" points="-92,62 -18,24 -58,-4"/>
+<polygon fill="#f0ad45" points="104,-58 18,-22 18,24 98,70"/><polygon fill="#ffcb6d" points="104,-58 18,-22 60,0"/><polygon fill="#c47c26" points="98,70 18,24 60,0"/>
+<polygon fill="#ffd98d" points="-20,-24 20,-24 14,0 -14,0"/><polygon fill="#dd9736" points="-20,24 20,24 14,0 -14,0"/><polygon fill="#b56f1f" points="20,-24 26,0 20,24 14,0"/><polygon fill="#ffe3a8" points="-20,-24 -26,0 -20,24 -14,0"/>
+</g>
+<g id="hat" transform="translate(1452 236) rotate(23)">
+<ellipse cx="0" cy="4" rx="222" ry="62" fill="#08090c" stroke="#f3b14a" stroke-width="8"/>
+<path fill="#0c0d11" stroke="url(#gold)" stroke-width="8" stroke-linejoin="round" d="M-140 -14L-152 -214Q0 -258 152 -214L140 -14Q0 40 -140 -14z"/>
+<path fill="#fff" opacity=".09" d="M-28 -244Q70 -246 148 -214L137 -16Q100 2 40 10z"/>
+<path fill="#fff" opacity=".07" d="M58 -240Q110 -232 148 -214L137 -16Q110 0 84 5z"/>
+<path fill="url(#band)" d="M-144 -82L-140 -14Q0 40 140 -14L144 -82Q0 -30 -144 -82z"/>
+<path fill="#fff" opacity=".28" d="M-96 -66L-93 2Q-70 9 -48 12L-50 -55Q-74 -59 -96 -66z"/>
+<path fill="#fff" opacity=".18" d="M52 -55L50 12Q62 11 74 8L78 -60z"/>
+</g>
+</svg>

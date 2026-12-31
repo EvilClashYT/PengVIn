@@ -33,8 +33,8 @@ export struct InkColours {
 }
 
 // The launcher's look, a launcher preference. Christmas is the default, and also turns itself on once each
-// December 25.
-export enum Theme { original, light, dark, christmas }
+// December 25. New Year turns itself on once for each new year, on December 31 or January 1.
+export enum Theme { original, light, dark, christmas, new-year }
 
 export global Ink {
     in-out property <bool> focus-visible;
@@ -46,8 +46,10 @@ export global Ink {
     // A calm red, with green taking the accent's place.
     out property <InkColours> christmas: { page: #341316, raised: #41181d, selected: #5a222a, well: #270d11, control: #52212a, control-hover: #5f2831, text: #fbf2ee, muted: #dcbcb8, disabled: #a07f7d, line: #6b3038, line-soft: #55242b, accent: #2f9e5c, accent-hover: #3bb46b, on-accent: #ffffff, link: #8fe0ae, ok: #7fdc9f, warn: #ffc04d, warn-text: #ffd27a, focus: #ffc04d, hover-wash: #ffffff };
     out property <InkColours> dark: { page: #111113, raised: #1b1b1e, selected: #2a2a30, well: #0b0b0c, control: #242428, control-hover: #2d2d32, text: #f2f2f4, muted: #a9a9b1, disabled: #74747c, line: #313136, line-soft: #252529, accent: #e5254f, accent-hover: #f03c64, on-accent: #ffffff, link: #ff7a95, ok: #4cc38a, warn: #ffb02e, warn-text: #ffc766, focus: #ffb02e, hover-wash: #ffffff };
+    out property <InkColours> new-year: { page: #020c26, raised: #052049, selected: #113869, well: #020b1c, control: #0e346a, control-hover: #17447f, text: #f8f8fb, muted: #b0c6ec, disabled: #7c93bd, line: #1f4683, line-soft: #143463, accent: #ffc655, accent-hover: #ffd47c, on-accent: #10131c, link: #ffd07f, ok: #7fdc9f, warn: #ff9f4d, warn-text: #ffb877, focus: #ffd98f, hover-wash: #ffffff };
     public pure function colours-of(which: Theme) -> InkColours {
-        return which == Theme.light ? root.light : which == Theme.dark ? root.dark : which == Theme.christmas ? root.christmas : root.original;
+        return which == Theme.light ? root.light : which == Theme.dark ? root.dark : which == Theme.christmas ? root.christmas
+            : which == Theme.new-year ? root.new-year : root.original;
     }
     // A theme change fades over from the one before: `fade` runs from 0 to 1 (the window's timer drives it).
     in-out property <Theme> from-theme: Theme.original;
@@ -58,11 +60,23 @@ export global Ink {
     property <InkColours> before: colours-of(root.from-theme);
     // How much of the Christmas art shows, 0 to 1, fading with the colours.
     out property <float> festive: (root.theme == Theme.christmas ? root.fade : 0) + (root.from-theme == Theme.christmas ? 1 - root.fade : 0);
+    // The same for the New Year art.
+    out property <float> gala: (root.theme == Theme.new-year ? root.fade : 0) + (root.from-theme == Theme.new-year ? 1 - root.fade : 0);
+    // The New Year theme rounds the Settings sidebar and sets its pages on a panel.
+    out property <bool> rounded: root.theme == Theme.new-year;
+    // The year the New Year theme greets.
+    in property <int> greeted-year;
     // Falling snow over the Christmas theme, a launcher preference.
     in-out property <bool> snow: true;
+    // The New Year scene moves, a launcher preference.
+    in-out property <bool> fireworks: true;
+    // The processor draws the launcher, so the holiday art holds still rather than redraw it all the time.
+    in-out property <bool> by-processor;
+    // Whether the player is in this window. Nothing moves on its own behind another one.
+    in property <bool> focused;
     // The title's splash screen in the Christmas look, a launcher preference.
     in-out property <bool> christmas-splash: true;
-    // Seconds, ticking only while the Christmas art shows: the snow falls and the lights glow by it.
+    // Seconds, ticking only while holiday art shows: the snow falls, the lights glow and the fireworks open by it.
     in-out property <float> clock;
     out property <color> page: root.fade >= 1 ? root.target.page : root.target.page.mix(root.before.page, root.fade);
     out property <color> raised: root.fade >= 1 ? root.target.raised : root.target.raised.mix(root.before.raised, root.fade);
@@ -124,7 +138,7 @@ export global Ink {
     // Tiles that have no picture of their own, such as a mod without an icon: mid tones that read
     // in every theme. Rust picks one by index (gui/mods/icon.rs, TINTS).
     out property <[color]> tints: [#e8577a, #e0953a, #4fb07f, #36a7bf, #6b8cf0, #a07ae6];
-    out property <length> card-radius: 12px;
+    out property <length> card-radius: root.rounded ? 20px : 12px;
     // Off for offscreen captures, so every frame shows a settled state.
     in-out property <bool> motion: true;
     // The window's corners: round while it floats, square when it fills the screen. The window sets it.
@@ -704,6 +718,7 @@ export component TextField inherits Rectangle {
     in property <InputType> input-type: InputType.text;
     // A search box: a magnifier ahead of the text and a brighter placeholder.
     in property <bool> search;
+    in property <length> corner-radius: Ink.control-radius;
     callback edited(string);
     callback accepted(string);
     // The text the player settled on: Enter, or leaving the field after changing it. Settings save on this rather
@@ -722,7 +737,7 @@ export component TextField inherits Rectangle {
     animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     border-width: Ink.focus-visible && field.has-focus ? 2px : root.error ? 1px : 0px;
     border-color: Ink.focus-visible && field.has-focus ? Ink.focus : Ink.warn;
-    border-radius: Ink.control-radius;
+    border-radius: root.corner-radius;
     accessible-role: text-input; accessible-label: Locale.t(root.label);
     property <length> inset: Ink.space-3 + 2px;
     // PengVIn draws the caret itself, so it glides to where the text cursor goes instead of jumping there.
