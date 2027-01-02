@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use pengvin_probe::facts::{Counted, Stage};
+use pengvin_probe::facts::{Command, Counted, Stage};
 use serde_json::{Value, json};
 
 use super::{ratio, show};
 use crate::read::{
     Quick, Recording,
-    gpu::{banks, card_counts, measured},
+    gpu::{PipelineSamples, banks, command_counts, measured},
     stretch::Stretch,
     text::ms,
 };
@@ -214,7 +214,46 @@ fn overlap(spans: &Quick<u64, (u64, u64)>, recording: &Recording, out: &mut Stri
     json!({"queue_union_ns":busy,"overlap_ns":overlap,"summed_queue_ns":serialized})
 }
 
-pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut String) -> Value {
+fn query_report(r: &Recording, samples: &PipelineSamples, counted_indirect: bool, out: &mut String) -> Value {
+    let rows = r.rows_between("query support", 0, u64::MAX);
+    let read = |key| r.column("query support", &rows, key);
+    let support = (!rows.is_empty()).then(|| {
+        let field = |key| read(key)[0];
+        let families: Vec<_> = (0..rows.len()).map(|i|json!({
+            "family":read("family")[i],
+            "performance_counters":(read("enumerated")[i]!=0).then(||read("counters")[i]),
+        })).collect();
+        let khr = field("performance") != 0;
+        let indirect = field("indirect") != 0 || counted_indirect;
+        let _ = writeln!(out,"  Vulkan device {:04x}:{:04x} · pipeline pool {} · precise occlusion pool {} · indirect dispatch {} · KHR performance query advertised {}",
+            field("vendor"),field("device"), field("statistics_pool")!=0,field("passing_pool")!=0,indirect,khr);
+        json!({"vendor_id":field("vendor"),"device_id":field("device"),"driver_id":field("driver"),
+            "pipeline_statistics_enabled":field("pipeline")!=0,"precise_occlusion_enabled":field("precise")!=0,
+            "pipeline_pool":field("statistics_pool")!=0,"occlusion_pool":field("passing_pool")!=0,
+            "indirect_dispatch":indirect,"performance_query_advertised":khr,"families":families})
+    });
+    let mut result = samples.coverage();
+    let note = "Pipeline queries count work on sampled commands. SM occupancy, warp stalls, cache hit rates and physical memory bandwidth are unmeasured.";
+    let _ = writeln!(
+        out,
+        "  {} commands on {} frames · {note}",
+        result["sampled_commands"], result["sampled_frames"]
+    );
+    if let Some(fields) = result["counters"].as_object() {
+        for (name, row) in fields {
+            let _ = writeln!(
+                out,
+                "    {name} · {} total across {} samples",
+                row["total"], row["samples"]
+            );
+        }
+    }
+    result["support"] = json!(support);
+    result["note"] = json!(note);
+    result
+}
+
+pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut String) -> Result<Value, String> {
     let card = recording.card();
     let device = recording.rows_between("silicon", 0, u64::MAX);
     let cap = |name| recording.column("silicon", &device, name).first().copied().unwrap_or(0);
@@ -232,7 +271,10 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
         }));
     }
     let masks = banks(recording);
-    let counts = card_counts(recording);
+    let queries = recording.query_stamps();
+    let counts = command_counts(recording, |_, _| true);
+    let mut samples = PipelineSamples::default();
+    let mut counted_indirect = false;
     let mut frames = BTreeSet::new();
     let lock = recording.rows_between("profiling lock", 0, u64::MAX);
     let held = recording
@@ -245,13 +287,19 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
     let mut all = Work::default();
     let mut missing = 0;
     let mut other_queues = 0;
-    card.commands(
+    card.report_commands(
         recording,
+        Some(range.frames()),
         range.from.saturating_sub(1_000_000_000),
         range.to.saturating_add(1_000_000_000),
         |cmd| {
             if !(range.first..=range.last).contains(&cmd.frame) || cmd.ended < cmd.began {
                 return;
+            }
+            if queries && let Some(values) = counts.get(&(cmd.list, cmd.index)) {
+                samples.add(cmd, values);
+                counted_indirect |= matches!(cmd.kind, Some(Command::DispatchIndirect))
+                    && values.iter().any(|&(what, _)| what == Counted::ComputeInvocations as u64);
             }
             let mask = masks.get(&cmd.list);
             let isolated = mask.is_some() || cmd.isolated;
@@ -291,7 +339,7 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
                 }
             }
         },
-    );
+    )?;
     let _ = writeln!(
         out,
         "\ngpu · {} normal frames with stamps · {} isolated · {} isolated commands without usable counters",
@@ -305,6 +353,7 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
             "  {other_queues} isolated commands outside the graphics queue have timestamps only in this report"
         );
     }
+    let query_data = queries.then(|| query_report(recording, &samples, counted_indirect, out));
     if cap("gfx12") != 0 {
         let _ = writeln!(
             out,
@@ -409,6 +458,6 @@ pub fn report(recording: &Recording, range: &Stretch, limit: usize, out: &mut St
         states.push(item);
     }
     let graph = super::graph::report(recording, range, &spans, limit, out);
-    json!({"profiling_lock":held,"unstamped_in_run":card.unstamped,"unrun_in_run":card.unrun,"device":(!device.is_empty()).then(||json!({"rdna4":cap("gfx12")!=0,"cu":cap("units"),"simd":simd,"wave_limit_per_simd":cap("waves"),"mhz":mhz,"gb_s":gbps,"pcie_mb_s":cap("pcie_mbps"),"bus_bits":cap("bus_bits")})),
-        "stamped_frames":frames.len(),"isolated_frames":deep,"missing_commands":missing,"outside_graphics":other_queues,"work":total,"states":states,"queues":queues,"dependencies":graph})
+    Ok(json!({"query_statistics":query_data,"profiling_lock":held,"unstamped_in_run":card.unstamped,"unrun_in_run":card.unrun,"device":(!device.is_empty()).then(||json!({"rdna4":cap("gfx12")!=0,"cu":cap("units"),"simd":simd,"wave_limit_per_simd":cap("waves"),"mhz":mhz,"gb_s":gbps,"pcie_mb_s":cap("pcie_mbps"),"bus_bits":cap("bus_bits")})),
+        "stamped_frames":frames.len(),"isolated_frames":deep,"missing_commands":missing,"outside_graphics":other_queues,"work":total,"states":states,"queues":queues,"dependencies":graph}))
 }

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use pengvin_core::diagnostics::perf::{Clip, ClipPhase, Incident, IncidentKind, Phase};
 use pengvin_core::diagnostics::{Environment, TEXT_LIMIT, TeamReply};
+use crate::identity::for_log;
 use crate::logging::{Level, Line};
 use pengvin_gui::locale::{self, en};
 use pengvin_gui::slint::{self, ComponentHandle, SharedString};
@@ -263,12 +264,8 @@ fn faulty(line: &Line) -> bool {
             .any(|mark| text.starts_with(mark))
 }
 
-fn scrub(line: &str, home: &str) -> String {
-    let mut text = if home.len() > 1 {
-        line.replace(home, "~")
-    } else {
-        line.to_owned()
-    };
+pub(super) fn scrub(line: &str) -> String {
+    let mut text = String::from_utf8_lossy(&for_log(line.as_bytes())).into_owned();
     let mut from = 0;
     while let Some(found) = text[from..].find("://") {
         let start = from + found + 3;
@@ -300,8 +297,6 @@ impl Trouble {
         failure: &Failure,
         output: &Output,
     ) -> Self {
-        let home = pengvin_core::paths::home();
-        let home = home.to_string_lossy();
         let (title, name, mut text) = match step {
             Some(step) => (
                 said(en("{component} installation error"), &[("component", &said(step.title(), &[]))]),
@@ -326,18 +321,18 @@ impl Trouble {
         text += &format!(
             "Failure: {}\nMessage: {}\nLauncher: {} ({})\n",
             failure.kind(),
-            scrub(failure.message(), &home),
+            scrub(failure.message()),
             revision::SHORT,
             revision::DATE
         );
         let mut lines = output.lines().skip_while(|line| !faulty(line));
         if let Some(first) = lines.next() {
-            text += &format!("\n{}\n", scrub(first.text.trim_end(), &home));
+            text += &format!("\n{}\n", scrub(first.text.trim_end()));
             for line in lines
                 .take(EXCERPT_MOST - 1)
                 .take_while(|line| !faulty(line))
             {
-                text += &scrub(line.text.trim_end(), &home);
+                text += &scrub(line.text.trim_end());
                 text.push('\n');
             }
         }
@@ -353,11 +348,9 @@ impl Trouble {
     }
 
     pub(super) fn switch(at: u64, log: &str) -> Self {
-        let home = pengvin_core::paths::home();
-        let home = home.to_string_lossy();
         let mut text = format!("Launcher: {} ({})\n", revision::SHORT, revision::DATE);
         for line in log.lines() {
-            text += &scrub(line, &home);
+            text += &scrub(line);
             text.push('\n');
         }
         Self {

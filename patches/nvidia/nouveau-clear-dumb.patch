@@ -1,0 +1,71 @@
+drm/nouveau: clear dumb buffers
+
+A new dumb buffer in VRAM still holds whatever was there before. Desktops rely
+on it being empty: niri makes a 256x256 one for each pointer shape and only
+writes the pointer's own corner, so the display shows the rest as a square of
+coloured stripes around the pointer (#1036). It can also show one program what
+another left behind.
+
+Clear the buffer before its handle goes out, as the other drivers do. The wait
+is for an eviction that may still be reading the same VRAM. A signal ends it,
+and so do 15 seconds, the limit ttm_bo_wait_ctx() has too, so a card that no
+longer answers can't hold the program for good.
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_display.c b/drivers/gpu/drm/nouveau/nouveau_display.c
+index 344a35a..e154b38 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_display.c
++++ b/drivers/gpu/drm/nouveau/nouveau_display.c
+@@ -850,6 +850,42 @@ nouveau_display_resume(struct drm_device *dev, bool runtime)
+ 		nouveau_display_resume_failed(dev, ret);
+ }
+ 
++static int
++nouveau_display_dumb_clear(struct nouveau_bo *nvbo)
++{
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	struct ttm_bo_kmap_obj map;
++	bool iomem;
++	void *ptr;
++	long wait;
++	int ret;
++
++	ret = ttm_bo_reserve(bo, false, false, NULL);
++	if (ret)
++		return ret;
++
++	/* The previous owner's contents may still be on their way out. */
++	wait = dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_KERNEL, true,
++				     15 * HZ);
++	if (wait <= 0) {
++		ttm_bo_unreserve(bo);
++		return wait ? wait : -EBUSY;
++	}
++
++	ret = ttm_bo_kmap(bo, 0, PFN_UP(bo->base.size), &map);
++	if (ret == 0) {
++		ptr = ttm_kmap_obj_virtual(&map, &iomem);
++		if (iomem)
++			memset_io((void __force __iomem *)ptr, 0, bo->base.size);
++		else
++			memset(ptr, 0, bo->base.size);
++		ttm_bo_kunmap(&map);
++	}
++
++	ttm_bo_unreserve(bo);
++	return ret;
++}
++
+ int
+ nouveau_display_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
+ 			    struct drm_mode_create_dumb *args)
+@@ -873,7 +909,9 @@ nouveau_display_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = drm_gem_handle_create(file_priv, &bo->bo.base, &args->handle);
++	ret = nouveau_display_dumb_clear(bo);
++	if (ret == 0)
++		ret = drm_gem_handle_create(file_priv, &bo->bo.base, &args->handle);
+ 	drm_gem_object_put(&bo->bo.base);
+ 	return ret;
+ }

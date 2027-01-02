@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::boxes::{self, Run};
 use super::deferred::{self, DrawCall};
 use super::materials::Material;
+use super::placed;
 use super::plan::SHOWN;
 use crate::d3d12x::frame::memory::Uses;
 use crate::d3d12x::frame::pass::{CARD, Kind};
@@ -349,6 +350,17 @@ pub(super) struct Batch {
     streams: Option<Streams>,
     pen: Pen,
     place: Option<Reserved>,
+    behind_all: bool,
+    /// Its records are written in the command buffer of its draws, by a dispatch that is recorded already.
+    table: Option<placed::Table>,
+}
+
+impl Batch {
+    /// The records wait for all work before them, and so do the draws behind them. False where the batch holds more.
+    pub(super) fn behind_all(&mut self) -> bool {
+        self.behind_all = self.streams.is_none() && self.place.is_none();
+        self.behind_all
+    }
 }
 
 struct Reserved {
@@ -783,7 +795,7 @@ impl CommandList {
     }
 
     pub(super) fn mesh_rows_allowed(&self) -> bool {
-        self.batch.is_some()
+        self.batch.as_ref().is_some_and(|batch| batch.table.is_none())
             && !self.planned()
             && self.outside_queries_and_predication()
             && !super::bound::full_frame()
@@ -1267,6 +1279,7 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
+        crate::um::arena::card_waits();
         self.own(*b"WAIT", 0);
         self.plainly(|list| match vk.ctx.cmd_wait_memory(list.cmd, wait) {
             Ok(_) => {
@@ -1281,7 +1294,7 @@ impl CommandList {
             return self.run_records_here(kernel, args, max);
         };
         self.split_batch(&uses);
-        if kernels::bound(kernel).is_none() || !self.open_batch() {
+        if kernels::bound(kernel).is_none() || !self.place_batch(kernel, max) && !self.open_batch() {
             return self.run_records_here(kernel, &args, max);
         }
         if let Some(batch) = self.batch.as_mut() {
@@ -1324,7 +1337,31 @@ impl CommandList {
         self.run_batch();
     }
 
+    /// Whether the batch at hand writes its records in this command buffer and takes one more of `kernel`.
+    fn place_batch(&mut self, kernel: Kernel, max: u32) -> bool {
+        let fits = matches!(kernel, Kernel::MeshRecords) && max == 1;
+        if let Some(batch) = &self.batch {
+            let Some(table) = &batch.table else { return false };
+            if fits && table.holds(batch.records.len() + 1) {
+                return true;
+            }
+            self.run_batch();
+        }
+        let Some(vk) = backend::get().filter(|_| fits) else { return false };
+        let Some(table) = self.place_records(vk) else { return false };
+        let (cmd, dirty) = (self.cmd, self.dirty_stages);
+        let mut records = std::mem::take(&mut self.spare_records);
+        records.clear();
+        self.batch = Some(Batch {
+            cmd, vk, records, grids: false, dirty, streams: None, pen: Pen::default(), place: None, behind_all: false, table: Some(table),
+        });
+        true
+    }
+
     pub(super) fn open_batch(&mut self) -> bool {
+        if self.batch.as_ref().is_some_and(|batch| batch.table.is_some()) {
+            self.run_batch();
+        }
         if self.batch.is_some() {
             return true;
         }
@@ -1344,10 +1381,11 @@ impl CommandList {
             self.seg_work = true;
             (cmd, dirty, place, pen) = (self.cmd, self.dirty_stages, None, std::mem::take(&mut self.pen));
             self.go_on(next);
+            self.lamps.begun();
         }
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
-        self.batch = Some(Batch { cmd, vk, records, grids: false, dirty, streams: None, pen, place });
+        self.batch = Some(Batch { cmd, vk, records, grids: false, dirty, streams: None, pen, place, behind_all: false, table: None });
         true
     }
 
@@ -1381,6 +1419,12 @@ impl CommandList {
 
     fn play(&mut self, mut batch: Batch) {
         let (cmd, vk) = (batch.cmd, batch.vk);
+        if let Some(table) = batch.table.take() {
+            self.record_room = table.write(batch.records.iter().map(|record| &record.args));
+            batch.records.clear();
+            self.spare_records = batch.records;
+            return;
+        }
         if let Some(mut place) = batch.place.take() {
             self.stray();
             self.play_records(cmd, vk, &batch.records, false);
@@ -1409,6 +1453,8 @@ impl CommandList {
                 backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
             );
+        } else if batch.behind_all {
+            barriers::full_barrier(cmd);
         } else {
             barriers::before_records(cmd, &mut batch.dirty);
         }
@@ -1476,9 +1522,12 @@ impl CommandList {
     fn play_records(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, records: &[Recorded], grids: bool) {
         for run in records.chunk_by(|a, b| a.kernel == b.kernel) {
             let grids = grids && matches!(run[0].kernel, Kernel::MeshRecords);
-            self.pen.own(cmd, *b"KRNL", run[0].kernel as u32);
             if !self.run_tabled(cmd, vk, run, grids) {
-                run_each(cmd, vk, run, grids);
+                let kernel = if grids { Kernel::MeshGrid } else { run[0].kernel };
+                if let Some(bound) = kernels::bound(kernel) {
+                    self.pen.own(cmd, *b"KRNL", kernel as u32);
+                    run_each(cmd, vk, run, bound);
+                }
             }
         }
     }
@@ -1491,11 +1540,12 @@ impl CommandList {
         };
         let gfx10_3 = vk.host_gfx == pengvin_shader::HostGfx::Gfx10_3;
         let (parallel, packed) = table_mode(run, grids, gfx10_3, || kernels::bound(Kernel::ParallelGrids));
-        let bound = parallel.or_else(|| {
-            let kernel = if grids { Kernel::MeshGrid } else { first.kernel };
-            kernels::bound(kernel.tabled(packed)?)
+        let bound = parallel.map(|bound| (Kernel::ParallelGrids, bound)).or_else(|| {
+            let base = if grids { Kernel::MeshGrid } else { first.kernel };
+            let kernel = base.tabled(packed)?;
+            Some((kernel, kernels::bound(kernel)?))
         });
-        let Some(kernel) = bound else {
+        let Some((kernel, bound)) = bound else {
             return false;
         };
         let table = self.alloc_list_upload(super::Writer::Cpu, run.len() * row, 16);
@@ -1507,7 +1557,8 @@ impl CommandList {
             log.add(cmd, super::Input::Records(Table { run: run.into(), gfx10_3, grids, parallel: parallel.is_some(), packed }));
         }
         pack_table(run, unsafe { std::slice::from_raw_parts_mut(table as *mut u8, run.len() * row) });
-        kernel.bind(vk, cmd);
+        self.pen.own(cmd, *b"KRNL", kernel as u32);
+        bound.bind(vk, cmd);
         for (k, rows) in run.chunks(MAX_ROWS).enumerate() {
             let at = to_gpu_va(table + (k * MAX_ROWS * row) as u64);
             let max = rows.iter().map(|r| r.max).max().unwrap_or(0);
@@ -2008,11 +2059,7 @@ pub(super) fn record_grid(n: u32, max: u32, parallel: bool, packed: bool) -> [u3
     }
 }
 
-fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], grids: bool) {
-    let bound = if grids { kernels::bound(Kernel::MeshGrid) } else { run.first().and_then(|r| kernels::bound(r.kernel)) };
-    let Some(kernel) = bound else {
-        return;
-    };
+fn run_each(cmd: VkCommandBuffer, vk: &backend::VkBackend, run: &[Recorded], kernel: &crate::d3d12x::objects::Bound) {
     kernel.bind(vk, cmd);
     for r in run {
         super::push_words(vk, cmd, 0, &r.args);

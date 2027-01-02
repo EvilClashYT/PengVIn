@@ -13,14 +13,17 @@ base64 = "0.22"
 clap.workspace = true
 ed25519-dalek = { workspace = true, features = ["pkcs8", "pem"] }
 futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
 libc.workspace = true
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+librqbit-utp = "0.7"
 mainline = { version = "8.0.1", default-features = false, features = ["async"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "signal", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "net", "io-util", "macros", "signal", "process"] }
+tokio-util = "0.7"
 tracing.workspace = true
 
 [lints]

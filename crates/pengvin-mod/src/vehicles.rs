@@ -421,9 +421,10 @@ pub fn vehicles_in(category: VehicleCategory) -> impl Iterator<Item = &'static V
 }
 
 pub fn vehicle_by_model(name: &str) -> Option<&'static Vehicle> {
-    let target = match name {
-        "blista" => "blista2",
-        other => other,
+    let target = if name.eq_ignore_ascii_case("blista") {
+        "blista2"
+    } else {
+        name
     };
     VEHICLES.iter().find(|v| v.model.eq_ignore_ascii_case(target))
 }

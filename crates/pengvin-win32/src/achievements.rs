@@ -201,118 +201,111 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Built-in default catalog so achievements work immediately even without an external catalog file.
-/// Custom catalogs placed at `state_home()/achievements_catalog.json` override or extend entries by ID.
+/// Offline fan-made catalog. Local metadata and synced artwork take precedence.
 fn builtin_catalog() -> Vec<AchievementDef> {
-    const SPECS: &[(&str, u32, bool)] = &[
-        ("1", 5, true),
-        ("2", 20, true),
-        ("3", 20, true),
-        ("4", 20, true),
-        ("5", 20, true),
-        ("6", 50, true),
-        ("7", 10, true),
-        ("8", 25, true),
-        ("9", 15, true),
-        ("10", 15, true),
-        ("11", 25, true),
-        ("12", 25, true),
-        ("13", 100, false),
-        ("14", 40, false),
-        ("15", 20, false),
-        ("16", 40, false),
-        ("17", 15, false),
-        ("18", 20, false),
-        ("19", 10, false),
-        ("20", 10, false),
-        ("21", 15, true),
-        ("22", 15, true),
-        ("23", 15, true),
-        ("24", 30, false),
-        ("25", 20, true),
-        ("26", 15, true),
-        ("27", 10, false),
-        ("28", 15, true),
-        ("29", 30, false),
-        ("30", 30, false),
-        ("31", 5, false),
-        ("32", 20, false),
-        ("33", 20, false),
-        ("34", 20, false),
-        ("35", 10, false),
-        ("36", 10, true),
-        ("37", 10, true),
-        ("38", 10, false),
-        ("39", 40, false),
-        ("40", 10, false),
-        ("41", 20, false),
-        ("42", 20, false),
-        ("43", 5, true),
-        ("44", 5, true),
-        ("45", 5, true),
-        ("46", 5, true),
-        ("47", 5, true),
-        ("48", 5, true),
-        ("49", 5, true),
-        ("50", 5, true),
-        ("51", 20, false),
-        ("52", 15, false),
-        ("53", 15, false),
-        ("54", 15, false),
-        ("1000", 0, false),
-    ];
-    SPECS
-        .iter()
-        .map(|&(id, gs, hidden)| AchievementDef {
-            id: id.into(),
-            name: format!("Achievement #{id}"),
-            description: "Unlocked in the title.".into(),
-            locked_description: if hidden {
-                "Keep playing to reveal this achievement.".into()
-            } else {
-                "Complete the requirement in the title.".into()
-            },
-            gamerscore: gs,
-            hidden,
-            icon: None,
-        })
-        .collect()
+    let mut defs: Vec<AchievementDef> = serde_json::from_str(include_str!(
+        "../assets/achievements/catalog.json"
+    )).expect("bundled achievement catalog must be valid");
+    for def in &mut defs {
+        def.icon = Some(format!("builtin-achievement:{}", def.id));
+    }
+    defs
+}
+
+/// Returns the bundled PNG for an offline catalog icon.
+fn builtin_icon_bytes(id: &str) -> Option<&'static [u8]> {
+    match id {
+        "1" => Some(include_bytes!("../assets/achievements/icons/1.png")),
+        "2" => Some(include_bytes!("../assets/achievements/icons/2.png")),
+        "3" => Some(include_bytes!("../assets/achievements/icons/3.png")),
+        "4" => Some(include_bytes!("../assets/achievements/icons/4.png")),
+        "5" => Some(include_bytes!("../assets/achievements/icons/5.png")),
+        "6" => Some(include_bytes!("../assets/achievements/icons/6.png")),
+        "7" => Some(include_bytes!("../assets/achievements/icons/7.png")),
+        "8" => Some(include_bytes!("../assets/achievements/icons/8.png")),
+        "9" => Some(include_bytes!("../assets/achievements/icons/9.png")),
+        "10" => Some(include_bytes!("../assets/achievements/icons/10.png")),
+        "11" => Some(include_bytes!("../assets/achievements/icons/11.png")),
+        "12" => Some(include_bytes!("../assets/achievements/icons/12.png")),
+        "13" => Some(include_bytes!("../assets/achievements/icons/13.png")),
+        "14" => Some(include_bytes!("../assets/achievements/icons/14.png")),
+        "15" => Some(include_bytes!("../assets/achievements/icons/15.png")),
+        "16" => Some(include_bytes!("../assets/achievements/icons/16.png")),
+        "17" => Some(include_bytes!("../assets/achievements/icons/17.png")),
+        "18" => Some(include_bytes!("../assets/achievements/icons/18.png")),
+        "19" => Some(include_bytes!("../assets/achievements/icons/19.png")),
+        "20" => Some(include_bytes!("../assets/achievements/icons/20.png")),
+        "21" => Some(include_bytes!("../assets/achievements/icons/21.png")),
+        "22" => Some(include_bytes!("../assets/achievements/icons/22.png")),
+        "23" => Some(include_bytes!("../assets/achievements/icons/23.png")),
+        "24" => Some(include_bytes!("../assets/achievements/icons/24.png")),
+        "25" => Some(include_bytes!("../assets/achievements/icons/25.png")),
+        "26" => Some(include_bytes!("../assets/achievements/icons/26.png")),
+        "27" => Some(include_bytes!("../assets/achievements/icons/27.png")),
+        "28" => Some(include_bytes!("../assets/achievements/icons/28.png")),
+        "29" => Some(include_bytes!("../assets/achievements/icons/29.png")),
+        "30" => Some(include_bytes!("../assets/achievements/icons/30.png")),
+        "31" => Some(include_bytes!("../assets/achievements/icons/31.png")),
+        "32" => Some(include_bytes!("../assets/achievements/icons/32.png")),
+        "33" => Some(include_bytes!("../assets/achievements/icons/33.png")),
+        "34" => Some(include_bytes!("../assets/achievements/icons/34.png")),
+        "35" => Some(include_bytes!("../assets/achievements/icons/35.png")),
+        "36" => Some(include_bytes!("../assets/achievements/icons/36.png")),
+        "37" => Some(include_bytes!("../assets/achievements/icons/37.png")),
+        "38" => Some(include_bytes!("../assets/achievements/icons/38.png")),
+        "39" => Some(include_bytes!("../assets/achievements/icons/39.png")),
+        "40" => Some(include_bytes!("../assets/achievements/icons/40.png")),
+        "41" => Some(include_bytes!("../assets/achievements/icons/41.png")),
+        "42" => Some(include_bytes!("../assets/achievements/icons/42.png")),
+        "43" => Some(include_bytes!("../assets/achievements/icons/43.png")),
+        "44" => Some(include_bytes!("../assets/achievements/icons/44.png")),
+        "45" => Some(include_bytes!("../assets/achievements/icons/45.png")),
+        "46" => Some(include_bytes!("../assets/achievements/icons/46.png")),
+        "47" => Some(include_bytes!("../assets/achievements/icons/47.png")),
+        "48" => Some(include_bytes!("../assets/achievements/icons/48.png")),
+        "49" => Some(include_bytes!("../assets/achievements/icons/49.png")),
+        "50" => Some(include_bytes!("../assets/achievements/icons/50.png")),
+        "51" => Some(include_bytes!("../assets/achievements/icons/51.png")),
+        "52" => Some(include_bytes!("../assets/achievements/icons/52.png")),
+        "53" => Some(include_bytes!("../assets/achievements/icons/53.png")),
+        "54" => Some(include_bytes!("../assets/achievements/icons/54.png")),
+        "1000" => Some(include_bytes!("../assets/achievements/icons/1000.png")),
+        _ => None,
+    }
+}
+
+/// The launcher and the in-game badge use the same fallback when a synced file disappears.
+pub fn load_icon(id: &str, icon: &str) -> Option<image::DynamicImage> {
+    if !icon.starts_with("builtin-achievement:")
+        && let Some(image) = image::ImageReader::open(icon)
+            .ok()
+            .and_then(|reader| reader.with_guessed_format().ok())
+            .and_then(|reader| reader.decode().ok())
+    {
+        return Some(image);
+    }
+    image::load_from_memory(builtin_icon_bytes(id)?).ok()
 }
 
 fn load_catalog_from(path: &Path) -> BTreeMap<String, AchievementDef> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<_, _> = builtin_catalog()
+        .into_iter()
+        .map(|def| (def.id.clone(), def))
+        .collect();
     if let Ok(text) = std::fs::read_to_string(path)
         && let Ok(custom) = serde_json::from_str::<Vec<AchievementDef>>(&text)
         && custom
             .iter()
             .any(|d| !d.name.trim().is_empty() && d.name != format!("Achievement #{}", d.id))
     {
-        for def in custom {
+        for mut def in custom {
+            if def.icon.is_none() && builtin_icon_bytes(&def.id).is_some() {
+                def.icon = Some(format!("builtin-achievement:{}", def.id));
+            }
             map.insert(def.id.clone(), def);
         }
-        return map;
-    }
-    for def in builtin_catalog() {
-        map.insert(def.id.clone(), def);
     }
     map
-}
-
-/// Returns `true` when the local catalog file holds non-placeholder achievement names.
-pub fn is_catalog_populated() -> bool {
-    is_catalog_populated_in(&catalog_path())
-}
-
-fn is_catalog_populated_in(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(custom) = serde_json::from_str::<Vec<AchievementDef>>(&text) else {
-        return false;
-    };
-    custom
-        .iter()
-        .any(|d| !d.name.trim().is_empty() && d.name != format!("Achievement #{}", d.id))
 }
 
 /// Atomically writes `defs` to the local catalog path in state storage.

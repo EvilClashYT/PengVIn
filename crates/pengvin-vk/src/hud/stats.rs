@@ -82,6 +82,7 @@ impl Sampler {
                 card(Origin::Ours),
             ];
         }
+        stats.cpu_celsius = accounts::cpu_celsius();
         let Some(pdev) = ctx.host().pci_pdev.as_deref() else {
             return stats;
         };
@@ -92,6 +93,7 @@ impl Sampler {
             stats.card_busy_percent = s.busy.and_then(|n| n.try_into().ok());
             stats.card_power_w = s.microwatts.map(|uw| uw as f32 / 1e6);
             stats.card_mhz = s.mhz.map(|mhz| mhz as u32);
+            stats.card_celsius = s.celsius;
         }
         stats
     }

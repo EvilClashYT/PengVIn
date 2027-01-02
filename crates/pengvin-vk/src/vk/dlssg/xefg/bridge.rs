@@ -4,12 +4,12 @@ use super::{
 };
 use std::{ptr::null_mut, sync::atomic::AtomicU32};
 
-type Obj = *mut Object;
-const FAIL: i32 = 0x80004001u32 as i32;
+pub(super) type Obj = *mut Object;
+pub(super) const FAIL: i32 = 0x80004001u32 as i32;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
-struct Desc {
+pub(super) struct Desc {
     dimension: u32,
     alignment: u64,
     width: u64,
@@ -35,10 +35,24 @@ pub(super) struct Tensor {
 pub(super) struct View {
     pub index: usize,
     pub array: bool,
+    /// The part of its buffer a constant buffer view shows, in bytes. Size 0 is all from the offset on.
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// A descriptor: the tensor in the low 16 bits, then a constant buffer view's size in units of 256, its offset from bit 32.
+fn packed(index: usize, offset: u64, size: u64) -> usize {
+    index | (size.div_ceil(256) as usize) << 16 | (offset as usize) << 32
+}
+
+fn unpacked(slot: usize, array: bool) -> View {
+    View { index: slot & 0xffff, array, offset: (slot >> 32) as u64, size: (slot >> 16 & 0xffff) as u64 * 256 }
 }
 
 pub(super) enum Op {
     Clear(usize),
+    /// What the model writes this frame into a buffer it has already: tensor, offset, bytes.
+    Write(usize, u64, Vec<u8>),
     Run(Box<Dispatch>),
 }
 
@@ -59,7 +73,7 @@ struct Data {
 }
 
 #[repr(C)]
-struct Object {
+pub(super) struct Object {
     table: *const *const (),
     refs: AtomicU32,
     device: Obj,
@@ -68,7 +82,7 @@ struct Object {
     index: usize,
     kernel: Option<Arc<Kernel>>,
     upload: Vec<u8>,
-    tables: [usize; 16],
+    tables: [usize; 32],
     push: [u32; 64],
     fence: u64,
 }
@@ -108,7 +122,7 @@ fn make(table: *const *const (), device: Obj) -> Obj {
         index: 0,
         kernel: None,
         upload: Vec::new(),
-        tables: [0; 16],
+        tables: [0; 32],
         push: [0; 64],
         fence: 0,
     }))
@@ -226,29 +240,66 @@ unsafe extern "win64" fn start(o: Obj, out: *mut usize) -> *mut usize {
 unsafe extern "win64" fn root(
     dev: Obj,
     _: u32,
-    _: usize,
-    _: usize,
+    blob: *const u8,
+    len: usize,
     _: usize,
     out: *mut Obj,
 ) -> i32 {
-    unsafe { *out = make(methods!(), dev) };
+    let o = make(methods!(), dev);
+    unsafe {
+        if !blob.is_null() && len < 1 << 20 {
+            (*o).upload = std::slice::from_raw_parts(blob, len).to_vec();
+        }
+        *out = o
+    };
     0
 }
-unsafe extern "win64" fn pipeline(dev: Obj, desc: *const usize, _: usize, out: *mut Obj) -> i32 {
+
+/// The serialized root signature an object of [`root`] was made from.
+pub(super) unsafe fn root_blob<'a>(o: Obj) -> &'a [u8] {
+    if o.is_null() { &[] } else { unsafe { &(*o).upload } }
+}
+
+/// A pipeline of one of Intel's matrix unit kernels.
+pub(super) unsafe fn kernel_object(dev: Obj, code: &[u8], options: &[u8], root: &[u8], out: *mut Obj) -> i32 {
+    let kernel = Kernel::matrix(code, options, root)
+        .inspect_err(|why| tracing::error!(why, "XeFG: a kernel for the matrix unit was refused"))
+        .ok();
+    unsafe { *out = program(dev, kernel) };
+    0
+}
+
+/// The library ends the process when a pipeline is refused. One without a program fails the first frame instead, and the
+/// next model runs on DP4a.
+pub(super) fn program(dev: Obj, kernel: Option<Kernel>) -> Obj {
+    let o = make(methods!(), dev);
+    unsafe { (*o).kernel = kernel.map(Arc::new) };
+    o
+}
+
+/// Whether the model being made is told of the matrix unit. [`Model::new`] makes one at a time.
+static MAKING: Mutex<()> = Mutex::new(());
+static MAKING_XMX: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn model_wants_xmx() -> bool {
+    MAKING_XMX.load(Ordering::Acquire)
+}
+
+pub(super) unsafe extern "win64" fn pipeline(dev: Obj, desc: *const usize, _: usize, out: *mut Obj) -> i32 {
     let (bytes, len) = unsafe { (*desc.add(1) as *const u8, *desc.add(2)) };
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return FAIL;
     }
     let code = unsafe { std::slice::from_raw_parts(bytes, len) };
-    let Some(kernel) = Kernel::new(code) else {
+    let xmx = model_wants_xmx();
+    let kernel = Kernel::new(code, xmx);
+    if kernel.is_none() {
         tracing::error!(bytes = code.len(), "XeFG: no matching Vulkan kernel");
-        return FAIL;
-    };
-    let o = make(methods!(), dev);
-    unsafe {
-        (*o).kernel = Some(Arc::new(kernel));
-        *out = o
-    };
+        if !xmx {
+            return FAIL;
+        }
+    }
+    unsafe { *out = program(dev, kernel) };
     0
 }
 unsafe extern "win64" fn signature(o: Obj, d: *mut Desc) -> *mut Desc {
@@ -277,7 +328,7 @@ fn tensor(dev: Obj, d: Desc, index: usize) -> Obj {
     };
     o
 }
-unsafe extern "win64" fn resource(
+pub(super) unsafe extern "win64" fn resource(
     dev: Obj,
     _: usize,
     _: usize,
@@ -293,6 +344,9 @@ unsafe extern "win64" fn resource(
     }
     let mut data = lock(unsafe { &(*dev).data });
     let index = data.tensors.len();
+    if index > 0xffff {
+        return FAIL;
+    }
     data.tensors.push(Tensor {
         size: [d.width as u32, d.height],
         layers: d.layers as u32,
@@ -302,7 +356,7 @@ unsafe extern "win64" fn resource(
     unsafe { *out = tensor(dev, d, index) };
     0
 }
-unsafe extern "win64" fn allocation(
+pub(super) unsafe extern "win64" fn allocation(
     _: Obj,
     out: *mut u64,
     _: u32,
@@ -322,7 +376,7 @@ unsafe extern "win64" fn allocation(
     };
     out
 }
-unsafe extern "win64" fn placeholder(dev: Obj, _: usize, _: usize, out: *mut Obj) -> i32 {
+pub(super) unsafe extern "win64" fn placeholder(dev: Obj, _: usize, _: usize, out: *mut Obj) -> i32 {
     unsafe { *out = make(methods!(8: ok), dev) };
     0
 }
@@ -343,13 +397,13 @@ unsafe extern "win64" fn writable(o: Obj, res: Obj, _: Obj, d: *const u32, dest:
 }
 unsafe extern "win64" fn uniform(dev: Obj, a: *const u64, dest: usize) {
     let mut data = lock(unsafe { &(*dev).data });
-    let address = unsafe { *a };
-    if address as u32 != 0 {
+    let (address, size) = unsafe { (*a, u64::from(*a.add(1).cast::<u32>())) };
+    if !(address as u32).is_multiple_of(256) || size > 65536 {
         data.failed = true;
         return;
     }
     if let Some(slot) = data.views.get_mut(dest) {
-        *slot = (address >> 32) as usize;
+        *slot = packed((address >> 32) as usize, u64::from(address as u32), size);
     } else {
         data.failed = true
     }
@@ -363,7 +417,7 @@ unsafe extern "win64" fn copy_views(dev: Obj, n: u32, d: usize, s: usize, _: u32
         data.failed = true
     }
 }
-unsafe extern "win64" fn queue(dev: Obj, _: usize, _: usize, out: *mut Obj) -> i32 {
+pub(super) unsafe extern "win64" fn queue(dev: Obj, _: usize, _: usize, out: *mut Obj) -> i32 {
     unsafe { *out = make(methods!(10: ok, 14: signal), dev) };
     0
 }
@@ -428,7 +482,7 @@ unsafe extern "win64" fn reset(o: Obj, _: Obj) {
     }
 }
 unsafe extern "win64" fn table(o: Obj, i: u32, at: usize) {
-    if i < 16 {
+    if i < 32 {
         unsafe { (*o).tables[i as usize] = at }
     }
 }
@@ -464,7 +518,7 @@ unsafe extern "win64" fn dispatch(o: Obj, x: u32, y: u32, z: u32) {
             data.failed = true;
             return;
         };
-        views.push(View { index: *v, array });
+        views.push(unpacked(*v, array));
     }
     let dispatch = Dispatch {
         kernel,
@@ -499,15 +553,26 @@ unsafe extern "win64" fn clear(
 unsafe extern "win64" fn buffer(o: Obj, dst: Obj, d: usize, src: Obj, s: usize, n: usize) {
     let mut data = lock(unsafe { &(*o).data });
     let bytes = unsafe { &(*src).upload };
-    if d != 0 || s.saturating_add(n) > bytes.len() {
-        data.failed = true;
-        return;
-    }
-    let Some(target) = data.tensors.get_mut(unsafe { (*dst).index }) else {
+    let Some(bytes) = s.checked_add(n).and_then(|end| bytes.get(s..end)) else {
         data.failed = true;
         return;
     };
-    target.data = bytes[s..s + n].to_vec();
+    let index = unsafe { (*dst).index };
+    // Until the first frame is recorded the tensors take their contents here. Later only the constants of a frame come.
+    if let Some(target) = data.tensors.get_mut(index) {
+        if d.saturating_add(n) > target.size[0] as usize {
+            data.failed = true;
+            return;
+        }
+        if target.data.len() < d + n {
+            target.data.resize(d + n, 0);
+        }
+        target.data[d..d + n].copy_from_slice(bytes);
+    } else if (1..=65536).contains(&n) && n % 4 == 0 && d % 4 == 0 {
+        data.ops.push(Op::Write(index, d as u64, bytes.to_vec()));
+    } else {
+        data.failed = true;
+    }
 }
 unsafe extern "win64" fn texture(
     o: Obj,
@@ -628,7 +693,10 @@ impl Model {
         render: [u32; 2],
         format: u32,
         flags: u32,
+        xmx: bool,
     ) -> Result<Self, String> {
+        let _one = lock(&MAKING);
+        MAKING_XMX.store(xmx, Ordering::Release);
         let base = library().ok_or("XeFG not loaded")?.base;
         PCI.store(pci[0] as u64 | ((pci[1] as u64) << 32), Ordering::Release);
         let dev = make(
@@ -782,8 +850,8 @@ impl Data {
             return Err(format!("XeFG: invalid dispatch ({code}, bridge failed: {})", self.failed));
         }
         // On a camera cut XeFG can succeed without recording any work.
-        // Leave initial tensor uploads pending until the first real dispatch.
-        if self.ops.is_empty() {
+        // Leave uploads and constants pending until the first real dispatch.
+        if !self.ops.iter().any(|op| matches!(op, Op::Run(_))) {
             return Ok(None);
         }
         let tensors = if self.tensors.len() > 8 {

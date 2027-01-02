@@ -36,8 +36,8 @@ fn message(id: i64, exp: &Experiment, expires: u64, audience: &str) -> Result<Ve
     ))?)
 }
 
-fn audience(exp: &Experiment) -> Result<String> {
-    Ok(model::digest(&serde_json::to_vec(&exp.target.machines)?))
+fn audience(machines: &[String]) -> Result<String> {
+    Ok(model::digest(&serde_json::to_vec(machines)?))
 }
 
 pub fn identity() -> std::path::PathBuf {
@@ -60,7 +60,7 @@ impl Experiment {
             "Use a separate signing key"
         );
         let expires = storage::now() + 30 * 86400;
-        let audience = audience(self)?;
+        let audience = audience(&self.target.machines)?;
         let signature = key.sign(&message(id, self, expires, &audience)?);
         self.seal = Some(Seal {
             expires,
@@ -75,7 +75,7 @@ impl Experiment {
             if public {
                 self.target.machines.is_empty()
             } else {
-                audience(self)? == seal.audience
+                audience(&self.target.machines)? == seal.audience
             },
             "Invalid experiment audience"
         );
@@ -85,6 +85,13 @@ impl Experiment {
             "Invalid experiment signature"
         );
         Ok(())
+    }
+    /// Whether only chosen PCs may run this, and `id` isn't the one. The server leaves the list out, but its digest is
+    /// in the seal. With several PCs on the list, it doesn't tell whether `id` is among them.
+    pub fn reserved(&self, id: Option<&str>) -> Result<bool> {
+        let Some(seal) = &self.seal else { return Ok(false) };
+        let own = id.map(|id| audience(&[id.to_owned()])).transpose()?;
+        Ok(seal.audience != audience(&[])? && own.as_ref() != Some(&seal.audience))
     }
     pub fn current(&self) -> bool {
         self.seal

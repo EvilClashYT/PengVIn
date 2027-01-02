@@ -546,6 +546,17 @@ pub fn tick() {
         hat_frame(p, &sight);
     }
     let scene_tick = p.scene.is_some() && scene_frame(p, &sight);
+    // a save load: the title drops what the preview asked of it, nothing of that is given back afterwards
+    let forgotten = p.game.mind_load();
+    if forgotten > 0 {
+        emit(
+            "takeover_forgot",
+            &[
+                ("requests", forgotten.to_string()),
+                ("why", "save_load".into()),
+            ],
+        );
+    }
     if p.takeover.is_some() && p.scene.is_some() {
         let now = now_ms();
         let fast = !scene_tick
@@ -1571,6 +1582,17 @@ fn takeover_frame(p: &mut Probe, scene_tick: bool, sight: &Sight) {
         let (code, at, data) = crate::live::last_fault();
         if code != 0 {
             emit("takeover_fault_detail", &[("code", hex32(code)), ("at", hex64(at as u64)), ("data", hex64(data as u64))]);
+        }
+        // stopped for another reason than a fault: nothing stays asked of the title
+        if !t.faulted() {
+            if let Ok((back, held)) = p.game.release(&[]) {
+                if back > 0 {
+                    emit(
+                        "takeover_released",
+                        &[("requests", back.to_string()), ("held", held.to_string())],
+                    );
+                }
+            }
         }
     }
     // the picture one tick (500 ms) after the item went on, so it has streamed in

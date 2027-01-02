@@ -1,0 +1,7 @@
+name = "TV Example"
+version = "0.1.0"
+author = "PengVIn"
+description = "Adds a small game to the console and a test card channel to every TV."
+library = "libtv_app.so"
+abi = "1.13"
+enabled = false

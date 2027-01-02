@@ -175,10 +175,10 @@ impl Cli {
             Some(Action::Reply { id, text }) => {
                 super::follow_up(&id, &text).map_err(anyhow::Error::msg)?
             }
-            Some(Action::Sync) => return super::transport::drain(Delivery::Sync),
-            Some(Action::Refresh) => return super::transport::drain(Delivery::Status),
-            Some(Action::Retry { id }) => return super::transport::drain(Delivery::Retry(id)),
-            Some(Action::Deliver) => return super::transport::drain(Delivery::Due),
+            Some(Action::Sync) => return super::transport::drain(Delivery::Sync,true),
+            Some(Action::Refresh) => return super::transport::drain(Delivery::Status,true),
+            Some(Action::Retry { id }) => return super::transport::drain(Delivery::Retry(id),true),
+            Some(Action::Deliver) => return super::transport::drain(Delivery::Due,true),
         }
         Ok(())
     }

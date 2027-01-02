@@ -28,6 +28,12 @@ const USED: usize = HEAP + 0x1238;
 const FREE: usize = HEAP + 0x1240;
 const EVERY: Duration = Duration::from_secs(60);
 
+pub fn sizes(series_s: bool, grown: bool) -> [u64; 2] {
+    let [s, x] = &SIZES;
+    let (main, second) = if series_s { (s.1, 258) } else { (x.1, 596) };
+    [(main + if grown { ROOM_MB } else { 0 }) * MIB, second * MIB]
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped, and nothing of it has run yet.
 pub unsafe fn grow(base: usize, size: usize) -> Result<(), pengvin_loader::replace::ReplaceError> {

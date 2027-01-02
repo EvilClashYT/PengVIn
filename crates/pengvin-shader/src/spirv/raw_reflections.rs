@@ -55,9 +55,10 @@ const PROGRAMS: [Program; 6] = [
         bytes: 14528,
         edits: Edits {
             rays: &[],
-            // The second fades rays in by chance as a surface turns or gets glossier. Without the chance the fade is
-            // a hard edge that creeps over a moving surface.
-            holds: &[(0x2b9c, 0xd401_0036, 64, BELOW_ONE, ALWAYS), (0x3430, 0xd401_0008, 2, BELOW_ONE, FOR_DLSS)],
+            // Fades rays in by chance as a surface turns or gets glossier. Without the chance the fade is a hard edge
+            // that creeps over a moving surface. The chance at 0x2b9c stays: it fades in the film of water on wet
+            // surfaces, which would end in a hard edge too.
+            holds: &[(0x3430, 0xd401_0008, 2, BELOW_ONE, FOR_DLSS)],
         },
     },
 ];
@@ -68,12 +69,64 @@ const LIGHT: Program = Program {
     edits: Edits { rays: &[], holds: &[(0x388, 0xd404_0221, 34, 0x4000_0000, FOR_DLSS)] },
 };
 
+/// How many gaps in leaves and fences a raw ray looks through.
+const GAPS: u32 = 64;
+/// The register in which `hit_cutouts` asks whether a material's own cutoff counts.
+const OWN: u8 = 77;
+/// The bit of an object without which rays off glass take all of it for solid.
+const CUT_OUT: u32 = 1 << 23;
+
+/// The title's reflection rays look through a few gaps, met in any order, and then take the next leaf for solid. That
+/// changes from frame to frame, and only the title's own filter hides it. The first hold raises that number.
+///
+/// Rays off glass read some materials from a small picture and cut all of them out at 0.1, so empty texels around leaves
+/// count as leaf and show as a pale rim. Objects without `CUT_OUT` they do not cut out at all, and some trees show their
+/// whole grey hull. The holds in threes have such a ray cut out every object, with the picture and the cutoff that rays
+/// off anything else get. Without the small picture, a gap also counts as one and does not use up the rest.
+///
+/// The sizes are those with what `hit_cutouts` adds, which also changes what the program's id would be.
+const TRACES: [Program; 2] = [
+    Program {
+        id: 0xf5ac_780e,
+        bytes: 53508,
+        edits: Edits {
+            rays: &[],
+            holds: &[
+                (0x4ec, 0x2634_3113, 24, GAPS, ALWAYS),
+                (0xf74, 0x7d30_44f9, 34, CUT_OUT, ALWAYS),
+                (0x1648, 0x7d04_7083, 56, 0, ALWAYS),
+                (0xcfe4, 0xe030_1054, OWN, 1, ALWAYS),
+                (0x2b24, 0x7d30_44f9, 34, CUT_OUT, ALWAYS),
+                (0x3208, 0x7d04_8083, 64, 0, ALWAYS),
+                (0xd02c, 0xe030_1054, OWN, 1, ALWAYS),
+                (0x3e0c, 0x7d30_44f9, 34, CUT_OUT, ALWAYS),
+                (0x4508, 0x7d04_7483, 58, 0, ALWAYS),
+                (0xd074, 0xe030_1054, OWN, 1, ALWAYS),
+            ],
+        },
+    },
+    Program {
+        id: 0x7530_5ff8,
+        bytes: 30124,
+        edits: Edits {
+            rays: &[],
+            holds: &[
+                (0x4ec, 0x2634_3113, 24, GAPS, ALWAYS),
+                (0x10b8, 0x7d30_44f9, 34, CUT_OUT, ALWAYS),
+                (0x17c8, 0x7d04_7c83, 62, 0, ALWAYS),
+                (0x7564, 0xe030_1054, OWN, 1, ALWAYS),
+            ],
+        },
+    },
+];
+
 pub fn varies(id: u32) -> bool {
-    PROGRAMS.iter().any(|p| p.id == id)
+    PROGRAMS.iter().chain(&TRACES).any(|p| p.id == id)
 }
 
 pub(crate) fn edits(id: u32, code: &[u8]) -> Option<&'static Edits> {
-    let program = PROGRAMS.iter().find(|p| p.id == id).unwrap_or(&LIGHT);
+    let trace = || TRACES.iter().find(|p| p.bytes == code.len());
+    let program = PROGRAMS.iter().find(|p| p.id == id).or_else(trace).unwrap_or(&LIGHT);
     let word = |at: usize| code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let rays = &program.edits.rays;
     let known = code.len() == program.bytes

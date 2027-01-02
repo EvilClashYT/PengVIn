@@ -102,6 +102,7 @@ fn sized<T>(
 }
 
 struct Repair {
+    input: Input,
     pass: &'static Pass,
     source: Arc<NativeImage>,
     target: Arc<OwnImage>,
@@ -131,6 +132,7 @@ fn repair(
     };
     let groups = [size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1];
     let repair = Repair {
+        input,
         pass,
         source,
         target,
@@ -221,5 +223,8 @@ pub(super) fn record(u: &mut Upscale, graphics: bool, color_repaired: bool) {
         unsafe { r.pass.dispatch(u.cmd, views, [], [], r.groups) };
     }
     barrier(ctx, u.cmd, &[]);
+    for r in &repairs {
+        u.repaired[r.input as usize] = Some(r.target.clone());
+    }
     sync::hold(u.cmd, repairs);
 }

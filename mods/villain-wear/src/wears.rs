@@ -8,7 +8,7 @@
 /// thread inside `guard::guarded`, and pointers passed are the caller's own buffers. Nothing here is reached unless
 /// `probe_e0` or `probe_hat` is on.
 pub mod probe_calls {
-    use crate::probe_logic::{lock_taken, ForceCall, FN_AUTOSAVE, FN_BUILD_KEY, FN_EQUIP, FN_LOCK_LEAVE, FN_LOOKUP, FN_REMOVE, FN_REQUEST, FN_RESIDENT, LOCK_COUNT_OFFSET, LOCK_FREE, SAVE_LOCK};
+    use crate::probe_logic::{lock_taken, ForceCall, FN_AUTOSAVE, FN_BUILD_KEY, FN_EQUIP, FN_LOCK_LEAVE, FN_LOOKUP, FN_RELEASE, FN_REMOVE, FN_REQUEST, FN_RESIDENT, LOCK_COUNT_OFFSET, LOCK_FREE, SAVE_LOCK};
 
     #[repr(C, align(32))]
     struct Block32([u8; 32]);
@@ -34,8 +34,9 @@ pub mod probe_calls {
     }
 
     /// RequestMetaPedAsset 0x7A0E80(out, key, flag, pos, delegate, delegate): zeroed 16-aligned pos and zeroed 32-byte
-    /// delegate blocks (never null, A-wardrobe s2).
-    pub fn request(base: usize, key: &[u8; 12], flag: u32) {
+    /// delegate blocks (never null, A-wardrobe s2). True when the title took the request: it then writes the key
+    /// back to `out` (0x7A0ED4), and such a request stays in its list for this key until `release` takes it out.
+    pub fn request(base: usize, key: &[u8; 12], flag: u32) -> bool {
         let mut out = Block32([0; 32]);
         let pos = Pos16([0; 16]);
         let (a, b) = (Block32([0; 32]), Block32([0; 32]));
@@ -43,6 +44,18 @@ pub mod probe_calls {
         unsafe {
             let f: unsafe extern "win64" fn(*mut u8, *const u8, u32, *const u8, *const u8, *const u8) = std::mem::transmute(base + FN_REQUEST);
             f(out.0.as_mut_ptr(), key.as_ptr(), flag, pos.0.as_ptr(), a.0.as_ptr(), b.0.as_ptr());
+        }
+        out.0[..12] == key[..]
+    }
+
+    /// The request's counterpart 0xC3C670(key), which the title's own release command calls: takes one request for
+    /// this key out of the title's list again (0xCFB960), under the locks the request takes. Nothing happens when
+    /// the title has none for the key. Only for a key `request` returned true for, and once for each.
+    pub fn release(base: usize, key: &[u8; 12]) {
+        // SAFETY: see the module contract; the routine reads the 12 bytes of `key` only.
+        unsafe {
+            let f: unsafe extern "win64" fn(*const u8) = std::mem::transmute(base + FN_RELEASE);
+            f(key.as_ptr());
         }
     }
 

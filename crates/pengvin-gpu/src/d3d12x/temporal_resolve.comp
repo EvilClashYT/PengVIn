@@ -3,6 +3,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef PENGVIN_ARC
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
 
 // Screen probe temporal resolve with reflective caustics (845c3237).
 // Each invocation owns one pixel. Even rows and columns also update
@@ -17,6 +23,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     uvec4 data[];
 };
 
+#ifdef PENGVIN_ARC
+#include "temporal_resolve_arc.glsl"
+#else
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeImage(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 sample2D(uint flags, TSharp desc, uvec4 s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off);
@@ -30,6 +39,7 @@ spirv_instruction(set = "RADV.alu", id = 8) uint toUint(float x);
 spirv_instruction(set = "RADV.alu", id = 7) uint toSignedBits(float x);
 
 #define Sampler uvec4
+#endif
 
 const uint scene = 4, pass = 5;
 
@@ -67,8 +77,14 @@ vec4 row(uvec4 d, uint off) {
 
 TSharp imageView(uint slot, uint off) {
     Table t = table(slot, off);
+#ifdef PENGVIN_ARC
+    uvec4 h = t.data[0];
+    if ((h.x & 0x40u) != 0u) return uvec4(h.x, 0u, h.y & 0x3fffu, 0u);
+    return uvec4(h.x, h.y & 0x3fffffffu, 0u, 0u);
+#else
     uvec4 a = t.data[0], b = t.data[1];
     return makeImage(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+#endif
 }
 
 vec4 texel(uint slot, uint off, ivec2 pixel) {
@@ -83,7 +99,8 @@ void zero(uint off, ivec2 pixel) {
     write16(0x200001u, imageView(pass, off), ivec4(pixel, 0, 0), 0, uvec2(0));
 }
 
-#ifdef PENGVIN_GFX11
+#ifdef PENGVIN_ARC
+#elif defined(PENGVIN_GFX11)
 const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x04000000u, 0);
 const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x04500000u, 0);
 #elif defined(PENGVIN_GFX103)
@@ -122,7 +139,9 @@ float sat(float v) {
     return clamp(v, 0.0, 1.0);
 }
 
+#ifndef PENGVIN_ARC
 #define frc fract
+#endif
 
 // Normalize in the order used for both reconstructed normals and view rays.
 precise vec3 unitVector(vec3 v) {
@@ -225,7 +244,6 @@ struct Filter {
     float previousExposure;
 };
 
-#ifndef TEMPORAL_FAST
 // This second bilinear filter is at one eighth resolution. Keep the
 // horizontal sum intact on the top row when normalizing its weights.
 precise float localConfidence(vec2 uv, vec2 extent, float depth) {
@@ -244,7 +262,6 @@ precise float localConfidence(vec2 uv, vec2 extent, float depth) {
     v = fma(value.z, w.z, v);
     return any(greaterThan(w, vec4(0))) ? sat(v * (1.0 / sum)) : 1.0;
 }
-#endif
 
 Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
                vec2 limit, vec3 position, vec3 normal, float depth, uint surface,
@@ -336,7 +353,6 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         maxAge = 1 + toInt(fma(age, inv, 0.5));
     }
 
-#ifndef TEMPORAL_FAST
     // The confidence texture only participates for eligible materials.
     if (mass > 0.0 && (attributes & 128u) == 0u && (stencil & 7u) != 5u
             && (stencil & 23u) != 3u && scalar(settings, 0xdc) > 0.0) {
@@ -352,7 +368,6 @@ Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
         quality = ((confidence * confidence) * quality) * sat(inv * delta)
                 * fma(params.z, current, 1.0 - params.z);
     }
-#endif
 
     bool special = surface == 1 || surface == 2;
     precise float retention = float(attributes & 15u) * (1.0 / 15.0);

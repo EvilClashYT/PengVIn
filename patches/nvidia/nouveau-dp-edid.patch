@@ -1,0 +1,70 @@
+drm/nouveau/dp: read EDID blocks past the first two on GSP-RM
+Author: Venican
+
+On GSP-RM, r535_dp_aux_xfer() clears I2C_MOT on address-only packets. The
+sink then loses the E-DDC segment pointer, and EDID blocks 2 and up read back
+as copies of blocks 0 and 1. A monitor that lists its fast modes in a
+DisplayID block there loses them, such as 4K120 on the MSI MPG321UX.
+
+Upstream sets no_zero_sized for GB202 and newer. That also leaves out the last
+packet, which ends the transaction, so a strict sink could still lose the
+pointer. On older cards, leave out only the packets that start a message.
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index 4cfc9c7c2ae0..c23a2013f25c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -46,6 +46,8 @@
+ #include "nouveau_encoder.h"
+ #include "nouveau_crtc.h"
+ 
++#include <subdev/gsp.h>
++
+ #include <nvif/class.h>
+ #include <nvif/if0011.h>
+ 
+@@ -1252,6 +1254,14 @@ nouveau_connector_aux_xfer(struct drm_dp_aux *obj, struct drm_dp_aux_msg *msg)
+ 	return ret;
+ }
+ 
++/* r535_dp_aux_xfer() leaves out the packet that would be the only one for an
++ * empty message, so nobody could tell if there is a device.
++ */
++static const struct i2c_adapter_quirks
++nouveau_connector_ddc_quirks = {
++	.flags = I2C_AQ_NO_ZERO_LEN,
++};
++
+ static int
+ drm_conntype_from_dcb(enum dcb_connector_type dcb)
+ {
+@@ -1409,6 +1419,8 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 		nv_connector->aux.name = connector->name;
+ 		if (disp->disp.object.oclass >= GB202_DISP)
+ 			nv_connector->aux.no_zero_sized = true;
++		else if (nvkm_gsp_rm(nvxx_device(drm)->gsp))
++			nv_connector->aux.ddc.quirks = &nouveau_connector_ddc_quirks;
+ 		drm_dp_aux_init(&nv_connector->aux);
+ 		break;
+ 	default:
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index f5f22173fc2c..05a16425d2e6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1072,6 +1072,16 @@ r535_dp_aux_xfer(struct nvkm_outp *outp, u8 type, u32 addr, u8 *data, u8 *psize)
+ 	int ret;
+ 	int retries;
+ 
++	/* An address-only packet always ends the I2C transaction here, see below.
++	 * One that starts a message must not do that: the sink would drop the
++	 * E-DDC segment pointer, and EDID blocks 2 and up would read back as
++	 * blocks 0 and 1. The first packet with data starts the message as well,
++	 * so leave this one out, and only send the one that ends it all. As it never gets a
++	 * defer that way, no empty DP_AUX_I2C_WRITE_STATUS_UPDATE follows it either.
++	 */
++	if (!size && (type & (DP_AUX_NATIVE_WRITE | DP_AUX_I2C_MOT)) == DP_AUX_I2C_MOT)
++		return DP_AUX_NATIVE_REPLY_ACK;
++
+ 	for (retries = 0; retries < 3; ++retries) {
+ 		ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_DP_AUXCH_CTRL, sizeof(*ctrl));
+ 		if (IS_ERR(ctrl))

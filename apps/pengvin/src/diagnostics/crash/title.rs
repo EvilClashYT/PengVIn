@@ -12,7 +12,10 @@ use super::process::{Memory, Region, within};
 use crate::run::plan::GAME_EXE;
 
 const TIMESTAMP: u32 = 1_794_606_036;
+const RAX: usize = 0;
+const RCX: usize = 1;
 const RSI: usize = 6;
+const RDI: usize = 7;
 const NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
@@ -58,11 +61,32 @@ const MAP_TYPES: [(u64, &str); 3] = [
 const MAP_FILES_KEPT: u64 = 0x7c2_1ba4;
 const POOL_USED: u64 = 0x10;
 
+const AT_POOL_EMPTY: u64 = 0x4f3_fc13;
+const AT_POOL: u64 = 0x8f2_37c8;
+const AT_POOL_HEAD: u64 = 0x18;
+const AT_POOL_COUNT: u64 = 0x24;
+const AT_POOL_RETURNS: u64 = 0x8fc_0168;
+const AT_POOL_RETURNS_SIDE: u64 = 0x8fc_0170;
+const AT_POOL_RETURNED: u64 = 0x8fc_0178;
+
 const ASYNC_JOB_POOL_EXHAUSTED: u64 = 0x5_4a19;
 const ASYNC_JOB_POOLS: [(u64, &str); 2] = [
     (0x764_a8f0, "async jobs"),
     (0x98f_14e8, "async job fences"),
 ];
+
+/// Where the title stops for a pool that has no place left or no memory, the pool, and what it holds.
+const REFUSED_POOLS: [(&[u64], u64, &str); 2] = [
+    (&[0x44f_2bbc, 0x44f_2c64], 0xab5_6668, "script tasks"),
+    (&[0xb4_6f7c], 0x78a_94e8, "clothing entries"),
+];
+
+/// Where the audio mixer reads, through an effect's class, the function it asks the effect with, and where it calls
+/// that function. `rcx` is the effect, `rdi` its slot in the mix group at `rsi`. Beside each slot the group keeps
+/// what the effect had at +0x1c when the slot was filled (+0x7bb0e), and 0x12 once the slot is cleared (+0x7ad49).
+const EFFECT_ASKED: [u64; 2] = [0x4e5_984b, 0x4e5_9880];
+const EFFECT_SLOTS: u64 = 36;
+const EFFECT_TYPES: u64 = 0x360;
 
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
@@ -123,7 +147,10 @@ impl<'a> Title<'a> {
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
+        notes.extend(self.refused_pool());
+        notes.extend(self.effect());
         notes.extend(self.built());
+        notes.extend(self.at_pool());
         notes.extend(self.script(mod_archives));
         notes
     }
@@ -345,6 +372,27 @@ impl<'a> Title<'a> {
         Some(text)
     }
 
+    /// The title writes through a null entry at `AT_POOL_EMPTY` when its atMemoryPool has no free
+    /// entry. The list's head counts the entries taken in bits 17 to 33. An entry given back stays
+    /// taken until the title frees it: the title notes it in one of two lists, counting as it goes,
+    /// and each time it frees, it frees the other list and swaps them. Waiting are the entries noted
+    /// since the swap and those of the list not being filled. An entry given back among those of
+    /// other pools is not in these lists.
+    fn at_pool(&self) -> Option<String> {
+        let rip = self.frames.first()?.rip;
+        (self.offset(rip) == Some(AT_POOL_EMPTY)).then_some(())?;
+        let pool = self.memory.u64(self.base + AT_POOL, 0)?;
+        let used = self.memory.u64(pool, AT_POOL_HEAD)? >> 17 & 0x1_ffff;
+        let size = self.memory.u32(pool, AT_POOL_COUNT)?;
+        let other = u64::from(!self.memory.u32(self.base + AT_POOL_RETURNS_SIDE, 0)? & 1);
+        let kept = self.memory.u32(self.base + AT_POOL_RETURNS, other * 4)?;
+        let since = self.memory.u32(self.base + AT_POOL_RETURNED, 0)?;
+        let waiting = u64::from(kept) + u64::from(since);
+        Some(format!(
+            "In use: {used} of {size} atMemoryPool entries, {waiting} given back and not yet freed"
+        ))
+    }
+
     fn async_jobs(&self) -> Option<String> {
         let rip = self.frames.first()?.rip;
         (self.offset(rip) == Some(ASYNC_JOB_POOL_EXHAUSTED)).then_some(())?;
@@ -355,6 +403,47 @@ impl<'a> Title<'a> {
             let size = self.memory.u32(pool, POOL_COUNT)?;
             let sep = if i == 0 { "" } else { "," };
             let _ = write!(text, "{sep} {used} of {size} {name}");
+        }
+        Some(text)
+    }
+
+    /// `eax` says why: `0x1fffe` if no entry was free, `0x1ffff` if the pool has no memory. It is there when the pool can't
+    /// be read too.
+    fn refused_pool(&self) -> Option<String> {
+        let frame = self.frames.first()?;
+        let at = self.offset(frame.rip)?;
+        let (_, pool, name) = REFUSED_POOLS.iter().find(|(stops, ..)| stops.contains(&at))?;
+        let pool = self.memory.u64(self.base + pool, 0);
+        let count = |at| self.memory.u32(pool?, at);
+        let mut text = match count(POOL_USED).zip(count(POOL_COUNT)) {
+            Some((used, size)) => format!("In use: {used} of {size} {name}"),
+            None => format!("No count of the {name}"),
+        };
+        if pool.and_then(|pool| self.memory.u64(pool, 0)) == Some(0) {
+            text.push_str(", and the pool has no memory");
+        }
+        let _ = write!(text, " (eax {:#x})", frame.gpr[RAX] as u32);
+        Some(text)
+    }
+
+    fn effect(&self) -> Option<String> {
+        let frame = self.frames.first()?;
+        let at = self.offset(frame.rip)?;
+        EFFECT_ASKED.contains(&at).then_some(())?;
+        let slot = frame.gpr[RDI];
+        let mut text = format!("Effect in slot {slot} of {EFFECT_SLOTS}");
+        let kept =
+            (slot < EFFECT_SLOTS).then(|| self.memory.u32(frame.gpr[RSI], EFFECT_TYPES + 4 * slot));
+        if let Some(kept) = kept.flatten() {
+            let _ = write!(text, ", type {kept:#x}");
+        }
+        let _ = write!(text, ": {}", self.pointer(frame.gpr[RCX]));
+        if at == EFFECT_ASKED[1] {
+            let _ = write!(
+                text,
+                "; the function it is asked with: {}",
+                self.place(frame.gpr[RAX])
+            );
         }
         Some(text)
     }

@@ -5,6 +5,12 @@ export component LogPane inherits Rectangle {
     in property <string> text;
     in property <string> empty;
     in property <int> source;
+    // Copy asks the launcher for the text instead of taking what is shown.
+    in property <bool> own-copy;
+    // The file is too large to copy whole.
+    in property <bool> large;
+    callback copy() -> bool;
+    callback open-folder();
     property <bool> copied;
     property <string> shown;
     property <bool> holding: body.has-selection;
@@ -43,10 +49,19 @@ export component LogPane inherits Rectangle {
                 }
             }
             VerticalLayout { alignment: center;
-                Action {
+                if root.large: Action {
+                    label: Locale.t("Open folder"); icon: "folder"; kind: ActionKind.quiet;
+                    target-height: 32px;
+                    activate => { root.open-folder(); }
+                }
+                if !root.large: Action {
                     label: root.copied ? Locale.t("Copied") : Locale.t("Copy"); icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
                     target-height: 32px; enabled: root.text != "";
                     activate => {
+                        if root.own-copy {
+                            root.copied = root.copy();
+                            return;
+                        }
                         root.take(false);
                         body.select-all(); body.copy(); body.clear-selection();
                         root.copied = true;

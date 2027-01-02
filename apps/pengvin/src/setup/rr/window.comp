@@ -34,6 +34,20 @@ const float SOFT = 2.9, WAVES = 9.6, HAZE = 0.095, SMEARS = 1.1;
 const float STEEP = 0.3;
 const float TURN = 2.39996323;
 const int TAPS = 12;
+#ifdef RECONSTRUCTED
+// How far the taps reach, in widths of the blur.
+const float TAPPED = 2.2;
+
+// Ray Reconstruction takes noise that neighbours share for detail, and draws it as worms. So each pixel shows a single
+// texel here, picked by chance as often as the taps would count it, and their mean is left to Ray Reconstruction.
+vec4 picked(ivec2 p, ivec2 size, vec2 middle, float wide, uint frame) {
+    uvec2 seed = (uvec2(p) + 1u) * APART.xy;
+    vec4 chance = random(seed.x ^ (seed.y + frame * APART.z)) * (255.0 / 256.0);
+    float radius = sqrt(max(-2.0 * log(1.0 - chance.x * (1.0 - exp(-0.5 * TAPPED * TAPPED))), 0.0)), turn = 6.2831853 * chance.y;
+    vec2 at = middle * vec2(size) + radius * wide * vec2(cos(turn), sin(turn)) + chance.zw - 0.5;
+    return texelFetch(shown, clamp(ivec2(floor(at)), ivec2(0), size - 1), 0);
+}
+#endif
 
 float line(float at, uint seed) {
     float cell = floor(at), f = at - cell;
@@ -124,6 +138,14 @@ void main() {
     vec2 middle = uv + moved * invSize;
     float wide = SOFT * rows * strength * apart * share;
     vec4 sum = vec4(0.0);
+#ifdef RECONSTRUCTED
+    // The last bits of the strength, too small to matter to it, count the frames. At 0 all taps are taken.
+    uint frame = pattern & 255u;
+    if (frame != 0u) {
+        vec4 tap = picked(p, size, middle, wide, frame);
+        if (abs(tap.a - z) <= 0.05 * z) sum = vec4(tap.rgb, 1.0);
+    } else
+#endif
     [[unroll]] for (int i = 0; i <= TAPS; ++i) {
         float radius = 2.2 * sqrt(float(i) / float(TAPS));
         vec4 tap = textureLod(shown, middle + radius * wide * vec2(cos(float(i) * TURN), sin(float(i) * TURN)) * invSize, 0.0);

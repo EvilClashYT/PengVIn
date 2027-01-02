@@ -102,7 +102,7 @@ pub(super) fn takes_tables(vk: &backend::VkBackend) -> bool {
 }
 
 fn joins_colors(vk: &backend::VkBackend) -> bool {
-    matches!(vk.host_gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12)
+    matches!(vk.host_gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12)
         && !vk.mesh_via_compute()
         && vk.quad_mask_on_card().is_some()
         && vk.fns.cmd_draw_mesh_tasks_indirect2.is_some()
@@ -171,7 +171,7 @@ impl CommandList {
 
     fn follows(&self, pso: &pipeline::PipelineState, row: &Row, groups: Groups) -> bool {
         let rows = &self.rows;
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         rows.any()
             && rows.serial == pso.serial
             && rows.quad_mask == quad_mask

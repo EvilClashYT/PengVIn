@@ -126,6 +126,15 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { rain: None, before: None, failed: false });
 
+/// Lets go of the images; the command buffers that use them hold them until they complete.
+pub(super) fn release() {
+    let mut state = lock(&STATE);
+    state.before = None;
+    if let Some(rain) = &mut state.rain {
+        rain.images = None;
+    }
+}
+
 /// The depth and motion vectors for [`prepare`] and [`super::super::framegen::prepare`] to take in place of the title's,
 /// in GENERAL; `None` to take the title's own.
 pub fn without_rain(

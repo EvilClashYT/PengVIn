@@ -191,6 +191,7 @@ pub enum Upscaler {
     Fsr4,
     Xess,
     BuiltIn,
+    ApexNr,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -533,7 +533,7 @@ pub fn lift(words: &[u32]) -> Result<Lifted, String> {
             OP_ENTRY_POINT => {
                 (r.module.model, r.module.entry, r.module.entry_name) = (args[0], args[1], text(&args[2..]));
             }
-            OP_EXECUTION_MODE if !matches!(args[1], EXEC_MODE_DENORM_FLUSH_TO_ZERO..=EXEC_MODE_ROUNDING_MODE_RTZ) => {
+            OP_EXECUTION_MODE if !matches!(args[1], EXEC_MODE_DENORM_PRESERVE..=EXEC_MODE_ROUNDING_MODE_RTZ) => {
                 r.module.modes.push(op, 0, 0, args);
             }
             OP_EXECUTION_MODE => {}

@@ -55,6 +55,31 @@ pub enum NativeWindow {
     },
 }
 
+/// Whether the desktop still answers, asked with a time limit.
+pub enum Question {
+    Wayland(crate::wayland::Question),
+    X11(crate::x11::Question),
+}
+
+impl Question {
+    pub fn alive(window: NativeWindow) -> Option<Self> {
+        match window {
+            NativeWindow::Wayland { .. } => crate::wayland::Question::alive(window).map(Self::Wayland),
+            NativeWindow::X11 { .. } => crate::x11::Question::alive(window).map(Self::X11),
+        }
+    }
+
+    pub fn answered(&mut self, wait: std::time::Duration) -> bool {
+        match self {
+            Self::Wayland(question) => {
+                question.ask();
+                question.answered(wait)
+            }
+            Self::X11(question) => question.answered(wait),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WindowHandle {
     Wayland(usize),
@@ -326,6 +351,11 @@ pub fn focused() -> bool {
         (Some(DisplayServer::X11(d)), WindowHandle::X11(xid)) => d.focus() == Some(xid),
         _ => false,
     }
+}
+
+/// Whether the Wayland compositor keeps frames in order itself (`wp_fifo_v1`).
+pub fn has_fifo() -> bool {
+    matches!(display(), Ok(DisplayServer::Wayland(d)) if d.has_fifo())
 }
 
 pub fn hidden() -> bool {
@@ -1239,7 +1269,9 @@ static MESSAGE_QUEUE: Mutex<VecDeque<VirtualMessage>> = Mutex::new(VecDeque::new
 static QUEUED_MESSAGES: AtomicUsize = AtomicUsize::new(0);
 static MESSAGE_READY: Condvar = Condvar::new();
 static CLIPBOARD_TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static CLIPBOARD_GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static CLIPBOARD_OPEN: AtomicUsize = AtomicUsize::new(0);
+static CLIPBOARD_OWNED: AtomicUsize = AtomicUsize::new(0);
 static FOREGROUND_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static INJECTED_KEYS: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static WINDOW_PROPS: LazyLock<Mutex<HashMap<usize, HashMap<String, usize>>>> =
@@ -2378,6 +2410,9 @@ pub unsafe extern "win64" fn OpenClipboard(window: usize) -> i32 {
 /// # Safety
 /// None needed; `unsafe` matches `windows-sys`.
 pub unsafe extern "win64" fn CloseClipboard() -> i32 {
+    if CLIPBOARD_OPEN.load(Ordering::Acquire) != 0 {
+        own_clipboard_block(0);
+    }
     i32::from(CLIPBOARD_OPEN.swap(0, Ordering::AcqRel) != 0)
 }
 
@@ -2404,25 +2439,36 @@ pub unsafe extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
 }
 
 /// # Safety
-/// The returned handle's wide buffer lives until the next clipboard write.
+/// The returned handle's wide buffer lives until a call after the text has changed.
 pub unsafe extern "win64" fn GetClipboardData(format: u32) -> *mut c_void {
     if format != CF_UNICODETEXT {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
-    let text = CLIPBOARD_TEXT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let text = CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner());
     if text.is_empty() {
         return std::ptr::null_mut();
     }
-    // A leaked copy: the caller may hold this across clipboard writes from
-    // other threads, which must not invalidate it.
-    Box::leak(text.into_boxed_slice()).as_mut_ptr() as *mut c_void
+    // A copy apart from the text: a clipboard write must not invalidate what a
+    // caller on another thread is reading.
+    let mut given = CLIPBOARD_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if *given != *text {
+        *given = text.clone();
+    }
+    given.as_mut_ptr() as *mut c_void
+}
+
+/// Holds `block`, which `local_take` gave up, and frees the one held before.
+fn own_clipboard_block(block: usize) {
+    let old = CLIPBOARD_OWNED.swap(block, Ordering::AcqRel);
+    if old != 0 {
+        // SAFETY: a `malloc`/`calloc` block `local_take` gave up, swapped out once.
+        unsafe { libc::free(old as *mut c_void) };
+    }
 }
 
 /// # Safety
-/// `handle` is a NUL-terminated wide string for `CF_UNICODETEXT`.
+/// `handle` is a NUL-terminated wide string for `CF_UNICODETEXT`. A `GlobalAlloc` block is the
+/// clipboard's once this returns, readable until `CloseClipboard` or the next one handed over.
 pub unsafe extern "win64" fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void {
     if format != CF_UNICODETEXT || handle.is_null() {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
@@ -2432,6 +2478,9 @@ pub unsafe extern "win64" fn SetClipboardData(format: u32, handle: *mut c_void) 
     // SAFETY: as above.
     let slice = unsafe { std::slice::from_raw_parts(handle.cast::<u16>(), len + 1) };
     *CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = slice.to_vec();
+    if crate::winmem::local_take(handle) {
+        own_clipboard_block(handle as usize);
+    }
     handle
 }
 

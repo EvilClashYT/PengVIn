@@ -47,6 +47,8 @@ pub struct DiscoveredMod {
     pub requires: Vec<String>,
     /// Its programs may have the network: its `mod.toml` says `network = true`.
     pub network: bool,
+    /// It can run a benchmark by itself: see [`Manifest::benchmark`].
+    pub benchmark: bool,
     pub enabled: bool,
     pub status: ModStatus,
 }
@@ -74,8 +76,13 @@ pub struct Manifest {
     pub requires: Vec<String>,
     #[serde(default)]
     network: bool,
+    /// The mod can run a benchmark by itself: it registers the commands `benchmark-run`, called once
+    /// before the title starts, and `benchmark-status`, which replies `off`, `running` or `ended CODE`.
+    /// A third one, `benchmark-results`, is optional and gives its scores to the launcher.
     #[serde(default)]
-    enabled: bool,
+    pub benchmark: bool,
+    #[serde(default)]
+    pub enabled: bool,
     /// The mod interface the mod needs, as `"1.4"`: see [`abi_refusal`].
     #[serde(default)]
     abi: Option<String>,
@@ -105,19 +112,22 @@ impl Manifest {
     }
 }
 
-/// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
-/// can: the major must match and the minor be at most the host's.
-fn abi_refusal(abi: &str) -> Option<String> {
-    let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+/// The major and minor number of a mod interface written as `"<major>.<minor>"`.
+pub fn abi_version(abi: &str) -> Option<(u32, u32)> {
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .then(|| s.parse::<u32>().ok())
             .flatten()
     };
-    let Some((major, minor)) = abi
-        .split_once('.')
-        .and_then(|(major, minor)| Some((number(major)?, number(minor)?)))
-    else {
+    let (major, minor) = abi.split_once('.')?;
+    Some((number(major)?, number(minor)?))
+}
+
+/// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
+/// can: the major must match and the minor be at most the host's.
+pub fn abi_refusal(abi: &str) -> Option<String> {
+    let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+    let Some((major, minor)) = abi_version(abi) else {
         return Some(format!(
             "invalid mod.toml: abi must be a mod interface version such as \"{host_major}.{host_minor}\""
         ));
@@ -272,10 +282,19 @@ fn scan(root: &Path, entries: &[fs::DirEntry], state: &StateFile) -> PackagePlan
 
 /// Persists an enabled/disabled override for `mod_id` into `<root>/.pengvin/state.toml` atomically.
 pub fn save_enabled_override(root: &Path, mod_id: &str, enabled: bool) -> Result<()> {
-    ensure!(is_valid_mod_id(mod_id), "invalid mod id '{mod_id}'");
+    save_enabled_overrides(root, &[(mod_id, enabled)])
+}
+
+/// Writes several enabled switches to `<root>/.pengvin/state.toml` in a single atomic save.
+pub fn save_enabled_overrides(root: &Path, switches: &[(&str, bool)]) -> Result<()> {
+    for &(mod_id, _) in switches {
+        ensure!(is_valid_mod_id(mod_id), "invalid mod id '{mod_id}'");
+    }
     let _lock = StateFile::lock(root)?;
-    let mut state = load_state(root);
-    state.enabled.insert(mod_id.to_owned(), enabled);
+    let mut state = load_state_strict(root)?;
+    for &(mod_id, enabled) in switches {
+        state.enabled.insert(mod_id.to_owned(), enabled);
+    }
     state.save(root)
 }
 
@@ -371,6 +390,8 @@ pub struct ModFile {
     pub problem: String,
     /// Its programs may use the network: its `mod.toml` asks, and it has a library to start them.
     pub network: bool,
+    /// It can run a benchmark by itself: its `mod.toml` says so, and it has a library to run it.
+    pub benchmark: bool,
     pub windows: bool,
 }
 
@@ -411,6 +432,7 @@ pub fn inventory(root: &Path) -> Result<Vec<ModFile>> {
     let files = plan.all.into_iter().map(|item| ModFile {
         packaged: item.dir != root,
         network: item.network && item.library.is_some(),
+        benchmark: item.benchmark && item.library.is_some(),
         path: item.library.unwrap_or(item.dir),
         mod_id: Some(item.id),
         enabled: item.enabled,
@@ -491,6 +513,16 @@ fn state_file_path(root: &Path) -> PathBuf {
     root.join(STATE_DIR).join(STATE_FILE)
 }
 
+fn load_state_strict(root: &Path) -> Result<StateFile> {
+    let path = state_file_path(root);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(StateFile::default()),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    toml::from_str::<StateFile>(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
 fn load_state(root: &Path) -> StateFile {
     let path = state_file_path(root);
     let raw = match fs::read_to_string(&path) {
@@ -539,6 +571,7 @@ impl DiscoveredMod {
             description: manifest.description,
             requires: manifest.requires,
             network: manifest.network,
+            benchmark: manifest.benchmark,
             library,
             status,
             enabled,
@@ -606,6 +639,24 @@ fn discover_entry(root: &Path, path: &Path, kind: fs::FileType, id: &str, state:
             package(manifest, library)
         }
     }
+}
+
+/// Validates a package directory on disk as discovery does without rejecting an older/newer
+/// `abi` field: `dir` is a regular directory (not a symlink), `mod.toml` is a regular file that
+/// parses as a [`Manifest`], and its declared `library` is a regular `.so` file directly inside
+/// `dir`.
+pub fn valid_package_dir(dir: &Path) -> Option<Manifest> {
+    if !dir.symlink_metadata().is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir()) {
+        return None;
+    }
+    let file = dir.join("mod.toml");
+    if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let raw = read_manifest(&file).ok()?;
+    let manifest = Manifest::parse(&raw).ok()?;
+    validate_package_library(dir, &manifest.library).ok()?;
+    Some(manifest)
 }
 
 fn validate_package_library(dir: &Path, library: &str) -> std::result::Result<PathBuf, String> {

@@ -13,7 +13,6 @@ use pengvin_mod::retained::{
 
 const MAX_TEXT_SCALE: f32 = 16.0;
 const MAX_MEMORY_TEXTURE_BYTES: usize = 16 << 20;
-const MAX_PENDING_EVICTIONS: usize = 1024;
 /// The overlay's in-memory image cache is shared with mods that pick their own keys.
 const MEMORY_KEY_TAG: u64 = 0xD2D0 << 48;
 
@@ -135,6 +134,8 @@ struct Texture {
     source: Source,
     width: u32,
     height: u32,
+    /// The overlay's cache holds only what was drawn.
+    drawn: bool,
 }
 
 enum Eviction {
@@ -169,10 +170,11 @@ impl Textures {
         Some(idx as i32 + 1)
     }
 
-    fn get(&self, id: i32) -> Option<&Texture> {
-        self.slots
-            .get(usize::try_from(id.checked_sub(1)?).ok()?)?
-            .as_ref()
+    fn draw(&mut self, id: i32) -> Option<Texture> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        let texture = self.slots.get_mut(idx)?.as_mut()?;
+        texture.drawn = true;
+        Some(texture.clone())
     }
 
     fn remove(&mut self, id: i32) -> bool {
@@ -194,7 +196,7 @@ impl Textures {
                 Eviction::Memory(key)
             }
         };
-        if self.evictions.len() < MAX_PENDING_EVICTIONS {
+        if texture.drawn {
             self.evictions.push(eviction);
         }
         true
@@ -266,6 +268,7 @@ impl Client {
             source: Source::File(path),
             width,
             height,
+            drawn: false,
         }) else {
             return -1;
         };
@@ -292,6 +295,7 @@ impl Client {
             source,
             width,
             height,
+            drawn: false,
         }) else {
             return -1;
         };
@@ -319,7 +323,7 @@ impl Client {
         };
         self.drawing
             .render(surface, coords, |id, [x, y, w, h], tint, additive| {
-                let Some(texture) = self.textures().get(id).cloned() else {
+                let Some(texture) = self.textures().draw(id) else {
                     return;
                 };
                 let h = if h > 0.0 {

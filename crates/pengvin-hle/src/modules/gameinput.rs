@@ -9,6 +9,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use pengvin_linux::input::steam::grips;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -460,6 +461,7 @@ fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
 struct Sample {
+    connections: [u64; PADS],
     pads: [Option<PadState>; PADS],
     own: [u32; PADS],
     /// The button pictures each seat's pad shows in the prompts.
@@ -473,8 +475,10 @@ struct Sample {
 }
 
 trait Source: Send {
-    fn sample(&mut self) -> Sample;
-    fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>);
+    /// `claimed` is how often the keyboard had taken over when a poll last claimed the title for a pad.
+    fn sample(&mut self, claimed: Option<u64>) -> Sample;
+    /// Applies a new title request, or refreshes held levels after sampling the seats and routes.
+    fn rumble(&mut self, request: Option<RumbleRequest>, owner: Option<u64>);
 }
 
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -555,6 +559,118 @@ fn pad_claims(seen: &mut PadSeen, now: Option<&PadState>) -> bool {
         seen.anchor = sticks;
     }
     claims
+}
+
+/// The vendor and product id of a controller, where they are known.
+type Ids = Option<(u16, u16)>;
+
+/// The seated pad that was used last, by the rule that takes the title from the keyboard to a pad. It looks at what the
+/// pads themselves report, in the player's layout: a script, a mod or a menu that changes it is not in anybody's hands.
+#[derive(Default)]
+struct InHand {
+    /// Stays the last one once it has left, so this is `None` only until somebody uses a pad.
+    pad: Option<u64>,
+    /// By seat, whether that pad is held, and the ids it goes by since its last use, where they are known.
+    seen: [Option<(u64, PadSeen, Held, Ids)>; PADS],
+    takeovers: u64,
+}
+
+/// Whether the player holds a pad: used since the title went by the keyboard last, and since another controller was
+/// certainly used.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    No,
+    /// Used in the last poll, and not held before it.
+    New,
+    Yes,
+    /// Held, and used in the last poll once more.
+    Again,
+}
+
+impl InHand {
+    /// Lets go of the pads that have left, and of all if the keyboard has taken over since the last poll. A pad used in that
+    /// poll stays if the title was `claimed` for a pad after the last takeover, as that key came from an earlier poll. Without
+    /// such a claim the title goes by the keyboard. With keyboard support off no use needs a claim.
+    fn follow(
+        &mut self,
+        claimed: Option<u64>,
+        takeovers: u64,
+        pads: &[(u64, pengvin_linux::input::ControllerState)],
+    ) {
+        for (id, _, held, _) in self.seen.iter_mut().flatten() {
+            let stays = match held {
+                Held::No => false,
+                Held::New | Held::Again => !rico::enabled() || claimed == Some(takeovers),
+                Held::Yes => self.takeovers == takeovers,
+            };
+            let there = pads.iter().any(|(there, _)| there == id);
+            *held = if stays && there { Held::Yes } else { Held::No };
+        }
+        self.takeovers = takeovers;
+    }
+
+    /// The pads that are held, each with the ids it goes by. One that was only just used counts from the next poll on, and
+    /// without keyboard support at once.
+    fn held(&self) -> impl Iterator<Item = (u64, Ids)> {
+        self.seen
+            .iter()
+            .flatten()
+            .filter(|(_, _, held, _)| match held {
+                Held::No => false,
+                Held::New => !rico::enabled(),
+                Held::Yes | Held::Again => true,
+            })
+            .map(|&(id, _, _, ids)| (id, ids))
+    }
+
+    /// The pad that was used since the last poll. Whoever uses a real pad has put the others down. One that a program made
+    /// may stand for a pad that is held, so it puts down only those that are known to have other ids than its own.
+    fn poll(
+        &mut self,
+        seats: &[Option<u64>; PADS],
+        pads: &[(u64, PadState)],
+        controllers: &pengvin_linux::input::Controllers,
+    ) -> Option<u64> {
+        let (mut real_pad, mut made_pad, mut known) = (None, None, None);
+        for (seen, seat) in self.seen.iter_mut().zip(seats) {
+            let Some(&(id, now)) = pads.iter().find(|(id, _)| Some(*id) == *seat) else {
+                *seen = None;
+                continue;
+            };
+            if seen.is_none_or(|(before, ..)| before != id) {
+                *seen = Some((id, PadSeen::NONE, Held::No, None));
+            }
+            if let Some((_, before, held, ids)) = seen
+                && pad_claims(before, Some(&now))
+            {
+                let real = controllers.plugged(id).is_some();
+                *held = if *held == Held::No { Held::New } else { Held::Again };
+                *ids = controllers.ids(id);
+                known = known.or(*ids);
+                let used = if real { &mut real_pad } else { &mut made_pad };
+                // With two alike in one poll, the one in use stays it.
+                if used.is_none() || *used != self.pad {
+                    *used = Some(id);
+                }
+            }
+        }
+        // One that a program made may only repeat what the real one does.
+        let used = real_pad.or(made_pad);
+        // The ids of that one or, if nobody knows them, of another that was used in the same poll.
+        if let Some(known) = used.and_then(|id| controllers.ids(id)).or(known) {
+            for (.., held, ids) in self.seen.iter_mut().flatten() {
+                if *held == Held::Yes {
+                    // One without known ids goes on, but from now on only for a pad with these.
+                    let same = *ids.get_or_insert(known) == known;
+                    if real_pad.is_some() || !same {
+                        *held = Held::No;
+                    }
+                }
+            }
+        }
+        self.pad = used.or(self.pad);
+        used
+    }
 }
 
 // Cue-ball placement ignores a push when either component is exactly zero. Match the
@@ -783,6 +899,8 @@ struct Slot {
     sequence: u64,
     history: VecDeque<Ref>,
     seen: u64,
+    /// How far the triggers were pulled in the last reading the title took.
+    pulled: [f32; 2],
     read_at: Option<u64>,
     told: u64,
     benchmark_escape: bool,
@@ -791,8 +909,14 @@ struct Slot {
 
 impl Slot {
     fn read(&mut self, sequence: u64, now: u64) {
-        self.seen = self.seen.max(sequence);
         self.read_at = Some(now);
+        if sequence < self.seen {
+            return;
+        }
+        self.seen = sequence;
+        if let Some(Value::Pad(pad)) = self.history.iter().rev().find(|r| r.sequence == sequence).map(|r| &r.value) {
+            self.pulled = [pad.left_trigger, pad.right_trigger];
+        }
     }
 
     fn keep_unseen(&mut self, index: usize, value: Value, now: u64) -> Value {
@@ -805,9 +929,16 @@ impl Slot {
         let sequence = last.sequence;
         let (kept, added) = match (value, &last.value) {
             (Value::Pad(mut pad), Value::Pad(old)) => {
-                let added = old.buttons & !pad.buttons != 0;
+                let fresh = pad;
                 pad.buttons |= old.buttons;
-                (Value::Pad(pad), added)
+                // Only a pull further than the title knows of is kept, so letting go is never late.
+                if old.left_trigger > self.pulled[0] {
+                    pad.left_trigger = pad.left_trigger.max(old.left_trigger);
+                }
+                if old.right_trigger > self.pulled[1] {
+                    pad.right_trigger = pad.right_trigger.max(old.right_trigger);
+                }
+                (Value::Pad(pad), pad != fresh)
             }
             (Value::Keys(mut keys), Value::Keys(old)) => {
                 // A synthetic transition key expires even if the title missed the down sample.
@@ -882,13 +1013,30 @@ struct State {
     phone_wheel: (u32, u64),
     zoom_hold: (u8, u64),
     radio_tabs: (i32, f32, u64, u64),
+    claimed: Option<u64>,
+}
+
+/// Which connections a request was made for. A poll can already have replaced a pad
+/// when the title has yet to see that change.
+#[derive(Clone, Copy)]
+struct RumbleRequest {
+    motors: Motors,
+    owner: Option<u64>,
+    connections: [u64; PADS],
+}
+
+#[derive(Default)]
+struct RumbleMailbox {
+    published: [u64; PADS],
+    pending: Option<RumbleRequest>,
 }
 
 pub(crate) struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     source: Mutex<Box<dyn Source>>,
-    pending_rumble: AtomicU64,
+    // Only held to copy seat generations or one request. Never held across device I/O.
+    rumble: Mutex<RumbleMailbox>,
     rumble_owner: fn() -> Option<u64>,
     state: Mutex<State>,
     returned: Condvar,
@@ -921,7 +1069,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
-            pending_rumble: AtomicU64::new(0),
+            rumble: Mutex::new(RumbleMailbox::default()),
             rumble_owner,
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -936,6 +1084,7 @@ impl Hub {
                 phone_wheel: (0, 0),
                 zoom_hold: (0, 0),
                 radio_tabs: (0, 0.0, 0, 0),
+                claimed: None,
             }),
             returned: Condvar::new(),
         }));
@@ -973,31 +1122,47 @@ impl Hub {
     }
 
     fn drain_pending_rumble(&self, source: &mut dyn Source) {
-        while let pending @ 1.. = self.pending_rumble.swap(0, Ordering::AcqRel) {
+        let mut pending = lock(&self.rumble).pending.take();
+        loop {
             let owner = (self.rumble_owner)();
-            if let Some((low, high)) = queued_levels(pending, owner) {
-                source.rumble(low, high, owner);
+            let request = pending.filter(|r| {
+                r.motors == Motors::default() || (owner.is_some() && r.owner == owner)
+            });
+            // Apply pending stops before a route or strength change can replay an old effect.
+            source.rumble(request, owner);
+            pending = lock(&self.rumble).pending.take();
+            if pending.is_none() {
+                break;
             }
         }
     }
 
     fn poll(&self) {
         let Sample {
+            connections,
             mut pads,
-            own,
+            mut own,
             prompts,
             switch_labels,
             mut keys,
             mut marked,
-            landing_key,
+            mut landing_key,
             host_focused,
             host_keys,
         } = {
+            let claimed = self.state().claimed;
             let mut source = lock(&self.source);
-            let sample = source.sample();
+            let sample = source.sample(claimed);
             self.drain_pending_rumble(&mut **source);
             sample
         };
+        // The boot screen's Saves picker has the pads, and the mouse with them, while it is open.
+        let picking = pengvin_core::save_picker::has_pads();
+        if picking {
+            pengvin_core::save_picker::pad(Instant::now(), picker_pad(&pads, own));
+            (pads, own) = filter_pads(pads, own, u32::MAX);
+            landing_key = false;
+        }
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
         let captured = lock(&SETTINGS_RENAME).poll(&keys, own);
@@ -1077,7 +1242,13 @@ impl Hub {
         let benchmark_escape = dismissal.apply_key(&mut keys, &mut marked);
         // Sample the host pointer before taking `hub.state` so blocking X11 round-trips never hold it.
         let keys_hint = host_keys.as_ref().map(|(seq, down)| (*seq, down.as_slice()));
-        let mouse = if mouse::native_input() {
+        let mouse = if picking {
+            if mouse::native_input() {
+                MouseSample::Native(mouse::NativeMouse::default())
+            } else {
+                MouseSample::Fallback(PadState::default())
+            }
+        } else if mouse::native_input() {
             MouseSample::Native(mouse::read_native_with(host_focused, keys_hint))
         } else {
             let pad_keys: Vec<KeyState> =
@@ -1094,11 +1265,14 @@ impl Hub {
             landing_accept,
             mouse: Some(mouse),
         };
-        let events = self.state().poll(&self.devices, polled);
-        dismissal.finish(
-            rico::keyboard_events::capture().menu,
-            pengvin_runtime::script_hook::request_benchmark,
-        );
+        let events = {
+            let mut state = self.state();
+            let events = state.poll(&self.devices, polled);
+            // Publish before unlocking the readings or calling into the title.
+            lock(&self.rumble).published = connections;
+            events
+        };
+        dismissal.finish(rico::keyboard_events::capture().menu);
         self.deliver(events);
     }
 
@@ -1404,7 +1578,7 @@ impl State {
                 if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                rico::keyboard_events::pad_used(kind, labels);
+                self.claimed = Some(rico::keyboard_events::pad_used(kind, labels));
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -1913,36 +2087,31 @@ extern "win64" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-static RUMBLE_STRENGTH: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
 
-/// Controller rumble motor strength in `0.0..=1.0`.
-pub fn rumble_strength() -> crate::settings::RumbleStrength {
-    let raw = f32::from_bits(RUMBLE_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-    crate::settings::RumbleStrength::new(raw).unwrap_or_default()
-}
+pub use pengvin_game::pad_effects::rumble_strength;
 
 /// Updates controller rumble motor strength live.
 pub fn set_rumble_strength(strength: crate::settings::RumbleStrength) {
-    RUMBLE_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
+    if pengvin_game::pad_effects::replace_rumble_strength(strength) {
+        request_input_poll();
+    }
 }
 
-// Keep both motors and their owner in one publication. Zero means empty, one in
-// the upper word means muted. The other tags hold the low 31 generation bits
-// for the interval between posting a request and draining it on the next poll.
-fn pack_rumble(low: u16, high: u16, owner: Option<u64>) -> u64 {
-    let tag = owner.map_or(1, |generation| generation as u32 | 0x8000_0000);
-    (u64::from(tag) << 32) | (u64::from(low) << 16) | u64::from(high)
+/// Keep the title's request even at zero strength. Apply the current strength before the only integer conversion.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Motors {
+    low: f32,
+    high: f32,
 }
 
-fn queued_levels(pending: u64, owner: Option<u64>) -> Option<(u16, u16)> {
-    let levels = ((pending >> 16) as u16, pending as u16);
-    // A stop always reaches the device, even across a handoff.
-    (levels == (0, 0) || (owner.is_some() && pending == pack_rumble(levels.0, levels.1, owner)))
-        .then_some(levels)
+impl Motors {
+    fn levels(self, strength: f32) -> (u16, u16) {
+        let scale = |level: f32| (level * strength * f32::from(u16::MAX)) as u16;
+        (scale(self.low), scale(self.high))
+    }
 }
 
-// shortcut: trigger motors are dropped (XInput has none); the title sends trigger levels in slot 0x50.
+// Slot 0x50 has two more fields for trigger motors. The title clears both.
 extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1955,14 +2124,20 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let scale = rumble_strength().get();
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * scale * f32::from(u16::MAX)) as u16;
-    let (low, high) = (speed(low), speed(high));
+    // Keep NaN silent, as it was after conversion to an integer.
+    let level = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let request = Motors { low: level(low), high: level(high) };
     let hub = device.hub();
     // Never stall a title thread behind `pengvin-input-poll`'s `Host::sample()` I/O: publish the
     // latest levels and apply them immediately if `source` is free, else hand off to the poll thread.
-    let packed = pack_rumble(low, high, (hub.rumble_owner)());
-    hub.pending_rumble.store(packed, Ordering::Release);
+    {
+        let mut rumble = lock(&hub.rumble);
+        rumble.pending = Some(RumbleRequest {
+            motors: request,
+            owner: (hub.rumble_owner)(),
+            connections: rumble.published,
+        });
+    }
     if let Ok(mut source) = hub.source.try_lock() {
         hub.drain_pending_rumble(&mut **source);
     } else {
@@ -2147,6 +2322,24 @@ fn seat_host_pads(
 /// wholly blocked this poll.
 fn camera_step_asked(pressed: [bool; PADS], blocked: [bool; PADS]) -> bool {
     pressed.iter().zip(blocked).any(|(&pressed, blocked)| pressed && !blocked)
+}
+
+/// The pads' buttons and left sticks together, for the boot screen's Saves picker.
+fn picker_pad(pads: &[Option<PadState>; PADS], own: [u32; PADS]) -> pengvin_core::save_picker::Pad {
+    const TILT: f32 = 0.5;
+    let buttons = own.iter().fold(0, |all, buttons| all | buttons);
+    let held = |button| buttons & button != 0;
+    let tilted = |tilt: fn(&PadState) -> f32| pads.iter().flatten().any(|pad| tilt(pad) > TILT);
+    pengvin_core::save_picker::Pad {
+        up: held(UP) || tilted(|pad| pad.left_y),
+        down: held(DOWN) || tilted(|pad| -pad.left_y),
+        left: held(LEFT) || tilted(|pad| -pad.left_x),
+        right: held(RIGHT) || tilted(|pad| pad.left_x),
+        previous: held(LEFT_SHOULDER),
+        next: held(RIGHT_SHOULDER),
+        accept: held(A),
+        cancel: held(B),
+    }
 }
 
 fn filter_pads(
@@ -2459,6 +2652,7 @@ fn report_frontend_menu(in_menu: bool) {
     let Some((in_menu, n)) = lock(&FRONTEND_MENU).observe(in_menu) else {
         return;
     };
+    pengvin_game::loading::awaits_the_player(in_menu);
     pengvin_gpu::d3d12x::shader_frontend(in_menu);
     tracing::info!(
         target: HOST_LOG,
@@ -2761,6 +2955,19 @@ pub fn landing_attached(page: usize, benchmark: bool, skip: bool) {
     event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
+static PAD_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn input_held() -> bool {
+    PAD_HELD.load(Ordering::Relaxed)
+        || pengvin_win32::window::focused() && !pengvin_win32::window::keys_down().is_empty()
+}
+
+pub fn boot_screen_passed() {
+    lock(&MENU_SCRIPT).2 = true;
+    pengvin_gpu::splash::pass();
+    pengvin_gpu::d3d12x::shader_frontend(false);
+}
+
 pub fn landing_detached(page: usize) {
     let mut landing = lock(&LANDING);
     if landing.page != Some(page) {
@@ -2845,25 +3052,26 @@ struct PauseDismissalAttempt {
     release_at: Option<Instant>,
     pulses: u8,
     pages_open: fn() -> bool,
+    then: fn() -> Result<(), String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum PauseDismissalEvent {
     Idle,
     Pulse(u8),
     Holding,
-    Ready,
+    Ready(fn() -> Result<(), String>),
     Cancelled(&'static str),
 }
 
 impl PauseDismissal {
-    fn arm(&mut self, now: Instant, pages_open: fn() -> bool) {
+    fn arm(&mut self, now: Instant, pages_open: fn() -> bool, then: fn() -> Result<(), String>) {
         self.0.get_or_insert(PauseDismissalAttempt {
             armed_at: now,
             next_pulse: now,
             release_at: None,
             pulses: 0,
             pages_open,
+            then,
         });
     }
 
@@ -2883,7 +3091,7 @@ impl PauseDismissal {
         } else if attempt.pulses >= PAUSE_DISMISS_PULSES && now >= attempt.next_pulse {
             PauseDismissalEvent::Cancelled("pulse_limit")
         } else if !in_menu && !pages_open {
-            PauseDismissalEvent::Ready
+            PauseDismissalEvent::Ready(attempt.then)
         } else if !pages_open || !in_menu || !focused || escape_held {
             attempt.release_at = None;
             return PauseDismissalEvent::Idle;
@@ -2916,19 +3124,19 @@ impl PauseDismissalEvent {
         true
     }
 
-    fn finish(self, in_menu: bool, request: impl FnOnce() -> Result<(), String>) {
+    fn finish(self, in_menu: bool) {
         match self {
             Self::Idle | Self::Holding => {}
             Self::Pulse(pulse) => {
                 tracing::info!(target: HOST_LOG, reason = "benchmark_pause_dismissal", pulse, "scripted Escape in the title's pause menu");
             }
-            Self::Ready if !in_menu => {
+            Self::Ready(then) if !in_menu => {
                 tracing::info!(target: HOST_LOG, reason = "benchmark_pause_dismissal", stop = "gameplay", "pause dismissal reached gameplay");
-                if let Err(why) = request() {
+                if let Err(why) = then() {
                     tracing::warn!(target: HOST_LOG, %why, "Pause menu benchmark request refused");
                 }
             }
-            Self::Ready => Self::log_cancelled("menu_reopened"),
+            Self::Ready(_) => Self::log_cancelled("menu_reopened"),
             Self::Cancelled(reason) => Self::log_cancelled(reason),
         }
     }
@@ -2941,11 +3149,15 @@ impl PauseDismissalEvent {
 static BENCHMARK_PAUSE_DISMISSAL: Mutex<PauseDismissal> = Mutex::new(PauseDismissal(None));
 
 pub fn dismiss_benchmark_pause(pages_open: fn() -> bool) {
-    lock(&BENCHMARK_PAUSE_DISMISSAL).arm(Instant::now(), pages_open);
+    lock(&BENCHMARK_PAUSE_DISMISSAL).arm(Instant::now(), pages_open, pengvin_runtime::script_hook::request_benchmark);
 }
 
 fn benchmark_pause_dismissal(keys: &[KeyState]) -> PauseDismissalEvent {
     let mut dismissal = lock(&BENCHMARK_PAUSE_DISMISSAL);
+    if pengvin_runtime::script_hook::take_benchmark_behind_pause() {
+        // The repeated run is set up already and starts by itself once the menu is gone.
+        dismissal.arm(Instant::now(), || rico::keyboard_events::capture().menu, || Ok(()));
+    }
     let Some(attempt) = &dismissal.0 else {
         return PauseDismissalEvent::Idle;
     };
@@ -3042,38 +3254,16 @@ fn scripted(benchmark_accept: bool) -> Vec<(u8, bool)> {
 }
 
 /// The title sees one merged pad even when RICO is using the keyboard.
-/// Remember physical IDs so a benchmark or device switch stops only motors we started.
-#[derive(Default)]
+/// Keep a held effect with the connection that received it, not whoever takes its seat next.
 struct Rumble {
-    // Physical device and keyboard takeover count when its motors started.
-    running: [Option<(u64, u64)>; PADS],
-}
-
-impl Rumble {
-    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), owner: Option<u64>) -> bool {
-        self.running[slot] = match (levels, owner) {
-            ((0, 0), _) => None,
-            (_, Some(generation)) => Some((id, generation)),
-            (_, None) => return false,
-        };
-        true
-    }
-
-    fn poll(&mut self, owner: Option<u64>, mut stop: impl FnMut(u64)) {
-        for motor in &mut self.running {
-            if let Some((id, generation)) = *motor && owner != Some(generation) {
-                *motor = None;
-                stop(id);
-            }
-        }
-    }
-}
-
-/// Each motor runs at the most the title or any mod asks (`input_more.rumble`). The title's levels
-/// come scaled by the player's rumble strength; mods' are scaled here.
-fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16) {
-    let scale = |level: u16| (f32::from(level) * strength.clamp(0.0, 1.0)) as u16;
-    (title.0.max(scale(mods.0)), title.1.max(scale(mods.1)))
+    id: u64,
+    /// Last known controller behind this connection. Steam can change it without closing the device.
+    ids: Ids,
+    /// Grip playback can identify the controller even when Steam supplies no IDs here.
+    had_grips: bool,
+    title: Motors,
+    /// Last levels sent to the ordinary motors, excluding any levels played as audio.
+    sent: (u16, u16),
 }
 
 /// What each seat's motors were last sent, with the title's last levels and mods' last asked
@@ -3083,79 +3273,122 @@ struct Shaking {
     owner: Option<u64>,
     /// Only this pad gets the title's motor effects through the grip stream.
     grips: Option<u64>,
-    title: (u16, u16),
+    /// This pad plays all its motor levels with its haptics.
+    haptics: Option<(u64, pengvin_game::sony_pad::AudioMotors)>,
     mods: [(u16, u16); PADS],
-    sent: [Option<(u64, (u16, u16))>; PADS],
+    seats: [Option<Rumble>; PADS],
+    /// Advances on each change of occupant, even for an evdev node that stays open.
+    connections: [u64; PADS],
 }
 
 impl Shaking {
-    /// Levels for `slot`'s motors now.
-    fn levels(&self, slot: usize, id: u64, strength: f32) -> (u16, u16) {
-        let title = if self.grips == Some(id) || strength == 0.0 { (0, 0) } else { self.title };
-        merge_rumble(title, self.mods[slot], strength)
-    }
-
-    /// The title asked for `title`: every seat gets it (raised by mods' requests), as before mods.
-    fn title(
-        &mut self,
-        title: (u16, u16),
-        seats: &[Option<u64>; PADS],
-        strength: f32,
-        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
-    ) {
-        self.title = title;
-        if self.grips.is_some() {
-            pengvin_linux::input::steam::grips::set_motors(title);
-        }
-        for (slot, seat) in seats.iter().enumerate() {
-            if let Some(id) = *seat {
-                let levels = self.levels(slot, id, strength);
-                if send(slot, id, levels) {
-                    self.sent[slot] = Some((id, levels));
-                }
-            }
-        }
-    }
-
-    /// Mods' requests changed (`mods` from `mods::mod_rumble`): sends only to seats whose levels
-    /// differ from what they were last sent.
-    fn mods(
-        &mut self,
-        mods: [(u16, u16); pengvin_runtime::mods::MAX_PAD_SLOTS],
-        seats: &[Option<u64>; PADS],
-        strength: f32,
-        send: impl FnMut(usize, u64, (u16, u16)) -> bool,
-    ) {
-        for (slot, levels) in self.mods.iter_mut().enumerate() {
-            *levels = mods.get(slot).copied().unwrap_or_default();
-        }
-        self.refresh(seats, strength, send);
-    }
-
-    fn refresh(
-        &mut self,
-        seats: &[Option<u64>; PADS],
-        strength: f32,
-        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
-    ) {
-        for (slot, seat) in seats.iter().enumerate() {
-            let Some(id) = *seat else { continue };
-            let levels = self.levels(slot, id, strength);
-            let was = self.sent[slot].filter(|(sent_id, _)| *sent_id == id).map_or((0, 0), |(_, l)| l);
-            if levels != was && send(slot, id, levels) {
-                self.sent[slot] = Some((id, levels));
-            }
-        }
-    }
-
     // Either a title request or a poll can be first after a keyboard takeover.
     // A later mod pulse must not bring back the previous session's title levels.
     fn set_owner(&mut self, owner: Option<u64>) {
         if self.owner != owner {
-            if self.grips.is_some() {
-                pengvin_linux::input::steam::grips::set_motors((0, 0));
+            // Clear published levels before follow_input can return the same pad to the player.
+            if let Some((_, motors)) = &self.haptics {
+                motors.set((0.0, 0.0), (0, 0));
             }
-            *self = Self { owner, ..Self::default() };
+            if self.grips.is_some() {
+                grips::set_motors((0, 0));
+            }
+            self.owner = owner;
+            self.mods.fill((0, 0));
+            for pad in self.seats.iter_mut().flatten() {
+                pad.title = Motors::default();
+            }
+        }
+    }
+
+    fn seat(&mut self, pads: [Option<(u64, Ids)>; PADS], mut stop: impl FnMut(u64)) {
+        for (slot, (seat, next)) in self.seats.iter_mut().zip(pads).enumerate() {
+            if let Some(pad) = seat {
+                if let Some((id, ids)) = next
+                    && id == pad.id
+                    && match (pad.ids, ids) {
+                        (Some(old), Some(new)) => old == new,
+                        // The first complete IDs can rule out a grip route already in use.
+                        (None, Some(new)) if pad.had_grips => {
+                            grips::matches_ids(new)
+                        }
+                        _ => true,
+                    }
+                {
+                    // A missing Steam snapshot is not a change of controller.
+                    pad.ids = ids.or(pad.ids);
+                    continue;
+                }
+                // A pad can leave its seat while still open. Stop only motors we started.
+                if pad.sent != (0, 0) {
+                    stop(pad.id);
+                }
+            } else if next.is_none() {
+                continue;
+            }
+            self.connections[slot] = self.connections[slot].wrapping_add(1);
+            *seat = next.map(|(id, ids)| Rumble { id, ids, had_grips: false, title: Motors::default(), sent: (0, 0) });
+        }
+    }
+
+    fn set_grips(&mut self, grips: Option<u64>) {
+        if self.grips != grips {
+            self.grips = grips;
+            grips::set_motors((0, 0));
+        }
+        if let Some(id) = grips
+            && let Some(pad) = self.seats.iter_mut().flatten().find(|pad| pad.id == id)
+        {
+            pad.had_grips = true;
+        }
+    }
+
+    fn play(
+        &mut self,
+        request: Option<RumbleRequest>,
+        strength: f32,
+        mut send: impl FnMut(u64, (u16, u16)),
+    ) {
+        let strength = if self.owner.is_some() { strength } else { 0.0 };
+        for (slot, seat) in self.seats.iter_mut().enumerate() {
+            let Some(pad) = seat else { continue };
+            let id = pad.id;
+            // Stops still pass across a handoff. Never move a held request to a replacement pad.
+            let fresh = request.filter(|r| r.motors == Motors::default() || r.connections[slot] == self.connections[slot]);
+            if let Some(r) = fresh {
+                pad.title = r.motors;
+            }
+            // A sustained effect may have no further request. Forget it on mute
+            // so returning to ordinary rumble cannot bring it back.
+            if grips::title_muted()
+                && (pad.had_grips || pad.ids.is_some_and(grips::matches_ids))
+            {
+                pad.title = Motors::default();
+            }
+            let mut title = pad.title;
+            if self.grips == Some(id) {
+                let mix = pengvin_game::haptics::actuators().mix;
+                grips::set_motors(if mix { title.levels(strength) } else { (0, 0) });
+                title = Motors::default();
+            }
+            // Each motor runs at the most the title or any mod asks (`input_more.rumble`).
+            let levels = if let Some((pad, motors)) = &self.haptics && *pad == id {
+                if strength == 0.0 {
+                    motors.set((0.0, 0.0), (0, 0));
+                } else {
+                    motors.set((title.low, title.high), self.mods[slot]);
+                }
+                (0, 0)
+            } else {
+                let (low, high) = self.mods[slot];
+                let scale = |level: u16| (f32::from(level) * strength) as u16;
+                let title = title.levels(strength);
+                (title.0.max(scale(low)), title.1.max(scale(high)))
+            };
+            if levels != pad.sent || fresh.is_some() {
+                send(id, levels);
+                pad.sent = levels;
+            }
         }
     }
 }
@@ -3163,6 +3396,8 @@ impl Shaking {
 mod x11_host {
     use std::time::Instant;
 
+    use pengvin_game::sony_pad;
+    use pengvin_linux::input::pad::Plugged;
     use pengvin_win32::window;
 
     use super::*;
@@ -3171,8 +3406,10 @@ mod x11_host {
     pub(super) struct Host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
-        rumble: Rumble,
+        in_hand: InHand,
         shaking: Shaking,
+        pad_active: bool,
+        waiting_for_stop: bool,
         results_nav: ResultsNav,
         benchmark_input: BenchmarkInputLatch,
         mark_held: bool,
@@ -3189,6 +3426,24 @@ mod x11_host {
     const MARK_KEY: u8 = 0x7B;
 
     impl Host {
+        // Keep the latest request while unfocused, without querying the window on a title thread.
+        fn motor_strength(&self) -> f32 {
+            if self.pad_active { rumble_strength().get() } else { 0.0 }
+        }
+
+        /// Whether the player holds `pad`. Its own input says so. If that does not show here, any pad that a program made may
+        /// stand for it, unless that one goes by other ids or other ids are known for it now. Without keyboard support `pad`
+        /// is also held while it is connected and nobody has used any pad yet.
+        fn holds(&self, pad: &Plugged) -> bool {
+            let own = self.pads.ids_of(pad);
+            let may_be = |ids: Ids| ids.is_none() || ids == own;
+            let used = self.in_hand.held().any(|(id, ids)| match self.pads.plugged(id) {
+                Some(held) => held == *pad,
+                None => self.pads.remapped(pad) && may_be(ids) && may_be(self.pads.ids(id)),
+            });
+            used || !rico::enabled() && self.in_hand.pad.is_none() && pad.still()
+        }
+
         fn held_exit(&mut self, focused: bool, down: &[u8], physical: &[(u64, pengvin_linux::input::ControllerState)]) {
             let pause = exit_keys(&rico::keyboard_events::pause_keys());
             static TOLD: std::sync::Once = std::sync::Once::new();
@@ -3211,20 +3466,21 @@ mod x11_host {
     }
 
     impl Source for Host {
-        fn sample(&mut self) -> Sample {
+        fn sample(&mut self, claimed: Option<u64>) -> Sample {
             let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
             let pad_active = focused || background_gamepad();
+            self.pad_active = pad_active;
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
             let owner = rumble_owner();
             self.shaking.set_owner(owner);
-            self.rumble.poll(owner, |id| {
-                self.pads.rumble(id, 0, 0);
-            });
+            let takeovers = rico::keyboard_events::pad_ownership().1;
+            self.in_hand.follow(claimed, takeovers, &host);
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
+            PAD_HELD.store(host.iter().any(|(_, pad)| pad.buttons != 0), Ordering::Relaxed);
             self.held_exit(focused, &real, &host);
             // Buttons the title never sees, per pad, for mods.
             let extras: Vec<(u64, u32)> = if pengvin_runtime::mods::is_active() {
@@ -3258,6 +3514,20 @@ mod x11_host {
                     || camera_nudge
                     || wake_player,
             );
+            // Before the title sees the press, so that nothing it makes of it goes to the pad used before.
+            if pad_active
+                && let Some(id) = self.in_hand.poll(&self.pad_slots, &connected, &self.pads)
+            {
+                let pad = self.pads.plugged(id);
+                // If a program made the pad, and not for one of Sony's, the outputs stay where they are.
+                if pad.is_some() || self.pads.may_be_sony(id) {
+                    sony_pad::used(pad);
+                }
+            }
+            // Asked after the presses of this poll, so that one of another pad ends the hold at once. That the title goes by a
+            // pad is not enough: a script, a mod or a menu can press one that nobody holds. The answer is for these takeovers
+            // only, as the next key can come before the next poll.
+            sony_pad::follow_input(takeovers, |pad| self.holds(pad));
             let results = pengvin_runtime::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
@@ -3439,34 +3709,52 @@ mod x11_host {
             // The title might not repeat a sustained request when the grips
             // take over or fail. Refresh the affected motors on that poll.
             let mods = pengvin_runtime::mods::mod_rumble(Instant::now());
-            let grips = if pengvin_linux::input::steam::grips::enabled() {
-                let strength = owner.map_or(0.0, |_| rumble_strength().get());
-                self.pads.steam_grips(&self.pad_slots, strength)
+            let seats = self.pad_slots.map(|slot| slot.map(|id| (id, self.pads.ids(id))));
+            self.shaking.seat(seats, |id| self.pads.rumble(id, 0, 0));
+            let grips = if grips::enabled() {
+                // Steam can replace a controller before the grip worker rechecks its slot.
+                // Keep the last known IDs through a partial metadata read.
+                let eligible = self.shaking.seats.each_ref().map(|seat| {
+                    let pad = seat.as_ref()?;
+                    // A second pad must not change which effects the title produces for the player.
+                    if owner.is_none() || !self.pad_active || self.in_hand.pad.is_some_and(|active| active != pad.id) {
+                        return None;
+                    }
+                    pad.ids.is_none_or(grips::matches_ids).then_some(pad.id)
+                });
+                self.pads.steam_grips(&eligible, self.motor_strength())
             } else {
                 None
             };
-            let changed = self.shaking.grips != grips;
-            if changed {
-                self.shaking.grips = grips;
-                pengvin_linux::input::steam::grips::set_motors(grips.map_or((0, 0), |_| self.shaking.title));
+            pengvin_game::haptics::update_layers();
+            let haptics = self.pad_slots.iter().flatten().find_map(|&id| {
+                let pad = self.pads.plugged(id)?;
+                sony_pad::audio_motors(&pad).map(|motors| (id, motors))
+            });
+            if self.shaking.haptics != haptics {
+                if let Some((_, old)) = &self.shaking.haptics {
+                    old.set((0.0, 0.0), (0, 0));
+                }
+                tracing::info!(target: HOST_LOG, on = haptics.is_some(), "the pad plays its rumble with its haptics");
+                self.waiting_for_stop = haptics.is_some();
+                self.shaking.haptics = haptics;
             }
-            if mods.is_some() || changed {
-                let strength = rumble_strength().get();
-                let (rumble, pads) = (&mut self.rumble, &mut self.pads);
-                let send = |slot, id, levels: (u16, u16)| {
-                    let sent = rumble.request(slot, id, levels, owner);
-                    if sent {
-                        pads.rumble(id, levels.0, levels.1);
-                    }
-                    sent
-                };
-                if let Some(asked) = mods {
-                    self.shaking.mods(asked, &self.pad_slots, strength, send);
-                } else {
-                    self.shaking.refresh(&self.pad_slots, strength, send);
+            // The stop goes to the rumble worker. Wait across polls, without holding up input.
+            if self.waiting_for_stop
+                && let Some((id, motors)) = &self.shaking.haptics
+                && self.pads.rumble_stopped(*id)
+            {
+                motors.resume_haptics();
+                self.waiting_for_stop = false;
+            }
+            self.shaking.set_grips(grips);
+            if let Some(asked) = mods {
+                for (slot, levels) in self.shaking.mods.iter_mut().enumerate() {
+                    *levels = asked.get(slot).copied().unwrap_or_default();
                 }
             }
             Sample {
+                connections: self.shaking.connections,
                 pads: filtered,
                 own,
                 prompts,
@@ -3479,16 +3767,10 @@ mod x11_host {
             }
         }
 
-        fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>) {
+        fn rumble(&mut self, request: Option<RumbleRequest>, owner: Option<u64>) {
             self.shaking.set_owner(owner);
-            let strength = rumble_strength().get();
-            let (rumble, pads) = (&mut self.rumble, &mut self.pads);
-            self.shaking.title((low, high), &self.pad_slots, strength, |slot, id, levels| {
-                let sent = rumble.request(slot, id, levels, owner);
-                if sent {
-                    pads.rumble(id, levels.0, levels.1);
-                }
-                sent
+            self.shaking.play(request, self.motor_strength(), |id, levels| {
+                self.pads.rumble(id, levels.0, levels.1);
             });
         }
     }
@@ -3536,9 +3818,10 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn sample(&mut self) -> Sample {
+        fn sample(&mut self, _: Option<u64>) -> Sample {
             let host = self.0.lock().unwrap();
             Sample {
+                connections: [0; PADS],
                 pads: host.pads,
                 own: host.own,
                 prompts: [PadKind::Xbox; PADS],
@@ -3551,7 +3834,9 @@ mod tests {
             }
         }
 
-        fn rumble(&mut self, low: u16, high: u16, _: Option<u64>) {
+        fn rumble(&mut self, request: Option<RumbleRequest>, _: Option<u64>) {
+            let Some(request) = request else { return };
+            let (low, high) = request.motors.levels(rumble_strength().get());
             let mut host = self.0.lock().unwrap();
             for (slot, pad) in host.pads.into_iter().enumerate() {
                 if pad.is_some() {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pengvin_gpu::um::CARD_REACH_MIN;
 
-use super::driver::{AMD, Gpu, candidates};
+use super::driver::{AMD, Gpu, INTEL, before_arc, candidates};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bus {
@@ -15,8 +15,8 @@ pub struct Bus {
     /// The card's memory: amdgpu's count, else the largest window the card can be given (its resizable BAR's top
     /// size, which every vendor's card lists) when that is larger than the window. Unknown on a card with neither.
     pub memory: Option<u64>,
-    /// The largest window the card can be given, when it has a resizable BAR: 256 MiB on an RTX 20, whose window can't
-    /// grow, so turning resizable BAR on in the BIOS changes nothing for it.
+    /// The largest window the card lists, when it has a resizable BAR: 256 MiB on an RTX 20 until the driver switch
+    /// rewrites its straps, so turning resizable BAR on in the BIOS changes nothing for it.
     pub largest: Option<u64>,
     /// Lanes on the narrowest link between the card and the CPU, the card's internal one aside.
     pub lanes: Option<u32>,
@@ -24,6 +24,10 @@ pub struct Bus {
     pub narrowed: Option<(u32, u32)>,
     /// That link, or the narrowest one when none is narrowed: its speeds, the port above it, and why it is narrow.
     pub link: Option<Link>,
+    /// Whether Nouveau drives the card: then the switch has already tried to widen the window.
+    pub nouveau: bool,
+    /// An RTX 20 or GTX 16 card, whose window only the switch to Nouveau widens.
+    pub turing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,19 +121,16 @@ impl Link {
     }
 }
 
-/// The card's directory under `/sys/devices`, or its own path when that cannot be resolved.
-fn device(gpu: &Gpu) -> PathBuf {
-    std::fs::canonicalize(&gpu.sysfs).unwrap_or_else(|_| gpu.sysfs.clone())
-}
-
 impl Bus {
     /// The card the title will run on: of the cards on a PCIe link, the one with the most memory. A discrete card
     /// with resizable BAR off still wins over integrated graphics, by the memory it lists rather than the window it has.
-    /// A card without a kernel driver the title can use only counts if there is no other.
+    /// A card without a kernel driver the title can use only counts if there is no other, and an Intel card only
+    /// without an AMD or NVIDIA card.
     pub fn of(gpus: &[Gpu]) -> Option<Self> {
-        candidates(gpus, |_| true)
+        let before_arc = before_arc(gpus);
+        candidates(gpus, |gpu| !(before_arc && gpu.vendor == INTEL))
             .into_iter()
-            .filter_map(|gpu| Self::read(&device(gpu), gpu.vendor))
+            .filter_map(Self::read)
             .max_by_key(|bus| bus.memory.unwrap_or(bus.window))
     }
 
@@ -137,13 +138,14 @@ impl Bus {
     pub fn chosen(gpus: &[Gpu], card: Option<(u32, u32)>) -> Option<Self> {
         let named = card.and_then(|(vendor, device)| gpus.iter().find(|gpu| gpu.vendor == vendor && gpu.device_id() == Some(device)));
         match named {
-            Some(gpu) => Self::read(&device(gpu), gpu.vendor),
+            Some(gpu) => Self::read(gpu),
             None => Self::of(gpus),
         }
     }
 
-    /// `device` is the card's directory under `/sys/devices`, so its parents are the bridges to the CPU.
-    pub fn read(device: &Path, vendor: u32) -> Option<Self> {
+    pub fn read(gpu: &Gpu) -> Option<Self> {
+        let device = &std::fs::canonicalize(&gpu.sysfs).unwrap_or_else(|_| gpu.sysfs.clone());
+        let vendor = gpu.vendor;
         // A card with no link of its own (graphics inside the processor) has nothing to read here.
         number::<u32>(&device.join("current_link_width"))?;
         let ends = pengvin_core::gpu::pcie_ends(device);
@@ -181,6 +183,9 @@ impl Bus {
             lanes: shown.iter().map(|(_, (lanes, _))| *lanes).min(),
             narrowed: narrowed.map(|&(_, link)| link),
             link,
+            nouveau: std::fs::read_link(device.join("driver")).is_ok_and(|driver| driver.ends_with("nouveau")),
+            turing: vendor == pengvin_core::gpu::NVIDIA
+                && number_hex(&device.join("device")).is_some_and(|id| matches!(id, 0x1e00..=0x1fff | 0x2180..=0x21ff)),
         })
     }
 
@@ -198,7 +203,7 @@ impl Bus {
     }
 
     /// Whether the BIOS can give the CPU the window the runtime needs: not on a card whose resizable BAR stops short
-    /// of it, such as every RTX 20 and GTX 16. A card that lists no resizable BAR may get one from a VBIOS update, as
+    /// of it, such as every RTX 20 and GTX 16, which only the switch to Nouveau widens. A card that lists no resizable BAR may get one from a VBIOS update, as
     /// early RTX 30 cards do, so it counts as one that can.
     pub fn bar_grows(&self) -> bool {
         self.largest.is_none_or(|largest| largest >= CARD_REACH_MIN)
@@ -278,4 +283,9 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
 /// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to.
 fn vram(device: &Path) -> Option<u64> {
     number(&device.join("mem_info_vram_total"))
+}
+
+/// A sysfs file that holds one number in hex, such as a card's device id.
+fn number_hex(path: &Path) -> Option<u32> {
+    u32::from_str_radix(std::fs::read_to_string(path).ok()?.trim().trim_start_matches("0x"), 16).ok()
 }

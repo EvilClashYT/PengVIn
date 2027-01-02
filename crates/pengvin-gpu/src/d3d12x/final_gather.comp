@@ -5,6 +5,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#ifdef PENGVIN_ARC
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
 
 // Final gather shares the spatial search, SH evaluation and outputs.
 // The transmission program reads the second tile list and gathers t387.
@@ -20,6 +25,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Des
     uvec4 q[];
 };
 
+#ifdef PENGVIN_ARC
+#include "final_gather_arc.glsl"
+#else
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
@@ -215,6 +223,7 @@ uvec2 fmtLoad2(uvec4 d, uint idx) {
 
 #endif
 #define LOG2(x) log2(x)
+#endif
 
 float sat(float x) {
     return nclamp(x, 0.0, 1.0);
@@ -327,8 +336,27 @@ Basis shBasis(vec3 n, float c) {
 
 vec3 evalSH(uvec4 t152, Basis b, uint id, bool applySqrt) {
     uint base = id * 56u;
+#ifdef PENGVIN_ARC
+    // One range test for the whole record.
+    uvec4 q0, q1, q2;
+    uvec2 q3;
+    if (wordsInside(t152.z, base, 56u)) {
+        uint64_t at = bufferBase(t152) + uint64_t(base);
+        q0 = words4(at);
+        q1 = words4(at + 16ul);
+        q2 = words4(at + 32ul);
+        q3 = words2(at + 48ul);
+    } else {
+        uint64_t from = bufferBase(t152);
+        q0 = wordsOverEnd(from, t152.z, base, 4u);
+        q1 = wordsOverEnd(from, t152.z, base + 16u, 4u);
+        q2 = wordsOverEnd(from, t152.z, base + 32u, 4u);
+        q3 = wordsOverEnd(from, t152.z, base + 48u, 2u).xy;
+    }
+#else
     uvec4 q0 = rawBufLoad4(RAW_BUF, t152, base, 0u, 0u, 0u);
     uvec4 q1 = rawBufLoad4(RAW_BUF, t152, base + 16u, 0u, 0u, 0u);
+#endif
 
     vec2 c0 = unpackHalf2x16(q0.x);
     vec2 c1 = unpackHalf2x16(q0.y);
@@ -343,7 +371,9 @@ vec3 evalSH(uvec4 t152, Basis b, uint id, bool applySqrt) {
     bl = fma(c3.x, b.y1, bl);
     g = fma(c3.y, b.x1, g);
 
+#ifndef PENGVIN_ARC
     uvec4 q2 = rawBufLoad4(RAW_BUF, t152, base + 32u, 0u, 0u, 0u);
+#endif
     vec2 c4 = unpackHalf2x16(q1.x);
     vec2 c5 = unpackHalf2x16(q1.y);
     vec2 c6 = unpackHalf2x16(q1.z);
@@ -357,7 +387,9 @@ vec3 evalSH(uvec4 t152, Basis b, uint id, bool applySqrt) {
     bl = fma(c7.x, b.xz, bl);
     r = fma(c7.y, b.d, r);
 
+#ifndef PENGVIN_ARC
     uvec2 q3 = rawBufLoad2(RAW_BUF, t152, base + 48u, 0u, 0u, 0u);
+#endif
     vec2 c8 = unpackHalf2x16(q2.x);
     vec2 c9 = unpackHalf2x16(q2.y);
     vec2 c10 = unpackHalf2x16(q2.z);
@@ -405,12 +437,13 @@ uint packGather(vec3 rgb) {
 struct Transmission {
     bool enabled;
     bool attenuate;
+    bool foliage;
     float blend;
     vec3 gain;
 };
 
 Transmission transmission(ivec2 cell, uint surface) {
-    const Transmission disabled = Transmission(false, false, 0.0, vec3(0));
+    const Transmission disabled = Transmission(false, false, false, 0.0, vec3(0));
     if ((surface & 7u) == 4u || (surface & 3u) == 1u) return disabled;
 
     ivec4 p = ivec4(cell, 0, 0);
@@ -456,28 +489,32 @@ Transmission transmission(ivec2 cell, uint surface) {
             gain = vec3((0.25 * e) * fma(e, e, 3.0));
         }
     }
-    return Transmission(true, (surface & 7u) == 3u, sat(2.0 * opacity), gain);
+    return Transmission(true, (surface & 7u) == 3u, id == 5u, sat(2.0 * opacity), gain);
 }
 
 // Apply the probe weights before expanding RGB9E5. The nearest probe is
 // used only if none of the four selected weights contributes.
 vec3 gatherTransmission(uvec4 ids, vec4 weights, uint fallback) {
     uvec4 desc = slot1Desc(0x80u);
+#ifdef PENGVIN_GFX12
+    TypedBuf source = typedBuf(desc, false);
+#endif
     precise float total = 0.0;
     precise vec3 color = vec3(0);
     [[dont_unroll]]
-#ifdef FINAL_GATHER_FAST
-    for (int k = 0; k < 3; k++) {
-        bool last = k == 2;
-#else
     for (int k = 0; k < 5; k++) {
         bool last = k == 4;
-#endif
         if (last && total > 0.0) return color * (1.0 / total);
         uint id = last ? fallback : ids[k];
         float w = last ? 1.0 : weights[k];
         if (!last && (id == ~0u || !(w > 0.0))) continue;
+#ifdef PENGVIN_GFX12
+        uint off = recordOffset(source, id);
+        uint packedValue = rawBufLoad1(RAW_BUF_FMT, source.desc, off, 0u, 0u, 0u);
+        if (source.fillW && off == 0x80000000u) packedValue = 0u;
+#else
         uint packedValue = fmtLoad1(desc, id);
+#endif
         vec3 mant = vec3(float(packedValue & 511u),
                          float(bitfieldExtract(packedValue, 9, 9)),
                          float(bitfieldExtract(packedValue, 18, 9)));
@@ -490,7 +527,11 @@ vec3 gatherTransmission(uvec4 ids, vec4 weights, uint fallback) {
 }
 
 #endif
+#ifdef PENGVIN_ARC
+void gather() {
+#else
 void main() {
+#endif
     uvec4 b3 = slot1Desc(0x240u);
     uvec4 t391 = slot1Desc(0x020u);
     uvec4 b3_1f0 = cbvLoad4(b3, 0x1f0u);
@@ -664,13 +705,8 @@ void main() {
             ivec2 c = clamp(cell, ivec2(0), gridSizeI - 1);
             uint id = uint(c.y * gridSizeI.x + c.x);
 
-#ifdef FINAL_GATHER_FAST
-            int maxLayers = min(layers, 2);
-#else
-            int maxLayers = layers;
-#endif
             [[dont_unroll]]
-            for (int layer = 0; layer < maxLayers; ++layer) {
+            for (int layer = 0; layer < layers; ++layer) {
                 uvec3 record = rawBufLoad3(RAW_BUF, t149, id * 12u, 0u, 0u, 0u);
                 float pDepth = uintBitsToFloat(record.y);
                 if (!(0.0 <= pDepth)) {
@@ -713,7 +749,12 @@ void main() {
                 precise float falloff = (uintBitsToFloat(0xc8f42400u) * deviation) * deviation;
                 precise float depthRatio = (uintBitsToFloat(0x3faaaaabu) * dz) * invDepthSafe;
                 precise float weight = alignment * alignment;
+#ifdef PENGVIN_ARC
+                weight *= exp2(uintBitsToFloat(0xc038aa3bu) * dist2);
+                weight *= exp2(falloff);
+#else
                 weight *= exp2(fma(uintBitsToFloat(0xc038aa3bu), dist2, falloff));
+#endif
                 weight *= 1.0 - sat(depthRatio);
 
                 if (0.0 < weight) {
@@ -725,13 +766,15 @@ void main() {
                         selSampleID = id;
                     }
 
-#ifdef FINAL_GATHER_FAST
-                    int slot = (selWeights.y < selWeights.x) ? 1 : 0;
-                    float minW = (slot == 0) ? selWeights.x : selWeights.y;
-
-                    if (minW < weight) {
-                        if (slot == 0) { selIds.x = id; selWeights.x = weight; }
-                        else { selIds.y = id; selWeights.y = weight; }
+#ifdef PENGVIN_GFX12
+                    // Slots start at zero and accept only positive weights. Ties go to the first slot.
+                    float minW = min(min(selWeights.x, selWeights.y), min(selWeights.z, selWeights.w));
+                    precise float key = exp2(LOG2(r) * (1.0 / weight));
+                    if (minW < key) {
+                        if (selWeights.x == minW) { selIds.x = id; selWeights.x = weight; }
+                        else if (selWeights.y == minW) { selIds.y = id; selWeights.y = weight; }
+                        else if (selWeights.z == minW) { selIds.z = id; selWeights.z = weight; }
+                        else { selIds.w = id; selWeights.w = weight; }
                     }
 #else
                     int slot = 0;
@@ -760,16 +803,11 @@ void main() {
 
     uint probeId = (selSampleID != ~0u) ? selSampleID : selNearest;
 
-    // Bent-normal filter (t43 @ slot 0 + 0xc80): 1-tap under FINAL_GATHER_FAST, 5-tap otherwise.
+    // 5-tap bent-normal filter (t43 @ slot 0 + 0xc80).
     uint bpx = pxy & 0xffffu;
     uint bpy = pxy >> 16u;
     TSharp t43 = slot0Img(0xc80u);
     vec3 bn0 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
-#ifdef FINAL_GATHER_FAST
-    precise vec3 bent = bn0;
-    precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
-    precise float bentLen = sqrt(bentLen2);
-#else
     vec3 bn1 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx + 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn2 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx - 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
     vec3 bn3 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy + 1u), 0, 0), 0).xyz, vec3(-1.0));
@@ -813,7 +851,6 @@ void main() {
     precise vec3 bent = (avgBn * avgLen) * avgRlen;
     precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
     precise float bentLen = sqrt(bentLen2);
-#endif
 
     uvec4 b0 = slot1Desc(0x220u);
     bool flagT213Bit3 = (flagsPack & 0x100u) != 0u;
@@ -867,13 +904,8 @@ void main() {
 #else
     [[dont_unroll]]
 #endif
-#ifdef FINAL_GATHER_FAST
-    for (int k = 0; k < 3; ++k) {
-        bool fallback = (k == 2);
-#else
     for (int k = 0; k < 5; ++k) {
         bool fallback = (k == 4);
-#endif
         uint sid = fallback ? probeId : selIds[k];
         float sw = fallback ? 1.0 : selWeights[k];
         bool doEval = fallback ? !(0.0 < accW) : (0.0 < sw && sid != ~0u);
@@ -1046,6 +1078,14 @@ void main() {
     uint upper = f2uSat(7.0 * bentOcc);
     precise float logW = LOG2(fma(uintBitsToFloat(0xbb808081u), float(t151Y), 1.0));
     uint lower = f2uSat(15.0 * exp2(b3_80 * logW));
+#ifdef FINAL_GATHER_TRANSMISSION
+    // Distant leaves can lose lighting history when the selected probe changes.
+    // Raise only the four-bit retention floor, leaving motion and depth rejection intact.
+    if (tx.foliage && linD > 25.0) {
+        float fade = smoothstep(25.0, 50.0, linD);
+        lower = max(lower, f2uSat(15.0 * fade + 0.5));
+    }
+#endif
     uint u31Val = (upper << 4u) | lower | (selTotal == 0.0 ? 0x80u : 0u);
     rawImageStoreU(RAW_IMG_2D, slot1Img(0x160u), ivec4(postPixel, 0, 0), 0, uvec4(u31Val, 0u, 0u, 0u));
 
@@ -1145,16 +1185,6 @@ void main() {
             precise float octU = fma(vOut + u, 0.5, 0.5);
             precise float octV = fma(u - vOut, 0.5, 0.5);
 
-#ifdef FINAL_GATHER_FAST
-            precise float mip0 = min(3.0, floor(lod + 0.5));
-            float sz0 = float(8u >> (f2uSat(mip0) & 31u));
-            precise float hi0 = sz0 - 0.5;
-            precise float rcp0 = 1.0 / sz0;
-            precise float u0 = med3(octU * sz0, 0.5, hi0) * 8.0;
-            precise float v0 = med3(octV * sz0, 0.5, hi0) * 8.0;
-            precise vec2 uv0 = atlasInv * vec2(fma(u0, rcp0, tileX), fma(v0, rcp0, tileY));
-            vec3 col = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv0, 0.0, 0.0), vec4(mip0, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
-#else
             precise float mip0 = min(3.0, floor(lod));
             float sz0 = float(8u >> (f2uSat(mip0) & 31u));
             precise float hi0 = sz0 - 0.5;
@@ -1179,7 +1209,6 @@ void main() {
                 fma(c1.y - c0.y, frac, c0.y),
                 fma(c1.z - c0.z, frac, c0.z)
             );
-#endif
 
             if (pass == 0) {
 #ifdef FINAL_GATHER_TRANSMISSION
@@ -1230,3 +1259,19 @@ void main() {
         rawImageStoreU(RAW_IMG_2D, slot1Img(0x200u), ivec4(halfPixel, 0, 0), 0, uvec4(u34Val));
     }
 }
+
+#ifdef PENGVIN_ARC
+void main() {
+    // The last byte the program names in each of its seven settings buffers.
+    whole = holds(slot1Desc(0x240u), 0x200u) && holds(slot1Desc(0x060u), 0x054u) && holds(slot1Desc(0x220u), 0x0d0u) &&
+        holds(slot0Desc(0xf60u), 0xb50u) && holds(slot0Desc(0x380u), 0x7f0u) && holds(slot0Desc(0x3e0u), 0x6f4u) &&
+        holds(slot0Desc(0x2e0u), 0x008u);
+    if (whole) {
+        whole = true;
+        gather();
+    } else {
+        whole = false;
+        gather();
+    }
+}
+#endif

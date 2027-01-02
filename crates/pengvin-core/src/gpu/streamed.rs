@@ -151,6 +151,11 @@ pub enum Note {
 pub trait MipStream: Send + Sync {
     fn hand_out(&self, range: &Range, content: Content) -> u64;
     fn hand_out_loaded(&self, loaded: Loaded<'_>) -> Option<u64>;
+    /// Stage a one-level RGBA8 picture. A replacement keeps its handle and all views.
+    /// Returned size is the console placement span. None means no change was queued.
+    fn picture(&self, _desc: Desc, _rgba: &[u8], _replace: Option<u64>) -> Option<(u64, u64)> {
+        None
+    }
     fn wants_reads(&self, handle: u64) -> bool;
     fn set_levels(&self, handle: u64, first: u32);
     fn read_into(&self, handle: u64, offset: u64, len: u64) -> *mut u8;

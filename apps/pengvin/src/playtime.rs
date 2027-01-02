@@ -30,12 +30,14 @@ fn all(path: &Path) -> BTreeMap<String, Played> {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-pub fn read(profile: Option<&str>) -> Played {
-    all(&file()).get(key(profile)).copied().unwrap_or_default()
+pub fn total() -> u64 {
+    overall().seconds
 }
 
-pub fn total() -> u64 {
-    all(&file()).values().map(|played| played.seconds).sum()
+/// The time played in every profile and when any of them last ran, as the launcher shows them: its last run, which
+/// can be in another profile than the one chosen, then counts.
+pub fn overall() -> Played {
+    all(&file()).values().fold(Played::default(), |sum, played| Played { seconds: sum.seconds + played.seconds, last: sum.last.max(played.last) })
 }
 
 fn add_to(path: &Path, profile: Option<&str>, seconds: u64, now: i64) {

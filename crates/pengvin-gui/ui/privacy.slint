@@ -1,4 +1,4 @@
-import { Ink, Locale, Motion, Pressable, Glyph, Action, ActionKind, Card, Toggle, Segmented, TextLink, IconButton, PageTitle, SectionTitle, Caption, MonoText, Badge, Tone } from "kit.slint";
+import { Ink, TextField, Locale, Motion, Pressable, Glyph, Action, ActionKind, Card, Toggle, Segmented, TextLink, IconButton, PageTitle, SectionTitle, Caption, MonoText, Badge, Tone } from "kit.slint";
 import { ListView, ScrollView } from "kit.slint";
 
 export struct Permission { key: string, title: string, help: string, on: bool, fields: int, added: int }
@@ -8,7 +8,23 @@ export struct LocalFile { path: string, name: string, kind: string, when: string
 export struct FieldRow { level: int, key: string, text: string, added: bool, values: bool }
 export struct DataRow { label: string, value: string, empty: bool }
 
+export struct ResearchAccess { id: string, fingerprint: string, expires: string }
+
 export global Privacy {
+    in property <bool> research;
+    in property <bool> relay;
+    in property <bool> owner;
+    in property <string> public-card;
+    in property <string> fingerprint;
+    in property <string> research-error;
+    in property <string> candidate;
+    in property <[ResearchAccess]> researchers;
+    callback set-sharing(bool, bool);
+    callback review-card(string);
+    callback grant(string);
+    callback revoke(string);
+
+    in property <bool> radicle;
     in property <bool> blocked;
     callback set-blocked(bool);
     in property <[Permission]> permissions;
@@ -92,10 +108,9 @@ component PermissionRow inherits Rectangle {
             spacing: 2px; alignment: center; horizontal-stretch: 1;
             Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
             Text { text: Locale.t(root.item.help); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
-            HorizontalLayout {
-                alignment: start; spacing: Ink.space-2;
-                TextLink { label: Locale.t("What’s included"); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = false; Privacy.view = 2; } }
-                if root.item.added > 0: VerticalLayout { alignment: center; TextLink { label: Locale.fill(Locale.t("{count} new"), "count", root.item.added); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = true; Privacy.view = 2; } } }
+            if root.item.added > 0: HorizontalLayout {
+                alignment: start;
+                TextLink { label: Locale.fill(Locale.t("{count} new"), "count", root.item.added); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = true; Privacy.view = 2; } }
             }
         }
         VerticalLayout { alignment: center; Toggle { enabled: !Privacy.blocked || root.item.on; checked: root.item.on; label: root.item.title; toggled(on) => { Privacy.allow(root.item.key, on); } } }
@@ -112,11 +127,13 @@ component RecordRow inherits Pressable {
         padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
-            Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
-            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+            HorizontalLayout {
+                spacing: Ink.space-2;
+                Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                Badge { label: root.item.status; tone: root.item.tone; }
+            }
+            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time) + " · " + root.item.size; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
         }
-        Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
-        VerticalLayout { alignment: center; width: 128px; HorizontalLayout { alignment: end; Badge { label: root.item.status; tone: root.item.tone; } } }
         VerticalLayout { alignment: center; Glyph { name: "chevron-right"; colour: Ink.muted; } }
     }
     Rectangle { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
@@ -167,6 +184,9 @@ component SharedData inherits ScrollView {
         Rectangle { height: 1px; background: Ink.line-soft; }
         SectionTitle { text: Locale.t("Mod names"); }
         DataGroup { title: Locale.t("Your mods"); detail: Locale.t("Names and versions of the mods turned on, and which ones were running in a crash."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Experiments"); }
+        DataGroup { title: Locale.t("What each run sends"); detail: Locale.t("Installation ID, hardware, driver, settings, progress and results, sometimes screenshots of the test scene and memory use. Completed experiments can also share missing shader IDs and settings from the test and your earlier play sessions. Shader code and file paths stay on your PC."); }
     }
 }
 
@@ -200,6 +220,54 @@ component Empty inherits VerticalLayout {
     Caption { text: root.text; color: Ink.disabled; horizontal-alignment: center; }
 }
 
+component ResearchCard inherits Card {
+    property <bool> copied;
+    VerticalLayout {
+        padding: Ink.space-5; spacing: Ink.space-3;
+        SectionTitle { text: Locale.t("Research access"); }
+        VerticalLayout {
+            spacing: Ink.space-3;
+            HorizontalLayout {
+                spacing: Ink.space-2;
+                Caption { text: Locale.t("Store encrypted reports for others"); horizontal-stretch: 1; vertical-alignment: center; }
+                Toggle { label: Locale.t("Store encrypted reports for others"); enabled: !Privacy.blocked; checked: Privacy.relay; toggled(on) => { Privacy.set-sharing(Privacy.research, on); } }
+            }
+            if Privacy.relay: Caption { text: Locale.t("Uses up to 1 GiB for shared files."); }
+            HorizontalLayout {
+                spacing: Ink.space-2;
+                MonoText { text: Privacy.fingerprint; horizontal-stretch: 1; vertical-alignment: center; }
+                Action {
+                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy public ID");
+                    icon: root.copied ? "check" : "copy"; enabled: Privacy.public-card != "";
+                    activate => { card.select-all(); card.copy(); card.clear-selection(); root.copied = true; }
+                }
+            }
+            if Privacy.owner: VerticalLayout {
+                spacing: Ink.space-2;
+                SectionTitle { text: Locale.t("Researchers"); }
+                for entry in Privacy.researchers: VerticalLayout {
+                    spacing: Ink.space-1;
+                    MonoText { text: entry.fingerprint; }
+                    Caption { text: Locale.fill(Locale.t("Expires {date}"), "date", entry.expires); }
+                    Confirm { label: Locale.t("Revoke access"); question: Locale.t("Revoke access to new data?"); link: true; confirmed => { Privacy.revoke(entry.id); } }
+                }
+                candidate := TextField {
+                    label: Locale.t("Researcher's public ID"); placeholder: Locale.t("Paste public ID");
+                    edited(value) => { Privacy.review-card(value); }
+                }
+                if Privacy.candidate != "": VerticalLayout {
+                    spacing: Ink.space-2;
+                    MonoText { text: Privacy.candidate; }
+                    Caption { text: Locale.t("This researcher can run code on participating PCs and read new measurements, crash reports and attachments."); }
+                    Action { label: Locale.t("Grant access for 30 days"); enabled: !Privacy.blocked; activate => { Privacy.grant(candidate.text); candidate.text = ""; } }
+                }
+            }
+        }
+        if Privacy.research-error != "": Caption { text: Locale.t(Privacy.research-error); color: Ink.warn-text; }
+    }
+    card := TextInput { text: Privacy.public-card; read-only: true; single-line: true; width: 0px; height: 0px; opacity: 0; }
+}
+
 export component PrivacyPage inherits Rectangle {
     callback report();
     callback back();
@@ -228,17 +296,27 @@ export component PrivacyPage inherits Rectangle {
                         HorizontalLayout {
                             spacing: Ink.space-3;
                             SectionTitle { text: Locale.t("Block Iroh connections"); horizontal-stretch: 1; vertical-alignment: center; }
-                            Toggle { label: Locale.t("Block Iroh connections"); checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
+                            Toggle { label: Locale.t("Block Iroh connections"); enabled: !Privacy.radicle; checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
                         }
-                        Caption { text: Privacy.blocked
+                        Caption { text: Privacy.radicle ? Locale.t("PengVIn’s P2P network is off while Radicle is selected.") : Privacy.blocked
                             ? Locale.t("Experiments are off. Unblocking resumes sharing and sends pending reports.")
                             : Locale.t("Experiments, diagnostic sharing and problem reports use iroh.link."); }
                     }
                 }
+                if !Privacy.radicle: ResearchCard {}
                 Card {
                     VerticalLayout {
                         padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
                         SectionTitle { text: Privacy.blocked ? Locale.t("Sharing paused") : Locale.t("Share with the PengVIn team"); }
+                        // One for all the permissions below: each opens the same view.
+                        HorizontalLayout { alignment: start; padding-top: 2px;
+                            TextLink { label: Locale.t("What’s included"); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = false; Privacy.view = 2; } }
+                        }
+                        if !Privacy.radicle: HorizontalLayout {
+                            spacing: Ink.space-3;
+                            Caption { text: Locale.t("Include authorized researchers in new reports"); horizontal-stretch: 1; vertical-alignment: center; }
+                            Toggle { label: Locale.t("Include authorized researchers in new reports"); enabled: !Privacy.blocked && !Privacy.busy; checked: Privacy.research; toggled(on) => { Privacy.set-sharing(on, Privacy.relay); } }
+                        }
                         if Privacy.changed: HorizontalLayout {
                             padding-top: Ink.space-3; spacing: Ink.space-2;
                             VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn-text; } }
@@ -258,15 +336,14 @@ export component PrivacyPage inherits Rectangle {
                 horizontal-stretch: 1;
                 if Privacy.open-id == "": VerticalLayout {
                     padding: Ink.space-3; spacing: Ink.space-2;
+                    Segmented {
+                        label: Locale.t("Shown");
+                        model: [Locale.t("Records"), Locale.t("Local files"), Locale.t("Shared data")];
+                        current: Privacy.view;
+                        picked(index) => { Privacy.view = index; }
+                    }
                     HorizontalLayout {
-                        spacing: Ink.space-3; height: Ink.control-height;
-                        Segmented {
-                            width: 348px; label: Locale.t("Shown");
-                            model: [Locale.t("Records"), Locale.t("Local files"), Locale.t("Shared data")];
-                            current: Privacy.view;
-                            picked(index) => { Privacy.view = index; }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
+                        spacing: Ink.space-3; height: Ink.control-height; alignment: end;
                         if Privacy.view < 2 && (Privacy.records.length > 0 || Privacy.files.length > 0): Confirm {
                             link: true; label: Locale.t("Delete everything"); question: Locale.t("Delete all records and files?");
                             confirmed => { Privacy.erase-all(); root.erased(); }

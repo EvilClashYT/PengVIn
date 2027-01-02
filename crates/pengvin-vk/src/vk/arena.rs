@@ -1614,7 +1614,11 @@ impl Homes {
                 handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                 fd: fd.as_raw_fd(),
             };
-            self.mapped_home(kind, bytes, (&raw const import).cast(), Some(fd), Some(spots(bytes as usize)?))
+            let spots = spots(bytes as usize)?;
+            self.mapped_home(kind, bytes, (&raw const import).cast(), Some(fd), Some(spots)).inspect_err(|_| {
+                // SAFETY: `spots` reserved the range for this home alone, and no page of it has been given out.
+                unsafe { libc::munmap(spots as *mut std::ffi::c_void, bytes as usize) };
+            })
         });
         match second {
             Ok((second, spots)) => Ok(CardHome { memory, second, window, spots }),
@@ -2290,7 +2294,7 @@ impl Card for VkCard {
     fn refused(&mut self, why: &str) {
         if self.shared {
             tracing::error!("the card cannot read the title's memory from RAM, stopping: {why}");
-            pengvin_linux::sys::exit_now(1);
+            pengvin_linux::sys::stop(&format!("the card cannot read the title's memory from RAM: {why}"));
         }
     }
 
@@ -2419,10 +2423,24 @@ impl Card for VkCard {
             pSignalSemaphores: &self.clock,
         };
         let queue = self.queue.lock();
+        let began = pengvin_probe::raw_ns();
         let sent = super::sent::submit_sparse(&self.queue, waits, (self.clock, signal), || unsafe {
             (self.queue_bind_sparse)(*queue, 1, &info, VK_NULL_HANDLE)
         });
-        drop(queue);
+        if pengvin_probe::attached() {
+            let ended = pengvin_probe::raw_ns();
+            let submit = if sent == VK_SUCCESS {
+                let semaphores = waits.iter().map(|&(s, v)| (s, v, 0, false))
+                    .chain(std::iter::once((self.clock, signal, 0, true)));
+                super::probe::submitted(*queue, self.queue.family(), self.queue.index(), std::iter::empty(), semaphores, |_, _, _| {})
+            } else {
+                0
+            };
+            drop(queue);
+            super::probe::memory::sparse(began, ended, sent, submit, &pages);
+        } else {
+            drop(queue);
+        }
         if sent == VK_SUCCESS {
             Ok(())
         } else {

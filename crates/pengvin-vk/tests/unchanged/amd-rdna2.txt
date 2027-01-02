@@ -38,9 +38,9 @@ depth and position, wave32: 7855c751e41dd470    131 words
 half attributes, wave32: 037d2ea4b5494a68    168 words
 pixel stores, wave32: 7f0befd542f255f9    433 words
 pixel stores, no depth register, wave32: c9c68b779f59bfc2    433 words
-mesh, wave32: 4a21462d57b6a802   1099 words
-mesh with clip distances, wave32: a4818f6152ad57ec   1179 words
-mesh read in part, wave32: a4818f6152ad57ec   1179 words
+mesh, wave32: 17877936e9fcaee9   1099 words
+mesh with clip distances, wave32: 3cb7bd1d048515c5   1179 words
+mesh read in part, wave32: 3cb7bd1d048515c5   1179 words
 vertices, wave32: a36334866ab0077a   1085 words
 task, wave32: 5be386a40d2e95ff    553 words
 floats, wave64: fb015e9676938357   1526 words
@@ -83,9 +83,9 @@ depth and position, wave64: bc359292c6afff8c    131 words
 half attributes, wave64: cfb4cdda33c8781c    168 words
 pixel stores, wave64: 0304d1c8731bd512    433 words
 pixel stores, no depth register, wave64: be0d6509d9203939    433 words
-mesh, wave64: 6d73ddc334d1ca0d   1013 words
-mesh with clip distances, wave64: 609e8bc3af21276f   1093 words
-mesh read in part, wave64: 609e8bc3af21276f   1093 words
+mesh, wave64: 19477327d04fa3d5   1033 words
+mesh with clip distances, wave64: df2e09283b877900   1113 words
+mesh read in part, wave64: df2e09283b877900   1113 words
 vertices, wave64: e3fc0013b079787b   1089 words
 task, wave64: 729a78e50372d2d6    575 words
 registers shared by both halves, wave64: e6526815aa9e26dc    620 words

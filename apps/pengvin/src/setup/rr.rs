@@ -74,6 +74,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("spread.comp", include_str!("rr/spread.comp")),
     ("list.comp", include_str!("rr/list.comp")),
     ("reflection.comp", include_str!("rr/reflection.comp")),
+    ("clear.comp", include_str!("rr/clear.comp")),
+    ("reflection.glsl", include_str!("rr/reflection.glsl")),
+    ("drops.glsl", include_str!("rr/drops.glsl")),
+    ("direction.glsl", include_str!("rr/direction.glsl")),
     ("frost.comp", include_str!("rr/frost.comp")),
     ("haze.comp", include_str!("rr/haze.comp")),
     ("glazing.comp", include_str!("rr/glazing.comp")),
@@ -105,7 +109,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("visibility.comp", include_str!("rr/visibility.comp")),
 ];
 
-const ARCHIVES: &[(&str, &str, &str, &str)] = &[
+/// dxil-spirv and what it is built from.
+pub(super) const ARCHIVES: &[(&str, &str, &str, &str)] = &[
     (
         "HansKristian-Work/dxil-spirv",
         "53aac41815f8203dff4e081969438ed5063dbff3",
@@ -174,7 +179,7 @@ fn license() -> Download {
     }
 }
 
-fn archive(&(repo, revision, hash, target): &(&str, &str, &'static str, &str)) -> Download {
+pub(super) fn archive(&(repo, revision, hash, target): &(&str, &str, &'static str, &str)) -> Download {
     Download {
         name: format!("{}.tar.gz", target.rsplit('/').next().unwrap_or(target)),
         url: format!("https://codeload.github.com/{repo}/tar.gz/{revision}"),

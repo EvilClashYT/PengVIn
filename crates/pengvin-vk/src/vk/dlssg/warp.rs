@@ -101,3 +101,10 @@ pub(in crate::vk) fn take_warp(frame: u64) -> Option<WarpInput> {
     let (depth, (values, origin), ready) = lock(&DEPTH).take(frame)?;
     Some(WarpInput { depth, values, origin, ready })
 }
+
+/// Lets go of the depth images once Frame Warp no longer draws; whatever still uses one holds it until it is done.
+pub(in crate::vk) fn release_warp() {
+    let mut ring = lock(&DEPTH);
+    RECORDING.store(false, Ordering::Release);
+    *ring = Ring::new();
+}

@@ -406,7 +406,7 @@ fn main() -> ExitCode {
             ..target
         }
     } else {
-        ctx.host().shader_facts.target(host)
+        bvh::target(ctx, host)
     };
     let (mut memory, runner) = Memory::new(ctx, rebased);
     let regions = memory.regions();
@@ -1567,7 +1567,7 @@ mod walk {
             rdna1_box_unroll: !cfg.loop_boxes,
             rdna1_box_keys: !cfg.float_order,
             rtz_f32: ctx.host().base_target().rtz_f32,
-            ..ctx.host().shader_facts.target(host)
+            ..bvh::target(ctx, host)
         });
         if cfg.lowered && host == HostGfx::Gfx10_1 {
             println!("RDNA1: RTZ {}, unrolled {}, integer keys {}", options.target.rtz_f32,
@@ -1863,7 +1863,7 @@ mod host_rt_check {
         let host = ctx.host().generation().unwrap_or(HostGfx::Gfx12);
         let words = pack_rays(&rays);
         let runner = place(ctx, &bvh, &words);
-        let options = shader_options(WALK_IO, ctx.host().shader_facts.target(host));
+        let options = shader_options(WALK_IO, bvh::target(ctx, host));
         let (bvh64_out, bvh64_ns) = on_card(&runner, &options, &bvh, rays.len(), cfg.warmup, cfg.iters);
 
         let mut engine = HostRtEngine::new(ctx).expect("HostRtEngine");

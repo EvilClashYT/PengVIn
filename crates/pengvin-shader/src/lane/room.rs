@@ -87,14 +87,14 @@ pub(super) fn share(f: &mut Func, opts: &ShaderOptions) -> usize {
     if shared != 0 {
         *f = super::pass::clean(std::mem::take(f));
     }
-    if opts.target.nvidia_sm == 0 || !opts.target.tunes(BOUND_CHECKS) {
+    if opts.target.nvidia_sm == 0 && !opts.target.picks_lanes() || !opts.target.tunes(BOUND_CHECKS) {
         return shared;
     }
     shared + alone(f)
 }
 
 fn share_rooms(f: &mut Func, opts: &ShaderOptions) -> usize {
-    if !opts.target.nvk_ir || !opts.target.tunes(BOUND_CHECKS) {
+    if !(opts.target.nvk_ir || opts.target.picks_lanes()) || !opts.target.tunes(BOUND_CHECKS) {
         return 0;
     }
     let live = needed(f, &Graph::of(f).order);

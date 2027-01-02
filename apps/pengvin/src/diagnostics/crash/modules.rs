@@ -15,8 +15,10 @@ use super::process::Region;
 
 const MOD_COPY: &str = ".pengvin-mod-";
 
+pub type Files = Mutex<HashMap<(u64, u64, i64, u64), Option<Arc<File>>>>;
+
 pub struct File {
-    pub data: &'static [u8],
+    data: &'static [u8],
     loads: Vec<(u64, u64, u64)>,
     cfi: OnceLock<Option<Cfi>>,
     symbols: OnceLock<Option<Elf>>,
@@ -24,17 +26,14 @@ pub struct File {
 }
 
 impl File {
-    fn open(mapped: &Path, path: &Path) -> Option<Arc<Self>> {
-        static OPENED: Mutex<Option<HashMap<(u64, u64, i64, u64), Option<Arc<File>>>>> =
-            Mutex::new(None);
+    fn open(files: &Files, mapped: &Path, path: &Path) -> Option<Arc<Self>> {
         let file = std::fs::File::open(mapped)
             .or_else(|_| std::fs::File::open(path))
             .ok()?;
         let meta = file.metadata().ok()?;
         let key = (meta.dev(), meta.ino(), meta.mtime(), meta.len());
-        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut opened = files.lock().unwrap_or_else(|e| e.into_inner());
         opened
-            .get_or_insert_with(HashMap::new)
             .entry(key)
             .or_insert_with(|| {
                 let len = usize::try_from(meta.len()).ok().filter(|&len| len > 0)?;
@@ -71,6 +70,10 @@ impl File {
             .clone()
     }
 
+    pub fn data(&self) -> &[u8] {
+        self.data
+    }
+
     pub fn cfi(&self) -> Option<&Cfi> {
         self.cfi.get_or_init(|| Cfi::parse(self.data)).as_ref()
     }
@@ -83,8 +86,15 @@ impl File {
         &self.build_id
     }
 
-    pub fn of(path: &Path) -> Option<Arc<Self>> {
-        Self::open(path, path)
+    pub fn of(files: &Files, path: &Path) -> Option<Arc<Self>> {
+        Self::open(files, path, path)
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        self.cfi.take();
+        unsafe { libc::munmap(self.data.as_ptr().cast_mut().cast(), self.data.len()) };
     }
 }
 
@@ -247,6 +257,7 @@ impl Modules {
         images: &[(u64, PathBuf)],
         pid: i32,
         options: &Options,
+        files: &Files,
     ) -> Self {
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
         let mut list: Vec<Module> = Vec::new();
@@ -285,7 +296,7 @@ impl Modules {
                 .filter(|name| name.as_encoded_bytes().starts_with(MOD_COPY.as_bytes()))
                 .and_then(|_| copies.get_or_init(|| mod_copies(pid)).get(path));
             let file = path.is_absolute()
-                .then(|| File::open(Path::new(&mapped), copy.map_or(path, PathBuf::as_path)))
+                .then(|| File::open(files, Path::new(&mapped), copy.map_or(path, PathBuf::as_path)))
                 .flatten();
             let bias = file
                 .as_ref()

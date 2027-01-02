@@ -141,9 +141,15 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
     Ok(Import { changes, unknown: if mark.is_some() { leaves(&table) } else { 0 }, refused })
 }
 
-/// Groups pre-selected when sharing a config as text: visual, display, and system settings.
-pub fn default_share_group(group: &str) -> bool {
-    matches!(group, "Display" | "Graphics" | "System")
+/// Settings pre-selected when sharing a config as text: the picture, the display and the hardware, but nothing that is
+/// the player's own taste, such as skipped videos, overlays and the controls.
+pub fn default_share(key: &str) -> bool {
+    match key {
+        "display.fast_shaders" | "display.hud" | "display.hud_config" => false,
+        "title.console" | "title.affinity" | "run.keep_free" | "run.compile_keep_free"
+        | "run.swap_max" | "run.performance_history" => true,
+        _ => !key.starts_with("display.perf_hud") && matches!(key.split('.').next(), Some("display" | "graphics" | "driver" | "dev")),
+    }
 }
 
 fn is_url_safe_b64(byte: u8) -> bool {
@@ -203,7 +209,7 @@ fn has_future_share_version(text: &str) -> bool {
 pub fn decode_share(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Paste a config code to import.".to_owned());
+        return Err("Paste settings or open a file to import.".to_owned());
     }
     if let Some(token) = extract_share_token(trimmed) {
         if token.len() > MAX_SHARE_TOKEN {
@@ -227,10 +233,14 @@ pub fn decode_share(text: &str) -> Result<String, String> {
     if has_future_share_version(trimmed) {
         return Err("This config code needs a newer version of PengVIn.".to_owned());
     }
-    if trimmed.parse::<toml::Table>().is_ok() {
-        return Ok(trimmed.to_owned());
+    match trimmed.parse::<toml::Table>() {
+        Ok(_) => Ok(trimmed.to_owned()),
+        // A settings file with a mistake in it, not chat text: say what is wrong with it.
+        Err(error) if trimmed.lines().any(|line| line.trim_start().starts_with('[')) => {
+            Err(format!("This isn’t a settings file: {}", error.message()))
+        }
+        Err(_) => Err("No PengVIn settings found in this text.".to_owned()),
     }
-    Err("No PengVIn config code found in the pasted text.".to_owned())
 }
 
 const SUMMARY_KEYS: &[&str] = &[
@@ -248,6 +258,7 @@ const SUMMARY_KEYS: &[&str] = &[
     "display.ray_traced_shadows",
     "display.ray_regeneration",
     "display.ray_reconstruction",
+    "display.apex_ray_reconstruction",
     "display.neural_rendering",
     "display.texture_detail",
     "display.hdr",
@@ -271,6 +282,7 @@ fn quality_short(quality: Fsr4Preset) -> &'static str {
         Fsr4Preset::Balanced => "Balanced",
         Fsr4Preset::Performance => "Performance",
         Fsr4Preset::UltraPerformance => "Ultra Perf",
+        Fsr4Preset::Custom(_) => quality.name(),
     }
 }
 
@@ -311,6 +323,7 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
         Upscaler::Fsr3 => format!("FSR 3.1 {}", quality_short(quality)),
         Upscaler::Dlss => format!("DLSS {}", quality_short(quality)),
         Upscaler::Xess => format!("XeSS {}", quality_short(quality)),
+        Upscaler::ApexNr => format!("Apex NR {}", quality_short(quality)),
         Upscaler::Off => "Native".to_owned(),
         Upscaler::Title => match render_scale {
             Some(scale) => format!("TAAU {}%", (scale * 100.0).round() as u32),
@@ -370,7 +383,9 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
     let ray_recon = match get("display.ray_reconstruction") {
         Some(v) => v.as_str().is_some_and(|s| s != "off"),
         None => settings.display.ray_reconstruction.active().is_some(),
-    };
+    } || get("display.apex_ray_reconstruction")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.display.apex_ray_reconstruction);
     if ray_recon {
         parts.push("Ray Recon".to_owned());
     }
@@ -519,7 +534,7 @@ mod tests {
         );
         let picked: Vec<_> = exported(&source)
             .into_iter()
-            .filter(|(key, _)| layout::find(key).is_some_and(|(row, _)| default_share_group(row.group)))
+            .filter(|(key, _)| default_share(key))
             .collect();
         let token = encode_share(&picked).unwrap();
         assert!(token.starts_with(SHARE_PREFIX), "{token}");
@@ -585,7 +600,7 @@ mod tests {
         );
         let picked: Vec<_> = exported(&resolved)
             .into_iter()
-            .filter(|(key, _)| layout::find(key).is_some_and(|(row, _)| default_share_group(row.group)))
+            .filter(|(key, _)| default_share(key))
             .collect();
         let summary = summarize_share(&picked, &resolved.settings, Some((3440, 1440)));
 

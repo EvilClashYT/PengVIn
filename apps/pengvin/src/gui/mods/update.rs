@@ -1,7 +1,7 @@
 //! Updates on the Mods page: PengVIn's build of one of its own mods whose source declares a later
-//! version than the build carries, and a mod from the catalog that the catalog has a later build
-//! of. Updating builds or installs it again where it is: its switch and its data stay, and one
-//! that fails leaves the one there as it was.
+//! version than the build carries, a mod from the catalog that the catalog has a later build of,
+//! and PengVIn's build of a mod that has moved to the catalog since. Updating builds or installs it
+//! again where it is: its switch and its data stay, and one that fails leaves the one there as it was.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +35,10 @@ pub(super) struct Update {
     pub from: String,
     pub to: String,
     pub via: Via,
+    /// It replaces PengVIn's own build of a mod that moved to the catalog.
+    pub moved: bool,
+    /// The player chose the version in the folder, so only they update it, one mod at a time.
+    pub held: bool,
 }
 
 /// The updates of every mod that has one, while they run in turn.
@@ -145,9 +149,11 @@ fn bring(
 }
 
 impl Shelf {
-    /// The rows that have an update, in the order they are listed, whatever the search hides.
+    /// The rows that have an update, in the order they are listed, whatever the search hides, without
+    /// those held at a version the player chose.
     pub(super) fn updatable(&self) -> impl Iterator<Item = (&ModEntry, &Update)> {
-        self.all.iter().filter_map(|row| Some((row, self.updates.iter().find(|update| row.file == update.file)?)))
+        let due = |row: &ModEntry| self.updates.iter().find(|update| row.file == update.file && !update.held);
+        self.all.iter().filter_map(move |row| Some((row, due(row)?)))
     }
 }
 
@@ -165,29 +171,34 @@ pub(super) fn built(root: &Path, entries: &[Entry], checkout: &Path, refusals: &
                 from: entry.meta.version.clone(),
                 to,
                 via: Via::Build(spec),
+                moved: false,
+                held: false,
             })
         })
         .collect()
 }
 
-/// The updates the catalog has, by `statuses` (keyed by catalog entry), to the packages it
-/// installed among `rows`. Only the entry from the source a package was installed from offers one.
-fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<Update> {
+/// The updates the catalog has, by `statuses` (keyed by catalog entry), to the packages among
+/// `rows`, the mods folder `root`'s, that it installed or that PengVIn built before they moved to
+/// it. Only the entry from the source a package was installed from offers one.
+fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>, root: &Path) -> Vec<Update> {
     rows.iter()
         .filter_map(|row| {
             // An offer's row, `/<id>`, names no package.
             let (id, _) = row.file.split_once('/')?;
-            let (key, installed_version, latest_version) = statuses.iter().find_map(|(key, status)| match status {
-                ModStatus::UpdateAvailable { installed_version, latest_version } if mod_browser::key_id(key) == id => {
-                    Some((key, installed_version, latest_version))
-                }
-                _ => None,
-            })?;
+            let (key, installed_version, latest_version, held) =
+                statuses.iter().filter(|(key, _)| mod_browser::key_id(key) == id).find_map(|(key, status)| match status {
+                    ModStatus::UpdateAvailable { installed_version, latest_version } => Some((key, installed_version, latest_version, false)),
+                    ModStatus::Held { version, latest_version } => Some((key, version, latest_version, true)),
+                    _ => None,
+                })?;
             Some(Update {
                 file: row.file.to_string(),
                 from: installed_version.clone(),
                 to: latest_version.clone(),
                 via: Via::Catalog(key.clone()),
+                moved: mod_browser::left_behind(root, id),
+                held,
             })
         })
         .collect()
@@ -207,6 +218,8 @@ fn kerosene_moved(rows: &[ModEntry], snapshot: Option<&mod_browser::CatalogSnaps
         from: String::new(),
         to: item.version.clone(),
         via: Via::Kerosene(mod_browser::KEROSENE.to_owned()),
+        moved: true,
+        held: false,
     })
 }
 
@@ -216,11 +229,16 @@ impl Update {
         let to = Some(self.to.as_str()).filter(|to| !to.is_empty() && *to != self.from);
         row.update_from = s(&self.from);
         row.update_to = s(to.unwrap_or_default());
+        if self.held {
+            row.held = true;
+            row.update = s(super::browser::held_note(&self.from, &self.to));
+            return;
+        }
         if row.problem.is_empty() {
             row.caption = s(if to.is_some() { en("Update to {to}") } else { en("Update available") });
         }
-        if let Via::Kerosene(_) = self.via {
-            row.update = s(en("Switch to the community version of Kerosene and keep your settings."));
+        if self.moved {
+            row.update = s(en("Switch to the community version of {mod} and keep your settings."));
             return;
         }
         row.update = s(match to {
@@ -233,13 +251,16 @@ impl Update {
 
 impl App {
     /// Marks the listed rows that have an update: the builds the last read found, and the
-    /// catalog's, once it is loaded.
+    /// catalog's, once it is loaded, with the downloads it has for them.
     pub(super) fn mark_updates(&self) {
         let mut shelf = self.mods.borrow_mut();
         let shelf = &mut *shelf;
         shelf.updates.retain(|update| matches!(update.via, Via::Build(_)));
-        shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses));
+        if let Some(root) = &shelf.root {
+            shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses, root));
+        }
         shelf.updates.extend(kerosene_moved(&shelf.all, shelf.browser.snapshot.as_ref(), &shelf.browser.statuses));
+        shelf.mark_packs();
     }
 
     /// Updates the row `file`, when it has an update and nothing else is running.

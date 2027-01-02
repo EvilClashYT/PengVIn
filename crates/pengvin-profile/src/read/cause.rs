@@ -214,6 +214,7 @@ pub fn detail(kind: Option<Kind>, detail: u64) -> Option<String> {
     match kind? {
         Kind::ClearColor | Kind::ClearDepth | Kind::ClearAttachments | Kind::CopyImage | Kind::CopyBufferImage | Kind::CopyImageBuffer | Kind::Blit | Kind::Resolve => image(detail),
         Kind::CopyBuffer | Kind::Fill | Kind::Update => bytes(detail),
+        Kind::Barrier => Some(pengvin_probe::layout::barrier::describe(detail)),
         Kind::Flush => {
             let names: Vec<&str> = FLUSHES.iter().enumerate().filter(|&(bit, _)| detail >> bit & 1 != 0).map(|(_, name)| *name).collect();
             (!names.is_empty()).then(|| names.join(", "))

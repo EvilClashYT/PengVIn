@@ -28,6 +28,20 @@ pub struct LiveGame {
     wire: Wire,
     /// The last key built by `request` (for the probe log).
     pub last_key: Option<[u8; 12]>,
+    /// The requests the title took and has not got back: the key each was asked with, and its piece. One entry a
+    /// call: the title notes every call for a key (0xB47650) and takes out one a release (0xCFB960), whoever asked.
+    asked: Vec<([u8; 12], Piece)>,
+    /// `LOADS` when `asked` was last looked at.
+    loads: u32,
+}
+
+/// The save loads the script thread saw begin.
+static LOADS: AtomicU32 = AtomicU32::new(0);
+
+/// A save load begins (script thread, `vise_link`): the title drops every request by itself, so what was asked of
+/// it before is forgotten and never given back. A release after the load could take out a request of the title's.
+pub fn on_save_load() {
+    LOADS.fetch_add(1, Relaxed);
 }
 
 /// The last fault caught in a wired call: (code, instruction address, touched address).
@@ -59,7 +73,19 @@ fn call<R>(what: &'static str, f: impl FnOnce() -> R) -> Result<R, GameError> {
 
 impl LiveGame {
     pub fn wired(w: Wire) -> LiveGame {
-        LiveGame { wire: w, last_key: None }
+        LiveGame { wire: w, last_key: None, asked: Vec::new(), loads: LOADS.load(Relaxed) }
+    }
+
+    /// Forgets the requests when a save load began since they were made or one is in progress: the title has dropped
+    /// them. How many were forgotten. Called every frame, and before every request and release.
+    pub fn mind_load(&mut self) -> usize {
+        let loads = LOADS.load(Relaxed);
+        let loaded = loads != self.loads;
+        self.loads = loads;
+        if self.asked.is_empty() || !(loaded || crate::vise_link::save_loading(self.wire.base)) {
+            return 0;
+        }
+        std::mem::take(&mut self.asked).len()
     }
 
     pub fn retarget(&mut self, ped: usize, ent: u32, mtype: u8) {
@@ -105,7 +131,31 @@ impl Game for LiveGame {
         Self::ped_ready(&w)?;
         let key = self.key(piece)?;
         self.last_key = Some(key);
-        call("RequestAsset faulted", || probe_calls::request(w.base, &key, w.request_flag))
+        self.mind_load();
+        let taken = call("RequestAsset faulted", || probe_calls::request(w.base, &key, w.request_flag))?;
+        // a request made while a save loads is dropped with the others: not ours to give back later
+        if taken && !crate::vise_link::save_loading(w.base) {
+            self.asked.push((key, piece));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, keep: &[Piece]) -> Result<(usize, usize), GameError> {
+        self.mind_load();
+        let base = self.wire.base;
+        let mut back = Vec::new();
+        // one request stays for each kept piece; out of the list first, so that none is ever given back twice
+        for (key, piece) in std::mem::take(&mut self.asked) {
+            if keep.contains(&piece) && !self.asked.iter().any(|held| held.0 == key) {
+                self.asked.push((key, piece));
+            } else {
+                back.push(key);
+            }
+        }
+        for key in &back {
+            call("ReleaseAsset faulted", || probe_calls::release(base, key))?;
+        }
+        Ok((back.len(), self.asked.len()))
     }
 
     fn resident(&mut self, piece: Piece) -> Result<bool, GameError> {

@@ -2,17 +2,21 @@ pub mod dlssnr;
 pub mod mesa;
 mod kernels;
 mod mfg;
+pub mod firmware;
 pub mod nouveau;
 mod nvidia;
 mod rr;
 mod sdk;
 pub mod tool;
+mod xefg;
+pub mod xmx;
 
 use pengvin_core::config::en;
 use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::external::dlss;
 use sdk::Sdk;
+pub use nvidia::d4r_installed;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -70,7 +74,7 @@ impl Step {
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
             Self::Xefg => "Intel XeFG",
-            Self::ApexNr => "Apex NR FG Beta",
+            Self::ApexNr => "Apex NR",
         }
     }
 
@@ -88,7 +92,7 @@ impl Step {
             Self::FsrMfg => display.frame_generation == FrameGeneration::Fsr && display.frame_generation_frames.get() >= 3,
             Self::Dlss => upscaler == Upscaler::Dlss,
             Self::Xefg => display.frame_generation == FrameGeneration::Xefg,
-            Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr,
+            Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr || upscaler == Upscaler::ApexNr,
             Self::Xess => upscaler == Upscaler::Xess,
             Self::Dlssg => display.frame_generation.dlssg() != pengvin_gpu::vk::dlssg::Mode::Off,
         }
@@ -189,6 +193,24 @@ pub fn dlss_files(settings: &Settings) -> dlss::Files {
     Driver::choose(settings, &gpus).dlss_files(settings, &gpus)
 }
 
+/// Experiments start older versions of PengVIn too.
+pub fn dlss_for_older(settings: &Settings) -> Result<(), Failure> {
+    nvidia::kernels_for_older(&dlss_files(settings))
+}
+
+pub fn ngx_license(settings: &Settings) -> firmware::License {
+    firmware::License(settings.paths.dlss())
+}
+
+/// Whether NVIDIA's library that loads the others is on this PC, or setup may download it, as it does for NVK.
+pub fn ngx_allowed(settings: &Settings, nvk: bool) -> bool {
+    pengvin_gpu::vk::ngx::core_available() || nvk && ngx_license(settings).accepted()
+}
+
+pub fn dlss_asks(settings: &Settings) -> bool {
+    Driver::choose(settings, &driver::gpus()).dlss_asks(settings)
+}
+
 pub fn dlss_refusal(settings: &Settings) -> Option<&'static str> {
     let gpus = driver::gpus();
     let driver = Driver::choose(settings, &gpus);
@@ -202,9 +224,55 @@ pub fn replace_refused_dlss(settings: &mut Settings) -> Option<String> {
     driver.replace_refused_dlss(settings, &files, pengvin_gpu::vk::ngx::core_available())
 }
 
+/// Apex NR runs without its compiler too, only slower: a start fetches it, but doesn't depend on it.
+pub fn apex_lacks_compiler(settings: &Settings) -> bool {
+    Step::ApexNr.wanted(settings) && sdk::apex_lacks_compiler(settings)
+}
+
 fn dlssg_kernels(settings: &Settings) -> FrameGenerationKernels {
     let gpus = driver::gpus();
     Driver::choose(settings, &gpus).frame_generation_kernels(settings, &gpus)
+}
+
+/// Whether `step` is to run Intel's kernels on the matrix unit: on the Arc B cards PengVIn starts on.
+fn asks_matrix_unit(settings: &Settings, driver: &Driver, step: Step) -> bool {
+    let switch = match step {
+        Step::Xess => &pengvin_gpu::vk::xmx::XESS,
+        Step::Xefg => &pengvin_gpu::vk::dlssg::xefg::matrix::XMX,
+        _ => return false,
+    };
+    driver.family == Family::Intel && crate::settings::switched(settings, driver, switch)
+}
+
+/// Whether `step` can do so, with the layer there.
+fn matrix_unit(settings: &Settings, driver: &Driver, step: Step) -> bool {
+    asks_matrix_unit(settings, driver, step) && xmx::present(settings)
+}
+
+/// Whether `step` also gets what runs Intel's kernels.
+fn takes_kernels(settings: &Settings, step: Step) -> bool {
+    matches!(step, Step::Xess | Step::Xefg) && asks_matrix_unit(settings, &Driver::choose(settings, &driver::gpus()), step)
+}
+
+/// Whether the title starts with what runs Intel's kernels on the matrix unit.
+pub(crate) fn runs_kernels(settings: &Settings, driver: &Driver) -> bool {
+    Step::Xess.wanted(settings) && matrix_unit(settings, driver, Step::Xess) || xefg_translator(settings, driver).is_some()
+}
+
+/// What translates XeFG's other programs, when the title starts with XeFG on the matrix unit.
+pub(crate) fn xefg_translator(settings: &Settings, driver: &Driver) -> Option<PathBuf> {
+    let step = Step::Xefg;
+    (step.wanted(settings) && matrix_unit(settings, driver, step) && xefg::installed(settings)).then(|| xefg::translator(settings))
+}
+
+/// Whether the title starts with XeFG on DP4a only because that translator is not there.
+pub(crate) fn lacks_translator(settings: &Settings, driver: &Driver) -> bool {
+    Step::Xefg.wanted(settings) && matrix_unit(settings, driver, Step::Xefg) && !xefg::installed(settings)
+}
+
+/// Whether `step` also builds that translator.
+fn takes_translator(settings: &Settings, step: Step) -> bool {
+    step == Step::Xefg && matrix_unit(settings, &Driver::choose(settings, &driver::gpus()), step)
 }
 
 pub fn ngx(files: &dlss::Files) -> Option<pengvin_gpu::vk::ngx::Libraries> {
@@ -222,7 +290,12 @@ pub fn dlssg_cache(settings: &Settings) -> PathBuf {
 pub fn pending(settings: &Settings) -> Vec<Step> {
     Step::ALL
         .into_iter()
-        .filter(|s| s.wanted(settings) && !s.installed(settings))
+        .filter(|&s| {
+            s.wanted(settings)
+                && (!s.installed(settings)
+                    || takes_kernels(settings, s) && !xmx::current(settings) && !xmx::failed(settings)
+                    || takes_translator(settings, s) && !xefg::installed(settings) && !xefg::failed(settings))
+        })
         .collect()
 }
 
@@ -273,18 +346,31 @@ fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'st
         Step::Dlss => {
             let files = dlss_files(settings);
             if files.native_only() {
-                Ok(nvidia::native_downloads(&files))
+                Ok(nvidia::native_downloads(&files, ngx_license(settings).accepted()))
             } else {
                 Err("its installer downloads the NVIDIA driver")
             }
         }
         Step::FsrMfg => Ok(Vec::new()),
         Step::Fsr4 => Ok(Sdk::fsr4(settings).downloads()),
-        Step::Xess => Ok(Sdk::xess(settings).downloads()),
-        Step::Xefg => Ok(Sdk::xefg(settings).downloads()),
+        Step::Xess => {
+            let mut files = Sdk::xess(settings).downloads();
+            if takes_kernels(settings, step) {
+                files.extend(xmx::downloads());
+            }
+            Ok(files)
+        }
+        Step::Xefg => {
+            let mut files = Sdk::xefg(settings).downloads();
+            if takes_kernels(settings, step) {
+                files.extend(xmx::downloads());
+                files.extend(xefg::downloads());
+            }
+            Ok(files)
+        }
         Step::RayRegeneration => Ok(rr::downloads()),
         Step::Dlssnr => Ok(dlssnr::downloads().into()),
-        Step::ApexNr => Ok(vec![sdk::apex_download()]),
+        Step::ApexNr => Ok(sdk::apex_downloads(settings)),
         Step::Dlssg => Ok(nvidia::dlssg_downloads(dlssg_kernels(settings))),
     }
 }
@@ -390,7 +476,11 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Mesa => mesa.plan()?,
                 Step::Nouveau => nouveau::Module::of(settings).plan(),
                 Step::Fsr4 => Sdk::fsr4(settings).plan(),
+                Step::Xess if takes_kernels(settings, step) => format!("{}\n{}", Sdk::xess(settings).plan(), xmx::plan(settings)),
                 Step::Xess => Sdk::xess(settings).plan(),
+                Step::Xefg if takes_kernels(settings, step) => {
+                    format!("{}\n{}\n{}", Sdk::xefg(settings).plan(), xmx::plan(settings), xefg::plan(settings))
+                }
                 Step::Xefg => Sdk::xefg(settings).plan(),
                 Step::Dlss => {
                     let files = dlss_files(settings);
@@ -404,10 +494,10 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                         format!("would {action} {models} in {}", files.folder().display())
                     }
                 }
-                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), model)?,
+                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), neural_rdna3(settings), model)?,
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
-                    "would fetch Apex NR FG V.B20 from Apex Compute into {}",
+                    "would fetch Apex NR 0.2.1 from Apex Compute into {}",
                     settings.paths.apex_package().display()
                 ),
                 Step::RayRegeneration => format!("would fetch AMD Ray Regeneration and build its Vulkan bridge in {}", settings.paths.ray_regeneration().display()),
@@ -481,6 +571,9 @@ pub(crate) fn remove_in_state(
             Step::Xefg => remove_path(&settings.paths.xefg())?,
             Step::ApexNr => remove_path(&apex_root(settings))?,
         }
+        if matches!(step, Step::Xess | Step::Xefg) && !Step::Xess.installed(settings) && !Step::Xefg.installed(settings) {
+            xmx::remove(settings)?;
+        }
         reporter.note(&format!("{}: removed", step.title()));
     }
     Ok(())
@@ -512,6 +605,10 @@ fn install_with_model(
             "setup under sudo would leave {deps} owned by root: run it as yourself"
         )));
     }
+    // DLSS brings FSR along, which would be downloaded first. Among other steps it waits for its turn.
+    if steps == [Step::Dlss] && let Some(why) = dlss_refusal(settings) {
+        return Err(Failure::Config(why.into()));
+    }
     std::fs::create_dir_all(deps).at(deps)?;
     let holder = Holder {
         pid: std::process::id(),
@@ -521,10 +618,12 @@ fn install_with_model(
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
     sdk::look_in(settings);
+    let mut kernels_tried = false;
     for step in expanded(settings, steps) {
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
+        reporter.step(step);
         *current = match step {
             Step::Dlssnr => StartupStep::Setup,
             Step::Mesa | Step::Nouveau => StartupStep::Mesa,
@@ -542,7 +641,7 @@ fn install_with_model(
             Step::Nouveau => nouveau::Module::of(settings).build(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::RayRegeneration => rr::build(&settings.paths.ray_regeneration(), reporter)?,
-            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), model, reporter)?,
+            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), neural_rdna3(settings), model, reporter)?,
             Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
@@ -552,6 +651,39 @@ fn install_with_model(
                 None => nvidia::dlss(&dlss_files(settings), reporter)?,
             },
             Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), dlssg_kernels(settings), reporter)?,
+        }
+        if !kernels_tried && takes_kernels(settings, step) {
+            kernels_tried = true;
+            if let Err(why) = xmx::install(settings, reporter) {
+                if crate::run::child::stopped() {
+                    return Err(why);
+                }
+                tracing::warn!(reason = why.message(), "what runs Intel's kernels on the matrix unit was not installed");
+                if let Err(why) = xmx::mark_failed(settings) {
+                    tracing::warn!(reason = why.message(), "the next start tries to install it again");
+                }
+                reporter.note(&format!(
+                    "XeSS and XeFG run without the card's matrix unit until `pengvin setup {}` is run again: {}",
+                    step.name(),
+                    why.message()
+                ));
+            }
+        }
+        if takes_translator(settings, step)
+            && let Err(why) = xefg::build(settings, reporter)
+        {
+            if crate::run::child::stopped() {
+                return Err(why);
+            }
+            tracing::warn!(reason = why.message(), "the translator XeFG needs on the matrix unit was not built");
+            if let Err(why) = xefg::mark_failed(settings) {
+                tracing::warn!(reason = why.message(), "the next start tries to build that translator again");
+            }
+            reporter.note(&format!(
+                "{} runs without the card's matrix unit until `pengvin setup xefg` is run again: {}",
+                step.title(),
+                why.message()
+            ));
         }
         if step != Step::Mesa && !step.installed(settings) {
             return Err(Failure::Build(format!("{} verification failed", step.title())));
@@ -577,10 +709,15 @@ pub struct Status {
     pub removable: bool,
 }
 
+fn neural_rdna3(settings: &Settings) -> bool {
+    let gpus = driver::gpus();
+    Driver::preferred(settings, &gpus).neural_gpu(settings, &gpus).is_some_and(driver::rdna3)
+}
+
 fn neural(settings: &Settings) -> State {
     match pengvin_gpu::vk::dlssnr::inspect(&settings.paths.dlssnr()) {
         None => State::Unused,
-        Some(install) if !install.adjustable || !install.complete => State::Stale,
+        Some(install) if !install.adjustable || !install.complete || install.rdna3 != neural_rdna3(settings) => State::Stale,
         Some(_) => State::Current,
     }
 }

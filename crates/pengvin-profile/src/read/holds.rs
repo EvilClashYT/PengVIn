@@ -90,6 +90,7 @@ pub fn leaf(recording: &Recording, roles: &[Role], seg: &Seg) -> Leaf {
         Part::Preempted(stream) | Part::Latency(stream) => Leaf::Scheduler(role(stream)),
         Part::Card(_) => Leaf::CardRuns,
         Part::CardHeld(_) => Leaf::CardIdle,
+        Part::Unobserved => Leaf::Waits("unknown (no scheduling data)".to_owned()),
         Part::Blocked(stream, reason) => {
             let label = path::label(recording, reason);
             match path::class(reason) {
@@ -242,12 +243,14 @@ pub fn over(recording: &Recording, frames: &[FrameTime]) -> Result<Holds, String
     let streams = recording.threads.len() as u32;
     let mut stages: Vec<(Role, Stage)> = Vec::new();
     let mut waited: Vec<(u32, u64, u64)> = Vec::new();
-    if let Some(main) = (0..streams).find(|&stream| recording.label(stream) == "title main") {
+    // A named thread can have no switch records even when other threads were observed.
+    let scheduled = |&stream: &u32| timeline.switches.get(stream as usize).is_some_and(|rows| !rows.is_empty());
+    if let Some(main) = (0..streams).find(|&stream| recording.label(stream) == "title main").filter(scheduled) {
         let followed = timeline.followed(recording, main, inside);
         waited.extend(&followed.waits);
         stages.push((Role::Simulation, staged(recording, &roles, Role::Simulation, "the title's simulation: its main thread and the threads it waits on".to_owned(), &followed.segs, inside)));
     }
-    let recorders: Vec<u32> = (0..streams).filter(|&stream| roles[stream as usize] == Role::Recording).collect();
+    let recorders: Vec<u32> = (0..streams).filter(|&stream| roles[stream as usize] == Role::Recording).filter(scheduled).collect();
     let recorded = recorders
         .iter()
         .map(|&stream| {
@@ -260,7 +263,7 @@ pub fn over(recording: &Recording, frames: &[FrameTime]) -> Result<Holds, String
         stage.what = format!("list recording: {} and the {} threads it waits on", recording.named(root), recorders.len().saturating_sub(1));
         stages.push((Role::Recording, stage));
     }
-    if let Some(frame) = recording.frame_stream() {
+    if let Some(frame) = recording.frame_stream().filter(scheduled) {
         let followed = timeline.followed(recording, frame, inside);
         waited.extend(&followed.waits);
         stages.push((Role::Submission, staged(recording, &roles, Role::Submission, format!("submission: {}, the frame's thread", recording.named(frame)), &followed.segs, inside)));
@@ -408,6 +411,12 @@ pub fn floors(holds: &Holds) -> Vec<(String, u64)> {
 
 pub fn text(holds: &Holds, out: &mut String) {
     let frames = holds.frames.max(1) as u64;
+    if holds.stages.is_empty() {
+        let _ = writeln!(out, "No scheduling data for the CPU stages.");
+        if holds.card.is_none() {
+            return;
+        }
+    }
     let _ = writeln!(out, "{:>9} {:>6}  stage: observed busy time, including work that could be eliminated", "ms/frame", "frame");
     let mut rows: Vec<(u64, String)> = Vec::new();
     for stage in &holds.stages {
@@ -438,7 +447,7 @@ pub fn text(holds: &Holds, out: &mut String) {
         out.push_str(text);
     }
     let floors = floors(holds);
-    if let [(first, most), rest @ ..] = floors.as_slice() {
+    if !holds.stages.is_empty() && let [(first, most), rest @ ..] = floors.as_slice() && *most > 0 {
         let next = rest.first().map_or_else(String::new, |(name, busy)| format!("; {name} comes next at {}", ms(busy / frames)));
         let _ = writeln!(
             out,

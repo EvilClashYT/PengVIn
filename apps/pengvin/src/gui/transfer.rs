@@ -2,7 +2,6 @@
 //! both for settings files and for Fluxer-friendly copy-paste strings.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use pengvin_core::config::{Entry, Shape, Source};
@@ -25,8 +24,7 @@ pub(super) struct TransferState {
 enum Mode {
     ExportFile,
     ExportText,
-    ImportFile(PathBuf),
-    ImportText(ImportTarget),
+    Import(ImportTarget),
 }
 
 enum ImportTarget {
@@ -36,7 +34,7 @@ enum ImportTarget {
 
 struct Dialog {
     mode: Mode,
-    /// The profile the dialog was opened on (or the new profile name for ImportText/NewProfile).
+    /// The profile the dialog was opened on (or the new profile name for Import/NewProfile).
     profile: Option<String>,
     picks: Vec<Pick>,
     open: BTreeSet<String>,
@@ -50,6 +48,8 @@ struct ShareExport {
     settings: Settings,
     monitor_size: Option<(u32, u32)>,
     picks: Vec<Pick>,
+    /// The picks are the player's own, not the ones preselected for chat.
+    edited: bool,
     open: BTreeSet<String>,
     include_summary: bool,
     include_hardware: bool,
@@ -131,7 +131,7 @@ fn sorted(mut picks: Vec<Pick>) -> Vec<Pick> {
 
 impl Mode {
     fn is_import(&self) -> bool {
-        matches!(self, Self::ImportFile(_) | Self::ImportText(_))
+        matches!(self, Self::Import(_))
     }
 }
 
@@ -233,14 +233,14 @@ impl App {
         state.monitor_sizes.iter().copied().flatten().next()
     }
 
-    fn build_export_picks(&self, resolved: &Resolved, select: impl Fn(&str) -> bool) -> Vec<Pick> {
+    fn build_export_picks(&self, resolved: &Resolved) -> Vec<Pick> {
         let (all, listed) = (resolved.entries(), self.listed());
         let known = Known::new(all.iter().chain(&listed));
         let picks = transfer::exported(resolved)
             .into_iter()
             .map(|(key, value)| {
                 let group = known.group(&key);
-                let on = select(&group);
+                let on = transfer::default_share(&key);
                 Pick {
                     title: known.title(&key),
                     detail: known.label(&key, Some(&value)),
@@ -289,11 +289,13 @@ impl App {
         }
         let mut notes = Vec::new();
         if same > 0 {
-            let (one, many) = match &mode {
-                Mode::ImportFile(_) => (en("1 setting already matches the file."), en("{count} settings already match the file.")),
-                _ => (en("1 setting already matches this config."), en("{count} settings already match this config.")),
-            };
-            notes.push(counted(&self.ui, same, one, many, &[]));
+            notes.push(counted(
+                &self.ui,
+                same,
+                en("1 setting already matches this config."),
+                en("{count} settings already match this config."),
+                &[],
+            ));
         }
         if !import.refused.is_empty() {
             let keys = import.refused.join(", ");
@@ -311,7 +313,7 @@ impl App {
         let note = notes.join(" ");
         if picks.is_empty() && import.refused.is_empty() {
             let msg = match &mode {
-                Mode::ImportText(ImportTarget::NewProfile { .. }) => {
+                Mode::Import(ImportTarget::NewProfile { .. }) => {
                     worded(&self.ui, en("Nothing to import: your base settings already match this config."), &[])
                 }
                 _ => about_profile(
@@ -344,7 +346,7 @@ impl App {
         let Some(from) = pengvin_gui::pick_folder(&worded(&self.ui, en("Import saves"), &[])) else { return };
         let saves = resolved.settings.paths.saves.to_path_buf();
         let stamp = crate::run::clock::compact(crate::run::clock::now());
-        match pengvin_hle::modules::import_saves(&game, &saves, &from, &stamp) {
+        match pengvin_hle::modules::import_saves(&game, &saves, std::slice::from_ref(&from), &stamp) {
             Ok(done) => match view::imported_saves(&done) {
                 Ok(text) => self.success(text),
                 Err(text) => self.app().set_message(s(text)),
@@ -354,20 +356,28 @@ impl App {
         self.refresh();
     }
 
-    pub(super) fn open_export(&self) {
-        let resolved = match self.profile_now() {
-            Ok(resolved) => resolved,
-            Err(failure) => return self.app().set_message(s(failure.message())),
+    /// Picks what a file holds: everything, unless the player chose the settings to share.
+    fn open_file_export(&self) {
+        let dialog = {
+            let state = self.transfer.borrow();
+            let Some(share) = state.share_export.as_ref() else { return };
+            let mut picks = share.picks.clone();
+            if !share.edited {
+                for pick in &mut picks {
+                    pick.on = true;
+                }
+            }
+            Dialog {
+                mode: Mode::ExportFile,
+                profile: share.profile.clone(),
+                picks,
+                open: share.open.clone(),
+                note: String::new(),
+                refused: None,
+            }
         };
-        let picks = self.build_export_picks(&resolved, |_| true);
-        self.show_dialog(Dialog {
-            mode: Mode::ExportFile,
-            profile: resolved.profile,
-            picks,
-            open: BTreeSet::new(),
-            note: String::new(),
-            refused: None,
-        });
+        self.show_dialog(dialog);
+        self.show_share_export();
     }
 
     pub(super) fn open_share_export(&self) {
@@ -375,7 +385,7 @@ impl App {
             Ok(resolved) => resolved,
             Err(failure) => return self.app().set_message(s(failure.message())),
         };
-        let mut picks = self.build_export_picks(&resolved, transfer::default_share_group);
+        let mut picks = self.build_export_picks(&resolved);
         if !picks.iter().any(|pick| pick.on) {
             for pick in &mut picks {
                 pick.on = true;
@@ -393,6 +403,7 @@ impl App {
                 settings: resolved.settings,
                 monitor_size,
                 picks,
+                edited: false,
                 open: BTreeSet::new(),
                 include_summary: true,
                 include_hardware: true,
@@ -414,6 +425,22 @@ impl App {
         app.set_share_import_open(true);
     }
 
+    /// Puts a file's text where a pasted one goes.
+    fn open_share_import_file(&self) {
+        let Some(file) = pengvin_gui::pick_file(&worded(&self.ui, en("Import settings"), &[])) else { return };
+        let app = self.app();
+        match transfer::read(&file) {
+            Ok(text) => {
+                app.set_share_import_text(s(text));
+                app.set_share_import_error(s(""));
+            }
+            Err(why) => app.set_share_import_error(s(why)),
+        }
+    }
+
+    /// The settings the text would change in the open or a new profile: those it sets on, those it leaves at default
+    /// off. A text that sets the graphics preset takes its graphics values along: the preset alone over the profile's
+    /// own values would not give its look. Settings the profile already has are left out.
     pub(super) fn review_share_import(&self, text: &str, new_profile: bool, profile_name_raw: &str, separate_saves: bool) {
         let app = self.app();
         let activity = self.state.borrow().activity;
@@ -450,13 +477,13 @@ impl App {
                     &[("name", target_name)],
                 )));
             }
-            (resolved, Mode::ImportText(ImportTarget::NewProfile { name: target_name.to_owned(), separate_saves }))
+            (resolved, Mode::Import(ImportTarget::NewProfile { name: target_name.to_owned(), separate_saves }))
         } else {
             let resolved = match self.profile_now() {
                 Ok(resolved) => resolved,
                 Err(failure) => return app.set_share_import_error(s(failure.message())),
             };
-            (resolved, Mode::ImportText(ImportTarget::Current))
+            (resolved, Mode::Import(ImportTarget::Current))
         };
 
         let import = match transfer::import(&decoded, &resolved) {
@@ -476,25 +503,6 @@ impl App {
                 self.success(success);
             }
             Err(Err(error)) => app.set_share_import_error(s(error)),
-        }
-    }
-
-    /// The settings the file would change in the open profile: those it sets on, those it leaves at default off.
-    /// A file that sets the graphics preset takes its graphics values along: the preset alone over the profile's own
-    /// values would not give the file's look. Settings the profile already has as the file does are left out.
-    pub(super) fn open_import(&self, file: &Path) {
-        let read = self.profile_now().map_err(|failure| failure.message().to_owned()).and_then(|resolved| {
-            let import = transfer::import(&transfer::read(file)?, &resolved)?;
-            Ok((import, resolved))
-        });
-        let (import, resolved) = match read {
-            Ok(read) => read,
-            Err(why) => return self.app().set_message(s(why)),
-        };
-        match self.build_import_dialog(import, &resolved, Mode::ImportFile(file.to_owned())) {
-            Ok(dialog) => self.show_dialog(dialog),
-            Err(Ok(success)) => self.success(success),
-            Err(Err(error)) => self.app().set_message(s(error)),
         }
     }
 
@@ -562,23 +570,13 @@ impl App {
         app.set_transfer_title(s(match &dialog.mode {
             Mode::ExportFile => en("Export settings"),
             Mode::ExportText => en("Choose settings to share"),
-            Mode::ImportFile(_) | Mode::ImportText(_) => en("Import settings"),
+            Mode::Import(_) => en("Import settings"),
         }));
         app.set_transfer_source(s(match &dialog.mode {
-            Mode::ImportFile(file) => {
-                let file = file.file_name().unwrap_or_default().to_string_lossy();
-                about_profile(&self.ui, profile, en("From {file} into the default profile"), en("From {file} into profile {name}"), &[("file", &file)])
+            Mode::Import(ImportTarget::Current) => {
+                about_profile(&self.ui, profile, en("Into the default profile"), en("Into profile {name}"), &[])
             }
-            Mode::ImportText(ImportTarget::Current) => about_profile(
-                &self.ui,
-                profile,
-                en("From pasted config into the default profile"),
-                en("From pasted config into profile {name}"),
-                &[],
-            ),
-            Mode::ImportText(ImportTarget::NewProfile { name, .. }) => {
-                worded(&self.ui, en("From pasted config into new profile {name}"), &[("name", name)])
-            }
+            Mode::Import(ImportTarget::NewProfile { name, .. }) => worded(&self.ui, en("Into new profile {name}"), &[("name", name)]),
             Mode::ExportFile | Mode::ExportText => about_profile(&self.ui, profile, en("From the default profile"), en("From profile {name}"), &[]),
         }));
         app.set_transfer_apply_label(s(match &dialog.mode {
@@ -607,12 +605,13 @@ impl App {
             Mode::ExportText => {
                 if let Some(share) = self.transfer.borrow_mut().share_export.as_mut() {
                     share.picks = dialog.picks;
+                    share.edited = true;
                     share.open = dialog.open;
                 }
                 self.show_transfer();
                 self.show_share_export();
             }
-            Mode::ImportFile(_) | Mode::ImportText(ImportTarget::Current) => {
+            Mode::Import(ImportTarget::Current) => {
                 let file = {
                     let state = self.state.borrow();
                     let snapshot = state.snapshot.as_ref().filter(|snapshot| snapshot.profile == dialog.profile);
@@ -652,7 +651,7 @@ impl App {
                     self.success(worded(&self.ui, said, &[("count", &count), ("name", profile.as_deref().unwrap_or_default())]));
                 }
             }
-            Mode::ImportText(ImportTarget::NewProfile { name, separate_saves }) => {
+            Mode::Import(ImportTarget::NewProfile { name, separate_saves }) => {
                 let name = name.clone();
                 let separate_saves = *separate_saves;
                 let file = {
@@ -720,6 +719,7 @@ impl App {
                     return;
                 };
                 let written = transfer::export(&values).and_then(|text| std::fs::write(&destination, text).map_err(|error| error.to_string()));
+                self.transfer.borrow_mut().share_export = None;
                 self.show_transfer();
                 match written {
                     Ok(()) => self.success(counted(&self.ui, values.len(), en("1 setting saved to {path}"), en("{count} settings saved to {path}"), &[("path", &short(&destination))])),
@@ -762,7 +762,7 @@ impl App {
         app.on_transfer_cancel(move || {
             let return_to_share = matches!(
                 me.transfer.borrow_mut().dialog.take().map(|d| d.mode),
-                Some(Mode::ExportText)
+                Some(Mode::ExportText | Mode::ExportFile)
             );
             me.show_transfer();
             if return_to_share {
@@ -813,6 +813,10 @@ impl App {
             me.show_share_export();
             me.show_transfer();
         });
+        let me = self.clone();
+        app.on_share_export_file(move || me.open_file_export());
+        let me = self.clone();
+        app.on_share_import_file(move || me.open_share_import_file());
         let me = self.clone();
         app.on_share_export_close(move || {
             me.transfer.borrow_mut().share_export = None;

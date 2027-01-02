@@ -159,13 +159,13 @@ pub struct NvkStuckPass {
     pub awaited_family: u32,
     pub ended: u32,
     pub jobs: u32,
-    state: u32,
+    pub state: u32,
 }
 
 impl NvkStuckPass {
     const CHAINED: u32 = 1;
     const NEVER_SENT: u32 = 2;
-    const UNREAD: u32 = 3;
+    pub const UNREAD: u32 = 3;
 
     pub fn waits(&self) -> bool {
         self.state != Self::NEVER_SENT

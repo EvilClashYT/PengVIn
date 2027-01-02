@@ -2,6 +2,7 @@ use super::*;
 use super::accept::ACT_RUN_BENCHMARK;
 use super::tabs::{self, Kind, Setting, Then};
 use crate::pengvin_menu::shared;
+use crate::settings::needs::{Blocked, Need};
 use pengvin_game::resolution::Upscaler;
 use pengvin_runtime::mods::ConfigKind;
 
@@ -54,6 +55,8 @@ const TPL_ACTION: u32 = 0x19dc391b;
 const FMT_BOOL_ON_OFF: u32 = 0x471b54f1;
 const FMT_FLOAT_STD: u32 = 0x0d2a5170;
 
+/// `parStructure` member hash for `PengItemHeader::title_hash` (+0x1c, 32-bit `atHashString`).
+const PROP_TITLE: u32 = 0xacec_22be;
 const PROP_ENABLED_VIS: u32 = 0x769b5cd3;
 const PROP_ENABLED: u32 = 0x654f7df1;
 const PROP_VALUE: u32 = 0xf4e53011;
@@ -199,6 +202,9 @@ pub(super) type PengIntItem = SettingItem<i32>;
 #[repr(C)]
 pub(super) struct PengActionItem {
     pub(super) hdr: PengItemHeader,
+    pub(super) has_path: u8,
+    _path_pad: [u8; 7],
+    saved_path: FwuiPath,
 }
 
 const _: () = {
@@ -213,6 +219,7 @@ const _: () = {
     assert!(std::mem::offset_of!(PengBoolItem, saved_path) == 0x78);
     assert!(std::mem::offset_of!(PengFloatItem, saved_path) == 0x88);
     assert!(std::mem::offset_of!(PengIntItem, saved_path) == 0x88);
+    assert!(std::mem::offset_of!(PengActionItem, saved_path) == 0x68);
 };
 
 #[inline]
@@ -254,7 +261,7 @@ unsafe extern "win64" fn drop_item<T>(this: *mut T, flags: u32) -> *mut T {
     this
 }
 
-/// Where a value row keeps the widget path it pushes to; action rows push none.
+/// Where a row keeps the widget path it pushes live updates to.
 unsafe fn binding<'a>(ptr: usize, kind: ItemKind) -> Option<(&'a mut u8, &'a mut FwuiPath)> {
     unsafe {
         match kind {
@@ -270,7 +277,10 @@ unsafe fn binding<'a>(ptr: usize, kind: ItemKind) -> Option<(&'a mut u8, &'a mut
                 let item = &mut *(ptr as *mut PengIntItem);
                 Some((&mut item.has_path, &mut item.saved_path))
             }
-            ItemKind::Action => None,
+            ItemKind::Action => {
+                let item = &mut *(ptr as *mut PengActionItem);
+                Some((&mut item.has_path, &mut item.saved_path))
+            }
         }
     }
 }
@@ -419,10 +429,32 @@ unsafe extern "win64" fn push_binding_int(this: *mut PengIntItem, path: usize) {
 
 unsafe extern "win64" fn push_binding_action(this: *mut PengActionItem, path: usize) {
     unsafe {
+        bind_row(this as usize, ItemKind::Action, path);
         let item = &mut *this;
         let en = u8::from(item.hdr.state != 1);
         push_bool(&mut item.hdr.cached_vis, en, path, PROP_ENABLED_VIS);
         push_bool(&mut item.hdr.cached_enabled, en, path, PROP_ENABLED);
+    }
+}
+
+pub(super) unsafe fn push_action_title(ptr: usize, new_title_hash: u32) {
+    if ptr < 0x10000 {
+        return;
+    }
+    unsafe {
+        let item = &mut *(ptr as *mut PengActionItem);
+        if item.has_path != 0 {
+            item.saved_path.ptr = item.saved_path.data.as_ptr();
+            let path_ptr = (&item.saved_path as *const FwuiPath) as usize;
+            push_int(
+                (&raw mut item.hdr.title_hash).cast::<i32>(),
+                new_title_hash as i32,
+                path_ptr,
+                PROP_TITLE,
+            );
+        } else {
+            item.hdr.title_hash = new_title_hash;
+        }
     }
 }
 
@@ -431,6 +463,7 @@ fn follow(setting: &Setting) {
         PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
     }
     match setting.after {
+        _ if tabs::folds(setting) => PENDING_UI_REFRESH.store(true, Ordering::SeqCst),
         Then::Nothing => {}
         Then::Dependents => sync_dependent_rows_in_place(),
         Then::Rebuild => PENDING_UI_REFRESH.store(true, Ordering::SeqCst),
@@ -478,7 +511,8 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
     if setting.is_some_and(|setting| matches!(setting.kind, Kind::Rate(_))) {
         item.log_change(shared::rate_name(draft::frame_rate_interval()));
     } else {
-        item.log_change(format_args!("{v:.2}"));
+        let value = setting.map_or(v, |setting| setting.value_at(v));
+        item.log_change(format_args!("{value:.2}"));
     }
     if let Some(setting) = setting {
         follow(setting);
@@ -601,18 +635,47 @@ pub(super) fn action_item(
     if disabled_reason.is_none() {
         hdr.action_hash = action_hash;
     }
-    Box::into_raw(Box::new(PengActionItem { hdr })) as *mut u8
+    Box::into_raw(Box::new(PengActionItem {
+        hdr,
+        has_path: 0,
+        _path_pad: [0; 7],
+        saved_path: FwuiPath::default(),
+    })) as *mut u8
 }
 
-/// Why a graphics row is greyed out: a `--set` pins it, or it is the render scale and the upscaler in use is not
-/// the one that reads it.
+/// The reason a row gives for what it waits for.
+fn need_text(need: Need) -> u32 {
+    match need {
+        Need::Upscaler(Upscaler::Fsr4) => H_DIS_NEED_FSR4,
+        Need::Upscaler(_) => H_DIS_NEED_DLSS_ACTIVE,
+        Need::AnyUpscaler(_) | Need::ExternalUpscaler(_) => H_DIS_UPS_OFF,
+        Need::Higher(_) => H_DIS_LOW_SUN_SHADOWS,
+        Need::Off("display.ray_regeneration") => H_DIS_REGENERATION,
+        Need::Off(_) => H_DIS_RECONSTRUCTION,
+        Need::On("display.ray_regeneration") => H_DIS_NEED_REGENERATION,
+        Need::On("display.ray_reconstruction") => H_DIS_NEED_RECONSTRUCTION,
+        Need::On("display.full_reflections") => H_DIS_NEED_FULL_REFLECTIONS,
+        Need::On("display.ray_traced_reflections") => H_DIS_NEED_REFLECTIONS,
+        Need::On("display.ray_traced_lighting") => H_DIS_NEED_LIGHTING,
+        Need::On("display.ray_traced_shadows") => H_DIS_NEED_SHADOWS,
+        Need::On("display.heat_haze") => H_DIS_NEED_HEAT_HAZE,
+        Need::On(_) => H_DIS_NEED_RT,
+    }
+}
+
+/// Why a graphics row is greyed out: a `--set` pins it, the upscaler in use does not read it, or it waits for
+/// another setting.
 fn graphics_lock(sid: u32, pinned: bool) -> Option<u32> {
     if pinned {
         return Some(H_DIS_PINNED);
     }
-    (graphics::listed_sid("display.render_scale") == Some(sid))
-        .then(|| (draft::upscaler_backend() != Upscaler::Title as i32).then_some(H_DIS_NEED_TAAU))
-        .flatten()
+    match graphics::listed_key(sid)? {
+        "display.render_scale" => (draft::upscaler_backend() != Upscaler::Title as i32).then_some(H_DIS_NEED_TAAU),
+        key => match graphics::waits(key)? {
+            Blocked::Needs(need) => Some(need_text(need)),
+            Blocked::Card => None,
+        },
+    }
 }
 
 /// A graphics row is a switch or a stepper over its list; a locked one is greyed out, the footer naming why.
@@ -698,12 +761,11 @@ pub(super) unsafe fn push_item_in_place(ptr: usize, kind: ItemKind) {
 
 pub(super) fn sync_dependent_rows_in_place() {
     let items = ACTIVE_TAB_ITEMS.lock().map(|v| v.clone()).unwrap_or_default();
-    let render_scale = graphics::listed_sid("display.render_scale");
     for (sid, ptr, kind) in items {
         if ptr < 0x10000 || kind == ItemKind::Action {
             continue;
         }
-        if render_scale == Some(sid) {
+        if graphics::listed_key(sid).is_some() {
             if let Some(row) = graphics::row(sid) {
                 let blocked = graphics_lock(sid, row.pinned);
                 unsafe {

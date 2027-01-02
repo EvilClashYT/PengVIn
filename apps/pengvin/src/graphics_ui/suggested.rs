@@ -1,5 +1,4 @@
 use pengvin_core::config::{Entry, en, shown};
-use pengvin_game::graphics_settings::Preset;
 use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 use pengvin_gpu::console::Console;
 use pengvin_gpu::external::dlss;
@@ -62,9 +61,6 @@ impl Suggested {
 
     pub fn note(&self, card: &str, entry: &Entry, say: super::Say) -> Option<String> {
         let value = self.value(&entry.key)?;
-        let current = entry.value.as_ref()?;
-        let same = *current == value
-            || entry.key == "graphics.preset" && self.console == Console::SeriesX && Some(current) == shown(&Preset::Ps5).as_ref();
-        (!same).then(|| say(en("Suggested for {card}: {value}."), &[("card", card), ("value", &say(&super::label(entry, &value), &[]))]))
+        Some(say(en("Suggested for {card}: {value}."), &[("card", card), ("value", &say(&super::label(entry, &value), &[]))]))
     }
 }

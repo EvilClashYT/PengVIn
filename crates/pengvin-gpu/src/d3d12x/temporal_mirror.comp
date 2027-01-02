@@ -1,0 +1,423 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_quad : require
+
+// CS_TemporalResolve2 for opaque surfaces with statistics of the frame (47d5ac13): the reflections of this frame, which
+// were traced for one pixel in every cell, against those of the last one. A group is a tile of 8 x 8 pixels from a list.
+// The 8 x 8 cells around the tile go into shared memory, colour and place in ONE record, so that each of the 25 cells a
+// pixel looks at is one read, and an empty cell counts with weight 0 instead of behind a branch.
+layout(local_size_x = 64) in;
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float v, float low, float high);
+
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+const uint SCENE = 4u, PASS = 5u;
+
+// The translator's set 0 (pengvin-shader's indexed_abi). Slot 0 reads 0 and is never written.
+layout(set = 0, binding = 3) uniform texture2D planesF[];
+layout(set = 0, binding = 12) uniform utexture2D planesU[];
+layout(set = 0, binding = 30) uniform writeonly image2D storedF[];
+layout(set = 0, binding = 37) uniform writeonly uimage2D storedU[];
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Descriptor { uvec4 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Word { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Word2 { uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Word4 { uvec4 v; };
+
+uvec4 descriptor(uint table, uint at) { return Descriptor(uint64_t(root.word[table] & ~15u) + at).v; }
+
+// A buffer read by bytes, in whole words.
+struct Raw {
+    uint64_t at;
+    uint size;
+};
+
+Raw raw(uint table, uint at) {
+    uvec4 d = descriptor(table, at);
+    return Raw(packUint2x32(uvec2(d.x & ~3u, d.y & 0xffffu)), d.z * max(bitfieldExtract(d.y, 16, 14), 1u));
+}
+
+bool holds(Raw b, uint at, uint bytes) { return b.size >= bytes && at <= b.size - bytes; }
+uint one(Raw b, uint at) { return holds(b, at, 4u) ? Word(b.at + uint64_t(at)).v : 0u; }
+uvec2 two(Raw b, uint at) { return holds(b, at, 8u) ? Word2(b.at + uint64_t(at)).v : uvec2(0u); }
+uvec4 four(Raw b, uint at) { return holds(b, at, 16u) ? Word4(b.at + uint64_t(at)).v : uvec4(0u); }
+
+// A buffer read by rows.
+struct Rows {
+    uint64_t at;
+    uint stride;
+    uint count;
+};
+
+Rows rows(uint table, uint at) {
+    uvec4 d = descriptor(table, at);
+    uint stride = bitfieldExtract(d.y, 16, 14), rule = bitfieldExtract(d.w, 28, 2);
+    return Rows(packUint2x32(uvec2(d.x, d.y & 0xffffu)), stride,
+        rule == 2u ? (d.z != 0u ? ~0u : 0u) : rule == 3u ? d.z / max(stride, 1u) : d.z);
+}
+
+uint wordOf(Rows b, uint row) { return row < b.count ? Word(b.at + uint64_t(row) * uint64_t(b.stride)).v : 0u; }
+
+bool whole(uvec4 h) { return (h.x & 0x30u) != 0u; }
+
+uint sampledAt(uint table, uint at, bool words) {
+    uvec4 h = descriptor(table, at);
+    return h.x >> 16 == 0x4e56u && whole(h) == words ? min(h.y & 0x3fffffffu, words ? 32767u : 262143u) : 0u;
+}
+
+uint storedAt(uint at, bool words) {
+    uvec4 h = descriptor(PASS, at);
+    return (h.x & 0xffff0040u) == 0x4e560040u && whole(h) == words ? h.y & 0x3fffu : 0u;
+}
+
+void putWord(uint at, ivec2 place, uint v) {
+    uint slot = storedAt(at, true);
+    if (slot != 0u) imageStore(storedU[slot], place, uvec4(v));
+}
+
+vec4 texel(uint table, uint at, ivec2 place) { return texelFetch(planesF[sampledAt(table, at, false)], place, 0); }
+uvec4 texelWords(uint table, uint at, ivec2 place) { return texelFetch(planesU[sampledAt(table, at, true)], place, 0); }
+
+float number(uint v) { return uintBitsToFloat(v); }
+vec4 numbers(Raw b, uint at) { return uintBitsToFloat(four(b, at)); }
+float sat(float v) { return nclamp(v, 0.0, 1.0); }
+float middle(float a, float b, float c) { return nmax(nmin(a, b), nmin(nmax(a, b), c)); }
+
+// Brightness, orange to blue, green to purple; x, y, z of a cell and of every sum below.
+const float RED = uintBitsToFloat(0x3e59999au), GREEN = uintBitsToFloat(0x3f372474u), BLUE = uintBitsToFloat(0x3d93a92au);
+
+vec3 squeezed(vec3 color, float scale, float exposure) {
+    precise vec3 c = scale * color;
+    precise float weight = 1.0 / fma(fma(c.r, RED, fma(c.b, BLUE, GREEN * c.g)), exposure, 1.0);
+    precise float half_ = 0.5 * c.g * weight, quarter = 0.25 * weight;
+    precise float y = fma(quarter, scale * (color.b + color.r), half_);
+    precise float orange = scale * (0.5 * (color.r - color.b)) * weight;
+    precise float green = fma(-(0.25 * c.b), weight, fma(-(0.25 * c.r), weight, half_));
+    return vec3(y, orange, green);
+}
+
+vec3 unfolded(vec3 packed) {
+    uvec3 b = uvec3(255.0 * packed);
+    uint word = b.y << 8 | b.x | b.z << 16;
+    precise vec2 f = fma(vec2(number(0x3a000801u)), vec2(word & 0xfffu, word >> 12 & 0xfffu), vec2(-1.0));
+    precise float z = 1.0 - abs(f.x) - abs(f.y);
+    float under = sat(-z);
+    precise vec2 xy = vec2(f.x >= 0.0 ? -under : under, f.y >= 0.0 ? -under : under) + f;
+    precise float inverse = inversesqrt(fma(xy.x, xy.x, fma(z, z, xy.y * xy.y)));
+    precise vec3 n = vec3(xy, z) * inverse;
+    return n;
+}
+
+float along(vec3 a, vec3 b) { precise float v = fma(a.x, b.x, fma(a.y, b.y, a.z * b.z)); return v; }
+
+struct Screen {
+    vec2 size;
+    vec2 texel;
+    vec4 rows[3];
+    mat4 project;
+};
+
+// The pixel of the last frame a place falls on; false when it is outside.
+bool lands(Screen s, vec3 p, out vec2 pixel) {
+    precise float x = fma(s.project[2].x, p.z, fma(s.project[1].x, p.y, fma(s.project[0].x, p.x, s.project[3].x))) * 0.5;
+    precise float y = fma(s.project[2].y, p.z, fma(s.project[1].y, p.y, fma(s.project[0].y, p.x, s.project[3].y))) * 0.5;
+    precise float w = 1.0 / fma(s.project[2].w, p.z, fma(s.project[1].w, p.y, fma(s.project[0].w, p.x, s.project[3].w)));
+    precise vec2 at = vec2(fma(x, w, 0.5), fma(-y, w, 0.5));
+    at = roundEven(fma(s.size, at, vec2(-0.5)));
+    pixel = at;
+    ivec2 whole_ = ivec2(at);
+    return s.size.x > at.x && s.size.y > at.y && (whole_.x | whole_.y) > -1;
+}
+
+// How badly the surface of the last frame at that pixel mirrors towards the place of the reflection.
+float misses(Screen s, uint depths, uint normals, vec2 pixel, vec3 goal) {
+    float depth = abs(texelFetch(planesF[depths], ivec2(pixel), 0).x);
+    vec3 n = unfolded(texelFetch(planesF[normals], ivec2(pixel), 0).xyz);
+    precise vec2 at = (pixel + 0.5) * 2.0;
+    precise vec2 clip = vec2(fma(s.texel.x, at.x, -1.0), fma(-s.texel.y, at.y, 1.0));
+    precise vec3 ray = vec3(fma(s.rows[0].x, clip.x, fma(s.rows[0].y, clip.y, s.rows[0].z)),
+        fma(s.rows[1].x, clip.x, fma(s.rows[1].y, clip.y, s.rows[1].z)),
+        fma(s.rows[2].x, clip.x, fma(s.rows[2].y, clip.y, s.rows[2].z)));
+    precise vec3 unit = inversesqrt(fma(ray.x, ray.x, fma(ray.z, ray.z, ray.y * ray.y))) * ray;
+    precise vec3 away = fma(-ray, vec3(depth), goal);
+    precise float square = fma(away.x, away.x, fma(away.z, away.z, away.y * away.y)), far = sqrt(square);
+    precise float twice = along(unit, n) * 2.0;
+    precise vec3 mirrored = fma(vec3(-twice), n, unit);
+    precise float v = fma(-far, along(mirrored, away), square);
+    return abs(v);
+}
+
+// xyz = the colour, w = the place, two half floats. Cell x * 8 + y.
+shared vec4 cells[64];
+shared uint tileMoves;
+
+void fill(uint lane, ivec2 first, uint ratio, vec2 size, float scale, float exposure) {
+    ivec2 cell = ivec2(clamp(vec2(ivec2(lane & 7u, lane >> 3) + first), vec2(0.0), size - 1.0));
+    uint how = texelWords(PASS, 0xc0u, cell).x;
+    ivec2 corner = cell * int(ratio), at = corner;
+    bool some = true;
+    if (how == ~0u) some = texel(SCENE, 0xbc0u, corner).x != 0.0;
+    else at += ivec2(how >> 24 & 1u, how >> 25 & 1u);
+    vec3 color = some ? texel(PASS, 0x1a0u, at).xyz : vec3(0.0);
+    cells[(lane & 7u) * 8u + (lane >> 3)] = vec4(squeezed(color, scale, exposure), uintBitsToFloat(packFloat2x16(f16vec2(vec2(uvec2(at))))));
+}
+
+// Whether this pixel is the one of its square that was traced in this frame.
+bool tracedNow(uvec2 p, uvec2 seed) {
+    const uint A = 0x0019660du, C = 0x3c6ef35fu;
+    uvec2 even = p & ~1u;
+    uint a = A * even.y + C;
+    uint b = A * (a + even.x) + C;
+    uint c = A * b + a;
+    b ^= b >> 16;
+    c ^= c >> 16;
+    uint d = A * c + b;
+    uint e = A * d + c;
+    d ^= d >> 16;
+    e ^= e >> 16;
+    return all(equal(p, (seed + uvec2(d, e)) & 1u | even));
+}
+
+uint packedColor(vec3 color) {
+    vec3 c = vec3(middle(color.r, 0.0, number(0x477f8000u)), middle(color.g, 0.0, number(0x477f8000u)), middle(color.b, 0.0, number(0x477f8000u)));
+    uint top = floatBitsToUint(nmax(nmax(nmax(number(0x37800000u), c.g), c.r), c.b)) + 0x07804000u & 0x7f800000u;
+    precise vec3 v = number(top) + c;
+    uvec3 w = floatBitsToUint(v);
+    return w.r & 0x1ffu | (w.g << 9 | (w.b << 18 | (top << 4) + 0x10000000u));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex, group = gl_WorkGroupID.x;
+    Raw frame = raw(SCENE, 0x1020u);
+    vec2 cellsWide = uintBitsToFloat(two(frame, 0u));
+    Screen screen;
+    vec4 sizes = numbers(frame, 0x30u);
+    screen.size = sizes.xy;
+    screen.texel = sizes.zw;
+    uint tile = wordOf(rows(PASS, 0u), group >> 2);
+    uint x = lane & 1u | (lane >> 2 & 3u) << 1, y = lane >> 1 & 1u | (lane >> 4) << 1, order = y * 8u + x;
+    uvec2 p = uvec2(tile & 0xffffu, tile >> 16) + uvec2((order >> 2 & 3u) * 2u + (order & 1u), (order >> 4) * 2u + (order >> 1 & 1u))
+        + (uvec2(group, group >> 1) & 1u) * 8u;
+    vec2 pixel = vec2(ivec2(p));
+    precise vec2 uv = screen.texel * (pixel + 0.5), inCells = cellsWide * uv;
+
+    Raw exposures = raw(SCENE, 0x2c0u);
+    float scale = number(one(exposures, 0u));
+    precise float exposure = number(one(frame, 0x90u)) * texel(SCENE, 0xac0u, ivec2(0)).x;
+    uint ratio = uint(roundEven(screen.size.x * (1.0 / cellsWide.x)));
+    ivec2 first = ivec2((p & ~7u) / ratio) - 2;
+    fill(order, first, ratio, cellsWide, scale, exposure);
+    if (lane == 0u) tileMoves = 0u;
+    barrier();
+
+    uint stencil = texelWords(PASS, 0xe0u, ivec2(p)).y;
+    bool sky = stencil == 0u, other = (stencil & 4u) != 0u;
+    bool active_ = !sky && !other && int(p.x) < int(screen.size.x) && int(p.y) < int(screen.size.y);
+    uint whole_ = uint(active_);
+    whole_ &= subgroupQuadSwapHorizontal(whole_) & subgroupQuadSwapVertical(whole_) & subgroupQuadSwapDiagonal(whole_);
+    if (active_ || lane == 0u) {
+        Raw view = raw(PASS, 0x20u), last = raw(PASS, 0x260u);
+        vec4 lensA = numbers(view, 0x8u), lensB = numbers(view, 0x18u), lensC = numbers(view, 0x28u);
+        vec4 traced = texel(PASS, 0x40u, ivec2(inCells));
+        float hit = abs(traced.x);
+        precise float depth = lensA.x * (1.0 / (lensA.y + 1.0 - texel(SCENE, 0xbc0u, ivec2(p)).x));
+        vec4 behind = numbers(last, 0xa0u);
+        precise float toLast = fma(behind.x, traced.y, fma(behind.y, traced.z, behind.z * traced.w));
+        vec4 own = texel(PASS, 0x160u, ivec2(p));
+        vec3 n = unfolded(own.xyz);
+        precise vec2 clip = vec2(fma(2.0, uv.x, -1.0), (1.0 - uv.y) * 2.0 - 1.0);
+        precise vec3 ray = vec3(fma(lensA.z, clip.x, fma(lensA.w, clip.y, lensB.x)), fma(lensB.y, clip.x, fma(lensB.z, clip.y, lensB.w)),
+            fma(lensC.x, clip.x, fma(lensC.y, clip.y, lensC.z)));
+        precise vec3 place = ray * depth;
+
+        // The cells around the pixel.
+        // Two cells lie around the tile on every side, as long as a cell is two pixels wide; the clamp keeps reads inside.
+        ivec2 center = clamp(ivec2(inCells) - first, 2, 5);
+        vec3 color = vec3(0.0);
+        if (tracedNow(p, two(frame, 0x200u)) || screen.size.x == cellsWide.x) color = cells[center.x * 8 + center.y].xyz;
+        bool empty = !(abs(color.x) + abs(color.y) + abs(color.z) != 0.0);
+        f16vec2 here = f16vec2(pixel);
+        precise float16_t sum = 0.0hf;
+        precise vec3 mean = vec3(0.0), square = vec3(0.0);
+        [[unroll]] for (int k = 0; k < 25; k++) {
+            vec4 c = cells[(center.x - 2 + k / 5) * 8 + center.y - 2 + k % 5];
+            precise f16vec2 off = unpackFloat2x16(floatBitsToUint(c.w)) - here;
+            off *= off;
+            precise float16_t weight = 1.0hf / fma(5.0hf, off.y + off.x, 1.0hf);
+            // An empty cell adds 0 to the sums by itself.
+            sum += abs(c.x) + abs(c.y) + abs(c.z) != 0.0 ? weight : 0.0hf;
+            mean = fma(vec3(float(weight)), c.xyz, mean);
+            square = fma(c.xyz * c.xyz, vec3(float(weight)), square);
+        }
+        precise float inverse = 1.0 / float(sum);
+        mean *= inverse;
+        precise vec3 spread = fma(-mean, mean, inverse * square);
+        if (sum > 0.0hf && empty) color = mean;
+
+        // How much the surface bends, from its neighbours in the square.
+        precise float bend = 0.0;
+        if (whole_ != 0u) {
+            precise vec3 a = n - subgroupQuadSwapHorizontal(n), b = n - subgroupQuadSwapVertical(n), c = n - subgroupQuadSwapDiagonal(n);
+            precise vec3 d = place - subgroupQuadSwapHorizontal(place), e = place - subgroupQuadSwapVertical(place), f = place - subgroupQuadSwapDiagonal(place);
+            precise vec3 turn = sqrt(vec3(fma(a.z, a.z, fma(a.x, a.x, a.y * a.y)), fma(b.z, b.z, fma(b.x, b.x, b.y * b.y)), fma(c.z, c.z, fma(c.x, c.x, c.y * c.y))));
+            precise vec3 step_ = sqrt(vec3(fma(d.z, d.z, fma(d.x, d.x, d.y * d.y)), fma(e.z, e.z, fma(e.x, e.x, e.y * e.y)), fma(f.z, f.z, fma(f.x, f.x, f.y * f.y))));
+            precise vec3 per = 1.0 / vec3(nmax(number(0x3951b717u), step_.x), nmax(number(0x3951b717u), step_.y), nmax(number(0x3951b717u), step_.z));
+            bend = number(0x3eaaaaabu) * fma(turn.z, per.z, fma(turn.y, per.y, turn.x * per.x));
+        }
+
+        // Where the mirror image of the hit lies, seen in a bent mirror.
+        screen.rows[0] = numbers(frame, 0x1b0u);
+        screen.rows[1] = numbers(frame, 0x1c0u);
+        screen.rows[2] = numbers(frame, 0x1d0u);
+        vec4 shift = numbers(frame, 0x1e0u);
+        screen.project = mat4(numbers(last, 0x1a0u), numbers(last, 0x1b0u), numbers(last, 0x1c0u), numbers(last, 0x1d0u));
+        precise float side = n.z >= 0.0 ? 1.0 : -1.0, over = 1.0 / (side + n.z), mixed = n.y * over * n.x;
+        precise vec3 across = vec3(fma(n.x * over, n.x * side, -1.0), mixed * side, n.x * side);
+        precise vec3 down = vec3(mixed, fma(n.y * over, n.y, -side), n.y);
+        precise vec3 back = inversesqrt(fma(ray.x, ray.x, fma(ray.z, ray.z, ray.y * ray.y))) * ray;
+        precise float twice = 2.0 * fma(back.x, n.x, fma(back.y, n.y, back.z * n.z));
+        precise vec3 way = fma(vec3(-twice), n, back) * hit;
+        precise vec3 goal = shift.xyz + (place - traced.yzw) + way;
+        precise float facing = fma(n.z, way.z, fma(n.y, way.y, way.x * n.x));
+        precise float lens = 1.0 / (1.0 + bend * facing * 2.0);
+        precise float u = lens * fma(across.z, way.z, fma(across.y, way.y, way.x * across.x));
+        precise float v = lens * fma(down.z, way.z, fma(down.y, way.y, way.x * down.x));
+        precise float w = facing * lens;
+        precise float turned = 2.0 * fma(traced.y, n.x, fma(traced.z, n.y, traced.w * n.z));
+        precise vec3 flipped = fma(vec3(-turned), n, traced.yzw);
+        precise vec3 image_ = fma(vec3(-w), n, fma(vec3(v), down, fma(vec3(u), across, -flipped)));
+        precise vec3 mirror_ = place + image_;
+
+        // The best of three pixels of the last frame: that one, the surface itself, and the far end of the mirrored ray.
+        uint depths = sampledAt(PASS, 0x120u, false), normals = sampledAt(PASS, 0x140u, false);
+        float best = number(0x7f7fffffu);
+        ivec2 from = ivec2(-1);
+        bool mirrors = false;
+        vec2 at;
+        if (lands(screen, mirror_, at)) {
+            best = misses(screen, depths, normals, at, goal);
+            from = ivec2(at);
+            mirrors = true;
+        }
+        precise vec2 moved = fma(uintBitsToFloat(two(view, 0x4cu)), texel(SCENE, 0x840u, ivec2(p)).xy, uv);
+        moved = roundEven(fma(screen.size, moved, vec2(-0.5)));
+        ivec2 held = ivec2(moved);
+        if (screen.size.x > moved.x && screen.size.y > moved.y && (held.x | held.y) > -1) {
+            float e = misses(screen, depths, normals, moved, goal);
+            if (e < best) {
+                best = e;
+                from = held;
+                mirrors = held.y == 0;
+            }
+        }
+        precise float whole_way = hit + depth;
+        if (lands(screen, ray * whole_way, at)) {
+            float e = misses(screen, depths, normals, at, goal);
+            if (e < best) {
+                best = e;
+                from = ivec2(at);
+                mirrors = from.y == 0;
+            }
+        }
+        bool found = from.x != -1;
+        from = abs(from);
+
+        vec3 before = texel(PASS, 0x100u, from).xyz;
+        uint kind = texelWords(SCENE, 0x700u, ivec2(p)).y & 7u;
+        uint past = 0u;
+        float pastDepth = 0.0;
+        vec3 old = vec3(0.0);
+        float16_t trust = 1.0hf;
+        bool same = false;
+        precise float total = abs(before.x) + abs(before.y);
+        total = abs(before.z) + total;
+        if (found && total != 0.0) {
+            past = texelWords(PASS, 0xa0u, from).x;
+            pastDepth = texelFetch(planesF[depths], from, 0).x;
+            old = squeezed(before, number(one(raw(SCENE, 0x440u), 0u)), exposure);
+            precise float slack = number(0x3e19999au) * nmax(number(0x3727c5acu), depth);
+            precise float reflected = number(one(frame, 0x304u)) + (-depth - toLast + abs(pastDepth));
+            same = kind == (past >> 13 & 7u) && !(nmin(abs(abs(pastDepth) - depth), abs(reflected)) >= slack);
+            if (mirrors) {
+                vec4 then = texelFetch(planesF[normals], from, 0);
+                vec3 was = unfolded(then.xyz);
+                precise float off = best + number(0xbd4ccccdu) + sat(number(0x40a00000u) * own.w);
+                precise float16_t part = clamp(float16_t(number(0x3f86bca2u) * off), 0.0hf, 1.0hf);
+                precise float rough = number(0xbca3d70au) + abs(own.w - then.w);
+                rough = sat(number(0xc2480000u) * rough);
+                precise float even = fma(n.x, was.x, fma(n.z, was.z, fma(n.y, was.y, number(0xbf7d70a4u))));
+                even = sat(number(0x42c8000du) * even);
+                precise float16_t alike = float16_t(rough * even);
+                trust = alike;
+                if (hit != number(0x461c4000u)) { precise float16_t t = fma(part, 1.0hf - alike, alike); trust = t; }
+            }
+        }
+
+        precise float deviation = sqrt(abs(spread.x)), shown = deviation * exposure, steady;
+        uint age = 1u;
+        precise vec3 result = mean;
+        if (same && one(frame, 0x274u) != 0u) {
+            vec4 limits = numbers(frame, 0x80u);
+            int most = min(floatBitsToInt(limits.x), 31);
+            bool lost = pastDepth < 0.0;
+            uint seen = past >> 10 & 7u;
+            precise float noise = (lost ? 0.0 : number(0x3c010204u) * float(past & 127u)) - shown;
+            steady = fma(noise, number(0x3f666666u), shown);
+            precise float16_t near = 1.0hf + trust, wide = fma(2.0hf, trust, 2.0hf);
+            precise float outside = fma(-float(near), deviation, abs(old.x - mean.x));
+            precise float room = (float(wide) - float(near)) * deviation;
+            precise float keep = 1.0 - sat(outside * (1.0 / room));
+            precise float reach = fma(limits.w - limits.z, sat(2.0 * steady), limits.z);
+            int next = min(most, 1 + int(seen != 0u && !lost ? seen : uint(most)));
+            age = uint(next);
+            precise float blend = 1.0 - 1.0 / float(min(most, 1 << (next + 31 & 31)));
+            blend = keep * (empty ? number(0x3f7ae148u) : blend);
+            if (one(frame, 0xa0u) != 0u) {
+                precise vec3 deviations = vec3(deviation, sqrt(abs(spread.y)), sqrt(abs(spread.z)));
+                precise vec3 high = fma(vec3(reach), deviations, mean), low = fma(vec3(-reach), deviations, mean);
+                vec3 inside = vec3(middle(old.x, low.x, high.x), middle(old.y, low.y, high.y), middle(old.z, low.z, high.z));
+                precise vec2 apart = fma(screen.texel, vec2(from) + 0.5, -uv);
+                precise float share = (1.0 - sat(number(0x42480000u) * sqrt(fma(apart.x, apart.x, apart.y * apart.y)))) * keep;
+                precise vec3 eased = fma(old - inside, vec3(share), inside);
+                old = eased;
+            }
+            result = fma(old - color, vec3(nmax(0.25, blend)), color);
+        } else {
+            steady = nmax(number(one(frame, 0x194u)), nmax(nmax(number(0x3ecccccdu), number(one(frame, 0x284u))), shown));
+        }
+
+        if (!sky && !other) {
+            precise vec3 rgb = vec3(result.y + result.x - result.z, result.z + result.x, result.x - result.y - result.z);
+            precise float weight = 1.0 / fma(-fma(rgb.r, RED, fma(rgb.b, BLUE, GREEN * rgb.g)), exposure, 1.0);
+            rgb = number(one(exposures, 4u)) * (weight * rgb);
+            if (one(frame, 0x2a0u) == 0u) {
+                uint slot = storedAt(0x200u, false);
+                if (slot != 0u) imageStore(storedF[slot], ivec2(p), vec4(rgb, 0.0));
+            } else {
+                putWord(0x240u, ivec2(p), packedColor(rgb));
+            }
+            putWord(0x220u, ivec2(p), min(7u, age) << 10 | kind << 13 | uint(127.0 * sat(steady)));
+        }
+        precise float moves = sat(number(0x43480000u) * (number(0xbc23d70au) + own.w)) * steady;
+        if (number(one(frame, 0x284u)) < moves && !other) tileMoves = 1u;
+    }
+    barrier();
+    if (lane == 0u && (tileMoves != 0u || one(frame, 0x288u) == 0u)) {
+        Raw counter = raw(PASS, 0x1c0u);
+        uint index = holds(counter, 0u, 4u) ? atomicAdd(Word(counter.at).v, 1u) : 0u;
+        uint value = tileMoves << 24 | uint(screen.size.x * 0.125) * (p.y >> 3) + (p.x >> 3);
+        Rows list = rows(PASS, 0x1e0u);
+        if (index < list.count) Word(list.at + uint64_t(index) * uint64_t(list.stride)).v = value;
+    }
+}

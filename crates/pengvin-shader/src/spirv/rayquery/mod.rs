@@ -12,7 +12,6 @@ mod callback;
 mod detect;
 mod emit;
 mod ssa;
-mod stacks;
 #[cfg(test)]
 mod tests;
 mod walks;
@@ -169,7 +168,6 @@ pub(crate) enum AttrKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Query {
-    pub(crate) stack: usize,
     pub(crate) header: usize,
     pub(crate) exit: usize,
     pub(crate) loop_blocks: HashSet<usize>,
@@ -659,11 +657,7 @@ impl Plan {
         cfg.uses_scratch = uses_scratch;
         cfg.uses_dynamic_vgprs = uses_dynamic_vgprs;
         cfg.modifies_exec = modifies_exec;
-        self.query_slot = if self.query_list.iter().enumerate().any(|(i, q)| q.stack != i) {
-            self.query_list.iter().map(|q| q.stack).collect()
-        } else {
-            self.query_slots(cfg)
-        };
+        self.query_slot = self.query_slots(cfg);
     }
 
     pub(super) fn query_slot(&self, qidx: usize) -> usize {
@@ -1059,7 +1053,6 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
         }
 
         let query = Query {
-            stack: qidx,
             header: cand.header,
             exit: cand.exit,
             loop_blocks: cand.loop_blocks,

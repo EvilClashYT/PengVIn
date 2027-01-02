@@ -44,8 +44,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Waiting for the next refresh can delay input and limit FPS."),
         ),
         "display.frame_start" => (
-            en("Times each frame to show your latest input sooner."),
-            en("GPU Wait can lower FPS and needs frame latency set to 1."),
+            en("Shows your input sooner and can make motion smoother."),
+            en("The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."),
         ),
         "display.frame_warp" => (
             en("Follows the latest mouse movement but can stretch the edges during fast turns."),
@@ -125,6 +125,14 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         "display.fsr_sharpness" => (
             en("Brings out texture after upscaling but can add bright outlines to dark edges."),
+            en("Adjusting the strength usually has little effect on FPS."),
+        ),
+        "display.dlss_sharpness" => (
+            en("Brings out texture after DLSS, but edges and noise stand out more too."),
+            en("Adjusting the strength usually has little effect on FPS."),
+        ),
+        "display.apex_sharpness" => (
+            en("Brings out texture after Apex NR, but edges and noise stand out more too."),
             en("Adjusting the strength usually has little effect on FPS."),
         ),
         "display.dlss_preset" => (
@@ -266,7 +274,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Minimal cuts GPU work by skipping ray-traced lighting and shadows."),
         ),
         "display.ray_traced_reflections" => (
-            en("Shows objects outside the camera view in wet roads, windows and car paint."),
+            en("Shows objects outside the camera view in wet roads, windows and car paint. Off, floors indoors reflect the sky."),
             en("Wet streets can cost more GPU time when many surfaces reflect the scene."),
         ),
         "display.ray_traced_lighting" => (
@@ -280,6 +288,14 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "display.sharp_sun_shadows" => (
             en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
             en("Traces the sun for every pixel, which takes GPU time in daylight."),
+        ),
+        "display.cleaner_uncovered_ground" => (
+            en("Places that were hidden a moment ago take light from the ground around them until their own has settled."),
+            en("Takes about 0.4 ms of GPU time at 4K."),
+        ),
+        "display.unrepeated_light_noise" => (
+            en("The grain in ray-traced light no longer starts again every 32 frames."),
+            en("Uses no extra GPU time."),
         ),
         "display.window_glass" => (
             en("Reflections in windows get the waves, haze and smears of real glass."),
@@ -305,6 +321,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Sharpens sun shadows in reflections and adds those of trees that are missing there."),
             en("Takes a little GPU time in daylight."),
         ),
+        "display.planar_car_mirrors" => (
+            en("Sharper rear and side car mirrors in motion."),
+            en("Lowers frame rate while driving in first person; no cost on foot."),
+        ),
         "display.radiance_cache" => (
             en("Reuses light in shade and rough reflections, which can lag behind changes."),
             en("Trades video memory for less repeated work on the GPU."),
@@ -327,6 +347,22 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Higher values keep detailed branches visible farther down the road."),
             en("Longer distances cost more CPU and GPU time on tree-lined roads."),
         ),
+        "display.clean_detail_changes" => (
+            en("Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."),
+            en("The effect on FPS is very small."),
+        ),
+        "display.fine_hair" => (
+            en("Fine strands stand out along the hairline and against the background."),
+            en("Smoothing moving hair can lower the frame rate."),
+        ),
+        "display.strand_width" => (
+            en("Thinner strands show more separation, while thicker strands look softer and fuller."),
+            en("Wider strands cover more pixels and can take more GPU time."),
+        ),
+        "display.smoother_hair" => (
+            en("Hair looks less dotted in motion, and a little softer."),
+            en("The effect on FPS is very small."),
+        ),
         "display.small_objects" => (
             en("Hides small props earlier, so street clutter may pop in as you approach."),
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
@@ -343,21 +379,41 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.clearer_heat_haze" => (
+            en("Trees and buildings far away stay sharp behind hot air, which still ripples."),
+            en("Costs almost no GPU time."),
+        ),
+        "display.clearer_rain" => (
+            en("Draws raindrops longer, and never too thin to be seen."),
+            en("Takes a little GPU time in heavy rain."),
+        ),
+        "display.softer_highlights" => (
+            en("Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."),
+            en("Costs almost no GPU time."),
+        ),
+        "display.smooth_power_cables" => (
+            en("Keeps power cables from fraying with an upscaler, but makes them darker and heavier."),
+            en("Uses no extra GPU time."),
+        ),
         "display.water_filter" => (
             en("Calms the grain in water reflections, most of all in water far away."),
             en("Uses a little more GPU time when water fills the screen."),
         ),
+        "display.stronger_water_reflections" => (
+            en("Makes reflections in water brighter, a little by day and more at night."),
+            en("Uses no extra GPU time."),
+        ),
         "display.fog_smoothing" => (
-            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
             en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
+        "display.detailed_clouds" => (
+            en("Gives clouds ragged edges and finer folds instead of smooth outlines."),
+            en("Uses a little GPU time while clouds are in view."),
         ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
             en("Changing the color balance has little effect on FPS."),
-        ),
-        "display.advanced_graphics" => (
-            en("Reveals individual controls for lighting, textures and other effects."),
-            en("Showing or hiding these controls leaves rendering speed unchanged."),
         ),
 
         // Preset and lighting
@@ -699,17 +755,49 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
         ),
-        "title.docked_power" => (
+        "title.population" => (
+            en("Fewer people and cars on the streets, moving and parked. Missions keep their own."),
+            en("Raises FPS where the processor is the limit, most of all in busy streets."),
+        ),
+        "title.population_people" => (
+            en("Fewer people on the streets. Missions keep their own."),
+            en("Raises FPS where the processor is the limit, most of all in busy streets."),
+        ),
+        "title.population_traffic" => (
+            en("Fewer cars driving around. Missions keep their own."),
+            en("Raises FPS where the processor is the limit, most of all in busy streets."),
+        ),
+        "title.population_parked" => (
+            en("Fewer parked cars. Missions keep their own."),
+            en("Raises FPS where the processor is the limit, most of all in busy streets."),
+        ),
+        "title.free_roam_rain" => (
+            en("Replaces the title's own rain, which varies from place to place, with the same rain everywhere."),
+            en("The option itself costs little, though more rain on screen can change GPU load."),
+        ),
+        "driver.power_mode" => (
             en("Keeps the picture as it is."),
-            en("Raises FPS where the graphics are the limit, with more heat and fan noise."),
+            en("Aggressive can raise FPS while the processor is busy, with even more heat and fan noise."),
+        ),
+        "driver.raised_power" => (
+            en("Keeps the picture as it is."),
+            en("Raises FPS where the card’s power is the limit, with more heat and fan noise."),
         ),
         "run.precompile" => (
             en("Prepares effects ahead of time without changing how they look."),
             en("Preparing more at launch can mean a longer wait but fewer hitches later."),
         ),
+        "run.precompile_cpu" => (
+            en("Keeps the picture as it is."),
+            en("Lower CPU usage keeps other apps responsive while shaders prepare, though preparation takes longer."),
+        ),
         "run.shader_cache" => (
             en("Keeps effects ready to reuse across sessions at the same image quality."),
             en("A larger cache takes more disk space and can prevent repeat compilation."),
+        ),
+        "run.keep_invalid_cache" => (
+            en("Keeps the picture as it is."),
+            en("Takes more disk space, and saves compiling again after going back to an older driver version."),
         ),
         "run.warm_objects" => (
             en("Preloads effects you have already seen without changing their appearance."),
@@ -721,8 +809,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         _ => return None,
     };
+    let unchanged = super::pictures::unchanged(key);
     Some(Impact {
-        visual,
+        visual: if unchanged { en("No visible difference in our test pictures.") } else { visual },
         performance,
     })
 }

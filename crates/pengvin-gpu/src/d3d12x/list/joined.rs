@@ -333,6 +333,7 @@ impl CommandList {
         if bound {
             return;
         }
+        self.binds.bound(false, self.draws_recorded, [program, 0, 0, 0]);
         vk.cmd_bind_shaders(self.cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
         if self.compute.bound.is_none() {
             vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);

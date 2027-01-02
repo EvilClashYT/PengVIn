@@ -381,7 +381,7 @@ pub fn logs(folder: &Path) -> Result<Option<Cleanup>> {
 
 /// `text` as a shell reads it back: as it is when it holds nothing a shell treats specially, else
 /// in single quotes.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let plain = !text.is_empty()
         && text
             .bytes()

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::context::Adapter;
-use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+use pengvin_gpu::vk::dlssnr;
+use pengvin_gpu::vk::host::MenuFacts;
 use pengvin_gui::locale::en;
 
 use super::{post, view::Loaded};
@@ -15,8 +16,14 @@ use crate::run::{driver, spec};
 
 pub(super) fn candidate(loaded: &Loaded, picked: Option<&Adapter>) -> bool {
     picked.map_or(loaded.neural_candidate, |gpu| {
-        gpu.vendor == driver::AMD
-            && MenuFacts::resolve(gpu.vendor, gpu.device, &gpu.name).rdna == Rdna::Rdna4
+        MenuFacts::runs_neural(gpu.vendor, gpu.device)
+    })
+}
+
+fn installed(loaded: &Loaded, picked: Option<&Adapter>) -> bool {
+    picked.map_or(loaded.neural_installed, |gpu| {
+        let rdna3 = MenuFacts::rdna3(gpu.vendor, gpu.device);
+        dlssnr::installed(&loaded.resolved.settings.paths.dlssnr(), rdna3)
     })
 }
 
@@ -109,11 +116,11 @@ impl Check {
     ) -> (bool, Option<&'static str>) {
         let Some(request) = Request::new(loaded, picked) else {
             *cache = None;
-            return (false, super::view::neural_rendering_issue(loaded, false));
+            return (false, super::view::neural_rendering_issue(false, false));
         };
-        if !loaded.neural_installed {
+        if !installed(loaded, picked) {
             *cache = None;
-            return (true, super::view::neural_rendering_issue(loaded, true));
+            return (true, super::view::neural_rendering_issue(true, false));
         }
         if cache.as_ref().is_some_and(|check| check.request != request) {
             *cache = None;
@@ -122,7 +129,7 @@ impl Check {
         let issue = match check.supported.get() {
             None => Some(en("Checking Vulkan support for neural rendering.")),
             Some(false) => Some(en("Neural rendering is unavailable with this Vulkan driver.")),
-            Some(true) => super::view::neural_rendering_issue(loaded, true),
+            Some(true) => None,
         };
         (true, issue)
     }

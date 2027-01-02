@@ -5,10 +5,11 @@ use super::{
 use crate::{HleModule, hle_export};
 use pengvin_gpu::{
     external::xess::{self, View},
-    vk::VkContext,
+    vk::{VkContext, xmx},
 };
 use pengvin_game::resolution::Fsr4Preset;
 use pengvin_probe::Mutex;
+use pengvin_win32::vk_thunk::xmx as thunk;
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_void},
@@ -16,6 +17,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 mod compat;
+pub(crate) mod igdext;
 
 pub const DLL: &str = "libxess.dll";
 static REQUEST: OnceLock<(PathBuf, Fsr4Preset)> = OnceLock::new();
@@ -109,6 +111,9 @@ pub fn attach_fg(dir: &Path) -> Result<(), String> {
         return Err("XeFG requires robust access, integer dot products, push descriptors and 204 bytes of push constants".into());
     }
     let programs = std::fs::read(dir.join(xefg::ARCHIVE)).map_err(|e| format!("XeFG shaders: {e}"))?;
+    if let Some(Err(why)) = xefg::matrix::prepare(ctx) {
+        tracing::warn!(why, "XeFG: not on the matrix unit, it runs on DP4a");
+    }
     let base = load_intel(dir, xefg::DLL, true)?;
     unsafe { xefg::install(base, &programs) }
 }
@@ -133,8 +138,24 @@ fn load_intel(dir: &Path, dll: &str, fg: bool) -> Result<usize, String> {
     Ok(base)
 }
 
+/// Offers the library the matrix unit of an Arc B card where the parts for it are installed: what runs its kernels.
+fn choose_kernels() -> Result<&'static str, String> {
+    Ok(match xmx::xess(VkContext::global().map_err(|e| e.to_string())?) {
+        None => "",
+        Some(Ok(())) => {
+            thunk::offer(true);
+            ", XMX"
+        }
+        Some(Err(why)) => {
+            tracing::warn!(why, "XeSS: not on the matrix unit, it runs on DP4a");
+            ", DP4a"
+        }
+    })
+}
+
 pub(super) fn attach() -> Result<String, String> {
     let (dir, preset) = REQUEST.get().ok_or("XeSS was not requested")?;
+    let kernels = choose_kernels()?;
     let base = load_intel(dir, DLL, false)?;
     let load = |name: &str| {
         pengvin_loader::proc_address(base, name, &|_, _| None)
@@ -192,13 +213,15 @@ pub(super) fn attach() -> Result<String, String> {
         }
     };
     API.set(api).map_err(|_api| "XeSS is already loaded")?;
-    Ok(format!("Intel XeSS {version} (Vulkan)"))
+    Ok(format!("Intel XeSS {version} (Vulkan{kernels})"))
 }
 
 pub(super) struct Context {
     pub(super) lifetime: Arc<()>,
     handle: usize,
     preset: Fsr4Preset,
+    /// Made while the library was told of the matrix unit.
+    matrix: bool,
     flags: u32,
     output: [u32; 2],
     frames: u64,
@@ -227,14 +250,25 @@ impl Drop for Context {
 }
 
 fn create(api: &Api, desc: &CreateUpscale, preset: Fsr4Preset) -> Result<Context, String> {
+    match create_offered(api, desc, preset) {
+        Err(why) if thunk::offered() => {
+            tracing::warn!(why, "XeSS: the matrix unit is off for this run, DP4a takes over");
+            thunk::offer(false);
+            create_offered(api, desc, preset)
+        }
+        made => made,
+    }
+}
+
+fn create_offered(api: &Api, desc: &CreateUpscale, preset: Fsr4Preset) -> Result<Context, String> {
     let vk = VkContext::global().map_err(|e| e.to_string())?;
     let quality = match preset {
         Fsr4Preset::NativeAA => 106,
-        Fsr4Preset::UltraQuality => 104,
-        Fsr4Preset::Quality => 103,
-        Fsr4Preset::Balanced => 102,
-        Fsr4Preset::Performance => 101,
-        Fsr4Preset::UltraPerformance => 100,
+        Fsr4Preset::UltraQuality | Fsr4Preset::Custom(77..) => 104,
+        Fsr4Preset::Quality | Fsr4Preset::Custom(67..) => 103,
+        Fsr4Preset::Balanced | Fsr4Preset::Custom(59..) => 102,
+        Fsr4Preset::Performance | Fsr4Preset::Custom(50..) => 101,
+        Fsr4Preset::UltraPerformance | Fsr4Preset::Custom(_) => 100,
     };
     let mut handle = 0;
     check("xessVKCreateContext", unsafe {
@@ -250,11 +284,17 @@ fn create(api: &Api, desc: &CreateUpscale, preset: Fsr4Preset) -> Result<Context
         let _queue = vk.graphics_queue().lock();
         unsafe { (api.init)(handle, &init) }
     };
-    if let Err(e) = check("xessVKInit", code) {
+    let matrix = thunk::offered();
+    let made = check("xessVKInit", code).and_then(|()| if matrix { xmx::taken() } else { Ok(()) });
+    if let Err(e) = made {
         unsafe { (api.destroy)(handle) };
         return Err(e);
     }
     tracing::info!(version=%api.version,render=?desc.max_render,output=?init.output,quality,"XeSS: initialized on Vulkan");
+    if matrix {
+        let [kernels, _] = thunk::used();
+        tracing::info!(kernels, "XeSS: the matrix unit runs Intel's kernels (XMX)");
+    }
     if !super::switching() {
         pengvin_gpu::vk::framegen::upscaler(desc.max_render, desc.flags);
     }
@@ -262,6 +302,7 @@ fn create(api: &Api, desc: &CreateUpscale, preset: Fsr4Preset) -> Result<Context
         handle,
         lifetime: Arc::new(()),
         preset,
+        matrix,
         flags: desc.flags,
         output: init.output,
         frames: 0,
@@ -355,10 +396,16 @@ fn dispatch(
         return Err(format!("XeSS: output size changed to {:?}", d.upscale_size));
     }
     pengvin_gpu::d3d12x::discard_zero::upscaling(d.render_size, d.upscale_size);
+    let own = ctx.matrix && xess::on_graphics_queue(d.list.cast_const());
     xess::record(
         d.list.cast_const(),
         [resource(0), resource(2), resource(1), resource(6)],
         resource(3),
+        pengvin_gpu::external::camera::Projection {
+            render: d.render_size, output: d.upscale_size, jitter: d.jitter, fov: f32::from_bits(d.settings[7]),
+            render_pixel_motion: super::render_pixel_motion(d.motion_scale, ctx.flags),
+            reset,
+        },
         |cmd, [color, motion, depth], output| {
             if [color, motion, depth]
                 .iter()
@@ -379,9 +426,14 @@ fn dispatch(
                 ..Execute::default()
             };
             pengvin_gpu::external::hold_upscaler(cmd, &ctx.lifetime);
-            check("xessVKExecute", unsafe {
-                (api.execute)(handle, pengvin_gpu::vk::tape::driver(cmd), &exec)
-            })
+            let run = |cmd| check("xessVKExecute", unsafe { (api.execute)(handle, cmd, &exec) });
+            let driver = pengvin_gpu::vk::tape::driver(cmd);
+            if !own {
+                return run(driver);
+            }
+            let lease = xmx::record(VkContext::global().map_err(|e| e.to_string())?, driver, run)?;
+            pengvin_gpu::external::hold_kernels(cmd, lease);
+            Ok(())
         },
         |cmd, depth, motion| super::prepare_generation(d, ctx.flags, reset, cmd, depth, motion),
     )?;
@@ -392,6 +444,10 @@ fn dispatch(
     }
     if ctx.frames == 0 {
         tracing::info!(render=?d.render_size,output=?ctx.output,"XeSS: first xessVKExecute on the title command buffer");
+        if ctx.matrix {
+            let [_, runs] = thunk::used();
+            tracing::info!(runs, own, "XeSS: kernels recorded for the matrix unit (XMX)");
+        }
     }
     ctx.frames += 1;
     Ok(())

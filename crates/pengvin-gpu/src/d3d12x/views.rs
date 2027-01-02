@@ -5,6 +5,8 @@ use crate::vk::ffi::{
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
     VK_IMAGE_USAGE_STORAGE_BIT,
 };
+#[cfg(feature = "frame-work")]
+use crate::d3d12x::list::witness::buffers;
 use crate::d3d12x::textures::{self, ImageViewKey};
 use crate::object::This;
 use crate::resource::{self, ResourceDesc};
@@ -403,12 +405,7 @@ fn write_sampler_from_desc(parse: impl FnOnce(bool) -> SamplerDesc, handle: u64)
     let indexed =
         backend.is_some_and(|vk| matches!(vk.descriptors, descriptors::DescriptorBackend::Indexed(_)));
     let desc = parse(indexed);
-    let fallback = descriptors::encode_gfx10_ssharp(&desc);
-    let ssharp = match backend {
-        Some(vk) => vk.descriptors.sampler_slot(&desc, fallback).1,
-        None => fallback,
-    };
-    slot::write_slot16(handle, ssharp);
+    descriptors::world_samplers::write(handle, Some(&desc));
 }
 
 #[repr(C)]
@@ -556,6 +553,8 @@ fn write_rtv_dsv(tag: u32, r: This, desc: *const [u32; 6], handle: u64) {
 }
 
 pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    #[cfg(feature = "frame-work")]
+    buffers::viewed(handle, std::ptr::null(), None, false);
     match read_words(desc) {
         Some([lo, hi, size, _]) => {
             let va = u64::from(lo) | (u64::from(hi) << 32);
@@ -583,6 +582,8 @@ pub(crate) extern "win64" fn create_srv(
     handle: u64,
 ) {
     let view = read_words(desc);
+    #[cfg(feature = "frame-work")]
+    buffers::viewed(handle, r, view.as_ref(), false);
     if let Some(info) = descriptors::encode_structure_view(view.as_ref()) {
         slot::publish_buffer_slot(handle, Some(&info));
         return;
@@ -601,11 +602,14 @@ pub(crate) extern "win64" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let view = read_words(desc);
+    #[cfg(feature = "frame-work")]
+    buffers::viewed(handle, r, view.as_ref(), true);
     let Some(resource) = resource::made(r) else {
         slot::publish_null_slot(handle);
         return;
     };
-    write_resource_view(handle, &resource, read_words(desc).as_ref(), true);
+    write_resource_view(handle, &resource, view.as_ref(), true);
 }
 
 pub(super) fn placed_parts(r: &[u32; 14], d: &[u32; 16]) -> (u64, ResourceDesc, [u32; 10]) {
@@ -669,13 +673,15 @@ fn write_placed_view(
     uav: bool,
 ) {
     use crate::d3d12x::streamed;
+    #[cfg(feature = "frame-work")]
+    buffers::viewed(at, std::ptr::null(), None, uav);
     let (Some(resource), Some(desc)) = (read_words(resource_ptr), read_words(desc_ptr)) else {
         slot::publish_null_slot(at);
         return;
     };
     match placed(&resource, &desc, uav) {
         Placed::Address(va, res, view) => {
-            let placed = resource::Made { address: va, desc: res, texture: None };
+            let placed = resource::Made { address: va, desc: res, texture: None, upload: false };
             write_resource_view(at, &placed, Some(&view), uav);
         }
         Placed::Handle(view) => {
@@ -720,7 +726,7 @@ pub(crate) extern "win64" fn create_dsv(
 pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     match read_words(desc) {
         Some(w) => write_sampler_from_desc(|_| parse_d3d12_sampler(&w), handle),
-        None => slot::write_slot16(handle, [0; 4]),
+        None => descriptors::world_samplers::write(handle, None),
     }
 }
 
@@ -787,7 +793,7 @@ mod plane_slice_tests {
 pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     match read_words(desc) {
         Some(w) => write_sampler_from_desc(|indexed| parse_sampler_x(&w, indexed), handle),
-        None => slot::write_slot16(handle, [0; 4]),
+        None => descriptors::world_samplers::write(handle, None),
     }
 }
 

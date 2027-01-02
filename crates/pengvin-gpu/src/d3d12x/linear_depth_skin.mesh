@@ -1,0 +1,447 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_null_initializer : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#include "nvk.glsl"
+
+spirv_instruction(set = "RADV.alu", id = 1) float sine(float turns);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine(float turns);
+spirv_instruction(set = "RADV.alu", id = 8) uint saturateToUint(float n);
+layout(constant_id = 0) const uint gatherSamp = 0u;
+
+layout(push_constant, std430) uniform Inputs { uint p[64]; } root;
+out gl_MeshPerVertexEXT { vec4 gl_Position; } gl_MeshVerticesEXT[];
+
+#include "meshlet_nvk.glsl"
+
+// The translated pixel stages declare a vec4 at each input location.
+layout(location = 0) out vec4 param0[];
+#ifdef PENGVIN_ALPHA_CLIP
+layout(location = 1) out vec4 param1[];
+#endif
+
+const uint sceneTable = 8u, modelTable = 9u, uniformTable = 10u, streamsLow = 11u, streamsHigh = 12u, drawMode = 13u,
+           resourceHeap = 15u;
+
+#define table(slot, offset) bytesOf(tableRow(root.p[slot], offset), 4u)
+#define tableRows(slot, offset) bytesOf(tableRow(root.p[slot], offset), 16u)
+#define tableUniforms(slot, offset) constantsOf(tableRow(root.p[slot], offset))
+#define rowOf(b, offset, at) uintBitsToFloat(load4(b, offset, at, 16u))
+#define uniformRow(c, at) uintBitsToFloat(constantRow(c, at))
+#define streamRow(c, at) uintBitsToFloat(card4(c, at, 4u))
+
+const uint DRAW = 0x20u, HEADER = 0x40u, NOW = 0x60u, MESH = 0x80u, VIEW = 0xa0u,
+           NOW_BONE = 0xc0u, LISTED = 0xe0u, HIDDEN = 0x100u, PROJECTION = 0x160u, CAMERA = 0x180u;
+
+const float BYTE = uintBitsToFloat(0x3b808081u);
+
+float byteOf(uint word, int k) {
+    precise float v = BYTE * float(bitfieldExtract(word, 8 * k, 8));
+    return v;
+}
+
+float lengthSquared(vec3 v) {
+    precise float m = fma(v.z, v.z, fma(v.y, v.y, v.x * v.x));
+    return m;
+}
+
+
+vec3 turned(vec3 x, vec3 y, vec3 z, vec3 v) {
+    precise vec3 r = fma(z, v.zzz, fma(y, v.yyy, x * v.x));
+    return r;
+}
+
+struct Frame { vec3 x, y, z, at; };
+
+// Places are kept to 32 units, and the camera's own tile is a whole number of those.
+vec3 fromCamera(vec3 place, vec4 camera) {
+    int tile = floatBitsToInt(camera.w);
+    vec2 middle = vec2(bitfieldExtract(tile, 0, 16), bitfieldExtract(tile, 16, 16));
+    precise vec2 cell = trunc(place.xy * uintBitsToFloat(0x3d000000u));
+    precise vec2 near = fma(vec2(32.0), cell - middle, fma(vec2(-32.0), cell, place.xy - camera.xy));
+    precise float height = place.z - camera.z;
+    return vec3(near, height);
+}
+
+uint streamAt(uint how, uint index) {
+    return (how >> 7 & 0x1fffffcu) + (how >> 3 & 60u) * index;
+}
+
+vec3 position(Bytes data, Card head, uint index) {
+    uvec2 v = load2(data, streamAt(card1(head, 0u), index), 0u, 4u);
+    vec4 bias = streamRow(head, 0x60u);
+    vec3 whole = vec3(v.x >> 8, v.y << 8 & 0xffff00u | v.x & 0xffu, v.y >> 16);
+    precise vec3 p = whole * streamRow(head, 0x70u).xyz + bias.xyz;
+    uint axis = floatBitsToUint(bias.w);
+    return axis == 0u ? p.zyx : axis == 1u ? p.yzx : p;
+}
+
+// What an octahedron's face unfolds to, before it has a length of one.
+vec3 unfolded(vec2 v) {
+    precise float z = 1.0 - abs(v.x) - abs(v.y);
+    float fold = clamp(-z, 0.0, 1.0);
+    precise vec2 xy = mix(vec2(fold), vec2(-fold), greaterThanEqual(v, vec2(0.0))) + v;
+    return vec3(xy, z);
+}
+
+vec3 unit(vec3 v) {
+    precise vec3 r = v * inversesqrt(lengthSquared(v));
+    return r;
+}
+
+vec3 normalOf(uint code) {
+    bool fine = int(code) < 0;
+    vec2 whole = fine ? vec2(bitfieldExtract(code, 0, 10), bitfieldExtract(code, 10, 10))
+                      : vec2(bitfieldExtract(code, 0, 8), bitfieldExtract(code, 8, 8));
+    precise vec2 v = vec2(uintBitsToFloat(fine ? 0x3b002008u : 0x3c008081u)) * whole - 1.0;
+    return unit(unfolded(v));
+}
+
+vec3 tangentOf(uint code, vec3 n) {
+    if (int(code) < 0) {
+        // An angle around the normal.
+        precise float turns = (uintBitsToFloat(0x3bc9422cu) * float(bitfieldExtract(code, 20, 10)) + uintBitsToFloat(0xc0490fdbu)) * uintBitsToFloat(0x3e22f983u);
+        float s = sine(turns), c = cosine(turns), side = n.z >= 0.0 ? 1.0 : -1.0;
+        precise float over = recip(side + n.z), across = side * n.x, y = n.y * over, both = y * n.x;
+        precise vec3 a = vec3((over * n.x) * across - 1.0, side * both, across);
+        precise vec3 b = vec3(both, y * n.y - side, n.y);
+        precise vec3 t = a * c - s * b;
+        return t;
+    }
+    vec2 whole = vec2(bitfieldExtract(code, 16, 7), bitfieldExtract(code, 23, 7));
+    precise vec2 v = vec2(uintBitsToFloat(0x3c810204u)) * whole - 1.0;
+    return unit(unfolded(v));
+}
+
+vec2 coordinates(Bytes data, Card head, uint index) {
+    uint how = card1(head, 0xcu), offset = streamAt(how, index);
+    bool whole = (how & 15u) == 2u;
+    uint first = load1(data, offset, 0u), second = moduleLoad1(data.base, offset, whole, 4u, 4u, 0u);
+    precise vec2 packed = unpackSnorm2x16(first) * uintBitsToFloat(card1(head, 0x7cu));
+    vec2 v = whole ? uintBitsToFloat(uvec2(first, second)) : packed;
+    return v;
+}
+
+vec4 clipPosition(Constants camera, uint at, vec3 place) {
+    precise vec4 clip = fma(uniformRow(camera, at + 32u), place.zzzz,
+                            fma(uniformRow(camera, at + 16u), place.yyyy, uniformRow(camera, at) * place.x))
+                        + uniformRow(camera, at + 48u);
+    return clip;
+}
+
+#define PENGVIN_WIND_CURVE 0x140u
+#include "world_wind_nvk.glsl"
+
+// A workgroup is either one meshlet or several instances of a small mesh.
+struct Group {
+    Bytes mesh, data;
+    Card streams;
+    uint first, instances, triangleBase, indexBase, meshlets;
+    uint verticesPerInstance, trianglesPerInstance;
+};
+
+struct Meshlet {
+    uint instance, vertices, triangles, firstVertex, firstTriangle;
+};
+
+Meshlet meshletOf(Group g, uint slot) {
+    uint at = g.first + slot;
+    uint instance = g.meshlets == 0u ? 0u : at / g.meshlets;
+    uint which = at - instance * g.meshlets;
+    uvec2 words = load2(g.mesh, 12u + which * 16u, 0u, 4u);
+    return Meshlet(instance, (words.x & 127u) + 1u, bitfieldExtract(words.x, 7, 7) + 1u,
+                   words.x << 2 & 0x10000u | words.y & 0xffffu, words.x << 1 & 0x10000u | words.y >> 16);
+}
+
+uint vertexIndex(Group g, Meshlet meshlet, uint local) {
+    uint address = g.indexBase + ((meshlet.firstVertex + local) << 1);
+    uint pair = load1(g.mesh, address & ~3u, 0u);
+    return bitfieldExtract(pair, int(address & 2u) * 8, 16);
+}
+
+uint instanceId(uint slot) {
+    return load1(table(modelTable, LISTED), slot * 4u, 0u);
+}
+
+bool hidden(uint id) {
+    return (load1(table(modelTable, HIDDEN), (id & 0xffffu) >> 5 << 2, 0u) & (1u << (id & 31u))) != 0u;
+}
+
+Frame frameOf(uint id) {
+    uint offset = (id & 0xffffu) * 64u;
+    Bytes table = tableRows(modelTable, NOW);
+    vec4 x = rowOf(table, offset, 0u), y = rowOf(table, offset, 16u), z = rowOf(table, offset, 32u);
+    vec4 camera = uniformRow(tableUniforms(modelTable, CAMERA), 0xd0u);
+    return Frame(x.xyz, y.xyz, z.xyz, fromCamera(vec3(x.w, y.w, z.w), camera));
+}
+
+struct Bone {
+    vec4 x, y, z;
+};
+
+Bone boneAt(Bytes bones, uint offset) {
+    return Bone(rowOf(bones, offset, 0u), rowOf(bones, offset, 16u), rowOf(bones, offset, 32u));
+}
+
+Bone skin(Group g, uint id, uint index) {
+    uint how = card1(g.streams, 0x20u), offset = streamAt(how, index);
+    uvec4 joints;
+    if ((how & 15u) == 5u) {
+        uint packed = load1(g.data, offset, 0u);
+        joints = (uvec4(packed) >> uvec4(0u, 8u, 16u, 24u)) & 255u;
+    } else {
+        joints = load4(g.data, offset, 0u, 4u);
+    }
+    vec4 weight = unpackUnorm4x8(load1(g.data, streamAt(card1(g.streams, 0x18u), index), 0u));
+    uint first = load1(table(modelTable, NOW_BONE), (id & 0xffffu) * 4u, 0u);
+    if (first == ~0u) first = load1(table(modelTable, DRAW), 0x30u, 0u);
+    Bytes bones = tableRows(sceneTable, 0xa0u);
+    Bone base = boneAt(bones, (first + (joints.x & 0xfffu)) * 48u);
+    precise vec4 x = base.x * weight.x, y = base.y * weight.x, z = base.z * weight.x;
+    // Only the nonzero prefix of the weights contributes.
+    for (uint i = 1u; i < 4u && weight[i] != 0.0; i++) {
+        Bone one = boneAt(bones, (first + (joints[i] & 0xfffu)) * 48u);
+        x += one.x * weight[i];
+        y += one.y * weight[i];
+        z += one.z * weight[i];
+    }
+    return Bone(x, y, z);
+}
+
+vec3 skinDirection(Bone bone, vec3 value) {
+    precise vec3 r = fma(vec3(bone.x.z, bone.y.z, bone.z.z), value.zzz,
+                         fma(vec3(bone.x.y, bone.y.y, bone.z.y), value.yyy,
+                             vec3(bone.x.x, bone.y.x, bone.z.x) * value.x));
+    return r;
+}
+
+vec3 skinPosition(Bone bone, vec3 value) {
+    precise vec3 p = skinDirection(bone, value) + vec3(bone.x.w, bone.y.w, bone.z.w);
+    return p;
+}
+
+// Wind is uniform within an instance. The branches and leaf motion still depend on the vertex.
+struct Wind {
+    Phase phase;
+    Sway sway;
+    float flutter;
+    bool enabled;
+};
+
+// Phase and flutter, near wind, and far wind for each of up to 128 instances.
+shared vec4 windCache[384];
+
+Wind windOf(Frame frame, uint at, Boughs boughs) {
+    Bytes header = table(modelTable, HEADER);
+    uvec2 how = load2(header, 0x24u, 0u, 4u);
+    uint tint = load1(tableRows(modelTable, NOW), at, 60u);
+    Wind disabled = {};
+    float enabled = uintBitsToFloat(constant1(tableUniforms(modelTable, PROJECTION), 0x1a4u));
+    if (enabled < 0.0 || uintBitsToFloat(load1(header, 0u, 0u)) != 0.0 || (how.x != 0u && (tint & 0xff0000u) != 0u)) return disabled;
+
+    uint object = load1(table(sceneTable, 0xb20u), load1(header, 0x14u, 0u) * 48u, 36u) & 0xffffu;
+    Bytes kinds = table(sceneTable, 0x320u);
+    uint kind = object * 0x4cu;
+    if ((load1(kinds, kind, 0x48u) & 1u) != 0u) return disabled;
+
+    uint seed = load1(header, 0x2cu, 0u);
+    if (how.x != 0u) {
+        seed = floatBitsToUint(byteOf(tint, 3));
+    } else if ((how.y & 1u) == 0u) {
+        Bytes now = tableRows(modelTable, NOW);
+        precise vec3 world = uintBitsToFloat(uvec3(load1(now, at, 12u), load1(now, at, 28u), load1(now, at, 44u)));
+        precise ivec3 cell = ivec3(10.0 * world);
+        uvec3 part = uvec3(cell) * 0x915f77f5u;
+        uint a = part.z + STIR_MORE, b = part.y + STIR_MORE, c = b * a + STIR_MORE + part.x, d = c * a + b, e = c * d + a;
+        seed = (d >> 16 ^ d) * (e >> 16 ^ e) + (c >> 16 ^ c);
+    }
+
+    Constants material = tableUniforms(uniformTable, 0u);
+    float shelter = uintBitsToFloat(constant1(material, 0x48u));
+    precise float fade = uintBitsToFloat(load1(table(sceneTable, 0x640u), 0x7f0u, 0u))
+                       * uintBitsToFloat(load1(kinds, kind, 0x34u));
+    float close = 1.0;
+    if (fade > 0.0) {
+        vec3 view = uintBitsToFloat(constantRow(tableUniforms(modelTable, VIEW), 0x50u)).yzw;
+        precise vec3 from = frame.at - view;
+        precise float past = (magnitude(false, from) - fade) * uintBitsToFloat(load1(kinds, kind, 0x3cu));
+        close = 1.0 - sample1(DIM_1D | AT_BASE, boughs.curve, boughs.curveState, 1.0 - unit01(past)).z;
+    }
+
+    vec3 eye = uniformRow(tableUniforms(modelTable, CAMERA), 0xc0u).xyz;
+    precise vec2 tile = frame.at.xy - eye.xy;
+    float stands = standing(tile);
+    float height = unpackHalf2x16(load1(boughs.rows, (boughs.count - 1u) * BOUGH, 0u)).y;
+    Card wind = cardOf(tableRow(root.p[sceneTable], 0x380u), 8u);
+    vec3 near = vec3(0.0), far = vec3(0.0);
+    float flutter = 0.0;
+    for (uint k = 0u; k < 2u; ++k) {
+        if (k == 1u && !(close < 1.0)) break;
+        precise float h = k == 0u ? 0.8 * height : height;
+        precise vec3 place = (h * frame.z + frame.at) - eye;
+        precise vec3 blow = wind1(0x118u) * windAt(wind, false, place, shelter, false);
+        vec3 axes = ownAxes(frame.x, frame.y, frame.z, blow, false);
+        if (k == 0u) {
+            near = axes;
+            vec2 range = uintBitsToFloat(constant2(material, 0x50u));
+            precise float at = (magnitude(false, blow) - range.x) * recip(range.y - range.x);
+            precise float stir = sample1(DIM_1D | AT_BASE, boughs.curve, boughs.curveState, unit01(at)).y * close;
+            flutter = unit01(stir);
+        } else {
+            far = axes;
+        }
+    }
+    return Wind(phaseOf(seed), Sway(near, far, close, stands), flutter, true);
+}
+
+void prepareWind(Group group, Boughs boughs) {
+    EACH_32(at, group.instances) {
+        if (at >= group.instances) continue;
+        uint id = instanceId(meshletOf(group, at).instance);
+        Wind wind = windOf(frameOf(id), (id & 0xffffu) * 64u, boughs);
+        windCache[at] = vec4(wind.phase.from, uintBitsToFloat(wind.phase.seed), wind.enabled ? wind.flutter : -1.0);
+        if (wind.enabled) {
+            windCache[128u + at] = vec4(wind.sway.near, wind.sway.close);
+            windCache[256u + at] = vec4(wind.sway.far, wind.sway.stands);
+        }
+    }
+    barrier();
+}
+
+uvec3 leafNoise(uvec3 seed) {
+    uvec3 abc = uvec3(STIR) * (seed & 0xffffffu) + STIR_MORE;
+    uint d = mad24(abc.y, abc.z, abc.x), e = mad24(d, abc.z, abc.y), f = mad24(d, e, abc.z);
+    uint g = d >> 12 ^ d, h = e >> 12 ^ e, i = f >> 12 ^ f;
+    uint x = mad24(h, i, g) & 0xffffffu, y = mad24(x, i, h) & 0xffffffu, z = mad24(x, y, i) & 0xffffffu;
+    return uvec3(x, y, z);
+}
+
+vec3 deform(Group group, uint own, uint vertex, vec3 local, Bone bone, Boughs boughs) {
+    vec4 cached = windCache[own];
+    if (cached.w < 0.0) return vec3(0.0);
+    vec4 near = windCache[128u + own], far = windCache[256u + own];
+    Sway sway = Sway(near.xyz, far.xyz, near.w, far.w);
+    Phase phase = Phase(cached.xy, floatBitsToUint(cached.z));
+
+    uint how = card1(group.streams, 4u), at = streamAt(how, vertex);
+    vec3 color = (how & 15u) == 6u ? unpackUnorm4x8(load1(group.data, at, 0u)).xyz
+                                  : uintBitsToFloat(load3(group.data, at, 0u, 4u));
+    precise float which = 255.0 * color.x + 0.5;
+    precise vec3 moved = swayed(sway, phase, boughs, saturateToUint(which), local, false);
+
+    const float UNIT24 = uintBitsToFloat(0x33800000u);
+    uvec3 seed = leafNoise(uvec3(floatBitsToUint(UNIT24 * phase.from), floatBitsToUint(color.y)));
+    precise vec2 from = UNIT24 * vec2(seed.xy);
+    precise vec2 line = vec2(leafNoise(seed).xy) * uintBitsToFloat(0x34000000u) - 1.0;
+    precise vec2 way = line * inversesqrt(fma(line.y, line.y, line.x * line.x));
+    Constants material = tableUniforms(uniformTable, 0u);
+    vec2 rates = uintBitsToFloat(constant2(material, 0x58u));
+    vec4 sizes = uniformRow(material, 0x60u);
+    vec3 vertical = uniformRow(material, 0x70u).xyz;
+    precise float turns = vertical.z * color.z + boughs.turnsNear;
+    precise vec2 speed = 0.01 * rates * turns;
+    precise vec2 a = speed.x * way + from;
+    precise vec2 b = speed.y * way + from;
+    vec3 first = sampleBase2(boughs.noise, boughs.noiseState, a).xyz;
+    vec3 second = sampleBase2(boughs.noise, boughs.noiseState, b).xyz;
+    precise vec3 waves = cached.w * (2.0 * (second - first)) + fma(vec3(2.0), first, vec3(-1.0));
+    vec3 low = vec3(sizes.xz, vertical.x), high = vec3(sizes.yw, vertical.y);
+    precise vec3 amplitude = (0.01 * color.z) * waves * (low + cached.w * (high - low));
+
+    uint code = load1(group.data, streamAt(card1(group.streams, 8u), vertex), 0u);
+    vec3 normal = normalOf(code);
+    // The title skins the normal. Leaf motion uses the tangent decoded from the vertex.
+    vec3 n = skinDirection(bone, normal), t = tangentOf(code, normal);
+    precise vec3 side = (t.yzx * n.zxy - t.zxy * n.yzx) * ((code & 0x40000000u) != 0u ? -1.0 : 1.0);
+    precise vec3 result = ((side * amplitude.y + moved) + t * amplitude.x) + n * amplitude.z;
+    return result;
+}
+
+vec3 projectionPosition(vec3 p, vec4 camera, vec3 origin) {
+    int tile = floatBitsToInt(camera.w);
+    vec2 tileXY = vec2(bitfieldExtract(tile, 0, 16), bitfieldExtract(tile, 16, 16));
+    precise vec2 cells = trunc(origin.xy * uintBitsToFloat(0x3d000000u));
+    precise vec2 local = fma(vec2(-32.0), cells - tileXY, fma(vec2(32.0), cells, (p.xy + camera.xy) - origin.xy));
+    precise float z = p.z - (origin.z - camera.z);
+    return vec3(local, z);
+}
+
+void vertices(Group g, uint count, Boughs boughs) {
+    Constants projection = tableUniforms(modelTable, PROJECTION);
+    vec4 camera = uniformRow(tableUniforms(modelTable, CAMERA), 0xd0u);
+    // The depth projection is relative to a different origin than the wind camera.
+    vec3 origin = uniformRow(projection, 0x190u).xyz;
+    EACH_32(at, count) {
+        if (at >= count) continue;
+        uint group = g.instances == 1u ? 0u : at / g.verticesPerInstance;
+        Meshlet meshlet = meshletOf(g, group);
+        uint index = vertexIndex(g, meshlet, at - group * meshlet.vertices);
+        uint id = instanceId(meshlet.instance);
+        Frame frame = frameOf(id);
+        vec3 local = position(g.data, g.streams, index);
+        Bone bone = skin(g, id, index);
+        precise vec3 moved = skinPosition(bone, local);
+        moved += deform(g, group, index, local, bone, boughs);
+        precise vec3 p = fma(frame.z, moved.zzz, fma(frame.y, moved.yyy, frame.x * moved.x)) + frame.at;
+        p = projectionPosition(p, camera, origin);
+        gl_MeshVerticesEXT[at].gl_Position = hidden(id) ? vec4(0.0, 0.0, 0.0, 1.0) : clipPosition(projection, 0x1d0u, p);
+#ifdef PENGVIN_ALPHA_CLIP
+        vec2 uv = coordinates(g.data, g.streams, index);
+        param0[at] = vec4(p, uv.x);
+        param1[at] = vec4(uv.y, 0.0, 0.0, 0.0);
+#else
+        param0[at] = vec4(p, 0.0);
+#endif
+    }
+}
+
+void main() {
+    Group g;
+    g.mesh = table(modelTable, MESH);
+    uvec2 header = load2(g.mesh, 0u, 0u, 4u);
+    g.meshlets = header.x & 0x1ffffu;
+    g.triangleBase = g.meshlets * 16u + 12u;
+    g.indexBase = g.triangleBase + (header.y << 2);
+    g.data = Bytes(packUint2x32(uvec2(root.p[streamsLow] & ~3u, root.p[streamsHigh] & 0xffffu)), ~0u);
+    g.streams = Card(packUint2x32(uvec2(root.p[streamsLow] & ~63u, root.p[streamsHigh] & 0xffffu)), root.p[streamsLow] & 60u, 4096u);
+
+    uint mode = root.p[drawMode];
+    uint shift = mode >> 29;
+    g.first = (meshGroup & 0x1ffffffu) << shift;
+    Meshlet meshlet = meshletOf(g, 0u);
+    g.instances = 1u;
+    g.verticesPerInstance = meshlet.vertices;
+    g.trianglesPerInstance = meshlet.triangles;
+    if (shift != 0u) {
+        uint first = load1(g.mesh, 12u, 0u);
+        g.verticesPerInstance = (first & 127u) + 1u;
+        g.trianglesPerInstance = bitfieldExtract(first, 7, 7) + 1u;
+        uint total = load1(table(sceneTable, 0xac0u), (mode & 0x7ffffffu) << 2, 0u) >> 15;
+        total = (mode & 0x8000000u) != 0u ? total : 0u;
+        g.instances = min(total - min(g.first, total), 1u << shift);
+    }
+    uint count = min(meshlet.vertices * g.instances, 128u), triangles = min(meshlet.triangles * g.instances, 128u);
+    if (min(count, triangles) == 0u) {
+        SetMeshOutputsEXT(0u, 0u);
+        return;
+    }
+    SetMeshOutputsEXT(count, triangles);
+
+    Boughs boughs = boughsOf(false);
+    prepareWind(g, boughs);
+    vertices(g, count, boughs);
+    EACH_32(at, triangles) {
+        if (at >= triangles) continue;
+        uint group = g.instances == 1u ? 0u : at / g.trianglesPerInstance;
+        // The shipped shader chooses the meshlet with the vertex divisor, even in the triangle path.
+        uint vertexGroup = g.instances == 1u ? 0u : at / g.verticesPerInstance;
+        Meshlet own = meshletOf(g, vertexGroup);
+        uint packed = load1(g.mesh, g.triangleBase + (own.firstTriangle + at - group * own.triangles) * 4u, 0u);
+        uvec3 corner = uvec3(packed & 127u, bitfieldExtract(packed, 7, 7), bitfieldExtract(packed, 14, 7));
+        gl_PrimitiveTriangleIndicesEXT[at] = min(corner + own.vertices * group, uvec3(count - 1u));
+    }
+}

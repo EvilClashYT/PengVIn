@@ -17,7 +17,8 @@ pub struct View {
 impl View {
     fn of(img: &NativeImage, usage: u32) -> Result<Self, String> {
         let d = &img.desc;
-        if d.mip_levels != 1
+        if d.image_type != VK_IMAGE_TYPE_2D
+            || d.mip_levels != 1
             || d.array_layers != 1
             || d.samples != 1
             || img.effective_usage & usage == 0
@@ -52,6 +53,11 @@ impl View {
     }
 }
 
+/// Whether the title records `list` for the card's graphics queue.
+pub fn on_graphics_queue(list: *const c_void) -> bool {
+    list::on_graphics_queue(list.cast::<crate::object::Object>() as This)
+}
+
 fn transition(
     ctx: &VkContext,
     cmd: VkCommandBuffer,
@@ -78,9 +84,11 @@ pub fn record(
     list: *const c_void,
     [color, motion, depth, output]: [*const c_void; 4],
     exposure: *const c_void,
+    projection: camera::Projection,
     run: impl FnOnce(VkCommandBuffer, [View; 3], View) -> Result<(), String>,
     prepare: impl FnOnce(VkCommandBuffer, &Image, &Image),
 ) -> Result<(), String> {
+    drop_unused();
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
     let (_, c, color) = texture(color)?;
     let (_, m, motion) = texture(motion)?;
@@ -98,7 +106,10 @@ pub fn record(
         ));
     }
     let exposure = (!exposure.is_null()).then(|| texture(exposure)).transpose()?.map(|(_, _, image)| image);
-    let lights = steady::Lights::of(&color, exposure.as_ref(), false);
+    let graphics = list::on_graphics_queue(list.cast::<crate::object::Object>() as This);
+    let lights = steady::Lights::of(
+        graphics, crate::upscaler::Provider::Xess, &color, exposure.as_ref(), &depth, m.image, &projection,
+    );
     let color = lights.as_ref().map_or(color, |lights| lights.steadied.clone());
     let inputs = [
         View::of(&color, VK_IMAGE_USAGE_SAMPLED_BIT)?,
@@ -125,7 +136,7 @@ pub fn record(
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
     let provider = crate::upscaler::Provider::Xess as u32;
     list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
-        if let Some(lights) = &lights {
+        if let Some(mut lights) = lights {
             lights.record(cmd)?;
         }
         sync::hold(cmd, (color, motion, depth, destination, out.clone()));
@@ -147,7 +158,7 @@ pub fn record(
         result?;
         if out.image != dest.image {
             match &packed {
-                Some(packed) => e5b9::record(cmd, &out, packed)?,
+                Some(packed) => e5b9::record(cmd, &out, packed, None)?,
                 None => blit(cmd, &handle(&out), &dest),
             }
         }

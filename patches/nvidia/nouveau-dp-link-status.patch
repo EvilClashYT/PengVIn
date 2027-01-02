@@ -1,0 +1,642 @@
+drm/nouveau/dp: try again when a mode doesn't come up
+Author: Venican
+
+A mode set still succeeds if the DisplayPort link can't be trained, and the
+screen stays black until the monitor is replugged. Set the mode again at once,
+then after 1, 2, 4 and 8 seconds. Do the same if the two heads of a mode can't
+be merged.
+
+If that doesn't help, stop offering modes with two heads, then modes with DSC,
+until the monitor has been unplugged for ten seconds. A monitor that only drops
+out for a moment doesn't count as unplugged, or this could go on forever.
+
+The driver sets the mode by itself, as not every desktop looks at the
+link-status property. GNOME doesn't. The property is only set to BAD if the mode
+is no longer offered, so that the desktop picks another one.
+
+A monitor can also lose the link later. The driver never notices, as
+nouveau_dp_link_check() doesn't look at the link: connectors are made before
+their encoders, so the pointer it uses is never set. It also misses a monitor
+that was unplugged and back before it checked. In both cases nothing has changed
+for userspace, so the screen stays black. Read the link status when there's an
+event, and set the mode again if the monitor says that it has no link, and still
+does 200 ms later. Do that too if it was unplugged and is back, but give the
+desktop two seconds to set a mode first. After three times, only try once a
+minute, until there have been two minutes without this.
+
+Some monitors don't tell everything they can do while they wake up. Send a
+hotplug event if that changes later.
+
+The mode worked, so don't rule any out if the monitor doesn't come back. It may
+just be switched off. If it offers less once it's back, the desktop can still
+end up with another mode.
+
+If the modes can't be restored after sleep, every screen is off. Set the
+property to BAD there too, and send a hotplug event.
+
+If the firmware doesn't answer at all, link training and AUX transfers used the
+missing reply and crashed. They fail now. And when the module is unloaded, wait
+for the work of a monitor's interrupt, which uses the encoder.
+
+Seen with an MSI MPG321UX, which sometimes can't be trained right after the
+driver loads. Made on top of nouveau-dp-dual.patch.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index b32eb488f1d7..97e24afb56c8 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -1844,7 +1844,7 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	struct nouveau_backlight *backlight;
+ #endif
+ 	struct nvbios *bios = &drm->vbios;
+-	bool lvds_dual = false, lvds_8bpc = false, hda = false;
++	bool lvds_dual = false, lvds_8bpc = false, hda = false, trained;
+ 	u8 proto = NV507D_SOR_SET_CONTROL_PROTOCOL_CUSTOM;
+ 	u8 depth = NV837D_SOR_SET_CONTROL_PIXEL_DEPTH_DEFAULT;
+ 
+@@ -1858,6 +1858,9 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	    nv_connector->base.display_info.has_audio)
+ 		hda = true;
+ 
++	if (nv_encoder->dcb->type == DCB_OUTPUT_DP)
++		WRITE_ONCE(nv_encoder->dp.link_up, false);
++
+ 	/* Two heads can't send anything without two SORs, so leave the output off. */
+ 	if (!nvif_outp_acquired(outp) && nvif_outp_acquire_sor(outp, hda) && nv50_head_dual(asyh))
+ 		return;
+@@ -1916,7 +1919,9 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	case DCB_OUTPUT_DP:
+ 		if (nv50_head_dual(asyh))
+ 			nv50_sor_dp_flush(nv_encoder, true, 0);
+-		nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc, asyh->dsc.enable ? &asyh->dsc : NULL);
++		trained = nouveau_dp_train(nv_encoder, false, mode->clock,
++					   asyh->or.bpc, asyh->dsc.enable ? &asyh->dsc : NULL);
++		WRITE_ONCE(nv_encoder->dp.link_up, trained);
+ 		if (asyh->dsc.enable) {
+ 			NV_INFO(drm, "%s: DSC %dx%d@%d kHz, %d bpc to %d bpp, %d slices of %d lines, %d head(s)\n",
+ 				nv_connector->base.name, mode->hdisplay, mode->vdisplay,
+@@ -1982,6 +1987,9 @@ nv50_sor_destroy(struct drm_encoder *encoder)
+ {
+ 	struct nouveau_encoder *nv_encoder = nouveau_encoder(encoder);
+ 
++	if (nv_encoder->dcb->type == DCB_OUTPUT_DP)
++		cancel_delayed_work_sync(&nv_encoder->dp.link_work);
++
+ 	nv50_mstm_del(&nv_encoder->dp.mstm);
+ 	drm_encoder_cleanup(encoder);
+ 
+@@ -2138,6 +2146,7 @@ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ 		nv_encoder->caps.dsc_dual = nv_encoder->caps.dsc_clock_max &&
+ 					    nv50_disp_pairs_heads(connector->dev);
+ 		mutex_init(&nv_encoder->dp.hpd_irq_lock);
++		INIT_DELAYED_WORK(&nv_encoder->dp.link_work, nouveau_dp_link_work);
+ 
+ 		if (disp->disp->object.oclass < GF110_DISP) {
+ 			/* HW has no support for address-only
+@@ -2544,13 +2553,28 @@ nv50_disp_atomic_commit_dual(struct drm_atomic_commit *state, u32 *interlock)
+ 	}
+ }
+ 
++/* Finish a new mode: merge the heads if it has two, and see if it works. */
+ static void
+-nv50_disp_merge(struct drm_connector_state *conns, struct drm_crtc_state *crtc_state)
++nv50_disp_finish_mode(struct drm_connector_state *conns, struct drm_crtc_state *crtc_state)
+ {
+ 	struct nouveau_encoder *outp = nouveau_encoder(conns->best_encoder);
++	struct nv50_head_atom *asyh = nv50_head_atom(crtc_state);
++	bool up;
+ 
+-	if (outp->outp.or.id2 >= 0)
+-		nv50_head_merge(nv50_head(conns->crtc));
++	/* only set up for SORs */
++	if (outp->base.base.encoder_type == DRM_MODE_ENCODER_DPMST ||
++	    outp->dcb->type != DCB_OUTPUT_DP || !outp->dp.link_work.work.func)
++		return;
++
++	up = READ_ONCE(outp->dp.link_up);
++	if (nv50_head_dual(asyh))
++		up &= outp->outp.or.id2 >= 0 && nv50_head_merge(nv50_head(conns->crtc));
++
++	WRITE_ONCE(outp->dp.link_up, up);
++	if (up)
++		nouveau_dp_link_ok(outp);
++	else
++		nouveau_dp_link_failed(outp, &asyh->dsc);
+ }
+ 
+ static void
+@@ -2775,16 +2799,14 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 			disp->core->func->update(disp->core, interlock, false);
+ 	}
+ 
+-	/* Both halves of a new two-head mode are running, so merge them. */
+ 	for_each_new_connector_in_state(state, connector, new_conns, i) {
+ 		if (!new_conns->crtc || !new_conns->best_encoder)
+ 			continue;
+ 
+ 		new_crtc_state = drm_atomic_get_new_crtc_state(state, new_conns->crtc);
+ 		if (new_crtc_state && new_crtc_state->active &&
+-		    drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+-		    nv50_head_dual(nv50_head_atom(new_crtc_state)))
+-			nv50_disp_merge(new_conns, new_crtc_state);
++		    drm_atomic_crtc_needs_modeset(new_crtc_state))
++			nv50_disp_finish_mode(new_conns, new_crtc_state);
+ 	}
+ 
+ 	if (pairs)
+@@ -3116,8 +3138,22 @@ nv50_display_fini(struct drm_device *dev, bool runtime, bool suspend)
+ 			nv50_mstm_fini(nouveau_encoder(encoder));
+ 	}
+ 
+-	if (!runtime && !drm->headless)
++	if (runtime)
++		return;
++
++	/* first, as it can queue link_work */
++	if (!drm->headless)
+ 		cancel_work_sync(&drm->hpd_work);
++
++	list_for_each_entry(encoder, &dev->mode_config.encoder_list, head) {
++		if (encoder->encoder_type != DRM_MODE_ENCODER_DPMST) {
++			struct nouveau_encoder *outp = nouveau_encoder(encoder);
++
++			/* only set up for SORs */
++			if (outp->dcb->type == DCB_OUTPUT_DP && outp->dp.link_work.work.func)
++				cancel_delayed_work_sync(&outp->dp.link_work);
++		}
++	}
+ }
+ 
+ static inline void
+diff --git a/drivers/gpu/drm/nouveau/nouveau_display.c b/drivers/gpu/drm/nouveau/nouveau_display.c
+index d71dcfc6ee66..c37660dcb927 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_display.c
++++ b/drivers/gpu/drm/nouveau/nouveau_display.c
+@@ -463,13 +463,26 @@ nouveau_display_hpd_work(struct work_struct *work)
+ 			    !!(bits & NVIF_CONN_EVENT_V0_IRQ));
+ 
+ 		if (bits & NVIF_CONN_EVENT_V0_IRQ) {
+-			if (nouveau_dp_link_check(nv_connector))
++			/* This doesn't look at the link: connectors are made before their
++			 * encoders, so nv_connector->dp_encoder is never set.
++			 */
++			if (nouveau_dp_link_check(nv_connector)) {
++				nouveau_dp_link_lost(nv_connector, 200);
+ 				continue;
++			}
+ 		}
+ 
+ 		connector->status = drm_helper_probe_detect(connector, NULL, false);
+-		if (old_epoch_counter == connector->epoch_counter)
++		if (old_epoch_counter == connector->epoch_counter) {
++			/* Userspace isn't told, so it won't set the mode again. */
++			if (connector->status == connector_status_connected)
++				nouveau_dp_link_lost(nv_connector, 200);
+ 			continue;
++		}
++
++		/* Unplugged and back between two looks: it may not set the mode again either. */
++		if (connector->status == connector_status_connected)
++			nouveau_dp_link_lost(nv_connector, 2000);
+ 
+ 		changed++;
+ 		if (!first_changed_connector) {
+@@ -593,6 +606,9 @@ nouveau_display_fini(struct drm_device *dev, bool suspend, bool runtime)
+ 		struct nouveau_connector *conn = nouveau_connector(connector);
+ 		nvif_event_block(&conn->irq);
+ 		nvif_event_block(&conn->hpd);
++		/* It uses the encoder and queues hpd_work, so it has to be done before both go. */
++		if (!runtime)
++			cancel_work_sync(&conn->irq_work);
+ 	}
+ 	drm_connector_list_iter_end(&conn_iter);
+ 
+@@ -782,21 +798,47 @@ nouveau_display_suspend(struct drm_device *dev, bool runtime)
+ 	return 0;
+ }
+ 
++/* A monitor that isn't awake yet can report too little for its mode, which is refused then.
++ * That leaves every screen off, so tell userspace to set the modes again.
++ */
++static void
++nouveau_display_resume_failed(struct drm_device *dev, int ret)
++{
++	struct drm_connector_list_iter iter;
++	struct drm_connector *connector;
++
++	NV_WARN(nouveau_drm(dev), "the modes from before could not be set: %d\n", ret);
++
++	mutex_lock(&dev->mode_config.mutex);
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		if (connector->status != connector_status_disconnected)
++			drm_connector_set_link_status_property(connector, DRM_MODE_LINK_STATUS_BAD);
++	}
++	drm_connector_list_iter_end(&iter);
++	mutex_unlock(&dev->mode_config.mutex);
++
++	drm_kms_helper_hotplug_event(dev);
++}
++
+ void
+ nouveau_display_resume(struct drm_device *dev, bool runtime)
+ {
+ 	struct nouveau_display *disp = nouveau_display(dev);
++	int ret = 0;
+ 
+ 	nouveau_display_init(dev, true, runtime);
+ 
+ 	if (drm_drv_uses_atomic_modeset(dev)) {
+ 		if (disp->suspend) {
+-			drm_atomic_helper_resume(dev, disp->suspend);
++			ret = drm_atomic_helper_resume(dev, disp->suspend);
+ 			disp->suspend = NULL;
+ 		}
+ 	}
+ 
+ 	drm_client_dev_resume(dev);
++	if (ret)
++		nouveau_display_resume_failed(dev, ret);
+ }
+ 
+ int
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index e1b0837c3012..17247cfa2a64 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include <drm/display/drm_dp_helper.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_modeset_lock.h>
++#include <drm/drm_probe_helper.h>
+ 
+ #include "nouveau_drv.h"
+ #include "nouveau_connector.h"
+@@ -153,6 +156,7 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 	memset(dsc, 0, sizeof(*dsc));
+ 
+ 	if (nouveau_dsc == NOUVEAU_DSC_OFF || !outp->dp.dsc.sink ||
++	    outp->dp.dsc.limit == NOUVEAU_DSC_LIMIT_NO_DSC ||
+ 	    (outp->dp.mstm && outp->dp.mstm->is_mst) ||
+ 	    (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
+ 			    DRM_MODE_FLAG_3D_MASK)))
+@@ -160,7 +164,8 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 
+ 	if (outp->caps.dsc_dual && mode->clock > link.head_clock_max) {
+ 		/* each head gets half of every horizontal timing */
+-		if ((mode->hdisplay | mode->hsync_start | mode->hsync_end | mode->htotal) & 1)
++		if (outp->dp.dsc.limit != NOUVEAU_DSC_LIMIT_NONE ||
++		    (mode->hdisplay | mode->hsync_start | mode->hsync_end | mode->htotal) & 1)
+ 			return false;
+ 		/* headc57d_bounds() needs lines both before and after the picture. */
+ 		if (mode->vsync_start <= mode->vdisplay || mode->vtotal <= mode->vsync_start)
+@@ -333,7 +338,8 @@ nouveau_dp_detect(struct nouveau_connector *nv_connector,
+ 	struct nv50_mstm *mstm = nv_encoder->dp.mstm;
+ 	enum drm_connector_status status;
+ 	u8 *dpcd = nv_encoder->dp.dpcd;
+-	int ret = NOUVEAU_DP_NONE, hpd;
++	int ret = NOUVEAU_DP_NONE, hpd, nr, bw;
++	bool dsc;
+ 
+ 	/* eDP ports don't support hotplugging - so there's no point in probing eDP ports unless we
+ 	 * haven't probed them once before.
+@@ -349,6 +355,9 @@ nouveau_dp_detect(struct nouveau_connector *nv_connector,
+ 	drm_dp_dpcd_set_powered(&nv_connector->aux, true);
+ 
+ 	mutex_lock(&nv_encoder->dp.hpd_irq_lock);
++	nr = nv_encoder->dp.link_nr;
++	bw = nv_encoder->dp.link_bw;
++	dsc = nv_encoder->dp.dsc.sink;
+ 	if (mstm) {
+ 		/* If we're not ready to handle MST state changes yet, just
+ 		 * report the last status of the connector. We'll reprobe it
+@@ -413,8 +422,27 @@ out:
+ 	 * and since we don't really have a usecase for that anyway - just disable the aux bus here
+ 	 * if we've decided the connector is disconnected
+ 	 */
+-	if (ret == NOUVEAU_DP_NONE)
++	if (ret == NOUVEAU_DP_NONE) {
+ 		drm_dp_dpcd_set_powered(&nv_connector->aux, false);
++		WRITE_ONCE(nv_encoder->dp.gone, true);
++	} else if (nv_encoder->dp.gone) {
++		/* Forget what failed when a monitor is plugged in, but not if it's one that
++		 * drops out for a moment because of the mode. That would never end.
++		 */
++		WRITE_ONCE(nv_encoder->dp.gone, false);
++		if (time_after(jiffies, nv_encoder->dp.link_failed + 10 * HZ)) {
++			nv_encoder->dp.link_fails = 0;
++			nv_encoder->dp.link_lost = false;
++			nv_encoder->dp.dsc.limit = NOUVEAU_DSC_LIMIT_NONE;
++		}
++	} else if (ret == NOUVEAU_DP_SST && nr &&
++		   (nr != nv_encoder->dp.link_nr || bw != nv_encoder->dp.link_bw ||
++		    dsc != nv_encoder->dp.dsc.sink)) {
++		/* Some don't tell everything while they wake up. There are other modes now,
++		 * so this is a change that userspace has to know about.
++		 */
++		connector->epoch_counter++;
++	}
+ 
+ 	mutex_unlock(&nv_encoder->dp.hpd_irq_lock);
+ 	return ret;
+@@ -640,6 +668,224 @@ done:
+ 	return ret;
+ }
+ 
++/* The mode works, or it's off, so the next one gets all its attempts again. */
++void
++nouveau_dp_link_ok(struct nouveau_encoder *outp)
++{
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	outp->dp.link_fails = 0;
++	outp->dp.link_lost = false;
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++}
++
++/* Set the mode again. It's an error if that's no longer possible, as it may be one that
++ * nouveau_dp_link_failed() has given up on. If there's nothing to do, *reset is false.
++ */
++static int
++nouveau_dp_link_reset(struct nouveau_encoder *outp, bool *reset)
++{
++	struct drm_connector *connector = &outp->conn->base;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_connector_state *conns;
++	struct drm_crtc *crtc;
++	int ret;
++
++	DRM_MODESET_LOCK_ALL_BEGIN(connector->dev, ctx, 0, ret);
++	conns = connector->state;
++	crtc = conns->crtc;
++	*reset = false;
++	if (!crtc || !crtc->state->active || conns->best_encoder != &outp->base.base) {
++		/* It's off by now, or HDMI. */
++		nouveau_dp_link_ok(outp);
++	} else if (nv50_dp_mode_valid(outp, &crtc->state->adjusted_mode, NULL) != MODE_OK) {
++		ret = -EINVAL;
++	} else {
++		/* One from userspace may not be done yet, and that's no retry. If it came
++		 * up, leave it alone. If it didn't, there will be another attempt.
++		 */
++		drm_crtc_commit_wait(crtc->state->commit);
++		if (READ_ONCE(outp->dp.link_fails) && !delayed_work_pending(&outp->dp.link_work)) {
++			WRITE_ONCE(outp->dp.link_retry, true);
++			ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
++			WRITE_ONCE(outp->dp.link_retry, false);
++			*reset = true;
++		}
++	}
++	DRM_MODESET_LOCK_ALL_END(connector->dev, ctx, ret);
++
++	return ret;
++}
++
++/* What the monitor says about the link: 1 if it's down, 0 if it's fine or the screen is off. */
++static int
++nouveau_dp_link_down(struct nouveau_encoder *outp)
++{
++	u8 link_status[DP_LINK_STATUS_SIZE];
++	int ret;
++
++	lockdep_assert_held(&outp->dp.hpd_irq_lock);
++
++	if (!outp->dp.lt.nr || outp->dp.lt.mst)
++		return 0;
++
++	ret = drm_dp_dpcd_read_phy_link_status(&outp->conn->aux, DP_PHY_DPRX, link_status);
++	if (ret < 0)
++		return ret;
++
++	return !drm_dp_channel_eq_ok(link_status, outp->dp.lt.nr);
++}
++
++/* How often to try a mode before giving up on it. */
++static int
++nouveau_dp_link_tries(struct nouveau_encoder *outp)
++{
++	return outp->dp.dsc.limit ? 2 : 5;
++}
++
++/* Try again. Not every desktop looks at the link status, so that's only for when it has
++ * to pick another mode. Those that don't look see that this one is no longer there.
++ */
++void
++nouveau_dp_link_work(struct work_struct *work)
++{
++	struct nouveau_encoder *outp = container_of(to_delayed_work(work), typeof(*outp),
++						    dp.link_work);
++	struct drm_connector *connector = &outp->conn->base;
++	struct drm_device *dev = connector->dev;
++	bool reset;
++	int ret;
++
++	mutex_lock(&dev->mode_config.mutex);
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	/* nouveau_dp_link_lost() was wrong, or the screen is off by now. */
++	if (READ_ONCE(outp->dp.link_up) && !nouveau_dp_link_down(outp)) {
++		outp->dp.link_fails = 0;
++		outp->dp.link_lost = false;
++	}
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++	/* It came up in the meantime, or the monitor is gone. */
++	if (!READ_ONCE(outp->dp.link_fails) || READ_ONCE(outp->dp.gone)) {
++		mutex_unlock(&dev->mode_config.mutex);
++		return;
++	}
++	ret = nouveau_dp_link_reset(outp, &reset);
++	if (ret)
++		drm_connector_set_link_status_property(connector, DRM_MODE_LINK_STATUS_BAD);
++	mutex_unlock(&dev->mode_config.mutex);
++
++	if (ret || reset)
++		drm_kms_helper_connector_hotplug_event(connector);
++}
++
++/*
++ * A mode was set, but the link could not be trained or the heads could not be
++ * merged, so the screen is black. Some monitors do this while they wake up, and are
++ * fine a moment later: try again at once, then after 1, 2, 4 and 8 seconds. If that
++ * doesn't help, stop offering modes with two heads, then modes with DSC, with two
++ * attempts for whatever userspace picks then. Without DSC there's nothing left to
++ * leave out. A bad cable would keep this going for good, so give up there, and leave it
++ * to nouveau_dp_link_lost().
++ *
++ * If the mode worked before, it isn't to blame, and the monitor may just be switched off.
++ * Then don't rule any out.
++ */
++void
++nouveau_dp_link_failed(struct nouveau_encoder *outp, const struct nouveau_dp_dsc *dsc)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	const char *name = outp->conn->base.name;
++	const char *until = outp->conn->base.connector_type == DRM_MODE_CONNECTOR_eDP ?
++			    "the driver is loaded again" : "it's been unplugged for 10 seconds";
++	unsigned long delay = 0;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	outp->dp.link_failed = jiffies;
++
++	/* This mode is from userspace, so it's a new start. */
++	if (outp->dp.link_lost && !READ_ONCE(outp->dp.link_retry)) {
++		outp->dp.link_lost = false;
++		outp->dp.link_fails = 0;
++	}
++
++	if (outp->dp.link_fails < nouveau_dp_link_tries(outp)) {
++		if (outp->dp.link_fails)
++			delay = HZ << (outp->dp.link_fails - 1);
++		outp->dp.link_fails++;
++		NV_WARN(drm, "%s: mode failed, attempt %d\n", name, outp->dp.link_fails);
++	} else if (outp->dp.link_lost) {
++		NV_WARN(drm, "%s: no link, waiting for the monitor\n", name);
++		goto done;
++	} else if (dsc->enable) {
++		outp->dp.dsc.limit = dsc->heads == 2 ? NOUVEAU_DSC_LIMIT_ONE_HEAD :
++						       NOUVEAU_DSC_LIMIT_NO_DSC;
++		outp->dp.link_fails = 1;
++		NV_WARN(drm, "%s: mode keeps failing, no more %s until %s\n", name,
++			dsc->heads == 2 ? "modes with two heads" : "DSC", until);
++	} else {
++		NV_ERROR(drm, "%s: mode keeps failing\n", name);
++		goto done;
++	}
++
++	/* One from an earlier mode may still be waiting, for up to a minute. */
++	mod_delayed_work(system_percpu_wq, &outp->dp.link_work, delay);
++done:
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++}
++
++/*
++ * There was an event, but as far as userspace knows, nothing has changed. The monitor may
++ * have lost the link, or it was unplugged and back before we looked. If userspace does get
++ * told, it may still find the same monitor as before and not set a mode, so that's what
++ * delay is for, in ms. If the monitor says that it has no link, and still does after that,
++ * set the mode again. A mode that makes it drop out would keep this going for good, so
++ * after three times, only try once a minute until there have been two minutes without this.
++ */
++void
++nouveau_dp_link_lost(struct nouveau_connector *nv_connector, unsigned int delay)
++{
++	struct drm_connector *connector = &nv_connector->base;
++	struct nouveau_encoder *outp;
++
++	if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort)
++		return;
++
++	outp = find_encoder(connector, DCB_OUTPUT_DP);
++	/* only set up for SORs */
++	if (!outp || !outp->dp.link_work.work.func)
++		return;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++
++	/* There will be another attempt anyway. Without link_fails, it's a leftover. */
++	if (outp->dp.link_fails && delayed_work_pending(&outp->dp.link_work))
++		goto done;
++
++	if (nouveau_dp_link_down(outp) <= 0)
++		goto done;
++
++	if (time_after(jiffies, outp->dp.link_failed + 120 * HZ))
++		outp->dp.link_losses = 0;
++
++	/* If it never came up, it can still be because of the mode. */
++	if (READ_ONCE(outp->dp.link_up))
++		outp->dp.link_lost = true;
++	outp->dp.link_fails = 1;
++	outp->dp.link_failed = jiffies;
++	if (outp->dp.link_losses < 3) {
++		outp->dp.link_losses++;
++	} else {
++		/* Only one attempt, but don't give up on DSC after a single one. */
++		if (outp->dp.link_lost || !outp->dp.lt.dsc)
++			outp->dp.link_fails = nouveau_dp_link_tries(outp);
++		delay = 60000;
++	}
++	NV_WARN(nouveau_drm(connector->dev), "%s: the monitor has no link, looking again in %u ms\n",
++		connector->name, delay);
++	mod_delayed_work(system_percpu_wq, &outp->dp.link_work, msecs_to_jiffies(delay));
++done:
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++}
++
+ static bool
+ nouveau_dp_link_check_locked(struct nouveau_encoder *outp)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index aaccbb94a8f0..33ba9088f9d1 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -103,6 +103,12 @@ struct nouveau_encoder {
+ 				/* sink can do DSC, and FEC if it isn't eDP */
+ 				bool sink;
+ 				bool fec;
++				/* what kept failing, until one is plugged in: for good with eDP */
++				enum nouveau_dsc_limit {
++					NOUVEAU_DSC_LIMIT_NONE = 0,
++					NOUVEAU_DSC_LIMIT_ONE_HEAD,
++					NOUVEAU_DSC_LIMIT_NO_DSC,
++				} limit;
+ 				u8   dpcd[DP_DSC_RECEIVER_CAP_SIZE];
+ 			} dsc;
+ 
+@@ -115,6 +121,16 @@ struct nouveau_encoder {
+ 			struct drm_dp_desc desc;
+ 
+ 			u8 sink_count;
++
++			/* tells userspace that a mode doesn't work */
++			struct delayed_work link_work;
++			bool link_up; /* training worked for the last mode */
++			u8 link_fails; /* in a row */
++			unsigned long link_failed; /* when it did, in jiffies */
++			bool link_lost; /* the mode worked, until the monitor lost the link */
++			bool link_retry; /* link_work is setting the mode */
++			u8 link_losses; /* with less than two minutes in between */
++			bool gone; /* no monitor the last time we looked */
+ 		} dp;
+ 	};
+ 
+@@ -170,6 +186,10 @@ enum nouveau_dp_status {
+ int nouveau_dp_detect(struct nouveau_connector *, struct nouveau_encoder *);
+ bool nouveau_dp_train(struct nouveau_encoder *, bool mst, u32 khz, u8 bpc,
+ 		      const struct nouveau_dp_dsc *dsc);
++void nouveau_dp_link_ok(struct nouveau_encoder *);
++void nouveau_dp_link_lost(struct nouveau_connector *, unsigned int delay);
++void nouveau_dp_link_failed(struct nouveau_encoder *, const struct nouveau_dp_dsc *);
++void nouveau_dp_link_work(struct work_struct *);
+ 
+ enum nouveau_dsc_mode {
+ 	NOUVEAU_DSC_OFF = 0,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index cef8f6aad2ce..60e5fed5179f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1027,8 +1027,12 @@ r535_dp_train_target(struct nvkm_outp *outp, u8 target, bool mst, u8 link_nr, u8
+ 			msleep(ctrl->retryTimeMs);
+ 			nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+ 		} else {
+-			/* GSP didn't say to retry, or we were successful */
+-			if (ctrl->err)
++			/* GSP didn't say to retry, or we were successful. Without an answer
++			 * from it, there's no ctrl either.
++			 */
++			if (!ctrl)
++				ret = ret ?: -EIO;
++			else if (ctrl->err)
+ 				ret = -EIO;
+ 			nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+ 			break;
+@@ -1143,6 +1147,9 @@ r535_dp_aux_xfer(struct nvkm_outp *outp, u8 type, u32 addr, u8 *data, u8 *psize)
+ 				   ctrl->retryTimeMs);
+ 			msleep(ctrl->retryTimeMs);
+ 			nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++		} else if (!ctrl) {
++			/* no answer from GSP */
++			return ret ?: -EIO;
+ 		} else {
+ 			memcpy(data, ctrl->data, size);
+ 			*psize = ctrl->size;

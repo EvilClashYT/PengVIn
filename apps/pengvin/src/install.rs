@@ -2,12 +2,17 @@ use std::fs::File;
 use std::io::{self, Seek};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use pengvin_core::paths;
+pub use pengvin_core::updates::Host;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
 use crate::revision;
 use crate::run::Reporter;
@@ -32,6 +37,26 @@ pub(crate) fn versions() -> PathBuf {
 
 pub fn current() -> PathBuf {
     paths::data_home().join("current")
+}
+
+/// The running program as it can be typed in a shell, for messages that name a command: nothing puts it on the PATH. An
+/// installed build goes by its link, which stays when an update replaces the build.
+pub fn typed() -> String {
+    let running = std::env::current_exe().unwrap_or_else(|_| EXE.into());
+    let path = if tool::by_nix() {
+        // The installed one can be a wrapper in a folder of its own, which brings more tools, as the flake's `nvk` is. What runs
+        // only knows the wrapper beside it.
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&folders)
+            .map(|folder| folder.join(EXE))
+            .find(|exe| std::fs::canonicalize(exe).is_ok_and(|real| real.starts_with("/nix/store")))
+            .unwrap_or_else(|| running.with_file_name(EXE))
+    } else if std::fs::canonicalize(versions()).is_ok_and(|versions| running.starts_with(versions)) {
+        current().join(EXE)
+    } else {
+        running
+    };
+    crate::space::quoted(&path.to_string_lossy())
 }
 
 #[derive(clap::Args)]
@@ -80,7 +105,15 @@ pub struct Installed {
     pub channel: Channel,
 }
 
+/// Nix updates its own builds, so they neither install a build nor hand over to one.
+fn not_by_nix() -> Result<(), Failure> {
+    if tool::by_nix() { Err(Failure::Requirement("Nix updates this build".into())) } else { Ok(()) }
+}
+
 pub fn installed() -> Option<Installed> {
+    if tool::by_nix() {
+        return None;
+    }
     let folder = std::fs::canonicalize(current()).ok()?;
     let exe = folder.join(EXE);
     let name = folder.file_name()?.to_str()?;
@@ -89,8 +122,8 @@ pub fn installed() -> Option<Installed> {
     exe.is_file().then_some(Installed { commit, exe, channel })
 }
 
-/// What install.sh recorded in the build's folder: the branch and the full commit it installed. A record for
-/// another commit belongs to an earlier install and does not count.
+/// What install.sh recorded in the build's folder: the branch, or `host` for another host's main, and the full commit
+/// it installed. A record for another commit belongs to an earlier install and does not count.
 fn recorded_channel(record: &str, commit: &str) -> Channel {
     match record.trim().split_once(' ') {
         Some(("unstable", full)) if full.len() == 40 && short(full) == commit => Channel::Unstable,
@@ -102,19 +135,14 @@ fn channel_of(folder: &Path, commit: &str) -> Channel {
     std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
-/// Whether this process is a stable release, rather than a nightly or a build of one's own.
-pub fn stable_release() -> bool {
-    runs_installed()
-        && installed().is_some_and(|installed| {
-            let record = installed.exe.parent().and_then(|folder| std::fs::read_to_string(folder.join("channel")).ok());
-            let record = record.unwrap_or_default();
-            matches!(record.trim().split_once(' '), Some(("main", full)) if short(full) == installed.commit)
-        })
-}
-
 pub fn runs_installed() -> bool {
     let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     running.is_some() && running == installed().map(|installed| installed.exe)
+}
+
+pub fn runs_nightly() -> bool {
+    let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    running.as_deref().and_then(Path::parent).is_some_and(|folder| channel_of(folder, short(revision::COMMIT)) == Channel::Unstable)
 }
 
 pub(crate) fn short(commit: &str) -> &str {
@@ -154,6 +182,12 @@ impl Folder {
         }
     }
 
+    fn matches(&self, name: &str, hash: blake3::Hash) -> bool {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let Ok(file) = at::openat(&self.0, name, flags, Mode::empty()) else { return false };
+        blake3::Hasher::new().update_reader(File::from(file)).is_ok_and(|hasher| hasher.finalize() == hash)
+    }
+
     fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
@@ -161,6 +195,7 @@ impl Folder {
         let mut output = File::from(at::openat(&self.0, partial, flags, Mode::from_raw_mode(mode))?);
         io::copy(&mut input, &mut output)
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|_| output.sync_all())
             .and_then(|_| {
                 drop(output);
                 at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
@@ -218,18 +253,21 @@ fn unique_temp_suffix() -> String {
 }
 
 pub fn install(args: &Args) -> Result<Installed, Failure> {
+    not_by_nix()?;
     let exe = std::env::current_exe().at("this program's own file")?;
     let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut input).at(exe.display())?;
-    let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
+    let hash = hasher.finalize();
+    let name = format!("{}-{}", short(revision::COMMIT), &hash.to_hex()[..8]);
     let versions_dir = versions();
     std::fs::create_dir_all(paths::data_home()).at(versions_dir.display())?;
     let builds = Folder::ensure(at::CWD, &versions_dir).at(versions_dir.display())?;
     let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
-    if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
+    // A power cut can leave an installed program empty or cut short: the same build replaces it.
+    if !build.contains(EXE, FileType::RegularFile).at(to.display())? || !build.matches(EXE, hash) {
         build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
     }
     let mut checkout = args.checkout();
@@ -341,12 +379,13 @@ impl Distrobox {
 }
 
 pub fn from_host(command: &str) -> String {
-    match Distrobox::current() {
-        Some(distrobox) if container_name(&distrobox.name) => {
-            format!("distrobox enter -n {} -- {command}", distrobox.name)
-        }
-        _ => command.to_owned(),
-    }
+    distrobox_command(command).unwrap_or_else(|| command.to_owned())
+}
+
+/// `command` as the host runs it in the distrobox that PengVIn runs in, if that has a usable name.
+pub fn distrobox_command(command: &str) -> Option<String> {
+    let name = Distrobox::current()?.name;
+    container_name(&name).then(|| format!("distrobox enter -n {name} -- {command}"))
 }
 
 fn container_name(name: &str) -> bool {
@@ -423,19 +462,6 @@ pub enum Channel {
     Unstable,
 }
 
-/// Where updates come from: signed BitTorrent releases, or another git host. Only BitTorrent's are signed.
-/// Serializes as `"radicle"` so rolling back to an older launcher build keeps reading `gui.json`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Host {
-    #[default]
-    #[serde(rename = "radicle", alias = "bittorrent")]
-    BitTorrent,
-    GitHub,
-    GitLab,
-    Custom,
-}
-
 /// How a git host is fetched from.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -462,6 +488,7 @@ impl UpdateSource {
         let address = self.address.trim();
         let address = match self.host {
             Host::BitTorrent => return Ok(Vec::new()),
+            Host::Radicle => return Ok(vec!["--radicle".to_owned()]),
             _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
             _ => address,
         };
@@ -483,7 +510,7 @@ fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Comm
     if channel == Channel::Unstable {
         command.arg("--unstable");
     }
-    if source.host == Host::BitTorrent
+    if source.host.signed()
         && let Ok(exe) = std::env::current_exe()
         && let Some(exe) = exe.to_str()
     {
@@ -581,13 +608,86 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     Ok(Releases { offer, installed_notes, previous })
 }
 
-pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
+pub fn available(channel: Channel, source: &UpdateSource, refresh: bool, prepare: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
     let mut command = installer("--check", channel, source)?;
     if refresh {
         command.arg("--refresh");
+        if prepare {
+            command.arg("--prepare");
+        }
     }
     let output = command.arg("--history").output().at("update check")?;
+    releases(&output, &current.commit)
+}
+
+/// Asks the network for releases while the player does other things, until `ended`. `timeout` passes a stop on to
+/// everything the check started, and the kernel stops it when the launcher closes.
+pub fn available_quietly(
+    channel: Channel,
+    source: &UpdateSource,
+    continuous: bool,
+    ended: impl Fn() -> bool + Sync,
+    mut updated: impl FnMut(Releases),
+) -> Result<Releases, Failure> {
+    let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
+    if source.host == Host::BitTorrent {
+        let stop = || ended() || !Host::p2p_enabled();
+        if stop() {
+            return Err(Failure::Fetch("Update check cancelled.".into()));
+        }
+        let bytes = pengvin_dist::check::watch(channel == Channel::Unstable, continuous, stop, |bytes| {
+            if let Ok(found) = parse_history(&String::from_utf8_lossy(bytes), &current.commit) {
+                updated(found);
+            }
+        })
+        .map_err(|error| Failure::Fetch(error.to_string()))?;
+        return parse_history(&String::from_utf8_lossy(&bytes), &current.commit);
+    }
+    let check = installer("--check", channel, source)?;
+    let mut command = Command::new("timeout");
+    command.args(["-k", "3", "300"]).arg(check.get_program()).args(check.get_args()).args(["--refresh", "--history"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let launcher = std::process::id();
+    // SAFETY: the calls between fork and exec are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != launcher {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().at("update check")?;
+    // Unlike its number, which is free again once the child is waited for, this only ever means the child.
+    let process = match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = kill_process(Pid::from_child(&child), Signal::TERM);
+            let _ = child.wait();
+            return Err(io::Error::from(error)).at("update check");
+        }
+    };
+    let done = AtomicBool::new(false);
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if ended() {
+                    let _ = pidfd_send_signal(&process, Signal::TERM);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let output = child.wait_with_output();
+        done.store(true, Ordering::Relaxed);
+        output
+    });
+    releases(&output.at("update check")?, &current.commit)
+}
+
+fn releases(output: &std::process::Output, current: &str) -> Result<Releases, Failure> {
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) {
@@ -596,7 +696,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
             Failure::Fetch(why)
         });
     }
-    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
+    parse_history(&String::from_utf8_lossy(&output.stdout), current)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,6 +712,7 @@ pub fn update(
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
+    not_by_nix()?;
     let previous = installed();
     reporter.note("update: checking for updates");
     let mut command = installer("--update", channel, source)?;

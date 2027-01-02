@@ -298,6 +298,27 @@ impl Settings {
         self.metrics.iter().filter(move |m| m.phase == phase)
     }
 
+    pub(crate) fn record_limits(&self, data: &mut Readings, memory: u64, swap: u64) {
+        for (index, metric) in self.names(Phase::Run).enumerate() {
+            let value = match metric.name.as_str() {
+                "launch.memory_max_mib" => memory,
+                "launch.swap_max_mib" => swap,
+                _ => continue,
+            };
+            data.rows.retain(|row| usize::from(row.metric) != index);
+            if data.rows.len() == LIVE_READINGS {
+                data.dropped = data.dropped.saturating_add(1);
+                continue;
+            }
+            data.rows.push(Reading {
+                metric: index as u16,
+                at_us: 0,
+                subject: None,
+                value: value as f64,
+            });
+        }
+    }
+
     pub fn draw_metric(&self) -> Option<(usize, &Metric)> {
         self.names(Phase::Run)
             .enumerate()
@@ -521,7 +542,7 @@ impl Experiment {
                 data.rows.push(group[i]);
             }
         }
-        data.rows.sort_unstable_by_key(|r| r.at_us);
+        data.rows.sort_by_key(|r| r.at_us);
     }
 }
 

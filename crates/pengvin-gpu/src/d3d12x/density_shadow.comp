@@ -1,0 +1,181 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "indexed_images.glsl"
+#include "indexed_layers.glsl"
+#include "nan_limits.glsl"
+
+const uint SCENE = 4u;
+const uint PASS = 5u;
+
+layout(constant_id = 0) const uint weatherSampler = 0u;
+layout(constant_id = 1) const uint noiseSampler = 0u;
+
+shared vec3 traced[64];
+
+float squared(vec3 v) {
+    return fma(v.x, v.x, fma(v.z, v.z, v.y * v.y));
+}
+
+vec2 crossings(vec3 direction, vec3 from, float radius, float a, float inverse) {
+    real b = 2.0 * fma(direction.x, from.x, fma(direction.y, from.y, direction.z * from.z));
+    real c = fma(-radius, radius, squared(from));
+    real d = fma(b, b, -((4.0 * a) * c));
+    if (a == 0.0 || 0.0 > d) return vec2(-1.0);
+    real root = sqrt(d);
+    return vec2((-b - root) * inverse, (root - b) * inverse);
+}
+
+struct Layer {
+    vec4 low;
+    vec4 high;
+    vec4 shape;
+    vec4 noise;
+    vec4 mixing;
+    float strength;
+};
+
+Layer layerAt(uint64_t scene, uint at) {
+    return Layer(rowAt(scene, at), rowAt(scene, at + 16u), rowAt(scene, at + 32u), rowAt(scene, at + 48u),
+        rowAt(scene, at + 64u), scalarAt(scene, at + 96u));
+}
+
+float extinction(Layer layer, vec4 erosion, float cover, float height, vec2 coarse, vec2 fine) {
+    if (!(0.0 < cover)) return 0.0;
+    real ramp = nsat(layer.shape.x * cover);
+    real rise = nsat(fma(layer.shape.w, height, layer.shape.z));
+    real4 profile = fma(layer.high - layer.low, vec4(rise), layer.low);
+    real wide = fma(layer.mixing.x, coarse.y, layer.noise.x * coarse.x);
+    real narrow = fma(layer.mixing.y, fine.y, layer.noise.y * fine.x);
+    real eaten = fma(layer.mixing.w - layer.noise.w, cover, layer.noise.w);
+    eaten = fma(narrow, profile.y, eaten);
+    eaten = fma(wide, profile.x, eaten);
+    eaten = nmax(0.0, (profile.w * ramp) * eaten) * layer.strength;
+    real left = cover - eaten;
+    left = nsat(fma(erosion.y, abs(left), erosion.x));
+    return fma(erosion.w - erosion.z, left, erosion.z) * eaten;
+}
+
+vec3 trace(ivec2 pixel) {
+    uint64_t scene = constants(SCENE, 0xca0u, 0xd54u);
+    uint64_t camera = constants(SCENE, 0x100u, 0x260u);
+    uint64_t view = constants(PASS, 0x20u, 0x240u);
+    vec4 grid = rowAt(scene, 0x440u);
+    vec4 center = rowAt(scene, 0x4e0u);
+    vec4 shell = rowAt(scene, 0x3e0u);
+    vec3 right = rowAt(view, 0x210u).xyz;
+    vec3 up = rowAt(view, 0x220u).xyz;
+    vec3 direction = rowAt(view, 0x230u).xyz;
+    vec3 eye = vec3(-uintBitsToFloat(uvec2(wordAt(camera, 0x258u), wordAt(camera, 0x25cu))), scalarAt(scene, 0x918u));
+
+    real2 plane = fma(vec2(grid.x), (0.5 + vec2(pixel)) * 2.0, vec2(-1.0));
+    real wide = squared(right.zyx);
+    real narrow = inversesqrt(wide);
+    real3 along = fma(up * narrow, vec3(plane.y), (right * narrow) * plane.x);
+    real3 origin = fma(along * 0.5, vec3(narrow), center.xyz);
+    real a = fma(direction.x, direction.x, fma(direction.z, direction.z, direction.y * direction.y));
+    real inverse = 1.0 / (2.0 * a);
+
+    vec2 outer = crossings(direction, origin + eye, shell.w, a, inverse);
+    real entry = nmin(outer.x, outer.y);
+    if (entry == -1.0) return vec3(0.0);
+
+    origin = fma(direction, vec3(entry), origin);
+    real2 cell = (origin.xy * sqrt(wide)) * (1.0 / grid.x);
+    real2 within = fma(vec2(-(1.0 / grid.x)), trunc(grid.x * cell), cell);
+    ivec2 texel = ivec2(toInt(within.x), toInt(within.y)) & 63;
+    float jitter = fract(texelFetch(layered(SCENE, 0x960u), ivec3(texel, 0), 0).x);
+    float top = scalarAt(constants(SCENE, 0x120u, 0x6d4u), 0x6d0u);
+    real spread = 300.0 - 100.0 * abs(direction.z);
+    real3 start = fma(-((direction * 0.25) * spread), vec3(jitter), origin);
+
+    vec2 inner = crossings(direction, start + eye, shell.x + eye.z, a, inverse);
+    real reach = nmin(inner.x, inner.y);
+    if (reach == -1.0) reach = nmax(outer.x, outer.y);
+    if (top > start.z) return vec3(entry, 1.0, 10000.0);
+
+    if (direction.z < 0.0) reach = nmin(reach, (start.z - top) * (1.0 / nmax(bits(0x358637bdu), -direction.z)));
+    reach = nmin(grid.w, reach);
+    // 65536 steps of 200 are longer than any way through the planet and its clouds.
+    float steps = float(clamp(toInt(reach * (1.0 / spread)), 2, 65536));
+    real stride = reach * (1.0 / steps);
+    real3 advance = direction * stride;
+    real decay = bits(0xbfb8aa3bu) * stride;
+
+    float weatherScale = scalarAt(scene, 0x3f0u);
+    vec3 tint = rowAt(scene, 0x3b0u).xyz;
+    vec2 noiseScale = rowAt(scene, 0x960u).xy;
+    vec3 coarseShift = rowAt(scene, 0x7b0u).xyz;
+    vec3 fineShift = rowAt(scene, 0x7c0u).xyz;
+    vec4 erosion = rowAt(scene, 0x950u);
+    Layer layers[4] = Layer[4](layerAt(scene, 0xba0u), layerAt(scene, 0xc10u), layerAt(scene, 0xc80u), layerAt(scene, 0xcf0u));
+
+    float hit = -1.0;
+    float count = 0.0;
+    real total = 0.0;
+    real through = 1.0;
+    float at = 0.0;
+    real depth;
+    real mean;
+    do {
+        real3 position = fma(advance, vec3(at), start);
+        real3 from = position + eye;
+        real height = (sqrt(squared(from.zyx)) - eye.z - shell.x) * shell.z;
+        real3 density = vec3(0.0);
+        if (1.0 > nmax(0.0, height) && 0.0 < nsat(height)) {
+            height = nsat(height);
+            real4 cover = textureLod(sampler3D(volume(SCENE, 0x340u), samplers[weatherSampler]),
+                vec3(fma(vec2(weatherScale), position.xy, vec2(0.5)), height), 0.0);
+            if (0.0 < nmax(nmax(cover.x, cover.y), nmax(cover.z, cover.w))) {
+                vec2 coarse = textureLod(sampler3D(volume(SCENE, 0x300u), samplers[noiseSampler]),
+                    fma(vec3(noiseScale.x), position, coarseShift), 2.0).xy;
+                vec2 fine = textureLod(sampler3D(volume(SCENE, 0x300u), samplers[noiseSampler]),
+                    fma(vec3(noiseScale.y), position, fineShift), 2.0).xy;
+                coarse = fma(vec2(2.0), coarse, vec2(-1.0));
+                fine = fma(vec2(2.0), fine, vec2(-1.0));
+                cover *= nsat(32.0 * height);
+                float most = extinction(layers[0], erosion, cover.x, height, coarse, fine);
+                most = nmax(nmax(0.0, most), extinction(layers[1], erosion, cover.y, height, coarse, fine));
+                most = nmax(most, extinction(layers[2], erosion, cover.z, height, coarse, fine));
+                most = nmax(most, extinction(layers[3], erosion, cover.w, height, coarse, fine));
+                density = tint * nsat(most);
+            }
+        }
+        depth = at * stride;
+        real3 passed = exp2(decay * density);
+        mean = (density.x + (density.y + density.z)) * bits(0x3ea8f5c3u);
+        float least = nmax(nmax(passed.y, passed.z), passed.x);
+        through = least * through;
+        if (0.0 > hit && bits(0x3f7d70a4u) > least) hit = depth + entry;
+        if (hit != 0.0) {
+            count += 1.0;
+            total = mean + total;
+        }
+        at += 1.0;
+    } while (bits(0x3c23d70au) < through && at < steps);
+
+    if (0.0 < count) total *= 1.0 / count;
+    return vec3(total * hit, total, depth * mean);
+}
+
+void main() {
+    ivec2 at = ivec2(gl_LocalInvocationID.xy);
+    ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 8 + at;
+    int odd = pixel.y & 1;
+    pixel.x = pixel.x * 2 | odd;
+    vec3 own = trace(pixel);
+    uvec2 target = storedSlot(PASS, 0u);
+    if (target.x != 0u) imageStore(storedPlanes[target.x], pixel, vec4(own, 0.0));
+    traced[at.y + at.x * 8] = own;
+    barrier();
+    int beside = odd != 0 ? max(0, at.x - 1) : min(7, at.x + 1);
+    real3 sum = traced[beside * 8 + at.y] + own;
+    sum += traced[at.x * 8 + max(0, at.y - 1)];
+    sum += traced[at.x * 8 + min(7, at.y + 1)];
+    if (target.x != 0u) imageStore(storedPlanes[target.x], ivec2(pixel.x + 1 - 2 * odd, pixel.y), vec4(sum * 0.25, 0.0));
+}

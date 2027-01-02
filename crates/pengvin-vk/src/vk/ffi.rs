@@ -111,6 +111,7 @@ pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: VkStructureType = 34;
 pub const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: VkStructureType = 35;
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: VkStructureType = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: VkStructureType = 40;
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: VkStructureType = 41;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VkStructureType = 42;
 
 pub const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: VkStructureType = 1_000_001_000;
@@ -200,6 +201,7 @@ pub const VK_MEMORY_PROPERTY_PROTECTED_BIT: VkFlags = 0x0000_0020;
 
 pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: VkFlags = 0x0000_0002;
 pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT: VkFlags = 0x0000_0004;
+pub const VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT: VkFlags = 0x0000_0008;
 
 pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT: VkFlags = 0x0000_0001;
 
@@ -299,6 +301,9 @@ pub const VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: VkFlags = 
 pub const VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT: VkFlags = 0x0000_0002;
 pub const VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT: VkFlags = 0x0000_0004;
 pub const VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT: VkFlags = 0x0000_0008;
+/// Our Intel driver gives a compute shader made with it 256 registers where it spills in 128. Only for a driver that
+/// answers [`VK_SHADER_LARGE_REGISTER_FILE_BIT_PENGVIN`].
+pub const VK_SHADER_CREATE_LARGE_REGISTER_FILE_BIT_PENGVIN: VkFlags = 0x4000_0000;
 pub const VK_SHADER_CODE_TYPE_BINARY_EXT: u32 = 0;
 pub const VK_SHADER_CODE_TYPE_SPIRV_EXT: u32 = 1;
 
@@ -486,6 +491,7 @@ pub const VK_FORMAT_R32_UINT: VkFormat = 98;
 pub const VK_FORMAT_R32_SINT: VkFormat = 99;
 pub const VK_FORMAT_R32_SFLOAT: VkFormat = 100;
 pub const VK_FORMAT_R32G32_UINT: VkFormat = 101;
+pub const VK_FORMAT_R64_UINT: VkFormat = 110;
 pub const VK_FORMAT_R32G32_SINT: VkFormat = 102;
 pub const VK_FORMAT_R32G32_SFLOAT: VkFormat = 103;
 pub const VK_FORMAT_R32G32B32_UINT: VkFormat = 104;
@@ -622,6 +628,7 @@ const _: () = assert!(size_of::<VkPhysicalDeviceProperties2>() == 840);
 
 pub const VK_DRIVER_ID_MESA_RADV: u32 = 3;
 pub const VK_DRIVER_ID_NVIDIA_PROPRIETARY: u32 = 4;
+pub const VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA: u32 = 6;
 pub const VK_DRIVER_ID_MESA_NVK: u32 = 24;
 
 #[repr(C)]
@@ -709,6 +716,8 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT: VkStruct
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR: VkStructureType =
     1_000_527_000;
 pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT: VkStructureType = 1_000_391_001;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT: VkStructureType =
+    1_000_234_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_FEATURES_MESA: VkStructureType =
     1_000_575_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_PROPERTIES_MESA: VkStructureType =
@@ -935,10 +944,13 @@ pub type PFN_vkFreeUnifiedMemoryPagesPENGVIN = unsafe extern "system" fn(VkDevic
 pub const VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN: u32 = 2;
 pub const VK_UNIFIED_MEMORY_QUEUED_MOVES_PENGVIN: u32 = 4;
+/// As ordered moves, but a page then maps from another offset ([`PFN_vkMoveUnifiedMemoryPENGVIN`]).
+pub const VK_UNIFIED_MEMORY_REMAPPED_MOVES_PENGVIN: u32 = 8;
 pub const VK_UNIFIED_MEMORY_RESERVE_PENGVIN: u32 = 0;
 pub const VK_UNIFIED_MEMORY_MOVE_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_RELEASE_PENGVIN: u32 = 2;
 pub const VK_UNIFIED_MEMORY_RESTORE_PENGVIN: u32 = 3;
+pub const VK_UNIFIED_MEMORY_MOVE_REMAPPED_PENGVIN: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -979,6 +991,19 @@ pub type PFN_vkQueueUnifiedMemoryBindsPENGVIN = unsafe extern "system" fn(
     *mut u32,
 ) -> VkResult;
 
+/// Asked on the caller's thread for updates that move together, those with the result `VK_INCOMPLETE`. First with
+/// `moved` false: from then on the CPU must not write the pages, and `VK_FALSE` leaves them where they are. Then with
+/// `moved` true, to map them from their new offsets; the card's later work waits until that returns.
+pub type PFN_vkUnifiedMemoryMovingPENGVIN =
+    unsafe extern "system" fn(*mut c_void, u32, *const VkUnifiedMemoryUpdatePENGVIN, VkBool32) -> VkBool32;
+pub type PFN_vkMoveUnifiedMemoryPENGVIN = unsafe extern "system" fn(
+    VkDevice,
+    u32,
+    *mut VkUnifiedMemoryUpdatePENGVIN,
+    PFN_vkUnifiedMemoryMovingPENGVIN,
+    *mut c_void,
+) -> VkResult;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VkUnifiedMemoryControlPENGVIN {
@@ -990,11 +1015,12 @@ pub struct VkUnifiedMemoryControlPENGVIN {
     pub window: Option<PFN_vkCreateUnifiedMemoryWindowPENGVIN>,
     pub wait: Option<PFN_vkCmdWaitUnifiedMemoryPENGVIN>,
     pub levels: Option<PFN_vkGetUnifiedMemoryLevelsPENGVIN>,
+    pub moves: Option<PFN_vkMoveUnifiedMemoryPENGVIN>,
 }
 
 const _: () = assert!(size_of::<VkUnifiedMemoryUpdatePENGVIN>() == 40);
 const _: () = assert!(size_of::<VkUnifiedMemoryPointPENGVIN>() == 16);
-const _: () = assert!(size_of::<VkUnifiedMemoryControlPENGVIN>() == 56);
+const _: () = assert!(size_of::<VkUnifiedMemoryControlPENGVIN>() == 64);
 
 pub type PFN_vkGetUnifiedMemoryControlPENGVIN =
     unsafe extern "system" fn(VkDevice, u32, *mut VkUnifiedMemoryControlPENGVIN) -> VkResult;
@@ -1007,8 +1033,9 @@ pub fn unified_memory_control(
         load_device_fn(get, device, c"vkGetUnifiedMemoryControlPENGVIN")?
     };
     let full = size_of::<VkUnifiedMemoryControlPENGVIN>();
+    let views = std::mem::offset_of!(VkUnifiedMemoryControlPENGVIN, moves);
     let legacy = std::mem::offset_of!(VkUnifiedMemoryControlPENGVIN, window);
-    for size in [full, legacy] {
+    for size in [full, views, legacy] {
         let mut ops = VkUnifiedMemoryControlPENGVIN::default();
         match unsafe { query(device, size as u32, &mut ops) } {
             VK_ERROR_FEATURE_NOT_PRESENT => continue,
@@ -2937,7 +2964,10 @@ unsafe extern "system" fn counted_device_proc_addr(device: VkDevice, name: *cons
     let shown = format!("vk.{}", text.strip_prefix("vk").unwrap_or(&text));
     static UNSTAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let unstamped = *UNSTAMPED.get_or_init(|| crate::vk::probe::use_query_stamping(device, real));
-    let found = if unstamped { crate::vk::probe::stamping(&text, found as usize) } else { found as usize };
+    let found = crate::vk::probe::semaphore(&text, found as usize);
+    let found = if unstamped { crate::vk::probe::stamping(&text, found) } else { found };
+    let found = crate::vk::probe::memory::hook(&text, found);
+    let found = crate::vk::probe::compilation::hook(&text, found);
     let wrapped = pengvin_probe::wrap(pengvin_probe::Boundary::Vulkan, &shown, found);
     // SAFETY: the driver's function or a thunk that calls it with the same arguments.
     Some(unsafe { std::mem::transmute::<usize, PFN_vkVoidFunction>(wrapped) })
@@ -3696,3 +3726,19 @@ pub type PFN_vkCmdWriteAccelerationStructuresPropertiesKHR = unsafe extern "syst
     VkQueryPool,
     u32,
 );
+
+pub type PFN_vkGetShaderArithmeticPENGVIN = unsafe extern "system" fn(VkDevice) -> u32;
+
+/// The driver has the fused multiply-add of three f32 to a half, `RADV.alu` 3 to 6.
+pub const VK_SHADER_ARITHMETIC_FMA_TO_HALF_BIT_PENGVIN: u32 = 8;
+/// The driver takes [`VK_SHADER_CREATE_LARGE_REGISTER_FILE_BIT_PENGVIN`].
+pub const VK_SHADER_LARGE_REGISTER_FILE_BIT_PENGVIN: u32 = 4;
+
+/// What the driver takes from shaders beyond the calls for title memory; 0 from one without the call.
+pub fn shader_arithmetic(get_device_proc_addr: PFN_vkGetDeviceProcAddr, device: VkDevice) -> u32 {
+    let Some(get) = (unsafe { get_device_proc_addr(device, c"vkGetShaderArithmeticPENGVIN".as_ptr()) }) else {
+        return 0;
+    };
+    let get = unsafe { std::mem::transmute::<PFN_vkVoidFunction, PFN_vkGetShaderArithmeticPENGVIN>(get) };
+    unsafe { get(device) }
+}

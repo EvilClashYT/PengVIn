@@ -1,6 +1,4 @@
-From 1fe2959e8dd362672c22c0a6525a7b1cee194469 Mon Sep 17 00:00:00 2001
-From: lobomfz <lobomfz@protonmail.com>
-Date: Thu, 3 Dec 2026 12:03:22 -0300
+From: PengVIn <team@noreply.pengvin.dev>
 Subject: [PATCH] aco/opt_postRA: don't move a mask to exec while a reassigned
  operand reads it
 

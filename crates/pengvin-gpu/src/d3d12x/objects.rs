@@ -1008,14 +1008,21 @@ pub(super) const REDUCE_LUMINANCE: u32 = 0x8f65_b62d;
 pub(super) fn special_compute_program(p: u32) -> bool {
     p != 0
         && (crate::external::raw::step(p).is_some()
+            || (crate::settings::settings().planar_car_mirrors
+                && (matches!(
+                    crate::external::rr::Role::of(p),
+                    Some(crate::external::rr::Role::Resolving | crate::external::rr::Role::Settling)
+                ) || p == crate::planar_mirror::TAA2_RESOLVE))
             || pengvin_shader::spirv::raw_reflection_program(p)
             || crate::external::raw::light_program(p)
             || p == BVH_DECOMPRESS
+            || super::ray_light::first_writer(p)
             || matches!(p, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL)
             || super::c2::resolve(p)
             || super::c2::long_program(p)
             || matches!(p, COUNT_LUMINANCE | REDUCE_LUMINANCE)
-            || super::light_cache::step(p).is_some())
+            || super::light_cache::step(p).is_some()
+            || super::wind_copy::program(p).is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

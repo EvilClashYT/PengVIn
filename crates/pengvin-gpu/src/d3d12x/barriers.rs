@@ -28,6 +28,7 @@ use crate::d3d12x::backend::{
 };
 use crate::object::This;
 use crate::settings::DiscardZero;
+use super::empty_lists::Need;
 use super::frame::pass::{Ask, CARD, EVERYTHING, SHADING};
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::ffi::{
@@ -214,10 +215,73 @@ fn emit_dependency(
     if cmd == 0 || (mem.is_none() && images.is_empty()) {
         return;
     }
+    let asks_host = |stage: VkPipelineStageFlags2| stage & crate::vk::ffi::VK_PIPELINE_STAGE_2_HOST_BIT != 0;
+    if super::empty_lists::watched()
+        && (images.iter().any(|b| !is_plain_image_barrier(b) || asks_host(b.dstStageMask)) || mem.is_some_and(|b| asks_host(b.dstStageMask)))
+    {
+        MORE_THAN_ORDER.set(true);
+    }
     let Some(vk) = backend::get() else {
         return;
     };
     unsafe { vk.ctx.barriers(cmd, mem.as_slice(), &[], images) };
+}
+
+thread_local! {
+    /// A barrier sent on this thread since [`more_than_order`] changes a layout, which can be work, or is for the host.
+    static MORE_THAN_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn more_than_order() -> bool {
+    MORE_THAN_ORDER.replace(false)
+}
+
+/// What a list of these of the title's barriers alone is needed for ([`super::empty_lists`]). `Handed`: one takes memory over
+/// whose last user it does not name, hands it on without naming who is next, or readies it for a present or another queue.
+/// `List`: one is not known here.
+pub(super) fn needed_by_states(barriers: &[D3d12ResourceBarrier]) -> Need {
+    let need = |b: &D3d12ResourceBarrier| match b.ty {
+        0 | 2 if b.flags != 0 => Need::List,
+        0 if b.transition.state_before == STATE_COMMON || b.transition.state_after == STATE_COMMON => Need::Handed,
+        0 | 2 => Need::Border,
+        _ => Need::List,
+    };
+    barriers.iter().map(need).max().unwrap_or(Need::Border)
+}
+
+/// [`needed_by_states`] for the barriers that name layouts.
+pub(super) fn needed_by_groups(groups: &[D3d12BarrierGroup]) -> Need {
+    let need = |g: &D3d12BarrierGroup| {
+        let stride = match g.ty {
+            0 => GLOBAL_BARRIER_BYTES,
+            1 => TEXTURE_BARRIER_BYTES,
+            2 => BUFFER_BARRIER_BYTES,
+            _ => return Need::List,
+        };
+        if g.ptr.is_null() || g.count > MOST_READ {
+            return Need::List;
+        }
+        let one = |k: usize| {
+            // SAFETY: the title passes groups of `count` barriers of `stride` bytes.
+            let word = |at: usize| unsafe { g.ptr.add(k * stride + at).cast::<u32>().read_unaligned() };
+            let side = |sync: u32, access: u32| {
+                if sync != 0 && enhanced_stages(sync, access).is_none() || enhanced_access(access).is_none() {
+                    Need::List
+                } else if sync == 0 || access == ACCESS_NO_ACCESS {
+                    Need::Handed
+                } else {
+                    Need::Border
+                }
+            };
+            let texture = g.ty == 1
+                && (word(TEXTURE_BARRIER_LAYOUT_BEFORE) == LAYOUT_UNDEFINED
+                    || word(TEXTURE_BARRIER_FLAGS) & TEXTURE_BARRIER_FLAG_DISCARD != 0
+                    || matches!(word(TEXTURE_BARRIER_LAYOUT_AFTER), LAYOUT_COMMON | LAYOUT_UNDEFINED));
+            side(word(0), word(8)).max(side(word(4), word(12))).max(if texture { Need::Handed } else { Need::Border })
+        };
+        (0..g.count as usize).map(one).max().unwrap_or(Need::Border)
+    };
+    groups.iter().filter(|g| g.count != 0).map(need).max().unwrap_or(Need::Border)
 }
 
 /// Stage groups with work recorded since the last flushing barrier; starts `ALL` per command buffer since earlier work on the queue may be in flight.
@@ -704,7 +768,7 @@ pub(crate) fn uav_clear_image_barrier(
 
 /// Offsets within `D3D12_TEXTURE_BARRIER`: the words are sync/access/layout, then the resource at 24 and flags at 56.
 const TEXTURE_BARRIER_RESOURCE: usize = 24;
-const TEXTURE_BARRIER_FLAGS: usize = 56;
+pub(crate) const TEXTURE_BARRIER_FLAGS: usize = 56;
 const TEXTURE_BARRIER_LAYOUT_AFTER: usize = 20;
 
 #[repr(C)]
@@ -929,6 +993,8 @@ const BUFFER_BARRIER_OFFSET: usize = 24;
 const BUFFER_BARRIER_SIZE: usize = 32;
 const TEXTURE_BARRIER_LAYOUT_BEFORE: usize = 16;
 const LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// The one a present and the other queues take too.
+const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 const LAYOUT_COPY_DEST: u32 = 8;
 
@@ -2488,6 +2554,22 @@ mod tests {
 
     const SHADING: VkPipelineStageFlags2 = PRE_RASTERIZATION | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     const UAV: VkAccessFlags2 = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    #[test]
+    fn a_list_of_barriers_is_needed_where_one_is_not_known() {
+        let need = |sync: [u32; 2], access: [u32; 2]| {
+            let words = [sync[0], sync[1], access[0], access[1]];
+            needed_by_groups(&[D3d12BarrierGroup { ty: 0, count: 1, ptr: words.as_ptr().cast() }])
+        };
+        const COMPUTE: u32 = 0x80;
+        assert_eq!(need([COMPUTE; 2], [ACCESS_UNORDERED_ACCESS; 2]), Need::Border);
+        assert_eq!(need([0, COMPUTE], [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]), Need::Handed);
+        assert_eq!(need([COMPUTE, 0], [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS]), Need::Handed);
+        assert_eq!(need([1 << 31, COMPUTE], [ACCESS_UNORDERED_ACCESS; 2]), Need::List);
+        assert_eq!(need([0, 1 << 31], [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]), Need::List);
+        assert_eq!(needed_by_groups(&[D3d12BarrierGroup { ty: 3, count: 1, ptr: std::ptr::null() }]), Need::List);
+        assert_eq!(needed_by_groups(&[]), Need::Border);
+    }
 
     #[test]
     fn shader_scopes_make_the_dependency_they_name() {

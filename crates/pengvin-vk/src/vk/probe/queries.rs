@@ -2,7 +2,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pengvin_probe::facts::{self, Command, Counted};
+use pengvin_probe::facts::{self, Command};
 
 use super::super::context::VkContext;
 use super::super::ffi;
@@ -20,10 +20,14 @@ use super::super::ffi::{
 use super::{PROBE, Probe, SHARDS, Stamper, shard};
 use crate::fast_hash::FastMap;
 
+mod barrier;
+mod detail;
+mod statistics;
+use statistics::{Samples, Statistics};
+
 // Short lists each pin a chunk until their command pool resets.
 const QUERIES: u32 = 32;
 const CHUNKS: u32 = 1_048_576 / QUERIES;
-const PIXEL_SHADER_INVOCATIONS: u32 = 0x80;
 // as PengVIn's RADV keys a draw's shader objects
 const GRAPHICS_STAGES: [u32; 7] = [
     VK_SHADER_STAGE_VERTEX_BIT,
@@ -38,6 +42,7 @@ const GRAPHICS_STAGES: [u32; 7] = [
 pub(super) struct Queries {
     device: VkDevice,
     pool: VkQueryPool,
+    statistics: Option<Statistics>,
     destroyed: AtomicBool,
     destroy_pool: PFN_vkDestroyQueryPool,
     free: Arc<Mutex<Vec<u32>>>,
@@ -45,38 +50,17 @@ pub(super) struct Queries {
     write: PFN_vkCmdWriteTimestamp2,
     reset: PFN_vkResetQueryPool,
     results: PFN_vkGetQueryPoolResults,
-    pixels: Option<Pixels>,
     lists: [Mutex<FastMap<u64, Queried>>; SHARDS],
+    hints: [Hint; SHARDS],
 }
 
-struct Pixels {
-    pool: VkQueryPool,
-    begin: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32),
-    end: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32),
-}
-
-impl Pixels {
-    fn make(ctx: &VkContext, create: PFN_vkCreateQueryPool) -> Option<Self> {
-        if !ctx.pipeline_statistics_query {
-            return None;
-        }
-        let (begin, end) = (found(ctx.device, c"vkCmdBeginQuery")?, found(ctx.device, c"vkCmdEndQuery")?);
-        let info = VkQueryPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queryType: ffi::VK_QUERY_TYPE_PIPELINE_STATISTICS,
-            queryCount: QUERIES * CHUNKS,
-            pipelineStatistics: PIXEL_SHADER_INVOCATIONS,
-        };
-        let mut pool = 0;
-        let made = unsafe { create(ctx.device, &info, std::ptr::null(), &mut pool) };
-        if made != ffi::VK_SUCCESS {
-            tracing::warn!(made, "profiling: no query pool for pixel shader invocations");
-            return None;
-        }
-        Some(Self { pool, begin, end })
-    }
+// Vulkan externally synchronizes recording of each command buffer. began and
+// forget replace its hint even on handle reuse. A collision with another list
+// only sends measure back through the locked lookup (#337).
+#[derive(Default)]
+struct Hint {
+    bare: AtomicUsize,
+    shallow: AtomicUsize,
 }
 
 // the command buffers of each pool, kept from before the probe starts, so a destroyed pool lets go of its lists
@@ -99,6 +83,9 @@ pub(super) enum Read {
 #[derive(Default)]
 struct Queried {
     list: u64,
+    deep: bool,
+    active_queries: u32,
+    samples: Vec<Samples>,
     chunks: Vec<u32>,
     used: u32,
     unstamped: u32,
@@ -111,22 +98,20 @@ struct Queried {
     usage: Usage,
     submitted: bool,
     read: bool,
-    deep: bool,
-    title_queries: u32,
-    counting: Option<u32>,
-    pixels: Vec<u32>,
 }
 
 #[derive(Default)]
 struct Commands {
     packed: Vec<u64>,
     origins: Vec<u64>,
+    details: Vec<u64>,
     builds: Vec<facts::RayBuild>,
+    barriers: Vec<facts::BarrierScope>,
 }
 
 struct Title {
+    samples: Vec<Samples>,
     chunks: Vec<u32>,
-    pixels: Vec<u32>,
     free: Arc<Mutex<Vec<u32>>>,
     commands: Commands,
     resets: Vec<VkCommandBuffer>,
@@ -143,13 +128,13 @@ impl Drop for Title {
 #[derive(Default)]
 struct ResetPool {
     pool: VkCommandPool,
-    commands: FastMap<u32, VkCommandBuffer>,
+    commands: FastMap<(VkQueryPool, u32), VkCommandBuffer>,
     spare: VkCommandBuffer,
 }
 
 impl ResetPool {
-    fn reserve(&mut self, family: u32, queries: VkQueryPool, pixels: Option<VkQueryPool>, chunk: u32) -> Option<VkCommandBuffer> {
-        if let Some(&cmd) = self.commands.get(&chunk) {
+    fn reserve(&mut self, family: u32, queries: VkQueryPool, chunk: u32) -> Option<VkCommandBuffer> {
+        if let Some(&cmd) = self.commands.get(&(queries, chunk)) {
             return Some(cmd);
         }
         let ctx = VkContext::global().ok()?;
@@ -188,14 +173,12 @@ impl ResetPool {
         if unsafe { (ctx.dev.begin_command_buffer)(cmd, &begin) } != ffi::VK_SUCCESS {
             return None;
         }
-        for pool in std::iter::once(queries).chain(pixels) {
-            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, chunk * QUERIES, QUERIES) };
-        }
+        unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, queries, chunk * QUERIES, QUERIES) };
         if unsafe { (ctx.dev.end_command_buffer)(cmd) } != ffi::VK_SUCCESS {
             return None;
         }
         self.spare = 0;
-        self.commands.insert(chunk, cmd);
+        self.commands.insert((queries, chunk), cmd);
         Some(cmd)
     }
 }
@@ -211,7 +194,7 @@ impl Bound {
     // keyed as PengVIn's RADV keys a command's state: the pipeline, then each stage's shader object
     fn state(&mut self, kind: Command) -> u64 {
         let graphics = match kind {
-            kind if draws(kind) => true,
+            Command::Draw | Command::DrawIndexed | Command::DrawIndirect | Command::DrawIndexedIndirect | Command::Mesh | Command::MeshIndirect => true,
             Command::Dispatch | Command::DispatchIndirect => false,
             _ => return 0,
         };
@@ -227,7 +210,7 @@ impl Bound {
     }
 }
 
-fn found<T: Copy>(device: VkDevice, name: &CStr) -> Option<T> {
+pub(super) fn found<T: Copy>(device: VkDevice, name: &CStr) -> Option<T> {
     let address = super::super::ffi::driver_proc_addr(device, name)?;
     Some(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), T>(&address) })
 }
@@ -279,14 +262,20 @@ pub(super) fn start(ctx: &VkContext) -> Option<Queries> {
         tracing::warn!(made, "profiling: no query pool for the card's stamps");
         return None;
     }
-    let pixels = Pixels::make(ctx, create);
     for (family, properties) in families.iter().enumerate() {
         pengvin_probe::emit!(QueryStamps { family: family as u32, valid_bits: properties.timestampValidBits });
     }
-    tracing::info!("profiling: timestamp queries measure command intervals without driver counters");
+    let statistics = Statistics::start(ctx, create, destroy_pool);
+    statistics::report(ctx, statistics.as_ref());
+    if statistics.is_some() {
+        tracing::info!("profiling: timestamp queries and pipeline statistics on deep frames");
+    } else {
+        tracing::info!("profiling: timestamp queries measure command intervals without driver counters");
+    }
     Some(Queries {
         device: ctx.device,
         pool,
+        statistics,
         destroyed: AtomicBool::new(false),
         destroy_pool,
         free: Arc::new(Mutex::new((0..CHUNKS).rev().collect())),
@@ -294,8 +283,8 @@ pub(super) fn start(ctx: &VkContext) -> Option<Queries> {
         write,
         reset,
         results,
-        pixels,
         lists: std::array::from_fn(|_| Mutex::new(FastMap::default())),
+        hints: std::array::from_fn(|_| Hint::default()),
     })
 }
 
@@ -312,15 +301,19 @@ impl Queries {
                     unsafe { (ctx.dev.destroy_command_pool)(self.device, resets.pool, std::ptr::null()) };
                 }
             }
-            for pool in std::iter::once(self.pool).chain(self.pixels.as_ref().map(|pixels| pixels.pool)) {
-                unsafe { (self.destroy_pool)(self.device, pool, std::ptr::null()) };
+            if let Some(stats) = &self.statistics {
+                stats.destroy(self);
             }
+            unsafe { (self.destroy_pool)(self.device, self.pool, std::ptr::null()) };
         }
     }
 
-    pub(super) fn began(&self, cmd: VkCommandBuffer, list: u64, usage: Usage) {
+    pub(super) fn began(&self, cmd: VkCommandBuffer, list: u64, usage: Usage, deep: bool) {
+        let hint = &self.hints[shard(cmd as u64)];
+        hint.bare.store(0, Ordering::Relaxed);
+        hint.shallow.store(if deep { 0 } else { cmd }, Ordering::Relaxed);
         let stamp = !matches!(usage, Usage::Unordered);
-        let old = self.lists(cmd as u64).insert(cmd as u64, Queried { list, usage, ..Queried::default() });
+        let old = self.lists(cmd as u64).insert(cmd as u64, Queried { list, usage, deep, ..Queried::default() });
         if let Some(old) = old {
             self.release(old);
         }
@@ -328,21 +321,6 @@ impl Queries {
             self.stamp(cmd, None);
         } else {
             pengvin_probe::count!("card: reusable recordings without timestamp queries", 1);
-        }
-    }
-
-    pub(super) fn deepen(&self, cmd: VkCommandBuffer) {
-        if self.pixels.is_some() && let Some(queried) = self.lists(cmd as u64).get_mut(&(cmd as u64)) {
-            queried.deep = true;
-            for &chunk in &queried.chunks {
-                self.reset_pixels(chunk);
-            }
-        }
-    }
-
-    fn reset_pixels(&self, chunk: u32) {
-        if let Some(pixels) = &self.pixels {
-            unsafe { (self.reset)(self.device, pixels.pool, chunk * QUERIES, QUERIES) };
         }
     }
 
@@ -354,6 +332,7 @@ impl Queries {
     }
 
     pub(super) fn forget(&self, probe: &Probe, cmd: VkCommandBuffer) {
+        self.hints[shard(cmd as u64)].bare.store(cmd, Ordering::Relaxed);
         if let Some(list) = self.retire(cmd) {
             let mut cmds = probe.cmds[shard(cmd as u64)].lock().unwrap_or_else(|e| e.into_inner());
             if cmds.get(&(cmd as u64)) == Some(&list) {
@@ -364,7 +343,7 @@ impl Queries {
         }
     }
 
-    fn release(&self, old: Queried) {
+    fn release(&self, mut old: Queried) {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
@@ -374,11 +353,13 @@ impl Queries {
         } else if matches!(old.usage, Usage::Single) && old.submitted && !old.read && old.used > 0 {
             if let Some(ticks) = self.ticks(&old) {
                 pengvin_probe::emit!(Stamps { list: old.list, first: 0 }, &ticks);
-                self.count(&old);
             } else {
                 pengvin_probe::count!("card: timestamp lists unreadable at retirement", 1);
                 // keep ranges out of the free list when queries are still pending or unreadable
                 recycle = false;
+                for samples in &mut old.samples {
+                    samples.chunks.clear();
+                }
             }
         }
         if recycle && !old.chunks.is_empty() {
@@ -387,79 +368,40 @@ impl Queries {
     }
 
     fn take_chunk(&self, queried: &mut Queried) -> Option<u32> {
-        let Some(chunk) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
-            pengvin_probe::count!("card: timestamp query pool exhausted", 1);
-            return None;
-        };
-        if let Usage::Title { family, .. } = queried.usage {
-            let mut pools = self.resets.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(reset) = pools.entry(family).or_default().reserve(family, self.pool, self.pixels.as_ref().map(|pixels| pixels.pool), chunk) else {
-                self.free.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
-                pengvin_probe::count!("card: no reset command for timestamp queries", 1);
-                return None;
-            };
-            queried.resets.push(reset);
-        }
-        unsafe { (self.reset)(self.device, self.pool, chunk * QUERIES, QUERIES) };
-        if queried.deep {
-            self.reset_pixels(chunk);
-        }
+        let chunk = self.reserve(&queried.usage, &mut queried.resets, self.pool, &self.free)?;
         queried.chunks.push(chunk);
         Some(chunk)
     }
 
-    fn starting(&self, cmd: VkCommandBuffer, kind: Command) {
-        let Some(pixels) = &self.pixels else { return };
-        if !draws(kind) || self.destroyed.load(Ordering::Acquire) {
-            return;
-        }
-        let query = {
-            let mut lists = self.lists(cmd as u64);
-            let Some(queried) = lists.get_mut(&(cmd as u64)) else { return };
-            if !queried.deep || queried.closed || queried.unstamped > 0 || queried.used == 0 || queried.title_queries > 0 {
-                return;
+    fn reserve(&self, usage: &Usage, resets: &mut Vec<VkCommandBuffer>, pool: VkQueryPool, free: &Mutex<Vec<u32>>) -> Option<u32> {
+        let Some(chunk) = free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+            if pool == self.pool {
+                pengvin_probe::count!("card: timestamp query pool exhausted", 1);
+            } else {
+                pengvin_probe::count!("card: pipeline statistics pool exhausted", 1);
             }
-            let index = queried.used;
-            let chunk = match queried.chunks.get((index / QUERIES) as usize) {
-                Some(&chunk) => Some(chunk),
-                None => self.take_chunk(queried),
-            };
-            let Some(chunk) = chunk else { return };
-            let query = chunk * QUERIES + index % QUERIES;
-            queried.pixels.push(index);
-            queried.counting = Some(query);
-            query
+            return None;
         };
-        unsafe { (pixels.begin)(cmd, pixels.pool, query, 0) };
+        if let Usage::Title { family, .. } = *usage {
+            let mut pools = self.resets.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(reset) = pools.entry(family).or_default().reserve(family, pool, chunk) else {
+                free.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
+                pengvin_probe::count!("card: no reset command for queries", 1);
+                return None;
+            };
+            resets.push(reset);
+        }
+        unsafe { (self.reset)(self.device, pool, chunk * QUERIES, QUERIES) };
+        Some(chunk)
     }
 
-    fn drawn(&self, cmd: VkCommandBuffer) {
-        let Some(pixels) = &self.pixels else { return };
-        let query = self.lists(cmd as u64).get_mut(&(cmd as u64)).and_then(|queried| queried.counting.take());
-        if let Some(query) = query {
-            unsafe { (pixels.end)(cmd, pixels.pool, query) };
-        }
-    }
-
-    fn asked(&self, cmd: VkCommandBuffer, begins: bool) {
-        if self.pixels.is_some() && let Some(queried) = self.lists(cmd as u64).get_mut(&(cmd as u64)) {
-            queried.title_queries = if begins { queried.title_queries + 1 } else { queried.title_queries.saturating_sub(1) };
-        }
-    }
-
-    fn count(&self, queried: &Queried) {
-        let Some(pixels) = &self.pixels else { return };
-        for &index in &queried.pixels {
-            let Some(&chunk) = queried.chunks.get((index / QUERIES) as usize) else { continue };
-            let mut pair = [0; 2];
-            if self.read_from(pixels.pool, chunk * QUERIES + index % QUERIES, 1, &mut pair) {
-                counted(queried.list, index, pair[0]);
-            }
-        }
+    fn stamp(&self, cmd: VkCommandBuffer, kind: Option<Command>) {
+        self.stamp_detail(cmd, kind, |_| 0);
     }
 
     // single-view only (viewMask == 0): each vkCmdWriteTimestamp2 consumes one query slot
-    fn stamp(&self, cmd: VkCommandBuffer, kind: Option<Command>) {
+    fn stamp_detail(&self, cmd: VkCommandBuffer, kind: Option<Command>, detail: impl FnOnce(&mut Commands) -> u64) {
+        let _cost = pengvin_probe::tally!("profiler: timestamps and command details");
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
@@ -492,6 +434,10 @@ impl Queries {
                 let state = queried.bound.state(kind);
                 queried.commands.packed.push(facts::pack(kind, state, queried.call));
                 queried.commands.origins.push(pengvin_probe::origin());
+                if queried.deep {
+                    let value = detail(&mut queried.commands);
+                    queried.commands.details.push(value);
+                }
             }
             queried.used += 1;
             chunk * QUERIES + index % QUERIES
@@ -500,6 +446,9 @@ impl Queries {
     }
 
     pub(super) fn tag(&self, cmd: VkCommandBuffer, call: u32) {
+        if self.hints[shard(cmd as u64)].bare.load(Ordering::Relaxed) == cmd {
+            return;
+        }
         if let Some(queried) = self.lists(cmd as u64).get_mut(&(cmd as u64)) {
             queried.call = call;
         }
@@ -514,6 +463,9 @@ impl Queries {
     }
 
     fn bind(&self, cmd: VkCommandBuffer, set: impl FnOnce(&mut Bound)) {
+        if self.hints[shard(cmd as u64)].bare.load(Ordering::Relaxed) == cmd {
+            return;
+        }
         if let Some(queried) = self.lists(cmd as u64).get_mut(&(cmd as u64)) {
             set(&mut queried.bound);
             queried.bound.state = None;
@@ -530,8 +482,8 @@ impl Queries {
         let counts = (commands.packed.len() as u32, queried.unstamped);
         if matches!(queried.usage, Usage::Title { .. }) && queried.used != 0 {
             queried.title = Some(Arc::new(Title {
+                samples: std::mem::take(&mut queried.samples),
                 chunks: std::mem::take(&mut queried.chunks),
-                pixels: std::mem::take(&mut queried.pixels),
                 free: self.free.clone(),
                 commands,
                 resets: std::mem::take(&mut queried.resets),
@@ -580,8 +532,7 @@ impl Queries {
         let end = cmds.len();
         let mut copies = QueryCopies { count: 0, groups: Vec::new(), runs: Vec::new() };
         let mut seen = std::collections::HashSet::with_capacity(end);
-        let pixels = self.pixels.as_ref().map_or(0, |pixels| pixels.pool);
-        let mut group = QueryGroup { pool: self.pool, pixels, before: end, ranges: Vec::new() };
+        let mut group = QueryGroup { before: end, offset: 0, ranges: Vec::new() };
         for (at, cmd) in cmds.enumerate() {
             let lists = self.lists(cmd as u64);
             let Some(q) = lists.get(&(cmd as u64)).filter(|q| q.closed) else { continue };
@@ -590,27 +541,22 @@ impl Queries {
             if !seen.insert(cmd) {
                 group.before = at;
                 copies.groups.push(group);
-                group = QueryGroup { pool: self.pool, pixels, before: end, ranges: Vec::new() };
+                group = QueryGroup { before: end, offset: copies.count * 8, ranges: Vec::new() };
                 seen.clear();
                 seen.insert(cmd);
             }
             copies.runs.push(QueryRun {
                 title: title.clone(), after: at, recording: q.list, offset: copies.count, count: q.used, list: None,
             });
-            let stamps = copies.count;
             copies.count += u64::from(q.used);
-            let counts = copies.count;
-            if !title.pixels.is_empty() {
-                copies.count += 2 * u64::from(q.used);
-            }
             for (i, &chunk) in title.chunks.iter().enumerate() {
-                let at = i as u32 * QUERIES;
-                group.ranges.push(QueryRange {
-                    first: chunk * QUERIES,
-                    count: (q.used - at).min(QUERIES),
-                    stamps: 8 * (stamps + u64::from(at)),
-                    pixels: (!title.pixels.is_empty()).then_some(8 * (counts + 2 * u64::from(at))),
-                });
+                group.ranges.push((self.pool, chunk * QUERIES, (q.used - i as u32 * QUERIES).min(QUERIES), 8));
+            }
+            for samples in &title.samples {
+                copies.count += samples.words() as u64;
+                for (&chunk, indices) in samples.chunks.iter().zip(samples.indices.chunks(QUERIES as usize)) {
+                    group.ranges.push((samples.pool, chunk * QUERIES, indices.len() as u32, (samples.width() as u64 + 1) * 8));
+                }
             }
         }
         if group.ranges.is_empty() {
@@ -635,19 +581,14 @@ impl Queries {
             return !late;
         };
         queried.read = true;
-        self.count(queried);
         drop(lists);
         pengvin_probe::emit!(Stamps { list, first: 0 }, &ticks);
         false
     }
 
     fn read(&self, first: u32, count: u32, pairs: &mut [u64]) -> bool {
-        self.read_from(self.pool, first, count, pairs)
-    }
-
-    fn read_from(&self, pool: VkQueryPool, first: u32, count: u32, pairs: &mut [u64]) -> bool {
         let flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
-        let got = unsafe { (self.results)(self.device, pool, first, count, count as usize * 16, pairs.as_mut_ptr().cast(), 16, flags) };
+        let got = unsafe { (self.results)(self.device, self.pool, first, count, count as usize * 16, pairs.as_mut_ptr().cast(), 16, flags) };
         got == ffi::VK_SUCCESS && pairs[..2 * count as usize].chunks(2).all(|pair| pair[1] != 0)
     }
 
@@ -671,6 +612,9 @@ impl Queries {
             }
             ticks.extend(pairs[..2 * count as usize].chunks(2).map(|pair| pair[0]));
         }
+        for samples in &queried.samples {
+            samples.host(self, queried.list);
+        }
         Some(ticks)
     }
 }
@@ -680,6 +624,12 @@ impl Commands {
         if !self.origins.is_empty() {
             pengvin_probe::emit!(Commands { list, first: 0 }, &self.packed);
             pengvin_probe::emit!(Origins { list, first: 0 }, &self.origins);
+            if !self.details.is_empty() {
+                pengvin_probe::emit!(Details { list, first: 0 }, &self.details);
+                for &barrier in &self.barriers {
+                    pengvin_probe::emit!(BarrierScope { list, ..barrier });
+                }
+            }
         }
     }
 }
@@ -691,6 +641,10 @@ pub struct QueryCopies {
 }
 
 impl QueryCopies {
+    pub fn has_statistics(&self) -> bool {
+        self.runs.iter().any(|run| !run.title.samples.is_empty())
+    }
+
     // A partial readback would expose unwritten staging memory. Replace the whole
     // batch's copies with the resets reserved while the lists were recorded.
     pub fn commands<T: Copy>(
@@ -740,70 +694,51 @@ impl QueryRun {
         true
     }
 
-    pub fn ticks(&self, size: u64) -> Option<(u64, usize, usize)> {
+    pub fn range(&self, size: u64) -> Option<(u64, usize, usize)> {
         let list = self.list?;
-        if self.offset.checked_add(u64::from(self.count)).is_none_or(|end| end > size / 8) {
+        let words = self.count as usize + self.title.samples.iter().map(Samples::words).sum::<usize>();
+        if self.offset.checked_add(words as u64).is_none_or(|end| end > size / 8) {
             pengvin_probe::count!("card: timestamp readback out of bounds", 1);
             return None;
         }
-        Some((list, self.offset as usize, self.count as usize))
+        Some((list, self.offset as usize, words))
     }
 
-    pub fn pixels(&self, list: u64, words: &[u64]) {
-        for &index in &self.title.pixels {
-            let at = self.count as usize + 2 * index as usize;
-            if let Some(&[invocations, ready]) = words.get(at..at + 2)
-                && ready != 0
-            {
-                counted(list, index, invocations);
-            }
+    pub fn emit(&self, list: u64, words: &[u64]) {
+        let (ticks, mut counts) = words.split_at(self.count as usize);
+        pengvin_probe::emit!(Stamps { list, first: 0 }, ticks);
+        for samples in &self.title.samples {
+            let (values, rest) = counts.split_at(samples.words());
+            samples.emit(list, &samples.indices, values);
+            counts = rest;
         }
     }
-}
-
-fn counted(list: u64, stamp: u32, count: u64) {
-    pengvin_probe::emit!(CardCounts { list, index: stamp - 1, counted: Counted::PixelInvocations, count });
 }
 
 pub struct QueryGroup {
     before: usize,
-    pool: VkQueryPool,
-    pixels: VkQueryPool,
-    ranges: Vec<QueryRange>,
-}
-
-#[derive(Debug, PartialEq)]
-struct QueryRange {
-    first: u32,
-    count: u32,
-    stamps: u64,
-    pixels: Option<u64>,
+    offset: u64,
+    ranges: Vec<(VkQueryPool, u32, u32, u64)>,
 }
 
 impl QueryGroup {
     /// # Safety
     /// Record outside rendering on the submitting graphics or compute queue. The destination
-    /// must hold all the batch's timestamps in coherent, host-visible memory.
+    /// must hold all the batch's timestamps and pipeline statistics in coherent, host-visible memory.
     pub unsafe fn record(&self, ctx: &VkContext, cmd: VkCommandBuffer, buffer: ffi::VkBuffer) {
-        for &QueryRange { first, count, stamps, pixels } in &self.ranges {
+        let mut offset = self.offset;
+        for &(pool, first, count, stride) in &self.ranges {
+            let availability = if stride > 8 { VK_QUERY_RESULT_WITH_AVAILABILITY_BIT } else { 0 };
             unsafe {
                 (ctx.dev.cmd_copy_query_pool_results)(
-                    cmd, self.pool, first, count, buffer, stamps, 8,
-                    VK_QUERY_RESULT_64_BIT | ffi::VK_QUERY_RESULT_WAIT_BIT,
+                    cmd, pool, first, count, buffer, offset, stride,
+                    VK_QUERY_RESULT_64_BIT | ffi::VK_QUERY_RESULT_WAIT_BIT | availability,
                 );
             }
-            if let Some(pixels) = pixels {
-                unsafe {
-                    (ctx.dev.cmd_copy_query_pool_results)(
-                        cmd, self.pixels, first, count, buffer, pixels, 16,
-                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
-                    );
-                    (ctx.dev.cmd_reset_query_pool)(cmd, self.pixels, first, count);
-                }
-            }
+            offset += u64::from(count) * stride;
             // Reset orders the copy before the next write on this queue. Lane timelines
             // order executions on different queues, including their reset commands.
-            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, self.pool, first, count) };
+            unsafe { (ctx.dev.cmd_reset_query_pool)(cmd, pool, first, count) };
         }
         let memory = ffi::VkMemoryBarrier2 {
             sType: ffi::VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -840,30 +775,8 @@ fn queries() -> Option<(&'static Probe, &'static Queries)> {
     }
 }
 
-fn draws(kind: Command) -> bool {
-    matches!(
-        kind,
-        Command::Draw | Command::DrawIndexed | Command::DrawIndirect | Command::DrawIndexedIndirect | Command::Mesh | Command::MeshIndirect
-    )
-}
-
-fn starting(cmd: VkCommandBuffer, kind: Command) {
-    if let Some((_, queries)) = queries() {
-        queries.starting(cmd, kind);
-    }
-}
-
-fn stamped(cmd: VkCommandBuffer, kind: Command) {
-    if let Some((_, queries)) = queries() {
-        queries.drawn(cmd);
-        queries.stamp(cmd, Some(kind));
-    }
-}
-
 static BIND_PIPELINE: AtomicUsize = AtomicUsize::new(0);
 static BIND_SHADERS: AtomicUsize = AtomicUsize::new(0);
-static BEGIN_QUERY: AtomicUsize = AtomicUsize::new(0);
-static END_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATE: AtomicUsize = AtomicUsize::new(0);
 static FREE: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_POOL: AtomicUsize = AtomicUsize::new(0);
@@ -902,22 +815,6 @@ unsafe extern "system" fn bind_shaders(cmd: VkCommandBuffer, count: u32, stages:
             }
         }
     });
-}
-
-unsafe extern "system" fn begin_query(cmd: VkCommandBuffer, pool: VkQueryPool, query: u32, flags: u32) {
-    let real: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32) = unsafe { std::mem::transmute(BEGIN_QUERY.load(Ordering::Acquire)) };
-    unsafe { real(cmd, pool, query, flags) };
-    if let Some((_, queries)) = queries() {
-        queries.asked(cmd, true);
-    }
-}
-
-unsafe extern "system" fn end_query(cmd: VkCommandBuffer, pool: VkQueryPool, query: u32) {
-    let real: unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32) = unsafe { std::mem::transmute(END_QUERY.load(Ordering::Acquire)) };
-    unsafe { real(cmd, pool, query) };
-    if let Some((_, queries)) = queries() {
-        queries.asked(cmd, false);
-    }
 }
 
 fn track_allocated(pool: VkCommandPool, cmds: &[VkCommandBuffer]) {
@@ -1010,13 +907,18 @@ unsafe extern "system" fn reset_pool(device: VkDevice, pool: VkCommandPool, flag
 }
 
 macro_rules! stamping {
-    ($( $kind:ident: $name:literal ( $( $arg:ident: $ty:ty ),* ); )*) => {
+    (@detail $commands:ident Barrier $info:expr) => { unsafe { barrier::dependency(&*$info, $commands) } };
+    (@detail $commands:ident $kind:ident) => { 0 };
+    (@detail $commands:ident $kind:ident $value:expr) => { $value };
+    ($( $kind:ident: $name:literal ( $( $arg:ident: $ty:ty ),* ) $( => $detail:expr )?; )*) => {
         pub(crate) fn stamping(name: &str, target: usize) -> usize {
             let hooked: Option<(&AtomicUsize, usize)> = match name {
+                "vkCreateImage" if detail::track_images() => Some((&detail::CREATE, detail::create as *const () as usize)),
+                "vkDestroyImage" if detail::track_images() => Some((&detail::DESTROY, detail::destroy as *const () as usize)),
+                "vkCmdBeginQuery" => Some((&statistics::BEGIN, statistics::begin as *const () as usize)),
+                "vkCmdEndQuery" => Some((&statistics::END, statistics::end as *const () as usize)),
                 "vkCmdBindPipeline" => Some((&BIND_PIPELINE, bind_pipeline as *const () as usize)),
                 "vkCmdBindShadersEXT" => Some((&BIND_SHADERS, bind_shaders as *const () as usize)),
-                "vkCmdBeginQuery" => Some((&BEGIN_QUERY, begin_query as *const () as usize)),
-                "vkCmdEndQuery" => Some((&END_QUERY, end_query as *const () as usize)),
                 "vkAllocateCommandBuffers" => Some((&ALLOCATE, allocate as *const () as usize)),
                 "vkFreeCommandBuffers" => Some((&FREE, free as *const () as usize)),
                 "vkResetCommandBuffer" => Some((&RESET_CMD, reset_cmd as *const () as usize)),
@@ -1033,9 +935,12 @@ macro_rules! stamping {
                     static REAL: AtomicUsize = AtomicUsize::new(0);
                     unsafe extern "system" fn thunk(cmd: VkCommandBuffer, $( $arg: $ty ),*) {
                         let real: unsafe extern "system" fn(cmd: VkCommandBuffer, $( $arg: $ty ),*) = unsafe { std::mem::transmute(REAL.load(Ordering::Acquire)) };
-                        starting(cmd, Command::$kind);
-                        unsafe { real(cmd, $( $arg ),*) };
-                        stamped(cmd, Command::$kind);
+                        let issue = || unsafe { real(cmd, $( $arg ),*) };
+                        if let Some((_, queries)) = queries() {
+                            queries.measure(cmd, Command::$kind, issue, |_commands| stamping!(@detail _commands $kind $( $detail )?));
+                        } else {
+                            issue();
+                        }
                     }
                     REAL.store(target, Ordering::Release);
                     return thunk as *const () as usize;
@@ -1047,8 +952,8 @@ macro_rules! stamping {
 }
 
 stamping! {
-    Draw: "vkCmdDraw" (a: u32, b: u32, c: u32, d: u32);
-    DrawIndexed: "vkCmdDrawIndexed" (a: u32, b: u32, c: u32, d: i32, e: u32);
+    Draw: "vkCmdDraw" (a: u32, b: u32, c: u32, d: u32) => detail::draw(a, b);
+    DrawIndexed: "vkCmdDrawIndexed" (a: u32, b: u32, c: u32, d: i32, e: u32) => detail::draw(a, b);
     DrawIndirect: "vkCmdDrawIndirect" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: u32, d: u32);
     DrawIndirect: "vkCmdDrawIndirectCount" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkBuffer, d: ffi::VkDeviceSize, e: u32, f: u32);
     DrawIndirect: "vkCmdDrawIndirectCountKHR" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkBuffer, d: ffi::VkDeviceSize, e: u32, f: u32);
@@ -1066,31 +971,38 @@ stamping! {
     MeshIndirect: "vkCmdDrawMeshTasksIndirectCountEXT" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkBuffer, d: ffi::VkDeviceSize, e: u32, f: u32);
     MeshIndirect: "vkCmdDrawMeshTasksIndirect2EXT" (a: *const c_void);
     MeshIndirect: "vkCmdDrawMeshTasksIndirectCount2EXT" (a: *const c_void);
-    Dispatch: "vkCmdDispatch" (a: u32, b: u32, c: u32);
+    Dispatch: "vkCmdDispatch" (a: u32, b: u32, c: u32) => detail::groups(a, b, c);
     DispatchIndirect: "vkCmdDispatchIndirect" (a: ffi::VkBuffer, b: ffi::VkDeviceSize);
     DispatchIndirect: "vkCmdDispatchIndirect2KHR" (a: *const c_void);
     Generated: "vkCmdExecuteGeneratedCommandsEXT" (a: u32, b: *const c_void);
     BuildStructure: "vkCmdBuildAccelerationStructuresKHR" (a: u32, b: *const ffi::VkAccelerationStructureBuildGeometryInfoKHR, c: *const *const ffi::VkAccelerationStructureBuildRangeInfoKHR);
     CopyStructure: "vkCmdCopyAccelerationStructureKHR" (a: *const ffi::VkCopyAccelerationStructureInfoKHR);
-    CopyBuffer: "vkCmdCopyBuffer" (a: ffi::VkBuffer, b: ffi::VkBuffer, c: u32, d: *const ffi::VkBufferCopy);
-    CopyBuffer: "vkCmdCopyMemoryKHR" (a: *const c_void);
+    CopyBuffer: "vkCmdCopyBuffer" (a: ffi::VkBuffer, b: ffi::VkBuffer, c: u32, d: *const ffi::VkBufferCopy)
+        => unsafe { detail::copies(c, d, |r| r.size) };
+    CopyBuffer: "vkCmdCopyMemoryKHR" (a: *const ffi::VkCopyDeviceMemoryInfo)
+        => unsafe { detail::copies((*a).regionCount, (*a).regions, |r| r.src.size) };
     CopyImage: "vkCmdCopyImage" (a: ffi::VkImage, b: ffi::VkImageLayout, c: ffi::VkImage, d: ffi::VkImageLayout, e: u32, f: *const c_void);
-    CopyImage: "vkCmdCopyImage2" (a: *const ffi::VkCopyImageInfo2);
+    CopyImage: "vkCmdCopyImage2" (a: *const ffi::VkCopyImageInfo2)
+        => unsafe { detail::copy_image(a) };
     CopyBufferImage: "vkCmdCopyBufferToImage" (a: ffi::VkBuffer, b: ffi::VkImage, c: ffi::VkImageLayout, d: u32, e: *const c_void);
-    CopyBufferImage: "vkCmdCopyBufferToImage2" (a: *const ffi::VkCopyBufferToImageInfo2);
-    CopyBufferImage: "vkCmdCopyMemoryToImageKHR" (a: *const c_void);
+    CopyBufferImage: "vkCmdCopyBufferToImage2" (a: *const ffi::VkCopyBufferToImageInfo2)
+        => unsafe { detail::one((*a).regionCount, (*a).pRegions, |r| detail::buffer_image((*a).dstImage, r)) };
+    CopyBufferImage: "vkCmdCopyMemoryToImageKHR" (a: *const ffi::VkCopyDeviceMemoryImageInfo) => unsafe { detail::memory_image(a) };
     CopyImageBuffer: "vkCmdCopyImageToBuffer" (a: ffi::VkImage, b: ffi::VkImageLayout, c: ffi::VkBuffer, d: u32, e: *const c_void);
-    CopyImageBuffer: "vkCmdCopyImageToBuffer2" (a: *const ffi::VkCopyImageToBufferInfo2);
-    CopyImageBuffer: "vkCmdCopyImageToMemoryKHR" (a: *const c_void);
-    Fill: "vkCmdFillBuffer" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkDeviceSize, d: u32);
-    Fill: "vkCmdFillMemoryKHR" (a: *const c_void, b: u32, c: u32);
-    Update: "vkCmdUpdateBuffer" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkDeviceSize, d: *const c_void);
-    Update: "vkCmdUpdateMemoryKHR" (a: *const c_void, b: u32, c: ffi::VkDeviceSize, d: *const c_void);
+    CopyImageBuffer: "vkCmdCopyImageToBuffer2" (a: *const ffi::VkCopyImageToBufferInfo2)
+        => unsafe { detail::one((*a).regionCount, (*a).pRegions, |r| detail::buffer_image((*a).srcImage, r)) };
+    CopyImageBuffer: "vkCmdCopyImageToMemoryKHR" (a: *const ffi::VkCopyDeviceMemoryImageInfo) => unsafe { detail::memory_image(a) };
+    Fill: "vkCmdFillBuffer" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkDeviceSize, d: u32) => detail::bytes(c);
+    Fill: "vkCmdFillMemoryKHR" (a: *const ffi::VkDeviceAddressRange, b: u32, c: u32) => detail::bytes(unsafe { (*a).size });
+    Update: "vkCmdUpdateBuffer" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkDeviceSize, d: *const c_void) => detail::bytes(c);
+    Update: "vkCmdUpdateMemoryKHR" (a: *const ffi::VkDeviceAddressRange, b: u32, c: ffi::VkDeviceSize, d: *const c_void) => detail::bytes(c);
     ClearColor: "vkCmdClearColorImage" (a: ffi::VkImage, b: ffi::VkImageLayout, c: *const c_void, d: u32, e: *const ffi::VkImageSubresourceRange);
     ClearDepth: "vkCmdClearDepthStencilImage" (a: ffi::VkImage, b: ffi::VkImageLayout, c: *const c_void, d: u32, e: *const ffi::VkImageSubresourceRange);
-    ClearAttachments: "vkCmdClearAttachments" (a: u32, b: *const ffi::VkClearAttachment, c: u32, d: *const ffi::VkClearRect);
-    Resolve: "vkCmdResolveImage" (a: ffi::VkImage, b: ffi::VkImageLayout, c: ffi::VkImage, d: ffi::VkImageLayout, e: u32, f: *const c_void);
-    Blit: "vkCmdBlitImage2" (a: *const ffi::VkBlitImageInfo2);
-    Barrier: "vkCmdPipelineBarrier2" (a: *const ffi::VkDependencyInfo);
-    Barrier: "vkCmdPipelineBarrier2KHR" (a: *const ffi::VkDependencyInfo);
+    ClearAttachments: "vkCmdClearAttachments" (a: u32, b: *const ffi::VkClearAttachment, c: u32, d: *const ffi::VkClearRect)
+        => unsafe { detail::one(c, d, detail::clear) };
+    Resolve: "vkCmdResolveImage" (a: ffi::VkImage, b: ffi::VkImageLayout, c: ffi::VkImage, d: ffi::VkImageLayout, e: u32, f: *const ffi::VkImageResolve)
+        => unsafe { detail::one(e, f, |r| detail::transfer(c, r.extent, r.dstSubresource)) };
+    Blit: "vkCmdBlitImage2" (a: *const ffi::VkBlitImageInfo2) => unsafe { detail::one((*a).regionCount, (*a).pRegions, |r| detail::blit((*a).dstImage, r)) };
+    Barrier: "vkCmdPipelineBarrier2" (a: *const ffi::VkDependencyInfo) => a;
+    Barrier: "vkCmdPipelineBarrier2KHR" (a: *const ffi::VkDependencyInfo) => a;
 }

@@ -1,3 +1,4 @@
+use std::os::unix::fs::FileExt;
 use std::{fs, io, path::Path};
 
 mod index;
@@ -320,11 +321,80 @@ pub(crate) fn visit_container_bytes(
 ) -> Result<(), String> {
     let path = game.join("shaders.rpf");
     let archive = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    visit_files(&archive, prefix, |_, _, name, bytes| visit(name, bytes));
+    visit_files(&archive, |name, _| name.starts_with(prefix), |_, _, name, bytes| visit(name, bytes));
     Ok(())
 }
 
-fn visit_files(archive: &[u8], prefix: &str, mut visit: impl FnMut(usize, usize, &str, Result<&[u8], String>)) {
+/// A shader file's size and the start of its bytes' BLAKE3 hash.
+pub(crate) type FileId = (u32, [u8; 16]);
+
+pub(crate) fn file_id(bytes: &[u8]) -> FileId {
+    (bytes.len() as u32, blake3::hash(bytes).as_bytes()[..16].try_into().unwrap())
+}
+
+/// Where a shader file is stored: the archive (0) or the binary (from 1), the offset there and the length.
+pub(crate) type FilePlace = [u32; 3];
+
+/// Where the title has those of `wanted` that the archive or one of `embedded` (its binaries) holds.
+pub(crate) fn file_places(
+    game: &Path,
+    embedded: &[&str],
+    wanted: &std::collections::HashSet<FileId>,
+) -> Result<std::collections::HashMap<FileId, FilePlace>, String> {
+    let mut found = std::collections::HashMap::new();
+    let sizes: std::collections::HashSet<usize> = wanted.iter().map(|(size, _)| *size as usize).collect();
+    let mut keep = |bytes: &[u8], place: [usize; 3]| {
+        let id = file_id(bytes);
+        if wanted.contains(&id) {
+            found.entry(id).or_insert(place.map(|n| n as u32));
+        }
+    };
+    let read = |file: &str| {
+        let path = game.join(file);
+        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    visit_files(&read("shaders.rpf")?, |_, size| sizes.contains(&size), |start, end, _, bytes| {
+        if let Ok(bytes) = bytes {
+            keep(bytes, [0, start, end - start]);
+        }
+    });
+    for (k, file) in embedded.iter().enumerate() {
+        let binary = read(file)?;
+        visit_embedded(&binary, |_, bytes| keep(bytes, [k + 1, bytes.as_ptr().addr() - binary.as_ptr().addr(), bytes.len()]));
+    }
+    Ok(found)
+}
+
+/// The bytes of those of `wanted` that are still in their place.
+pub(crate) fn files_at(
+    game: &Path,
+    embedded: &[&str],
+    wanted: &std::collections::HashSet<(FileId, FilePlace)>,
+) -> std::collections::HashMap<FileId, Vec<u8>> {
+    let open: Vec<_> = std::iter::once(&"shaders.rpf").chain(embedded).map(|file| fs::File::open(game.join(file)).ok()).collect();
+    let mut found = std::collections::HashMap::new();
+    for (id, [file, at, len]) in wanted {
+        let Some(Some(file_of)) = open.get(*file as usize) else { continue };
+        let mut stored = vec![0u8; *len as usize];
+        if file_of.read_exact_at(&mut stored, u64::from(*at)).is_err() {
+            continue;
+        }
+        let mut keep = |bytes: &[u8]| {
+            if file_id(bytes) == *id {
+                found.insert(*id, bytes.to_vec());
+            }
+        };
+        if *file == 0 {
+            visit_files(&stored, |_, size| size == id.0 as usize, |_, _, _, bytes| _ = bytes.map(&mut keep));
+        } else {
+            keep(&stored);
+        }
+    }
+    found
+}
+
+/// Inflates each named shader file whose name and size are `wanted`.
+fn visit_files(archive: &[u8], wanted: impl Fn(&str, usize) -> bool, mut visit: impl FnMut(usize, usize, &str, Result<&[u8], String>)) {
     let mut from = 5;
     while let Some(k) = archive.get(from..).and_then(|rest| rest.windows(4).position(|w| w == CONTAINER)) {
         let at = from + k;
@@ -339,7 +409,7 @@ fn visit_files(archive: &[u8], prefix: &str, mut visit: impl FnMut(usize, usize,
         let (Some((start, name)), Some(input)) = (container_name(archive, at - 5), archive.get(at + 12..at + 12 + stored)) else {
             continue;
         };
-        if !name.starts_with(prefix) {
+        if !wanted(name, inflated) {
             continue;
         }
         let mut out = vec![0u8; inflated];
@@ -576,7 +646,7 @@ pub(crate) fn shader_files(game: &Path, db: &Shipped, embedded: &[&str], slot: f
     let mut index = Vec::new();
     let mut invalid = false;
     let mut other_code = 0;
-    visit_files(&archive, "", |start, end, _, bytes| {
+    visit_files(&archive, |_, _| true, |start, end, _, bytes| {
         let Some((bytes, hash)) = bytes.ok().and_then(|bytes| Some((bytes, container_hash(bytes)?))) else {
             invalid = true;
             return;

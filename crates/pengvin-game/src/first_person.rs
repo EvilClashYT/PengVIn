@@ -808,7 +808,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
         let switches = unsafe { camera_fade::apply_switches(base) };
         report(
             "no fade where the phone brings first person",
-            camera_fade::SWITCHES[0].0,
+            camera_fade::SWITCHES[0],
             switches,
             "the phone taken out in the normal view fades the screen to black and back",
         )?;

@@ -1,0 +1,218 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+
+#include "meshlet_cull.glsl"
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+#ifdef BATCH
+    const uint heap = root.s[8], options = root.s[6];
+    Buf records = open(tableDesc(0x40u));
+    uvec4 lists = tableDesc(0x0u);
+    uvec4 screenV = tableDesc(0x20u);
+    Pyramid pyramid = openPyramid(0x60u);
+    uvec4 outV = tableDesc(0x80u);
+    uvec4 countV = tableDesc(0xa0u);
+    Buf frame = constants(tableDesc(0xc0u));
+
+    uvec4 record = load4(records, (root.s[5] + gl_WorkGroupID.x) << 4);
+    uint list = ((record.z >> 24) << 10) | (record.y >> 22);
+    uint first = typed1(lists, list);
+    uint counter = (list * (options & 0x3ffffffu)) & ~3u;
+    if (first == ~0u) {
+        if (lane == 0u) reserve(open(countV), counter, 64u);
+        return;
+    }
+    uint base = (first << 4) & 0x7fff0u;
+    uint named = record.w;
+
+    Buf instances = open(heapDesc(heap, record.y & 0x1fffffu));
+    uint moved = (record.z & 0xffffffu) << ((record.y & 0x200000u) != 0u ? 6 : 4);
+    vec4 t0 = uintBitsToFloat(load4(instances, moved));
+    vec4 t1 = uintBitsToFloat(load4(instances, moved + 16u));
+    vec4 t2 = uintBitsToFloat(load4(instances, moved + 32u));
+    Buf mesh = open(heapDesc(heap, record.x & 0x1fffffu));
+    uint meshlets = load1(mesh, 0u) & 0x1ffffu;
+    uint index = (named & 0xffffu) + lane;
+    uint flags = record.x >> 21;
+
+    uvec4 cell = row(frame, 0xd0u);
+    vec3 origin = uintBitsToFloat(cell.xyz);
+    precise vec3 center = vec3(
+        rebase(t0.w, origin.x, bitfieldExtract(int(cell.w), 0, 16)),
+        rebase(t1.w, origin.y, bitfieldExtract(int(cell.w), 16, 16)),
+        t2.w - origin.z);
+    vec3 ax = t0.xyz, ay = t1.xyz, az = t2.xyz;
+    bool within = index < meshlets;
+    bool tested = within && (flags & 7u) != 0u;
+    const uint viewAt = 0u, clipAt = 0x40u, screenAt = 0x160u;
+    bool directional = ((flags | (options >> 23)) & 8u) != 0u;
+    vec3 toward = vec3(0.0);
+    if (directional) toward = uintBitsToFloat(load3(frame, 0xa0u));
+#else
+    const uint heap = root.s[7];
+    uvec4 frameV = tableDesc(0x20u);
+    uvec4 sceneV = heapDesc(heap, root.s[6]);
+    uvec4 screenV = tableDesc(0x0u);
+    Pyramid pyramid = openPyramid(0x40u);
+    uvec4 outV = tableDesc(0x60u);
+    uvec4 countV = tableDesc(0x80u);
+    Buf frame = constants(frameV), scene = open(sceneV);
+
+    uvec2 head = load2(frame, 0u);
+    uint at = (head.x & ~3u) + gl_WorkGroupID.x * 24u;
+    uvec4 record = load4(scene, at);
+    uvec2 tail = load2(scene, at + 16u);
+    uint bucket = tail.x;
+    uint counter = (bitfieldExtract(bucket, 20, 10) * (root.s[5] & 0x3ffffffu)) & ~3u;
+    uint base = bucket & 0xfffffu;
+    uint named = record.w;
+    bool rigid = int(bucket) >= 0;
+
+    uint moved = record.y & 0xffffffu;
+    vec4 t0, t1, t2;
+    precise vec3 center;
+    if ((record.y & 0x40000000u) == 0u) {
+        moved = (head.y & ~3u) + moved * 48u;
+        t0 = uintBitsToFloat(load4(scene, moved));
+        t1 = uintBitsToFloat(load4(scene, moved + 16u));
+        t2 = uintBitsToFloat(load4(scene, moved + 32u));
+        center = vec3(t0.w, t1.w, t2.w);
+    } else {
+        uint who = named >> 16;
+        uint width = rigid ? (record.z >> 22) & 0xfcu : 0u;
+        if (width != 0u) {
+            uint ids = (record.z << 4) & 0xffffff0u;
+            uint keep = ~0u >> (((record.z >> 27) & 24u) ^ 24u);
+            who = load1(scene, (who * width + ids) & ~3u) & keep;
+        }
+        moved = (moved << 4) + who * ((record.y >> 22) & 0xfcu);
+        t0 = uintBitsToFloat(load4(scene, moved));
+        t1 = uintBitsToFloat(load4(scene, moved + 16u));
+        t2 = uintBitsToFloat(load4(scene, moved + 32u));
+        uvec4 cell = uvec4(load1(frame, 0xccu), row(frame, 0xd0u).xyz);
+        vec3 origin = uintBitsToFloat(cell.xyz);
+        ivec2 tile = ivec2(bitfieldExtract(int(cell.w), 0, 16), bitfieldExtract(int(cell.w), 16, 16));
+        center = vec3(t0.w, t1.w, t2.w) - origin;
+        if (int(record.y) >= 0) {
+            center.xy = vec2(rebase(t0.w, origin.x, tile.x), rebase(t1.w, origin.y, tile.y));
+        } else {
+            int own = int(load1(scene, moved + 0x64u));
+            ivec2 off = (ivec2(bitfieldExtract(own, 0, 16), own >> 16) - tile) << 5;
+            center.xy = center.xy + vec2(off);
+        }
+    }
+    precise vec3 ax = t0.xyz, ay = t1.xyz, az = t2.xyz;
+
+    uint flags = bitfieldExtract(record.x, 24, 4);
+    Buf mesh = open(heapDesc(heap, record.x & 0xffffffu));
+    uvec4 sizes = load4(mesh, 0u);
+    uint index = (named & 0xffffu) + lane;
+    bool within = index < (sizes.x & 0x1ffffu);
+    bool tested = within;
+    if (!rigid && within) {
+        int bone;
+        if ((sizes.x & 0x20000000u) == 0u) {
+            uint spot = (sizes.z << 1) + (index << 1) + (sizes.y << 2) + (((sizes.x << 4) & 0x1ffff0u) | 12u);
+            uint word = load1(mesh, spot & ~3u);
+            bone = bitfieldExtract(int(word), (spot & 2u) != 0u ? 16 : 0, 16);
+        } else {
+            bone = int(bitfieldExtract(sizes.x, 17, 12));
+        }
+        if (bone >= 0) {
+            uint b = uint(bone);
+            uint map = (tail.y << 4) & 0xffffff0u;
+            if (map != 0u) {
+                b += (record.z >> 24) | ((tail.y >> 24) << 8);
+                uint word = load1(scene, map + ((b >> 2) & 0x3fcu));
+                uint bits = word & 0xffffu, bit = b & 15u;
+                uint high = b & 0xfffff000u;
+                b = bitfieldExtract(bits, int(bit), 1) == 0u ? high
+                    : (bitCount(bits & ((1u << bit) - 1u)) + (word >> 16) + 1u) | high;
+            }
+            uint bones = ((record.z << 4) & 0xffffff0u) + b * 48u;
+            vec4 n0 = uintBitsToFloat(load4(scene, bones));
+            vec4 n1 = uintBitsToFloat(load4(scene, bones + 16u));
+            vec4 n2 = uintBitsToFloat(load4(scene, bones + 32u));
+            center = fma(t0.xyz, n0.www, center);
+            center = fma(t1.xyz, n1.www, center);
+            center = fma(t2.xyz, n2.www, center);
+            ax = fma(t2.xyz, n2.xxx, fma(t1.xyz, n1.xxx, t0.xyz * n0.x));
+            ay = fma(t2.xyz, n2.yyy, fma(t1.xyz, n1.yyy, t0.xyz * n0.y));
+            az = fma(t2.xyz, n2.zzz, fma(t1.xyz, n1.zzz, t0.xyz * n0.z));
+        } else {
+            tested = false;
+        }
+    }
+#ifdef PARABOLOID
+    vec4 sphere = vec4(0.0);
+    if ((root.s[5] & 0x10000000u) != 0u) sphere = uintBitsToFloat(spanned(frame, 0xf4u));
+    bool ranged = 0.0 < sphere.w;
+    bool fenced = (root.s[5] & 0x8000000u) != 0u;
+    tested = tested && ((flags & 7u) != 0u || fenced || ranged);
+#else
+    tested = tested && (flags & 7u) != 0u;
+#endif
+    const uint viewAt = 12u, clipAt = 76u, screenAt = 140u;
+    bool directional = (flags & 8u) != 0u;
+    uvec4 eyes = row(frame, 0xe0u);
+    vec3 toward = uintBitsToFloat(directional ? uvec3(load1(frame, 0xdcu), eyes.xy) : uvec3(eyes.zw, load1(frame, 0xf0u)));
+#endif
+
+    bool keep = within;
+    if (tested) {
+        Meshlet m = decode(mesh, index, center, ax, ay, az);
+        if ((flags & 1u) != 0u && m.coned) {
+            if (directional) {
+                precise float along = toward.z * m.normal.z;
+                along = fma(toward.y, m.normal.y, along);
+                along = fma(toward.x, m.normal.x, along);
+                keep = m.cutoff < along;
+            } else {
+                precise vec3 d = m.center - toward;
+                precise float len = d.y * d.y;
+                len = fma(d.x, d.x, len);
+                len = fma(d.z, d.z, len);
+                precise float along = d.z * m.normal.z;
+                along = fma(d.y, m.normal.y, along);
+                along = fma(d.x, m.normal.x, along);
+                precise float limit = fma(-sqrt(len), m.cutoff, m.radius);
+                keep = along < limit;
+            }
+        }
+#ifdef PARABOLOID
+        if (ranged && keep) {
+            precise vec3 d = m.center - sphere.xyz;
+            precise float len = d.y * d.y;
+            len = fma(d.x, d.x, len);
+            len = fma(d.z, d.z, len);
+            keep = sqrt(len) < abs(sphere.w + m.radius);
+        }
+        if (fenced && keep) {
+            keep = !(0.0 >= m.radius);
+            uint planes = min(load1(frame, 0x1c4u), 12u);
+            [[dont_unroll]] for (uint i = 0u; i < planes && keep; ++i)
+                keep = !(along(uintBitsToFloat(spanned(frame, 0x104u + 16u * i)), m.center) < -m.radius);
+        }
+#endif
+        if ((flags & 2u) != 0u && keep) keep = framed(frame, viewAt, clipAt, m);
+        if ((flags & 4u) != 0u && keep) keep = uncovered(frame, screenAt, pyramid, screenV, m);
+    }
+
+    uvec4 kept = subgroupBallot(keep);
+    uint count = subgroupBallotBitCount(kept);
+    if (count == 0u) return;
+    uint slot = 0u;
+    if (subgroupElect()) slot = reserve(open(countV), counter, count);
+    slot = subgroupBroadcastFirst(slot) + subgroupBallotExclusiveBitCount(kept);
+    if (keep) emit(outV, base + slot, (named & 0xffff0000u) | index);
+}

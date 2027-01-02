@@ -62,8 +62,6 @@ struct Seen {
 }
 
 static FREED: Mutex<Freed> = Mutex::new(Freed::NONE);
-/// The look state the player turns.
-static TURNED: AtomicUsize = AtomicUsize::new(0);
 
 fn freed() -> pengvin_probe::MutexGuard<'static, Freed> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
@@ -115,7 +113,7 @@ impl Freed {
 
 unsafe extern "win64" fn put_together(s: usize, own: *const [f32; 4]) {
     let mut was = None;
-    let turned = s == TURNED.load(Ordering::Relaxed);
+    let turned = turned_look_state() == Some(s);
     if turned {
         let mut freed = freed();
         if freed.asked.is_some() || freed.kept.is_some() {
@@ -182,6 +180,12 @@ pub(crate) fn watch_targets() -> Option<(&'static str, [usize; 2])> {
         return Some(("another look state's yaw / pitch", [s + 0x10, s + 0x14]));
     }
     player_look_state().map(|s| ("the player's yaw / pitch", [s + 0x10, s + 0x14]))
+}
+
+/// The look state the player turns: in first person the view's own, else the one the title updated last for them.
+fn turned_look_state() -> Option<usize> {
+    let owner = PLAYER_OWNER.load(Ordering::Relaxed);
+    view_look_state().or_else(|| (owner != 0).then(|| owner + S_IN_OWNER))
 }
 
 pub(crate) fn player_look_state() -> Option<usize> {
@@ -320,14 +324,7 @@ unsafe fn action_held(action: usize) -> bool {
 extern "win64" fn after_aggregate(agg: usize) {
     let owner = PLAYER_OWNER.load(Ordering::Relaxed);
     let player_agg = if owner != 0 { owner + S_IN_OWNER + AGG_IN_S } else { 0 };
-    // First person has a look state of its own, the view's.
-    let target = view_look_state().map_or(player_agg, |s| s + AGG_IN_S);
-    if !active() {
-        if agg == target {
-            TURNED.store(agg - AGG_IN_S, Ordering::Relaxed);
-        }
-        return;
-    }
+    let target = turned_look_state().map_or(0, |s| s + AGG_IN_S);
     crate::keyboard_events::flush_pending_reorder_if_owner();
     let base = BASE.load(Ordering::Relaxed);
     if agg == player_agg {
@@ -342,7 +339,6 @@ extern "win64" fn after_aggregate(agg: usize) {
     }
     {
         static TARGET: AtomicUsize = AtomicUsize::new(0);
-        TURNED.store(agg - AGG_IN_S, Ordering::Relaxed);
         if TARGET.load(Ordering::Relaxed) != agg && TARGET.swap(agg, Ordering::Relaxed) != agg {
             tracing::info!(target: "turn", agg = format_args!("{agg:#x}"), player = agg == player_agg, "mouse turn: turns this look state now");
         }
@@ -687,6 +683,10 @@ pub unsafe fn install(base: usize) {
             (LOOK_CALL, LOOK_UPDATE, cap, "look capture"),
             (AGG_CALL, AGG, agg, "aggregator"),
         ] {
+            // Mods that turn the camera with the mouse take this call, and only if it is still the title's.
+            if site == AGG_CALL && !active() {
+                continue;
+            }
             let at = base + site;
             let done = match (rel32(at + 5, base + target), rel32(at + 5, stub)) {
                 (Some(old), Some(new)) => patch(

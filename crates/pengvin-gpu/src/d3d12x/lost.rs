@@ -81,6 +81,9 @@ pub(super) fn measure(why: Operation) {
         let program = |pass| play::named(pass).map_or(0, |(program, _)| program);
         record("lost.waiter", at, program(stuck.pass));
         record("lost.awaited", at, program(stuck.awaited));
+        record("lost.wait_state", at, stuck.state);
+        record("lost.waiter_family", at, stuck.family);
+        record("lost.awaited_family", at, stuck.awaited_family);
         record("lost.awaited_ended", at, stuck.ended);
         record("lost.awaited_jobs", at, stuck.jobs);
     }

@@ -83,17 +83,20 @@ pub(crate) fn exits(blocks: &[Block], entry: &[Set], b: usize) -> Set {
 
 pub(crate) fn entries(blocks: &[Block], step: impl Fn(&mut Set, &Inst)) -> Vec<Set> {
     let mut entry = vec![Set::default(); blocks.len()];
-    let mut again = true;
-    while again {
-        again = false;
+    let preceding = preceding(blocks);
+    let mut again = vec![true; blocks.len()];
+    while again.contains(&true) {
         for b in (0..blocks.len()).rev() {
+            if !std::mem::take(&mut again[b]) {
+                continue;
+            }
             let mut set = exits(blocks, &entry, b);
             for inst in blocks[b].insts.iter().rev() {
                 step(&mut set, inst);
             }
             if set != entry[b] {
                 entry[b] = set;
-                again = true;
+                preceding[b].iter().for_each(|&p| again[p] = true);
             }
         }
     }

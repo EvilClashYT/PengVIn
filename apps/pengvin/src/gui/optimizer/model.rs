@@ -94,6 +94,9 @@ impl Machine {
         if (fsr || !s.title.menu) && caps.dp4a == Dp4a::Present && Step::Xess.installed(s) {
             upscalers.push(Upscaler::Xess);
         }
+        if fsr && Step::ApexNr.installed(s) {
+            upscalers.push(Upscaler::ApexNr);
+        }
         let mut generators = vec![FrameGeneration::Off];
         if Step::Xefg.installed(s) {
             generators.push(FrameGeneration::Xefg);
@@ -370,7 +373,7 @@ impl Search {
                 options(setup.quality, Fsr4Preset::available(upscaler))
             };
             for quality in qualities {
-                if !own_scale && !Fsr4Preset::available(upscaler).contains(&quality) {
+                if !own_scale && !quality.runs_on(upscaler) {
                     continue;
                 }
                 display.upscaler_quality = quality;
@@ -686,7 +689,7 @@ impl Candidate {
         }
         let provider = match self.upscaler {
             Upscaler::Fsr4 | Upscaler::Dlss => (2.3, 5.),
-            Upscaler::Xess => (2.1, 4.),
+            Upscaler::Xess | Upscaler::ApexNr => (2.1, 4.),
             Upscaler::Fsr3 => (1.3, 2.),
             Upscaler::Off => (0., 0.),
             Upscaler::Title => (0.6, 0.),
@@ -748,7 +751,7 @@ impl Candidate {
         // Minimal, saved as `off`, is the least there is.
         set("display.ray_tracing", if level >= 4 { "custom" } else { "off" }.into());
         if level >= 4 {
-            set("display.ray_traced_reflections", (level >= 6).into());
+            set("display.ray_traced_reflections", true.into());
             set("display.ray_traced_lighting", true.into());
             set("display.ray_traced_shadows", (level >= 9).into());
         }
@@ -908,14 +911,14 @@ const FOG: f64 = 0.18;
 // storefronts and glass, much smaller differences in distant detail and fog.
 // (First enabled level, extra milliseconds, relative visual benefit.)
 const UPGRADES: [(u8, f64, f64); 10] = [
-    (1, 0.35, 5.),               // Terrain, trees, particles and hair
-    (2, DISTANCE + 0.28, 5.5),   // Objects, grass and vehicles
-    (3, SUN / 2. + 0.03, 3.),    // Medium shadow maps
-    (4, LIGHTING, 10.),          // Includes indirect lighting
-    (5, FOG / 2. + 0.16, 2.),    // Volumetric light and textures
-    (6, REFLECTIONS + 0.12, 4.), // Includes scene detail
-    (7, SUN / 2. + 0.15, 1.5),   // Grass and high sun shadows
-    (8, 0.86, 1.6),              // Fine detail
-    (9, 0.95, 1.4),              // Ray-traced shadows
-    (10, FOG / 2. + 0.88, 0.55), // Extended distance and high fog
+    (1, 0.35, 5.),                    // Terrain, trees, particles and hair
+    (2, DISTANCE + 0.28, 5.5),        // Objects, grass and vehicles
+    (3, SUN / 2. + 0.03, 3.),         // Medium shadow maps
+    (4, LIGHTING + REFLECTIONS, 10.), // Includes indirect lighting
+    (5, FOG / 2. + 0.16, 2.),         // Volumetric light and textures
+    (6, 0.12, 4.),                    // Scene detail
+    (7, SUN / 2. + 0.15, 1.5),        // Grass and high sun shadows
+    (8, 0.86, 1.6),                   // Fine detail
+    (9, 0.95, 1.4),                   // Ray-traced shadows
+    (10, FOG / 2. + 0.88, 0.55),      // Extended distance and high fog
 ];

@@ -124,13 +124,11 @@ impl Dialog {
         view::missing_driver(&settings, &driver)
     }
 
-    fn qualities(&self) -> &'static [Fsr4Preset] {
-        let options = Fsr4Preset::available(self.setup.upscaler.unwrap_or(Upscaler::Fsr4));
-        if self.setup.quality.is_some_and(|q| !options.contains(&q)) {
-            &Fsr4Preset::ALL
-        } else {
-            options
-        }
+    fn qualities(&self) -> Vec<Fsr4Preset> {
+        let mut options = Fsr4Preset::available(self.setup.upscaler.unwrap_or(Upscaler::Fsr4)).to_vec();
+        options.extend(self.setup.quality.filter(|quality| !options.contains(quality)));
+        options.sort_by(|a, b| b.scale().total_cmp(&a.scale()));
+        options
     }
 
     fn fields(&self, ui: &Optimizer) {
@@ -167,12 +165,13 @@ impl Dialog {
             ),
             field(
                 "display.upscaler_quality",
-                self.qualities(),
+                &self.qualities(),
                 quality,
                 |v| {
                     let provider = upscaler.unwrap_or(Upscaler::Fsr4);
-                    if !Fsr4Preset::available(provider).contains(&v) {
-                        return en("Ultra Performance (unavailable)").into();
+                    if !v.runs_on(provider) {
+                        let label = if v == Fsr4Preset::UltraPerformance { en("Ultra Performance") } else { v.name() };
+                        return said(en("{option} (unavailable)"), &[("option", &said(label, &[]))]);
                     }
                     v.label(provider).into()
                 },
@@ -200,7 +199,7 @@ impl Dialog {
         match field {
             0 => select(&self.outputs, &mut self.setup.output, index),
             1 => select(&self.machine.upscalers, &mut self.setup.upscaler, index),
-            2 => select(self.qualities(), &mut self.setup.quality, index),
+            2 => select(&self.qualities(), &mut self.setup.quality, index),
             3 => select(&self.machine.generators, &mut self.setup.generation, index),
             _ => {}
         }
@@ -459,7 +458,11 @@ impl App {
         let gpu = state
             .gpus
             .get(state.gpu)
-            .ok_or(en("Wait for graphics card detection to finish."))?
+            .ok_or(if state.gpus_read {
+                en("PengVIn found no graphics card it can use.")
+            } else {
+                en("Wait for graphics card detection to finish.")
+            })?
             .clone();
         let selected = source
             .settings

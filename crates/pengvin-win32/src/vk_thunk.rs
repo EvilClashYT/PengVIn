@@ -6,6 +6,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+pub mod xmx;
+
 pub type PfnSysvVoid = unsafe extern "C" fn();
 pub type PfnWin64Void = unsafe extern "win64" fn();
 pub type PfnNativeGipa = unsafe extern "C" fn(usize, *const c_char) -> Option<PfnSysvVoid>;
@@ -47,6 +49,8 @@ pub static MEMORY_HOOKS: OnceLock<MemoryHooks> = OnceLock::new();
 
 /// The device zeroes memory on request (`VK_EXT_zero_initialize_device_memory`).
 pub static ZEROES_MEMORY: AtomicBool = AtomicBool::new(false);
+/// AMD's DLLs aren't told about FP8 on a card that offers other FP8 matrix sizes than they use.
+pub static HIDES_FP8: AtomicBool = AtomicBool::new(false);
 
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
 const VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT: u32 = 0x8;
@@ -203,6 +207,134 @@ unsafe fn copy_int8_extensions(mut list: Vec<VkExtensionProperties>, count: *mut
     }
 }
 
+type Destroy = unsafe extern "win64" fn(usize, u64, Allocator);
+/// What destroys an object, by name and as a function, its device and its handle.
+type Left = (&'static str, Destroy, usize, u64);
+
+thread_local! {
+    /// What the call in [`undo_on_failure`] has made and not destroyed.
+    static LEFT: std::cell::RefCell<Option<Vec<Left>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn made(name: &'static str, destroy: Destroy, device: usize, handle: u64) {
+    LEFT.with_borrow_mut(|left| left.iter_mut().for_each(|left| left.push((name, destroy, device, handle))));
+}
+
+fn destroyed(name: &str, handle: u64) {
+    LEFT.with_borrow_mut(|left| left.iter_mut().for_each(|left| left.retain(|l| (l.0, l.3) != (name, handle))));
+}
+
+/// FidelityFX's `ffxAllocationCallbacks`, for its create and destroy calls: with it [`undo_on_failure`] follows the DLL's own memory too.
+#[repr(C)]
+pub struct DllMemory {
+    user: usize,
+    alloc: unsafe extern "win64" fn(usize, u64) -> *mut c_void,
+    dealloc: unsafe extern "win64" fn(usize, *mut c_void),
+}
+
+pub static DLL_MEMORY: DllMemory = DllMemory { user: 0, alloc: dll_alloc, dealloc: dll_dealloc };
+
+unsafe extern "win64" fn dll_alloc(_: usize, size: u64) -> *mut c_void {
+    // SAFETY: a plain allocation.
+    let block = unsafe { libc::malloc(size as usize) };
+    if !block.is_null() {
+        made("free", dll_free, 0, block as u64);
+    }
+    block
+}
+
+unsafe extern "win64" fn dll_dealloc(_: usize, block: *mut c_void) {
+    destroyed("free", block as u64);
+    // SAFETY: null or `dll_alloc`'s.
+    unsafe { libc::free(block) };
+}
+
+unsafe extern "win64" fn dll_free(_: usize, block: u64, _: Allocator) {
+    // SAFETY: `dll_alloc`'s, which the DLL lost when its call failed.
+    unsafe { libc::free(block as *mut c_void) };
+}
+
+/// Runs a DLL's create call, and destroys what it leaves behind when it fails: AMD's upscaler DLL returns at the first
+/// memory it is refused and keeps everything it has by then, over 100 MB at 1440p. `undone` hears of each device and handle.
+pub fn undo_on_failure(create: impl FnOnce() -> u32, undone: impl Fn(usize, u64)) -> u32 {
+    LEFT.set(Some(Vec::new()));
+    let code = create();
+    let left = LEFT.take().unwrap_or_default();
+    if code != 0 {
+        for (_, destroy, device, handle) in left.into_iter().rev() {
+            // SAFETY: the DLL made the handle in the call that failed, so nothing has used it, and nobody else knows it.
+            unsafe { destroy(device, handle, Allocator(std::ptr::null())) };
+            undone(device, handle);
+        }
+    }
+    code
+}
+
+/// The commands [`undo_on_failure`] follows, each with the function that runs it.
+macro_rules! def_followed {
+    ( creates { $( $create:ident($make:path) => $left:ident; )* } destroys { $( $destroy:ident($unmake:path); )* } ) => {
+        mod followed {
+            use super::*;
+            $(
+                pub unsafe extern "win64" fn $create(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
+                    // SAFETY: the DLL's own call; the driver wrote `out` when it returns success.
+                    unsafe {
+                        let result = $make(device, info, alloc, out);
+                        if result == 0 {
+                            made(stringify!($left), $left, device, *out);
+                        }
+                        result
+                    }
+                }
+            )*
+            $(
+                pub unsafe extern "win64" fn $destroy(device: usize, handle: u64, alloc: Allocator) {
+                    destroyed(stringify!($destroy), handle);
+                    // SAFETY: the DLL's own call, or `undo_on_failure`'s in its place.
+                    unsafe { $unmake(device, handle, alloc) };
+                }
+            )*
+
+            pub fn find(name: &str) -> Option<*const ()> {
+                Some(match name {
+                    $( stringify!($create) => $create as *const (), )*
+                    $( stringify!($destroy) => $destroy as *const (), )*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
+def_followed! {
+    creates {
+        vkAllocateMemory(told_allocate) => vkFreeMemory;
+        vkCreateBuffer(wrappers::vkCreateBuffer) => vkDestroyBuffer;
+        vkCreateBufferView(wrappers::vkCreateBufferView) => vkDestroyBufferView;
+        vkCreateImage(wrappers::vkCreateImage) => vkDestroyImage;
+        vkCreateImageView(wrappers::vkCreateImageView) => vkDestroyImageView;
+        vkCreateSampler(wrappers::vkCreateSampler) => vkDestroySampler;
+        vkCreateShaderModule(wrappers::vkCreateShaderModule) => vkDestroyShaderModule;
+        vkCreatePipelineLayout(wrappers::vkCreatePipelineLayout) => vkDestroyPipelineLayout;
+        vkCreateDescriptorSetLayout(wrappers::vkCreateDescriptorSetLayout) => vkDestroyDescriptorSetLayout;
+        // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
+        vkCreateDescriptorPool(capped_pool) => vkDestroyDescriptorPool;
+    }
+    destroys {
+        vkFreeMemory(told_free);
+        vkDestroyBuffer(wrappers::vkDestroyBuffer);
+        vkDestroyBufferView(wrappers::vkDestroyBufferView);
+        vkDestroyImage(wrappers::vkDestroyImage);
+        vkDestroyImageView(wrappers::vkDestroyImageView);
+        vkDestroySampler(wrappers::vkDestroySampler);
+        vkDestroyShaderModule(wrappers::vkDestroyShaderModule);
+        vkDestroyPipeline(wrappers::vkDestroyPipeline);
+        vkDestroyPipelineLayout(wrappers::vkDestroyPipelineLayout);
+        vkDestroyDescriptorSetLayout(wrappers::vkDestroyDescriptorSetLayout);
+        vkDestroyDescriptorPool(wrappers::vkDestroyDescriptorPool);
+    }
+}
+
 macro_rules! def_vk_thunks {
     (
         $( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty ; )*
@@ -252,16 +384,14 @@ macro_rules! def_vk_thunks {
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
                 "vkGetPhysicalDeviceProperties2KHR" => Some(props2_khr_with_luid as *const ()),
+                // XeSS hands Intel's kernels for the matrix unit over as shader modules.
+                "vkCreateShaderModule" => Some(xmx::create_module as *const ()),
                 // The DLLs' own search for host-visible memory finds device-local memory where it can
                 // (`prefer_device_local_host_memory`).
                 "vkGetPhysicalDeviceMemoryProperties" => Some(memory_props as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2" => Some(memory_props2 as *const ()),
                 "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
-                // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
-                "vkCreateDescriptorPool" => Some(capped_pool as *const ()),
-                "vkAllocateMemory" => Some(told_allocate as *const ()),
-                "vkFreeMemory" => Some(told_free as *const ()),
-                _ => None,
+                _ => followed::find(name),
             };
             if let Some(f) = override_fn {
                 // SAFETY: function pointer cast to opaque `PfnWin64Void`.
@@ -325,7 +455,7 @@ macro_rules! def_vk_thunks {
         }
 
         unsafe extern "win64" fn device_extensions(phys: usize, layer: *const c_char, count: *mut u32, props: *mut c_void) -> i32 {
-            if !layer.is_null() || INT8_DEVICE.get() != phys {
+            if !layer.is_null() || (INT8_DEVICE.get() != phys && !HIDES_FP8.load(Ordering::Relaxed)) {
                 // SAFETY: forward the DLL's arguments unchanged.
                 return unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, count, props) };
             }
@@ -411,7 +541,7 @@ macro_rules! def_vk_thunks {
         unsafe extern "win64" fn props2_with_luid(phys: usize, pProps: *mut c_void) {
             // SAFETY: forwarded to `vkGetPhysicalDeviceProperties2`; caller owns `pProps`.
             unsafe {
-                wrappers::vkGetPhysicalDeviceProperties2(phys, pProps);
+                xmx::properties(pProps, || wrappers::vkGetPhysicalDeviceProperties2(phys, pProps));
                 fill_missing_luid(pProps);
             }
         }
@@ -419,7 +549,7 @@ macro_rules! def_vk_thunks {
         unsafe extern "win64" fn props2_khr_with_luid(phys: usize, pProps: *mut c_void) {
             // SAFETY: forwarded to `vkGetPhysicalDeviceProperties2KHR`; caller owns `pProps`.
             unsafe {
-                wrappers::vkGetPhysicalDeviceProperties2KHR(phys, pProps);
+                xmx::properties(pProps, || wrappers::vkGetPhysicalDeviceProperties2KHR(phys, pProps));
                 fill_missing_luid(pProps);
             }
         }
@@ -461,6 +591,7 @@ def_vk_thunks! {
     vkGetDeviceGroupPeerMemoryFeatures(device: usize, heap: u32, local: u32, remote: u32, pFeatures: *mut u32) -> ();
     vkQueueSubmit(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueSubmit2(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
+    vkQueueSubmit2KHR(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueWaitIdle(queue: usize) -> i32;
     vkDeviceWaitIdle(device: usize) -> i32;
     vkCreateFence(device: usize, pInfo: *const c_void, pAlloc: Allocator, pFence: *mut u64) -> i32;
@@ -488,6 +619,7 @@ def_vk_thunks! {
     vkBindImageMemory(device: usize, image: u64, mem: u64, offset: u64) -> i32;
     vkBindImageMemory2(device: usize, count: u32, pInfos: *const c_void) -> i32;
     vkGetBufferDeviceAddress(device: usize, pInfo: *const c_void) -> u64;
+    vkGetBufferDeviceAddressKHR(device: usize, pInfo: *const c_void) -> u64;
     vkCreateBuffer(device: usize, pInfo: *const c_void, pAlloc: Allocator, pBuf: *mut u64) -> i32;
     vkDestroyBuffer(device: usize, buf: u64, pAlloc: Allocator) -> ();
     vkCreateBufferView(device: usize, pInfo: *const c_void, pAlloc: Allocator, pView: *mut u64) -> i32;
@@ -547,6 +679,8 @@ def_vk_thunks! {
     vkCmdSetStencilWriteMask(cmd: usize, faceMask: u32, writeMask: u32) -> ();
     vkCmdSetStencilReference(cmd: usize, faceMask: u32, reference: u32) -> ();
     vkCmdBindDescriptorSets(cmd: usize, bindPoint: u32, layout: u64, firstSet: u32, setCount: u32, pSets: *const u64, dynCount: u32, pDynOffsets: *const u32) -> ();
+    vkCmdPushDescriptorSet(cmd: usize, bindPoint: u32, layout: u64, set: u32, writeCount: u32, pWrites: *const c_void) -> ();
+    vkCmdPushDescriptorSetKHR(cmd: usize, bindPoint: u32, layout: u64, set: u32, writeCount: u32, pWrites: *const c_void) -> ();
     vkCmdBindIndexBuffer(cmd: usize, buf: u64, offset: u64, indexType: u32) -> ();
     vkCmdBindVertexBuffers(cmd: usize, first: u32, count: u32, pBufs: *const u64, pOffsets: *const u64) -> ();
     vkCmdDraw(cmd: usize, vertCount: u32, instCount: u32, firstVert: u32, firstInst: u32) -> ();
@@ -558,10 +692,14 @@ def_vk_thunks! {
     vkCmdDispatch(cmd: usize, x: u32, y: u32, z: u32) -> ();
     vkCmdDispatchIndirect(cmd: usize, buf: u64, offset: u64) -> ();
     vkCmdCopyBuffer(cmd: usize, src: u64, dst: u64, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyBuffer2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdCopyImage(cmd: usize, src: u64, srcLayout: u32, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyImage2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdBlitImage(cmd: usize, src: u64, srcLayout: u32, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void, filter: u32) -> ();
     vkCmdCopyBufferToImage(cmd: usize, src: u64, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyBufferToImage2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdCopyImageToBuffer(cmd: usize, src: u64, srcLayout: u32, dst: u64, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyImageToBuffer2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdUpdateBuffer(cmd: usize, dst: u64, offset: u64, size: u64, pData: *const c_void) -> ();
     vkCmdFillBuffer(cmd: usize, dst: u64, offset: u64, size: u64, data: u32) -> ();
     vkCmdClearColorImage(cmd: usize, img: u64, layout: u32, pColor: *const c_void, count: u32, pRanges: *const c_void) -> ();
@@ -577,6 +715,7 @@ def_vk_thunks! {
     vkCmdResetQueryPool(cmd: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdWriteTimestamp(cmd: usize, stage: u32, pool: u64, query: u32) -> ();
     vkCmdWriteTimestamp2(cmd: usize, stage: u64, pool: u64, query: u32) -> ();
+    vkCmdWriteTimestamp2KHR(cmd: usize, stage: u64, pool: u64, query: u32) -> ();
     vkCmdCopyQueryPoolResults(cmd: usize, pool: u64, first: u32, count: u32, dst: u64, offset: u64, stride: u64, flags: u32) -> ();
     vkCmdPushConstants(cmd: usize, layout: u64, stageFlags: u32, offset: u32, size: u32, pValues: *const c_void) -> ();
     vkCmdBeginRenderPass(cmd: usize, pInfo: *const c_void, contents: u32) -> ();
@@ -599,7 +738,16 @@ def_vk_thunks! {
     vkAcquireNextImageKHR(device: usize, swapchain: u64, timeout: u64, sem: u64, fence: u64, pIndex: *mut u32) -> i32;
     vkQueuePresentKHR(queue: usize, pInfo: *const c_void) -> i32;
     vkGetSemaphoreCounterValue(device: usize, sem: u64, pValue: *mut u64) -> i32;
+    vkGetSemaphoreCounterValueKHR(device: usize, sem: u64, pValue: *mut u64) -> i32;
     vkWaitSemaphores(device: usize, pInfo: *const c_void, timeout: u64) -> i32;
+    vkWaitSemaphoresKHR(device: usize, pInfo: *const c_void, timeout: u64) -> i32;
+
+    vkCreateCudaModuleNV(device: usize, pInfo: *const c_void, pAlloc: Allocator, pMod: *mut u64) -> i32;
+    vkGetCudaModuleCacheNV(device: usize, module: u64, pSize: *mut usize, pData: *mut c_void) -> i32;
+    vkCreateCudaFunctionNV(device: usize, pInfo: *const c_void, pAlloc: Allocator, pFunc: *mut u64) -> i32;
+    vkDestroyCudaModuleNV(device: usize, module: u64, pAlloc: Allocator) -> ();
+    vkDestroyCudaFunctionNV(device: usize, func: u64, pAlloc: Allocator) -> ();
+    vkCmdCudaLaunchKernelNV(cmd: usize, pInfo: *const c_void) -> ();
 }
 
 static DLL_PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -766,6 +914,15 @@ fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties)
     }
 }
 
+/// The same for a native library, which asks the driver without these thunks.
+///
+/// # Safety
+/// `props` must point to a `VkPhysicalDeviceMemoryProperties` the driver has filled.
+pub unsafe fn prefer_device_local_host_memory_in(props: *mut c_void) {
+    // SAFETY: the caller's struct has the layout asserted above.
+    prefer_device_local_host_memory(unsafe { &mut *props.cast::<VkPhysicalDeviceMemoryProperties>() });
+}
+
 /// Successful and suboptimal PE DLL calls to `vkQueuePresentKHR` through its thunk: with
 /// frame generation, the frames shown, generated ones included. PengVIn's own presents do not pass here.
 pub fn dll_presents() -> u64 {
@@ -795,19 +952,25 @@ pub unsafe extern "win64" fn vkGetDeviceProcAddr_win64(
             std::mem::transmute::<*const (), PfnWin64Void>(vkGetInstanceProcAddr_win64 as *const ())
         });
     }
-    let gdpa_raw = DEVICE_GDPA.load(Ordering::Acquire);
-    let native_fn = if gdpa_raw != 0 {
-        // SAFETY: `DEVICE_GDPA` stores a valid `PfnNativeGdpa`.
-        let gdpa: PfnNativeGdpa = unsafe { std::mem::transmute(gdpa_raw) };
-        // SAFETY: forwarded to driver `vkGetDeviceProcAddr`.
-        unsafe { gdpa(device, pName) }
-    } else if let Some(vk) = native_vk() {
-        // SAFETY: forwarded to `libvulkan.so.1` `vkGetDeviceProcAddr`.
-        unsafe { (vk.gdpa)(device, pName) }
-    } else {
-        None
+    let native = |name: &CStr| {
+        let gdpa_raw = DEVICE_GDPA.load(Ordering::Acquire);
+        if gdpa_raw != 0 {
+            // SAFETY: `DEVICE_GDPA` stores a valid `PfnNativeGdpa`.
+            let gdpa: PfnNativeGdpa = unsafe { std::mem::transmute(gdpa_raw) };
+            // SAFETY: forwarded to driver `vkGetDeviceProcAddr`.
+            unsafe { gdpa(device, name.as_ptr()) }
+        } else if let Some(vk) = native_vk() {
+            // SAFETY: forwarded to `libvulkan.so.1` `vkGetDeviceProcAddr`.
+            unsafe { (vk.gdpa)(device, name.as_ptr()) }
+        } else {
+            None
+        }
     };
-    let native_fn = native_fn.or_else(|| {
+    if let Some(ours) = xmx::entry(name, native) {
+        return Some(ours);
+    }
+    // SAFETY: caller passes a NUL-terminated C string.
+    let native_fn = native(unsafe { CStr::from_ptr(pName) }).or_else(|| {
         let vk = native_vk()?;
         // Fallback to global/instance lookup for physical-device queries that
         // some SDKs request through `vkGetDeviceProcAddr`.
@@ -844,6 +1007,9 @@ unsafe extern "win64" fn create_compute_pipelines_named(
         for k in 0..count as usize {
             // SAFETY: the driver wrote `count` handles, a failed one as null.
             let pipeline = unsafe { *pipelines.add(k) };
+            if pipeline != 0 {
+                made("vkDestroyPipeline", followed::vkDestroyPipeline, device, pipeline);
+            }
             if pipeline != 0 && pengvin_probe::wired() {
                 use pengvin_probe::facts::{PipelineKind, Shader, Stage};
                 let n = MADE.fetch_add(1, Ordering::Relaxed);

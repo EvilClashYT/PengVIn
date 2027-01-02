@@ -19,6 +19,11 @@ use super::{
 };
 use crate::footprint::Site;
 
+mod apart;
+mod known;
+
+pub use apart::{card_waits, settled};
+
 const MIB: usize = 1 << 20;
 const BYTES: usize = 100 * MIB;
 const SKINS: usize = 43 * MIB + 512 * 1024;
@@ -41,6 +46,10 @@ pengvin_core::switch!(CARD_SKINS = "dev.gpu.card_skins", Always, Live,
     "Keeps the title's skinning matrices in the card's own memory, not in RAM read over PCIe.");
 pengvin_core::switch!(CARD_SCENE_TABLES = "dev.gpu.card_scene_tables", Always, Live,
     "Keeps the title's tables of the scene in the card's own memory, not in RAM read over PCIe.");
+pengvin_core::switch!(CARD_COPIES_APART = "dev.gpu.card_copies_apart", Always, Live,
+    "Copies what the title writes each frame to the card's memory on a thread of its own, so the title does not wait for it.");
+pengvin_core::switch!(CARD_TABLES_KNOWN = "dev.gpu.card_tables_known", Always, Live,
+    "Copies only the rows of the title's tables of the scene that changed to the card's memory.");
 
 pub type Live = fn(usize, usize, &mut dyn FnMut(usize, usize)) -> bool;
 
@@ -121,7 +130,12 @@ impl Drop for Stripe {
     }
 }
 
-unsafe fn stream(from: *const u8, to: *mut u8, len: usize) {
+/// Copies into card memory a whole line at a time, past the caches. The C library takes
+/// `rep movsb` for a copy of 2 MiB, which took 165 ms on a Core i5-13600KF. No store fence.
+///
+/// # Safety
+/// Both ranges are mapped, readable and writable respectively, and do not overlap.
+pub unsafe fn stream(from: *const u8, to: *mut u8, len: usize) {
     unsafe {
         let head = to.align_offset(LINE).min(len);
         let body = (len - head) / LINE * LINE;
@@ -202,17 +216,27 @@ fn pieces(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
 fn send(base: usize, piece: Range<usize>) {
     let card = CARD.load(Ordering::Relaxed);
     let _stripe = Stripe::take(piece.start >> STRIPE_SHIFT);
-    unsafe { stream((base + piece.start) as *const u8, (card + piece.start) as *mut u8, piece.len()) };
+    let (from, to) = ((base + piece.start) as *const u8, (card + piece.start) as *mut u8);
+    if piece.start >= TABLES {
+        unsafe { known::send(from, to, piece.start - TABLES, piece.len()) };
+    } else {
+        unsafe { stream(from, to, piece.len()) };
+    }
 }
 
-fn send_live(base: usize, at: usize, len: usize) -> bool {
+fn copy(base: usize, at: usize, len: usize) {
+    if !live_lines(base, at, len, &mut |lines| pieces(lines).for_each(|piece| send(base, piece))) {
+        pieces(at - base..at - base + len).for_each(|piece| send(base, piece));
+    }
+}
+
+fn live_lines(base: usize, at: usize, len: usize, tell: &mut dyn FnMut(Range<usize>)) -> bool {
     let Some(live) = LIVE.get().filter(|_| at >= base + TABLES && at + len <= base + BYTES) else {
         return false;
     };
     live(at, len, &mut |from, to| {
         if from < to {
-            let lines = (from - base) / LINE * LINE..(to - base).next_multiple_of(LINE);
-            pieces(lines).for_each(|piece| send(base, piece));
+            tell((from - base) / LINE * LINE..(to - base).next_multiple_of(LINE));
         }
     })
 }
@@ -227,6 +251,12 @@ pub(super) fn on_nvk() -> bool {
 
 pub fn told() {
     TOLD.store(offered(), Ordering::Release);
+}
+
+pub fn register_cuts() {
+    if TOLD.load(Ordering::Acquire) {
+        PARTS.iter().for_each(|part| part.cut.register(part.name));
+    }
 }
 
 pub fn set_live(live: Live) {
@@ -272,8 +302,8 @@ pub(super) fn written(at: usize, len: usize) {
         SWEPT.store(at, Ordering::SeqCst);
     }
     pengvin_probe::tally!("title parameters: bytes told to the card", range.len());
-    if !send_live(base, from, range.len()) {
-        pieces(range).for_each(|piece| send(base, piece));
+    if !apart::take(base, from, range.len()) {
+        copy(base, from, range.len());
     }
     if !PARTS.iter().all(Part::turned) {
         *lock(&TURN) = true;
@@ -328,7 +358,7 @@ impl Twin {
             return None;
         }
         let (memory, cpu) = um.card_memory(bytes as u64, Origin::Ours, Site::UmPool)?;
-        PARTS.iter().for_each(|part| part.cut.register(part.name));
+        register_cuts();
         CARD.store(cpu + lead, Ordering::Release);
         AT.store(at, Ordering::SeqCst);
         fence(Ordering::SeqCst);
@@ -381,6 +411,8 @@ impl Twin {
         REFUSED.store(true, Ordering::Relaxed);
         PARTS.iter().for_each(|part| self.hide(&part.range));
         AT.store(0, Ordering::SeqCst);
+        // The thread may still be in a copy to the memory that is let go next.
+        apart::settled();
         tracing::warn!(at = format_args!("{:#x}", self.at), "title parameters: the card reads them from RAM again");
     }
 }

@@ -2,6 +2,7 @@ use super::{Interval, Write, shared};
 use crate::pengvin_menu::{engine, gpu_caps, ultrawide};
 use crate::settings::{FrameGeneration, Settings};
 use pengvin_core::hud::Level;
+use pengvin_game::haptics::{self, HapticsStrength};
 use pengvin_game::resolution::Upscaler;
 use pengvin_probe::Mutex;
 
@@ -68,8 +69,9 @@ impl<T> Control<T> {
 
 macro_rules! rows {
     (
+        $pad:ident;
         [$($own:ident = $own_number:literal;)+]
-        $($id:ident = $number:literal: $field:ident, $set:ident, $ty:ident, [$($key:ident),+] $settings:ident => $of:expr;)+
+        $($id:ident = $number:literal: $field:ident, $set:ident $(($target:ident))?, $ty:ident, [$($key:ident),+] $settings:ident => $of:expr;)+
     ) => {
         pub mod ids {
             $(pub const $own: u32 = $own_number;)+
@@ -134,9 +136,18 @@ macro_rules! rows {
                 if sid == ids::SID_FG_BACKEND {
                     self.frame_gen_mode = Edit::Reset;
                 }
+                if sid == ids::SID_POPULATION {
+                    self.population_people = Edit::Reset;
+                    self.population_traffic = Edit::Reset;
+                    self.population_parked = Edit::Reset;
+                }
             }
 
-            fn apply(self) {
+            fn apply(mut self) {
+                // Stop the speaker before applying changes meant for the next call.
+                if goes_off(self.controller_speaker, || inherited().controller_speaker()) {
+                    self.controller_speaker();
+                }
                 if self.sr.is_some() || self.rr.is_some() {
                     super::set_dlss_parts(self.sr, self.rr);
                 }
@@ -147,24 +158,48 @@ macro_rules! rows {
                         Edit::Reset => super::set_ray_traced(i, inherited_ray_traced(i), Write::Inherit),
                     }
                 }
-                $(match self.$field {
-                    Edit::Keep => (),
-                    // Explicit opacity can equal the current level's default but must survive a level change.
-                    Edit::Set(value) if value == super::$field()
-                        && (ids::$id != ids::SID_PERF_ALPHA || pengvin_gpu::hud::look().alpha.is_some()) => (),
-                    Edit::Set(value) => {
-                        super::$set(value, Write::Pick);
+                // Publish the actuator settings together after the whole edit.
+                let current = haptics::actuators();
+                let mut $pad = current;
+                let rumble = std::mem::take(&mut self.rumble_strength);
+                $(self.$field($(&mut $target)?);)+
+                self.rumble_strength = rumble;
+                if $pad != current {
+                    // Apply the motor level before letting the title's rumble through, or after
+                    // turning it off. This also covers the switch to and from rumble alone.
+                    if $pad.plays_title_motors() {
+                        self.rumble_strength();
                     }
-                    Edit::Reset => {
-                        super::$set(inherited().$field(), Write::Inherit);
-                    }
-                })+
+                    haptics::set_actuators($pad);
+                }
+                self.rumble_strength();
             }
+
+            $(
+                /// Applies the edit of this row, once.
+                fn $field(&mut self $(, $target: &mut haptics::Actuators)?) {
+                    match std::mem::take(&mut self.$field) {
+                        Edit::Keep => (),
+                        // Explicit opacity can equal the current level's default but must survive a level change.
+                        Edit::Set(value) if value == super::$field()
+                            && (ids::$id != ids::SID_PERF_ALPHA || pengvin_gpu::hud::look().alpha.is_some())
+                            // The same share again still takes its parts back.
+                            && (ids::$id != ids::SID_POPULATION || !super::population_custom()) => (),
+                        Edit::Set(value) => {
+                            super::$set(value, Write::Pick $(, $target)?);
+                        }
+                        Edit::Reset => {
+                            super::$set(inherited().$field(), Write::Inherit $(, $target)?);
+                        }
+                    }
+                }
+            )+
         }
     };
 }
 
 rows! {
+    pad;
     [
         SID_OUT_RES = 2;
         SID_ASPECT_RATIO = 8;
@@ -207,7 +242,10 @@ rows! {
     SID_NEURAL_HISTORY_F16 = 85: neural_history_f16, set_neural_history_f16, bool, [NEURAL_HISTORY_F16] s => s.display.neural_history_f16;
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, [FSR4_MODEL] s => s.display.fsr4_model.row();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, [DLSS_PRESET, RECONSTRUCTION] s => super::model_index(s.display.dlss_preset, s.display.ray_reconstruction);
+    SID_APEX_RR = 100: apex_rr, set_apex_rr, bool, [APEX_RR] s => s.display.apex_ray_reconstruction;
+    SID_APEX_SHARPNESS = 103: apex_sharpness, set_apex_sharpness, f32, [APEX_SHARPNESS] s => s.display.apex_sharpness.get();
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, [FSR_SHARPNESS] s => s.display.fsr_sharpness.get();
+    SID_DLSS_SHARPNESS = 14: dlss_sharpness, set_dlss_sharpness, f32, [DLSS_SHARPNESS] s => s.display.dlss_sharpness.get();
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, [FRAME_GENERATION] s => supported_generation(s.display.frame_generation as i32);
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, [MULTIPLIER] s => s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
@@ -226,32 +264,104 @@ rows! {
     SID_PHONE_WALK = 47: phone_walk, set_phone_walk, bool, [PHONE_WALK] s => s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
+    SID_THROTTLE_NOTCH = 77: throttle_notch, set_throttle_notch, bool, [THROTTLE_NOTCH] s => s.input.throttle_notch;
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();
-    SID_STEAM_HAPTICS = 6: steam_haptics, set_steam_haptics, bool, [STEAM_HAPTICS] s => s.input.steam_haptics;
-    SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, [MOUSE_SENSITIVITY] s => s.input.mouse_sensitivity.get();
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, [AIM_SENSITIVITY] s => s.input.mouse_aim_sensitivity.get();
-    SID_LIGHT_BAR_COLOR = 80: light_bar_color, set_light_bar_color, i32, [LIGHT_BAR_COLOR] s => s.input.light_bar_color as i32;
+    SID_LIGHT_BAR_COLOR = 80: light_bar_color, set_light_bar_color, i32, [LIGHT_BAR_COLOR] s => s.input.light_bar_color.row();
     SID_LIGHT_BAR_LEVEL = 81: light_bar_level, set_light_bar_level, i32, [LIGHT_BAR_LEVEL] s => s.input.light_bar_level as i32;
     SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, [LIGHT_BAR_BRIGHTNESS] s => s.input.light_bar_brightness.get();
+    // Apply routes and gains before enabling an output. A new voice can start as soon as the speaker is on.
+    SID_SPEAKER_GAIN_DB = 41: speaker_gain_db, set_speaker_gain_db, f32, [SPEAKER_GAIN_DB] s => s.audio.speaker_gain_db.get();
+    SID_POLICE_RADIO = 38: police_radio, set_police_radio, bool, [POLICE_RADIO] s => s.audio.police_radio;
+    SID_POLICE_SCANNER = 39: police_scanner, set_police_scanner, bool, [POLICE_SCANNER] s => s.audio.police_scanner;
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, [CONTROLLER_SPEAKER] s => s.audio.controller_speaker;
+    SID_MIX_RUMBLE = 40: mix_rumble, set_mix_rumble(pad), bool, [MIX_RUMBLE] s => s.audio.mix_rumble;
+    SID_HAPTICS_GAIN_DB = 37: haptics_gain_db, set_haptics_gain_db(pad), f32, [HAPTICS_GAIN_DB] s => s.audio.haptics_gain_db.get();
+    // It sets its parts, so theirs come after it.
+    SID_POPULATION = 15: population, set_population, f32, [POPULATION] s => s.title.population.get();
+    SID_POPULATION_PEOPLE = 18: population_people, set_population_people, f32, [POPULATION_PEOPLE] s => share(s.title.population_people);
+    SID_POPULATION_TRAFFIC = 16: population_traffic, set_population_traffic, f32, [POPULATION_TRAFFIC] s => share(s.title.population_traffic);
+    SID_POPULATION_PARKED = 17: population_parked, set_population_parked, f32, [POPULATION_PARKED] s => share(s.title.population_parked);
+    SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength(pad), f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
+    SID_CONTROLLER_HAPTICS = 42: controller_haptics, set_controller_haptics(pad), bool, [CONTROLLER_HAPTICS] s => s.audio.controller_haptics;
+    SID_QUIET_HAPTICS = 6: quiet_haptics, set_quiet_haptics, bool, [QUIET_HAPTICS] s => s.audio.quiet_haptics;
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, [MENU_VERBOSE] s => s.dev.menu_verbose;
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
     SID_WATER_FILTER = 45: water_filter, set_water_filter, bool, [WATER_FILTER] s => s.display.water_filter;
+    SID_STRONGER_WATER_REFLECTIONS = 36: stronger_water_reflections, set_stronger_water_reflections, bool, [STRONGER_WATER_REFLECTIONS] s => s.display.stronger_water_reflections;
     SID_WINDOW_GLASS = 27: window_glass, set_window_glass, bool, [WINDOW_GLASS] s => s.display.window_glass;
     SID_WINDOW_GLASS_STRENGTH = 28: window_glass_strength, set_window_glass_strength, f32, [WINDOW_GLASS_STRENGTH] s => s.display.window_glass_strength.get();
     SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
     SID_FOG_SMOOTHING = 44: fog_smoothing, set_fog_smoothing, i32, [FOG_SMOOTHING] s => s.display.fog_smoothing as i32;
     SID_RAY_REGENERATION = 24: ray_regeneration, set_ray_regeneration, bool, [RAY_REGENERATION] s => s.display.ray_regeneration;
-    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality);
+    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality.named());
     SID_FULL_REFLECTIONS = 26: full_reflections, set_full_reflections, bool, [FULL_REFLECTIONS] s => s.display.full_reflections;
+    SID_FINE_HAIR = 101: fine_hair, set_fine_hair, bool, [FINE_HAIR] s => s.display.fine_hair;
+    SID_STRAND_WIDTH = 102: strand_width, set_strand_width, f32, [STRAND_WIDTH] s => s.display.strand_width.get();
     SID_CAR_PAINT = 29: car_paint, set_car_paint, bool, [CAR_PAINT] s => s.display.car_paint;
     SID_CAR_PAINT_STRENGTH = 35: car_paint_strength, set_car_paint_strength, f32, [CAR_PAINT_STRENGTH] s => s.display.car_paint_strength.get();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;
-    SID_SHOW_ADVANCED = 77: advanced_graphics, set_advanced_graphics, bool, [ADVANCED_GRAPHICS] s => s.display.advanced_graphics;
+}
+
+/// A slider can land just above zero. Round picks as the setter does, but leave
+/// file values alone, including inherited values between ticks.
+fn zero_strength(strength: Edit<f32>) -> bool {
+    match strength {
+        Edit::Keep => super::haptics_strength() == 0.0,
+        Edit::Set(value) => super::on(value, HapticsStrength::STEPS) == 0.0,
+        Edit::Reset => inherited().haptics_strength() == 0.0,
+    }
+}
+
+pub fn haptics_off() -> bool {
+    !controller_haptics() || zero_strength(read(|draft| draft.haptics_strength))
+}
+
+fn goes_off(edit: Edit<bool>, inherited: impl FnOnce() -> bool) -> bool {
+    match edit {
+        Edit::Keep => false,
+        Edit::Set(on) => !on,
+        Edit::Reset => !inherited(),
+    }
+}
+
+/// 0 for a part that follows Crowds and Traffic.
+fn share(own: Option<pengvin_game::population::Population>) -> f32 {
+    own.map_or(0.0, pengvin_game::population::Population::get)
+}
+
+/// Sets how full the streets are as a whole: every part follows it again.
+pub fn set_crowds(share: f32) {
+    edit(ids::SID_POPULATION, |draft| {
+        draft.population = Edit::Set(share);
+        draft.population_people = Edit::Set(0.0);
+        draft.population_traffic = Edit::Set(0.0);
+        draft.population_parked = Edit::Set(0.0);
+    });
+}
+
+fn shown_share(own: f32) -> f32 {
+    if own == 0.0 { population() } else { own }
+}
+
+pub fn people() -> f32 {
+    shown_share(population_people())
+}
+
+pub fn traffic() -> f32 {
+    shown_share(population_traffic())
+}
+
+pub fn parked() -> f32 {
+    shown_share(population_parked())
+}
+
+pub fn crowds_custom() -> bool {
+    [people(), traffic(), parked()].iter().any(|share| *share != population())
 }
 
 fn fov(degrees: Option<crate::settings::Fov>) -> i32 {
@@ -278,8 +388,17 @@ pub fn ray_traced(part: usize) -> bool {
     }
 }
 
+pub fn traces_reflections() -> bool {
+    crate::settings::traces_reflections(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
 pub fn traces_shadows() -> bool {
     crate::settings::traces_shadows(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
+/// The mode that runs: see `RayTracing::with_parts`.
+pub fn ray_tracing_mode() -> crate::settings::RayTracing {
+    crate::settings::RayTracing::at(ray_tracing()).with_parts([0, 1, 2].map(ray_traced))
 }
 
 pub fn set_ray_traced(part: usize, value: bool) {
@@ -324,12 +443,31 @@ pub fn multiplier() -> i32 {
     value.clamp(0, top)
 }
 
-pub fn quality_last() -> i32 {
-    super::quality_limit(upscaler_backend())
+pub fn quality() -> i32 {
+    super::quality_for(upscaler_backend(), upscaler_quality())
 }
 
-pub fn quality() -> i32 {
-    upscaler_quality().min(quality_last())
+fn own_quality() -> Option<i32> {
+    let named = super::quality_limit(Upscaler::Off as i32);
+    [quality(), super::OWN_QUALITY.load(super::Ordering::Relaxed)].into_iter().find(|&quality| quality > named)
+        .filter(|_| upscaler_backend() != Upscaler::Title as i32)
+}
+
+/// The last row of the qualities, where the player's own percentage comes after the named ones.
+pub fn quality_last() -> i32 {
+    super::quality_limit(upscaler_backend()) + i32::from(own_quality().is_some())
+}
+
+pub fn quality_row() -> i32 {
+    quality().min(quality_last())
+}
+
+pub fn quality_at(row: i32) -> i32 {
+    if row > super::quality_limit(upscaler_backend()) { own_quality().unwrap_or(row) } else { row }
+}
+
+pub fn set_quality_row(row: i32) {
+    set_upscaler_quality(quality_at(row));
 }
 
 impl Control<Interval> {
@@ -400,8 +538,8 @@ fn preview_light_bar() {
         Edit::Set(value) => LightBarBrightness::new(super::on(value, LightBarBrightness::STEPS)),
         _ => LightBarBrightness::new(light_bar_brightness()),
     };
-    if let (Some(&color), Some(&level), Ok(brightness)) = (
-        LightBarColor::ALL.get(light_bar_color() as usize),
+    if let (Some(color), Some(&level), Ok(brightness)) = (
+        LightBarColor::at(light_bar_color()),
         LightBarLevel::ALL.get(light_bar_level() as usize),
         brightness,
     ) {
@@ -429,6 +567,16 @@ pub fn neural_optimized() -> bool {
 /// and putting it back to the running value does not require a restart.
 pub fn needs_restart() -> bool {
     let boot = crate::settings::get();
+    let hair = fine_hair();
+    let width = match read(|draft| draft.strand_width) {
+        Edit::Set(value) => super::on(value, crate::settings::StrandWidth::STEPS),
+        Edit::Keep | Edit::Reset => strand_width(),
+    };
+    if (hair != super::fine_hair() && hair != boot.display.fine_hair && !super::pinned(shared::FINE_HAIR))
+        || (hair && width != super::strand_width() && width != boot.display.strand_width.get() && !super::pinned(shared::STRAND_WIDTH))
+    {
+        return true;
+    }
     let model = neural_model();
     if model != super::neural_model() && model != boot.display.neural_model as i32
         && neural_rendering() && !super::pinned(shared::NEURAL_MODEL)
@@ -481,14 +629,14 @@ pub fn needs_restart() -> bool {
         || (rate != super::frame_rate_interval() && !super::pinned(shared::FRAME_INTERVAL)
             && shared::rate_waits_for_restart(rate, boot.display.frame_interval))
         || (hud != super::hud_scale() && !super::pinned(shared::HUD_SCALE)
-            && crate::pengvin_menu::boot_state().is_some_and(|st| st.use_vi_ultrawide && hud != st.hud_scale))
+            && crate::pengvin_menu::boot_state().is_some_and(|st| hud != st.hud_scale))
 }
 
 pub fn finish() {
     let Some(draft) = DRAFT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let upscaler = (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection());
+    let upscaler = (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection(), super::apex_rr());
     let generation = (super::frame_gen_backend(), super::frame_gen_mode());
     let pacing = (super::frame_rate_interval(), super::vsync_enabled());
     let rays = (super::ray_tracing(), [0, 1, 2].map(super::ray_traced));
@@ -497,7 +645,7 @@ pub fn finish() {
     if rays != (super::ray_tracing(), [0, 1, 2].map(super::ray_traced)) {
         super::apply_ray_tracing();
     }
-    if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection()) {
+    if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection(), super::apex_rr()) {
         ultrawide::ask_upscaler();
     }
     if generation != (super::frame_gen_backend(), super::frame_gen_mode()) {

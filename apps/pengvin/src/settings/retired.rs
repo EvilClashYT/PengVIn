@@ -122,6 +122,7 @@ impl Seen<'_> {
 }
 
 pub(crate) const RETIRED: &[Retired] = &[
+    Retired { key: "input.steam_haptics", now: Now::Moved("audio.controller_haptics") },
     Retired { key: "graphics.directional_shadow_quality", now: Now::Computed(sun_shadow_quality) },
     Retired { key: "display.fsr4", now: Now::Computed(fsr4) },
     Retired { key: "display.full_regeneration", now: Now::Computed(full_regeneration) },
@@ -176,7 +177,27 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "display.detail_distance", now: Now::Computed(detail_distance) },
     Retired { key: "display.grass_distance", now: Now::Computed(grass_distance) },
     Retired { key: "graphics.preset", now: Now::Computed(console_preset) },
+    Retired { key: "title.docked_power", now: Now::Gone(Kind::Bool, "PengVIn no longer changes the power limit") },
+    Retired { key: "title.fast_lighting", now: Now::Always(Lit::Bool(false)) },
+    Retired { key: "display.advanced_graphics", now: Now::Always(Lit::Bool(true)) },
+    Retired { key: DRIVER, now: Now::Computed(host_driver) },
 ];
+
+const DRIVER: &str = "driver.vulkan";
+
+/// NVIDIA's own Vulkan driver was a choice once. Auto leads an NVIDIA card to NVK.
+fn host_driver(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
+    (value.as_str()? == "host").then(|| vec![Assign::over(DRIVER, "auto")])
+}
+
+/// Whether the config, or a profile in it, still picks NVIDIA's own Vulkan driver.
+#[cfg(feature = "launcher")]
+pub(crate) fn picks_host_driver(text: &str) -> bool {
+    let Ok(table) = text.parse::<toml::Table>() else { return false };
+    let host = |part: &toml::Table| Part::get(part, DRIVER).is_some_and(|value| value.as_str() == Some("host"));
+    let profiles = table.get("profile").and_then(Value::as_table);
+    host(&table) || profiles.is_some_and(|profiles| profiles.values().filter_map(Value::as_table).any(host))
+}
 
 /// The "console" preset was the title's pick for `title.console`: Series S on a Series S, else Series X.
 fn console_preset(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {

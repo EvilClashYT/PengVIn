@@ -49,9 +49,9 @@ fn write_rows<'a>(
     for (name, result) in rows {
         for s in &result.stages {
             let sh = s.shape;
-            writeln!(
+            write!(
                 f,
-                "{}\t{}\t{:?}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{:?}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:08x}\t{}",
                 name,
                 result.kind,
                 s.stage,
@@ -68,13 +68,16 @@ fn write_rows<'a>(
                 result.compile_cpu.as_secs_f64() * 1e3,
                 s.program,
                 s.code_array_bytes,
-                s.isa.map_or(0, |i| i.code_bytes),
-                s.isa.map_or(0, |i| i.vgprs),
-                s.isa.map_or(0, |i| i.sgprs),
-                s.isa.map_or(0, |i| i.spilled_vgprs),
-                s.isa.map_or(0, |i| i.spilled_sgprs),
-                s.isa.map_or(0, |i| i.scratch_per_wave),
             )
+            .expect("write tsv row");
+            if let Some(i) = s.isa {
+                writeln!(
+                    f, "\t{}\t{}\t{}\t{}\t{}\t{}",
+                    i.code_bytes, i.vgprs, i.sgprs, i.spilled_vgprs, i.spilled_sgprs, i.scratch_per_wave,
+                )
+            } else {
+                writeln!(f, "\t\t\t\t\t\t")
+            }
             .expect("write tsv row");
         }
     }

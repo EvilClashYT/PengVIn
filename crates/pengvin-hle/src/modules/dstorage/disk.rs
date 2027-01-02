@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 
 use pengvin_core::diagnostics::FileFault;
 
@@ -115,4 +116,22 @@ pub(super) fn filesystem(files: &Files) -> String {
         _ => return format!("file system {kind:#x}"),
     };
     name.to_owned()
+}
+
+pub(super) fn is_spinning(file: &Path) -> Option<bool> {
+    let file = file.canonicalize().ok()?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let source = mounts
+        .lines()
+        .filter_map(|line| {
+            let (mount, source) = line.split_once(" - ")?;
+            let at = mount.split(' ').nth(4)?.replace("\\040", " ");
+            file.starts_with(&at).then_some((at.len(), source.split(' ').nth(1)?))
+        })
+        .max_by_key(|&(len, _)| len)?
+        .1;
+    let device = Path::new(source).canonicalize().ok()?;
+    let block = Path::new("/sys/class/block").join(device.file_name()?).canonicalize().ok()?;
+    let said = [block.as_path(), block.parent()?].iter().find_map(|dir| std::fs::read_to_string(dir.join("queue/rotational")).ok())?;
+    Some(said.trim() == "1")
 }

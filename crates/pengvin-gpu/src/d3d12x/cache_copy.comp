@@ -1,0 +1,261 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#include "buffer_format.glsl"
+
+// The copies of the light caches when a probe gets a new place: RAYS the rays of the irradiance cache (4040ecce),
+// PRIMARY_RAYS those of the primary cache (935717d0), LIGHT the light of an irradiance probe (7acd9a6f), PRIMARY_LIGHT
+// the three sizes of a primary probe's light and its record (3bad5ce5). An octahedral tile gets a border of one texel.
+#if defined(RAYS)
+layout(local_size_x = 64) in;
+#elif defined(LIGHT)
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 8, local_size_y = 4) in;
+#endif
+
+// DenormPreserve for 16 bits, as the translated programs have it.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_instruction(set = "GLSL.std.450", id = 81) vec3 nclamp(vec3 v, vec3 low, vec3 high);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+const uint SCENE = 4u, PASS = 5u;
+
+// The translator's set 0 (pengvin-shader's indexed_abi). Slot 0 reads 0 and is never written.
+layout(set = 0, binding = 3) uniform texture2D planesF[];
+layout(set = 0, binding = 12) uniform utexture2D planesU[];
+layout(set = 0, binding = 21) uniform itexture2D planesI[];
+layout(set = 0, binding = 30) uniform image2D storedF[];
+layout(set = 0, binding = 37) uniform uimage2D storedU[];
+layout(set = 0, binding = 44) uniform iimage2D storedI[];
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Descriptor { uvec4 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Word1 { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Word2 { uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer Half { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer Byte { uint8_t v; };
+
+uvec4 descriptor(uint table, uint at) { return Descriptor(uint64_t(root.word[table] & ~15u) + at).v; }
+
+struct View {
+    uint64_t at;
+    uint stride;
+    uint count;
+    uint format;
+};
+
+View view(uint at) {
+    uvec4 d = descriptor(PASS, at);
+    uint stride = bitfieldExtract(d.y, 16, 14), rule = bitfieldExtract(d.w, 28, 2);
+    uint count = rule == 2u ? (d.z != 0u ? ~0u : 0u) : rule == 3u ? d.z / max(stride, 1u) : d.z;
+    return View(packUint2x32(uvec2(d.x, d.y & 0xffffu)), stride, count, bufferFormat(d.w));
+}
+
+uint64_t rowOf(View b, uint row) { return b.at + uint64_t(row) * uint64_t(b.stride); }
+
+// Bytes of a format with one channel: 1 to 6 hold 8 bits, 7 to 13 hold 16, 20 to 22 hold 32.
+uint widthOf(uint format) { return format < 7u ? 1u : format < 14u ? 2u : 4u; }
+
+uint bitsAt(View b, uint row, uint width) {
+    if (row >= b.count) return 0u;
+    uint64_t at = rowOf(b, row);
+    if (width == 4u) return Word1(at).v;
+    return width == 2u ? uint(Half(at).v) : uint(Byte(at).v);
+}
+
+void putBits(View b, uint row, uint width, uint bits) {
+    if (row >= b.count) return;
+    uint64_t at = rowOf(b, row);
+    if (width == 4u) Word1(at).v = bits;
+    else if (width == 2u) Half(at).v = uint16_t(bits);
+    else Byte(at).v = uint8_t(bits);
+}
+
+// Both sides of a copy have one format, so the bits go over as they are.
+void copyRow(View from, uint source, View to, uint target) {
+    putBits(to, target, widthOf(to.format), bitsAt(from, source, widthOf(from.format)));
+}
+
+// A line of 8 rays with six bytes each, as 12 words: copied by 8 invocations, half of them with two words. One byte a row
+// is what the title keeps; other sizes go row by row. Places are in rows.
+bool packedRays(View from, uint source, View to, uint target, uint rows) {
+    return from.format < 7u && from.format == to.format && from.stride == 1u && to.stride == 1u
+        && ((uint(from.at) | uint(to.at) | source | target) & 3u) == 0u
+        && source < from.count && from.count - source >= rows && target < to.count && to.count - target >= rows;
+}
+
+void copyWord(View from, uint source, View to, uint target) { Word1(to.at + uint64_t(target)).v = Word1(from.at + uint64_t(source)).v; }
+
+void copyLine(View from, uint source, View to, uint target, uint x) {
+    copyWord(from, source + 4u * x, to, target + 4u * x);
+    if (x < 4u) copyWord(from, source + 32u + 4u * x, to, target + 32u + 4u * x);
+}
+
+void copyRay(View from, uint source, View to, uint target) {
+    for (uint i = 0u; i < 6u; i++) copyRow(from, source + i, to, target + i);
+}
+
+uvec2 pairAt(uint at, uint row) {
+    View b = view(at);
+    if (row >= b.count) return uvec2(0u);
+    uint64_t place = rowOf(b, row);
+    if (b.stride == 8u) return Word2(place).v;
+    uint word = Word1(place).v;
+    return uvec2(word & 0xffffu, word >> 16);
+}
+
+uint constant(uint table, uint at, uint offset) {
+    uvec4 d = descriptor(table, at);
+    uint size = d.z * max(bitfieldExtract(d.y, 16, 14), 1u);
+    return size >= 4u && offset <= size - 4u ? Word1(packUint2x32(uvec2(d.x & ~3u, d.y & 0xffffu)) + uint64_t(offset)).v : 0u;
+}
+
+// A view of a picture: its slot, its kind of number (0 float, 1 whole, 2 whole with a sign) and whether it is a stored one.
+struct Picture {
+    uint slot;
+    uint kind;
+    bool stored;
+};
+
+Picture picture(uint at) {
+    uvec4 h = descriptor(PASS, at);
+    if (h.x >> 16 != 0x4e56u) return Picture(0u, 0u, false);
+    bool stored = (h.x & 0x40u) != 0u;
+    return Picture(stored ? h.y & 0x3fffu : h.y & 0x3fffffffu, bitfieldExtract(h.x, 4, 2), stored);
+}
+
+vec4 texel(Picture p, ivec2 at) {
+    if (p.stored) {
+        if (p.kind == 0u) return imageLoad(storedF[p.slot], at);
+        return p.kind == 2u ? intBitsToFloat(imageLoad(storedI[p.slot], at)) : uintBitsToFloat(imageLoad(storedU[p.slot], at));
+    }
+    if (p.kind == 0u) return texelFetch(planesF[min(p.slot, 262143u)], at, 0);
+    return p.kind == 2u ? intBitsToFloat(texelFetch(planesI[min(p.slot, 32767u)], at, 0))
+        : uintBitsToFloat(texelFetch(planesU[min(p.slot, 32767u)], at, 0));
+}
+
+void put(Picture p, ivec2 at, vec4 v) {
+    if (!p.stored || p.slot == 0u) return;
+    if (p.kind == 0u) imageStore(storedF[p.slot], at, v);
+    else if (p.kind == 2u) imageStore(storedI[p.slot], at, floatBitsToInt(v));
+    else imageStore(storedU[p.slot], at, floatBitsToUint(v));
+}
+
+ivec2 tileAt(uint number, int size) { return ivec2(number & 127u, number >> 7) * size; }
+
+// A texel of a tile of `size` texels a side, and the texels of the border that repeat it: an edge is turned round, a
+// corner goes to the corner across.
+void putBordered(Picture p, ivec2 tile, ivec2 at, int size, vec4 v) {
+    ivec2 inner = tile + 1, turned = inner + size - 1 - at, far = inner + size;
+    bvec2 low = equal(at, ivec2(0)), edge = bvec2(low.x || at.x == size - 1, low.y || at.y == size - 1);
+    put(p, inner + at, v);
+    if (edge.x) put(p, ivec2(low.x ? tile.x : far.x, turned.y), v);
+    if (edge.y) put(p, ivec2(turned.x, low.y ? tile.y : far.y), v);
+    if (edge.x && edge.y) put(p, mix(tile, far, low), v);
+}
+
+#if defined(PRIMARY_RAYS) || defined(PRIMARY_LIGHT)
+// The place of a group in the list of pairs, and its texel in the tile of `size`: 8 x 4 texels a group.
+uint placeOf(uint size, out ivec2 at) {
+    uint groups = max(size * size >> 5, 1u), across = max(size >> 3, 1u), group = gl_WorkGroupID.x % groups;
+    at = ivec2(uvec2(group % across, group / across) * uvec2(8u, 4u) + gl_LocalInvocationID.xy);
+    return gl_WorkGroupID.x / groups;
+}
+#endif
+
+#if defined(RAYS)
+void main() {
+    uvec2 pair = pairAt(0x0u, gl_WorkGroupID.x);
+    uint i = gl_LocalInvocationIndex;
+    View from = view(0x40u), to = view(0xe0u);
+    uint source = pair.y * 384u, target = pair.x * 384u, line = 48u * (i >> 3);
+    if (packedRays(from, source, to, target, 384u)) copyLine(from, source + line, to, target + line, i & 7u);
+    else copyRay(from, source + 6u * i, to, target + 6u * i);
+    if (i == 0u) {
+        copyRow(view(0x20u), pair.y, view(0x100u), pair.x);
+        copyRow(view(0x80u), pair.y, view(0xc0u), pair.x);
+        copyRow(view(0x60u), pair.y, view(0x120u), pair.x);
+    }
+    ivec2 at = ivec2(i & 7u, i >> 3);
+    vec4 v = texel(picture(0xa0u), tileAt(pair.y, 10) + 1 + at).xxxx;
+    putBordered(picture(0x140u), tileAt(pair.x, 10), at, 8, v);
+}
+#elif defined(PRIMARY_RAYS)
+void main() {
+    uint size = constant(SCENE, 0x280u, 0x588u);
+    ivec2 at;
+    uvec2 pair = pairAt(0x0u, placeOf(size, at));
+    View from = view(0x60u), to = view(0x100u);
+    uint rows = 6u * size * size, source = pair.y * rows, target = pair.x * rows, x = gl_LocalInvocationID.x;
+    uint line = 6u * (uint(at.y) * size + uint(at.x) - x);
+    if (packedRays(from, source, to, target, rows)) copyLine(from, source + line, to, target + line, x);
+    else copyRay(from, source + line + 6u * x, to, target + line + 6u * x);
+    if (at == ivec2(0)) {
+        copyRow(view(0x20u), pair.y, view(0x120u), pair.x);
+        copyRow(view(0x80u), pair.y, view(0xe0u), pair.x);
+        copyRow(view(0x40u), pair.y, view(0x140u), pair.x);
+    }
+    int whole = int(size) + 2;
+    vec4 v = texel(picture(0xa0u), tileAt(pair.y, whole) + 1 + at).xxxx;
+    putBordered(picture(0x180u), tileAt(pair.x, whole), at, int(size), v);
+}
+#elif defined(LIGHT)
+void main() {
+    uvec2 pair = pairAt(0x0u, gl_WorkGroupID.x);
+    if (pair.x == ~0u) return;
+    ivec2 at = ivec2(gl_LocalInvocationID.xy);
+    vec3 v = texel(picture(0x20u), tileAt(pair.y, 10) + 1 + at).rgb;
+    putBordered(picture(0x40u), tileAt(pair.x, 10), at, 8, vec4(v, 0.0));
+}
+#else
+vec4 packed9(vec3 v) {
+    v = nclamp(v, vec3(0.0), vec3(uintBitsToFloat(0x477f8000u)));
+    float most = nmax(nmax(uintBitsToFloat(0x37800000u), nmax(v.y, v.x)), v.z);
+    uint scale = (floatBitsToUint(most) + 0x07804000u) & 0x7f800000u;
+    precise vec3 sum = v + uintBitsToFloat(scale);
+    uvec3 bits = floatBitsToUint(sum);
+    return uintBitsToFloat(uvec4((bits.x & 0x1ffu) | (bits.y << 9 | (bits.z << 18 | ((scale << 4) + 0x10000000u)))));
+}
+
+// One size of the probe's light: read from `from`, written to `plain`, or to `shared9` as RGB9E5.
+void light(bool shared_, uint from, uint plain, uint shared9, uvec2 pair, ivec2 at, int size) {
+    vec3 v = texel(picture(from), tileAt(pair.y, size + 2) + 1 + at).rgb;
+    Picture to = picture(shared_ ? shared9 : plain);
+    putBordered(to, tileAt(pair.x, size + 2), at, size, shared_ ? packed9(v) : vec4(v, 0.0));
+}
+
+const uint RECORD = 56u;
+
+void main() {
+    uint size = constant(SCENE, 0x280u, 0x588u);
+    ivec2 at;
+    uvec2 pair = pairAt(0x0u, placeOf(size, at));
+    if (pair.x == ~0u) return;
+    bool shared_ = constant(PASS, 0x200u, 0x138u) != 0u;
+    vec3 v = texel(picture(0x40u), tileAt(pair.y, int(size)) + at).rgb;
+    put(picture(shared_ ? 0x1a0u : 0x160u), tileAt(pair.x, int(size)) + at, shared_ ? packed9(v) : vec4(v, 0.0));
+    light(shared_, 0xa0u, 0x1e0u, 0x180u, pair, at, int(size));
+    if (((at.x | at.y) & 1) == 0) light(shared_, 0x80u, 0x100u, 0x1c0u, pair, at >> 1, int(size) >> 1);
+    if (((at.x | at.y) & 3) == 0) light(shared_, 0x60u, 0x140u, 0x120u, pair, at >> 2, int(size) >> 2);
+    if (at == ivec2(0)) {
+        copyRow(view(0x20u), pair.y, view(0xe0u), pair.x);
+        uvec4 to = descriptor(PASS, 0xc0u);
+        uint bytes = to.z * max(bitfieldExtract(to.y, 16, 14), 1u);
+        uint64_t place = packUint2x32(uvec2(to.x & ~3u, to.y & 0xffffu));
+        for (uint i = 0u; i < RECORD; i += 4u) {
+            uint word = constant(SCENE, 0x460u, pair.y * RECORD + i), spot = pair.x * RECORD + i;
+            if (bytes >= 4u && spot <= bytes - 4u) Word1(place + uint64_t(spot)).v = word;
+        }
+    }
+}
+#endif

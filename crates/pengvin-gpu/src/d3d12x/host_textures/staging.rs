@@ -33,6 +33,21 @@ const LOCAL: u32 = HOST | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 pub(super) struct VkBacking(pub(super) &'static VkContext);
 
 impl VkBacking {
+    // On smaller NVK cards (up to 12 GB, matching SMALL_CARD_NVK) the BAR can
+    // precede system RAM. Prefer RAM for ordinary staging when the buffer
+    // supports it; `prefers_card()` still keeps one 16 MiB BAR fast-path block
+    // when VRAM budget has room.
+    fn host_types(&self) -> u32 {
+        if self.0.driver_id == VK_DRIVER_ID_MESA_NVK && (1..=13 * 1024).contains(&self.0.local_vram_mib()) {
+            let spill = self.0.host().pool.spill_types;
+            let ram = spill.host_visible_uncached | spill.host_visible_cached;
+            if self.0.find_memory_type(ram, HOST, 0).is_some() {
+                return ram;
+            }
+        }
+        u32::MAX
+    }
+
     fn fits(&self, kind: u32, size: u64) -> bool {
         let heap = self.0.memory_properties.memoryTypes[kind as usize].heapIndex;
         self.0.measured_heap(heap).is_some_and(|room| {
@@ -46,7 +61,7 @@ impl Backing for VkBacking {
 
     fn prefers_card(&self) -> bool {
         // If ordinary staging is already local there is no PCIe read to avoid.
-        let ordinary = self.0.find_memory_type(u32::MAX, HOST, 0);
+        let ordinary = self.0.find_memory_type(self.host_types(), HOST, 0);
         self.0.extensions.memory_budget
             && self.0.find_memory_type(u32::MAX, LOCAL, 0).is_some_and(|kind| Some(kind) != ordinary)
     }
@@ -66,9 +81,17 @@ impl Backing for VkBacking {
                 })
                 .filter(|b| !b.mapped.is_null() && b.device_address != 0);
         }
-        let host = HOST;
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        match self.0.create_shared_buffer(size, usage, host, true) {
+        let types = self.host_types();
+        let result = self.0.create_shared_buffer_in(size, usage, HOST, true, types);
+        // The buffer's own requirements can rule out every system type.
+        let result = match result {
+            Err(crate::vk::VkError::Unsupported(_)) if types != u32::MAX => {
+                self.0.create_shared_buffer(size, usage, HOST, true)
+            }
+            other => other,
+        };
+        match result {
             Ok(b) if !b.mapped.is_null() && b.device_address != 0 => Some(b),
             Ok(_) => None,
             Err(why) => {

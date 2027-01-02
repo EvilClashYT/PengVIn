@@ -183,7 +183,7 @@ pub(super) fn pixel(program: &mut Program<'_>, mask: u16, count: u16, first: Vec
     let options = program.options;
     let off = |why| Err(Refused::Stage(why));
     let Some(param) = options.row_param else { return off("a pixel program not told where its row is") };
-    if program.card == Card::Rdna2 || options.ps_dual_source {
+    if options.ps_dual_source {
         return off("rows of pixels in this form");
     }
     let given: Vec<u16> = table::WORDS.map(|w| w as u16).collect();

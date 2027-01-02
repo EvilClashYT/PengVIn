@@ -322,10 +322,46 @@ fn three_sources(name: &str, [a, b, c]: [u32; 3]) -> (Vec<u32>, u8, Vec<u32>) {
 }
 
 #[test]
+fn short_turns_stay_within_3_ulp_and_exact_at_quarter_turns() {
+    for name in ["v_sin_f32", "v_cos_f32"] {
+        let code = [op(name, 1, Mods::default())];
+        let words = module(&[0], 1, &code, true, Target { short_turns: true, ..nvidia() });
+        let mut samples: Vec<f32> = (-40..=40).map(|quarters| quarters as f32 * 0.25).collect();
+        let quarter_turns = samples.len();
+        samples.extend([-0.0, 8_388_608.0, 1.0e30, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        for exp in 1u32..=150 {
+            for mant in [0x0000_0000u32, 0x0000_0001, 0x003a_5c7e, 0x007f_ffff] {
+                let x = f32::from_bits((exp << 23) | mant);
+                samples.extend([x, -x]);
+            }
+        }
+        samples.extend((0..4000).map(|k| (k as f32 - 2000.0) * 0.003_917));
+        for (k, x) in samples.into_iter().enumerate() {
+            let got = stored(&words, &[x.to_bits()]);
+            let want = model(&[x.to_bits()], 1, &code);
+            let far = got.abs_diff(want);
+            let ok = if k < quarter_turns { got == want } else { same(got, want) || far <= 3 };
+            assert!(ok, "{name}({x:e}): got {got:#010x}, want {want:#010x}");
+        }
+    }
+}
+
+#[test]
 fn turns_sin_and_cos_stay_subnormal_free_across_small_exponents() {
     for name in ["v_sin_f32", "v_cos_f32"] {
         let code = [op(name, 1, Mods::default())];
         let words = module(&[0], 1, &code, true, nvidia());
+        // Both of one angle, worked out at once, in either order.
+        let other = if name == "v_sin_f32" { "v_cos_f32" } else { "v_sin_f32" };
+        let other = assemble(other, Some(Arg::V(2)), &[Arg::V(1)], Mods::default()).unwrap();
+        let shared = Target { shared_turns: true, ..nvidia() };
+        let functions = |words: &[u32]| spirv_insts(words).iter().filter(|&&(op, _)| op == OP_FUNCTION).count();
+        let pairs = [[other.clone(), code[0].clone()], [code[0].clone(), other]].map(|ops| {
+            let words = module(&[0], 1, &ops, true, shared);
+            assert_eq!(functions(&words), 2, "one helper for both");
+            words
+        });
+        assert_eq!(module(&[0], 1, &code, true, shared), words, "one alone stays as it is");
         let mut samples = vec![
             0x0000_0000u32,
             0x8000_0000,
@@ -357,6 +393,10 @@ fn turns_sin_and_cos_stay_subnormal_free_across_small_exponents() {
             let got = stored(&words, &[bits]);
             let want = model(&[bits], 1, &code);
             assert_eq!(got, want, "{name}({bits:#010x}): got {got:#010x}, want {want:#010x}");
+            for pair in &pairs {
+                let got = stored(pair, &[bits]);
+                assert_eq!(got, want, "{name}({bits:#010x}) of a pair: got {got:#010x}, want {want:#010x}");
+            }
         }
     }
 }

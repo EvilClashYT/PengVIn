@@ -597,6 +597,7 @@ fn wait_signaled(f: &Fence, target: u64) -> bool {
 
 extern "win64" fn fence_signal(this: This, value: u64) -> HRESULT {
     crate::um::flush_at_queue_point();
+    crate::um::arena::settled();
     let f = fence(this);
     if f.semaphore != VK_NULL_HANDLE
         && let Some(vk) = backend::get()

@@ -3,13 +3,20 @@ use super::{
     programs::Kernel,
     *,
 };
-use crate::vk::context::Sampler;
-use crate::vk::compute::Compute as Pass;
+use crate::vk::context::{PipelineLayout, Sampler};
+use crate::vk::compute::{self, Compute as Pass};
 use crate::vk::{VkBufferAlloc, VkError};
 use std::ptr::null;
 
+enum Program {
+    Shader(Pass),
+    /// The layer runs one of Intel's kernels in its place, with descriptors of its own. It may still be compiling the
+    /// kernel when the pipeline is made, so the layout stays as long.
+    Matrix { pipeline: compute::Pipeline<'static>, _layout: PipelineLayout<'static> },
+}
+
 struct Pipeline {
-    pass: Pass,
+    program: Program,
     sampler: Option<Sampler<'static>>,
 }
 
@@ -55,15 +62,6 @@ fn typed_outputs(words: &[u32], hdr: bool, bgra: bool) -> Vec<u32> {
 impl Pipeline {
     fn new(ctx: &'static VkContext, kernel: &Kernel, hdr: bool, bgra: bool) -> Result<Self, VkError> {
         let program = kernel.program;
-        let push = VkPushConstantRange {
-            stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: program.push,
-        };
-        let bindings: Vec<_> = program.bindings.iter()
-            .map(|&(slot, kind)| binding(slot, kind, VK_SHADER_STAGE_COMPUTE_BIT))
-            .collect();
-        let layout = ctx.push_layout(&bindings, &[push])?;
         let sampler = if let Some(s) = kernel.sampler {
             let info = VkSamplerCreateInfo {
                 sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -83,8 +81,27 @@ impl Pipeline {
         } else {
             None
         };
-        let pass = Pass::new(layout, &typed_outputs(&program.words, hdr, bgra))?;
-        Ok(Self { pass, sampler })
+        if kernel.matrix {
+            let layout = ctx.pipeline_layout(&[], &[])?;
+            let pipeline = layout.uncached(&program.words)?;
+            crate::vk::xmx::taken().map_err(VkError::Unsupported)?;
+            return Ok(Self { program: Program::Matrix { pipeline, _layout: layout }, sampler });
+        }
+        let push = VkPushConstantRange {
+            stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: program.push,
+        };
+        let bindings: Vec<_> = program.bindings.iter()
+            .map(|&(slot, kind)| binding(slot, kind, VK_SHADER_STAGE_COMPUTE_BIT))
+            .collect();
+        let layout = ctx.push_layout(&bindings, (program.push != 0).then_some(push).as_slice())?;
+        let pass = if program.typed {
+            Pass::new(layout, &typed_outputs(&program.words, hdr, bgra))?
+        } else {
+            Pass::new(layout, &program.words)?
+        };
+        Ok(Self { program: Program::Shader(pass), sampler })
     }
 }
 
@@ -152,7 +169,7 @@ impl Compute {
         Ok(b)
     }
     fn allocate(&mut self, views: &[View], tensors: &[Tensor]) -> Result<(), String> {
-        for &View { index, array } in views {
+        for &View { index, array, .. } in views {
             if index < 8 {
                 continue;
             }
@@ -186,6 +203,7 @@ impl Compute {
                         52 => VK_FORMAT_R8G8_SINT,
                         61 => VK_FORMAT_R8_UNORM,
                         41 => VK_FORMAT_R32_SFLOAT,
+                        51 => VK_FORMAT_R8G8_SNORM,
                         f => return Err(format!("unsupported XeFG tensor format {f}")),
                     };
                     let mut usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -263,13 +281,9 @@ impl Compute {
                         );
                     }
                 }
-                Op::Clear(index) => self.allocate(
-                    &[View {
-                        index: *index,
-                        array: false,
-                    }],
-                    &tensors,
-                )?,
+                Op::Clear(index) | Op::Write(index, ..) => {
+                    self.allocate(&[View { index: *index, ..View::default() }], &tensors)?
+                }
             }
         }
         let images: Vec<_> = self
@@ -390,6 +404,14 @@ impl Compute {
                     unsafe { (vk.cmd_fill_buffer)(cmd, b.buffer, 0, VK_WHOLE_SIZE, 0) };
                     continue;
                 }
+                Op::Write(i, offset, bytes) => {
+                    let b = self.buffers.get(i).ok_or("missing XeFG constant buffer")?;
+                    if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > b.size) {
+                        return Err("XeFG: constants past their buffer".into());
+                    }
+                    unsafe { (vk.cmd_update_buffer)(cmd, b.buffer, *offset, bytes.len() as u64, bytes.as_ptr().cast()) };
+                    continue;
+                }
                 Op::Run(d) => (&d.kernel, d.groups, &d.views, &d.push),
             };
             let program = kernel.program;
@@ -397,12 +419,24 @@ impl Compute {
                 .pipelines
                 .get(&program.id)
                 .ok_or("unexpected XeFG kernel")?;
-            let mut images: [VkDescriptorImageInfo; 17] = unsafe { std::mem::zeroed() };
-            let mut buffers: [VkDescriptorBufferInfo; 17] = unsafe { std::mem::zeroed() };
-            let mut writes: [VkWriteDescriptorSet; 17] = unsafe { std::mem::zeroed() };
-            for (i, (&(binding, kind), &View { index, array })) in
+            let mut images: [VkDescriptorImageInfo; 33] = unsafe { std::mem::zeroed() };
+            let mut buffers: [VkDescriptorBufferInfo; 33] = unsafe { std::mem::zeroed() };
+            let mut writes: [VkWriteDescriptorSet; 33] = unsafe { std::mem::zeroed() };
+            if views.len() > writes.len() {
+                return Err(format!("XeFG: {} views for {}", views.len(), program.id));
+            }
+            for (i, (&(binding, kind), &View { index, array, offset, size })) in
                 program.bindings.iter().zip(views).enumerate()
             {
+                // The root signature of one of Intel's kernels does not tell a buffer from an image.
+                let kind = if kernel.matrix
+                    && matches!(kind, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE | VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    && self.buffers.contains_key(&index)
+                {
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                } else {
+                    kind
+                };
                 let w = &mut writes[i];
                 w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w.dstBinding = binding;
@@ -413,10 +447,13 @@ impl Compute {
                         let b = self.buffers.get(&index).ok_or_else(|| {
                             format!("XeFG: missing buffer {index} for {}:{binding}", program.id)
                         })?;
+                        let rest = b.size.checked_sub(offset).filter(|&rest| rest != 0).ok_or_else(|| {
+                            format!("XeFG: view past buffer {index} for {}:{binding}", program.id)
+                        })?;
                         buffers[i] = VkDescriptorBufferInfo {
                             buffer: b.buffer,
-                            offset: 0,
-                            range: b.size,
+                            offset,
+                            range: if size == 0 { rest } else { size.min(rest) },
                         };
                         w.pBufferInfo = &buffers[i];
                     }
@@ -445,8 +482,19 @@ impl Compute {
                 }
             }
             pen.own(cmd, *b"XeFG", program.id);
-            unsafe {
-                p.pass.dispatch(cmd, &writes[..views.len()], &push[..program.push as usize / 4], groups);
+            match &p.program {
+                Program::Shader(pass) => unsafe {
+                    pass.dispatch(cmd, &writes[..views.len()], &push[..program.push as usize / 4], groups);
+                },
+                Program::Matrix { pipeline, .. } => {
+                    let push = vk.cmd_push_descriptor_set_khr.ok_or("XeFG: no push descriptors")?;
+                    // SAFETY: the layer takes this push by its set number, without a layout, for its next dispatch.
+                    unsafe {
+                        (vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.raw);
+                        push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, VK_NULL_HANDLE, pengvin_win32::vk_thunk::xmx::PUSH_SET, views.len() as u32, writes.as_ptr());
+                        (vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+                    }
+                }
             }
         }
         Ok(())

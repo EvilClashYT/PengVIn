@@ -79,40 +79,33 @@ vec3 windAt(vec3 at, float share, bool was) {
     vec3 wind = vec3(0.0);
     float held = 0.0;
     float inner = 0.0;
-    if ((flags & 4u) != 0u) {
-        vec3 from = fixedF3(wind_, half_, 0x1e8u);
-        vec3 scale = fixedF3(wind_, half_, 0x20cu);
-        vec3 uvw = fixedF1(wind_, half_, 0x21cu) * (scale * (at - from));
-        vec3 d = abs(uvw - 0.5);
-        if (all(lessThanEqual(d, vec3(0.5)))) {
-            vec4 s = sampleBase3(imageEither(sceneTable, was, S_VOLUME, S_VOLUME_WAS), smooth_, uvw);
-            wind = s.xyz;
-            inner = sat(s.w * weight);
-            held = sat(fromBits(0xc1200000u) * (max(max(d.y, d.z), d.x) - 0.5));
+    bool volume = (flags & 4u) != 0u;
+    uint field = half_ + (volume ? 0x1e8u : 0x128u);
+    vec3 from = fixedF3(wind_, field, 0u);
+    vec3 scale = fixedF3(wind_, field, 0x24u);
+    vec3 uvw = fixedF1(wind_, field, 0x34u) * (scale * (at - from));
+    vec3 d = abs(uvw - 0.5);
+    if (all(lessThanEqual(d, vec3(0.5)))) {
+        uint offset = volume ? (was ? S_VOLUME_WAS : S_VOLUME) : (was ? S_SPEED_WAS : S_SPEED);
+        vec4 sample_ = sampleBase3(imageAt(sceneTable, offset), smooth_, uvw);
+        wind = sample_.xyz;
+        if (volume) {
+            inner = sat(sample_.w * weight);
+        } else if (weight > 0.0 && (flags & 2u) != 0u) {
+            float dense = sampleBase3(imageAt(sceneTable, S_DENSITY), smooth_, uvw).x;
+            float slow = 1.0 / fixedF1(wind_, half_, 0x174u);
+            float power = fma(-sqrt(size2(wind)), slow, 2.0 - fixedF1(wind_, half_, 0x60u));
+            power = clamp(power, THOUSANDTH, 1.0);
+            inner = sat((1.0 - exp2(log2(1.0 - dense) * (1.0 / power))) * weight);
         }
-    } else {
-        vec3 from = fixedF3(wind_, half_, 0x128u);
-        vec3 scale = fixedF3(wind_, half_, 0x14cu);
-        vec3 uvw = fixedF1(wind_, half_, 0x15cu) * (scale * (at - from));
-        vec3 d = abs(uvw - 0.5);
-        if (all(lessThanEqual(d, vec3(0.5)))) {
-            wind = sampleBase3(imageEither(sceneTable, was, S_SPEED, S_SPEED_WAS), smooth_, uvw).xyz;
-            if (weight > 0.0 && (flags & 2u) != 0u) {
-                float dense = sampleBase3(imageAt(sceneTable, S_DENSITY), smooth_, uvw).x;
-                float slow = 1.0 / fixedF1(wind_, half_, 0x174u);
-                float power = fma(-sqrt(size2(wind)), slow, 2.0 - fixedF1(wind_, half_, 0x60u));
-                power = clamp(power, THOUSANDTH, 1.0);
-                inner = sat((1.0 - exp2(log2(1.0 - dense) * (1.0 / power))) * weight);
-            }
-            held = sat(fromBits(0xc0a00000u) * (max(max(d.y, d.z), d.x) - 0.5));
-        }
+        held = sat((volume ? fromBits(0xc1200000u) : fromBits(0xc0a00000u)) * (max(max(d.y, d.z), d.x) - 0.5));
     }
 
     if (inner > 0.0) {
         vec3 from = fixedF3(wind_, half_, 0x248u);
         vec3 scale = fixedF3(wind_, half_, 0x26cu);
         vec3 uvw = fixedF1(wind_, half_, 0x27cu) * (scale * (at - from));
-        vec3 s = fixedF1(wind_, half_, 0x124u) * sampleBase3(imageEither(sceneTable, was, S_INNER, S_INNER_WAS), smooth_, uvw).xyz;
+        vec3 s = fixedF1(wind_, half_, 0x124u) * sampleBase3(imageAt(sceneTable, was ? S_INNER_WAS : S_INNER), smooth_, uvw).xyz;
         wind = blend3(wind, s, inner);
         held = 1.0;
     }
@@ -126,7 +119,7 @@ vec3 windAt(vec3 at, float share, bool was) {
         vec3 uvw = scale * (fixedF1(wind_, half_, 0x1bcu) * (at - from));
         vec3 d = abs(uvw - 0.5);
         if (all(lessThanEqual(d, vec3(0.5)))) {
-            vec3 s = sampleBase3(imageEither(sceneTable, was, S_MIDDLE, S_MIDDLE_WAS), smooth_, uvw).xyz;
+            vec3 s = sampleBase3(imageAt(sceneTable, was ? S_MIDDLE_WAS : S_MIDDLE), smooth_, uvw).xyz;
             s = blend3(drift.xyz * speed, s, fixedF1(wind_, half_, 0x120u));
             wind = blend3(s, wind, held);
             held = sat(fromBits(0xc1200000u) * (max(max(d.y, d.z), d.x) - 0.5));
@@ -137,15 +130,20 @@ vec3 windAt(vec3 at, float share, bool was) {
     if (held < 1.0 || (flags & 4u) == 0u) {
         Sampler rough = samplerAt(samplerHeap, 0x0420u);
         vec4 a = fixedF4(wind_, half_, 0xb8u);
-        vec4 b = fixedF4(wind_, half_, 0xc8u);
         uint gusts = fixed1(wind_, half_, 0x11cu);
         vec3 push = vec3(0.0);
         vec3 way = vec3(0.0);
         if (gusts != 0u) {
-            vec3 ripple = sampleBase2(imageAt(sceneTable, S_RIPPLE), rough, a.z * (at.xy - a.xy)).xyz;
-            vec3 gusty = vec3(b.w, fixedF2(wind_, half_, 0xd8u)) * sampleBase2(imageAt(sceneTable, S_ROUGH), rough, b.z * (at.xy - b.xy)).xyz;
-            Block list = recordsAt(sceneTable, S_GUSTS, 4u);
-            if (was) list = recordsAt(sceneTable, S_GUSTS_WAS, 4u);
+            vec4 b = fixedF4(wind_, half_, 0xc8u);
+            Image ripples = imageAt(sceneTable, S_RIPPLE);
+            Image roughness = imageAt(sceneTable, S_ROUGH);
+            vec2 rippleAt = a.z * (at.xy - a.xy);
+            vec2 roughAt = b.z * (at.xy - b.xy);
+            // Both coordinate pairs are ready before either sample is consumed.
+            vec3 ripple = sampleBase2(ripples, rough, rippleAt).xyz;
+            vec3 gusty = sampleBase2(roughness, rough, roughAt).xyz;
+            gusty = vec3(b.w, fixedF2(wind_, half_, 0xd8u)) * gusty;
+            Block list = recordsAt(sceneTable, was ? S_GUSTS_WAS : S_GUSTS, 4u);
             Image gust = imageAt(sceneTable, S_GUST);
             vec2 off = a.w * fma(vec2(2.0), ripple.xy, vec2(-1.0));
             float whole = size2(ripple);
@@ -195,30 +193,28 @@ vec3 windAt(vec3 at, float share, bool was) {
     float over = at.z - height;
     [[dont_unroll]] for (uint k = first; k < first + wakes; ++k) {
         uint row = k * 0x90u;
-        vec4 w0 = fixedF4(list, row, 0u);
-        vec4 w1 = fixedF4(list, row, 0x18u);
-        vec4 w2 = fixedF4(list, row, 0x28u);
-        vec4 w3 = fixedF4(list, row, 0x38u);
-        float w4 = fixedF1(list, row, 0x48u);
-        vec3 w5 = fixedF3(list, row, 0x50u);
-        vec3 w6 = fixedF3(list, row, 0x60u);
-        vec3 w7 = fixedF3(list, row, 0x70u);
-        uvec4 w8 = fixed4(list, row, 0x80u);
-        vec2 place = vec2(w1.x * (at.x - w0.x), fma(-w1.y, at.y - w0.y, 1.0));
-        vec3 s = sampleLevel2(imageInHeap(w8.w), smooth_, place, fromBits(w8.y) * (at.z - w0.z)).xyz;
-        float under = sat(w2.w * (w2.z - over));
-        float rise = w3.y * (over - w3.x);
+        vec3 origin = fixedRow(list, row, 0u).xyz;
+        vec2 scale = fixedRow(list, row, 0x10u).zw;
+        vec2 place = vec2(scale.x * (at.x - origin.x), fma(-scale.y, at.y - origin.y, 1.0));
+        uvec4 mode = fixed4(list, row, 0x80u);
+        vec3 s = sampleLevel2(imageInHeap(mode.w), smooth_, place, fromBits(mode.y) * (at.z - origin.z)).xyz;
+
+        vec4 bounds = fixedRow(list, row, 0x30u);
+        float under = sat(bounds.y * (bounds.x - over));
+        float rise = bounds.w * (over - bounds.z);
         float above = sat(rise);
-        float level = above > 0.0 ? w2.x * above : w1.w * under;
+        vec3 levels = fixedRow(list, row, 0x20u).yzw;
+        float level = above > 0.0 ? levels.y * above : levels.x * under;
         float steep = 1.0 - max(above, under);
-        float on = max(0.0, rise) < 1.0 ? fromBits(w8.x) : 0.0;
-        vec3 v = clamp(w5 * (s - vec3(w3.zw, w4)), vec3(0.0), vec3(1.0));
-        v = fma(w7, v, w6);
+        float on = max(0.0, rise) < 1.0 ? fromBits(mode.x) : 0.0;
+        vec3 floor_ = fixedRow(list, row, 0x40u).xyz;
+        vec3 v = clamp(fixedRow(list, row, 0x50u).xyz * (s - floor_), vec3(0.0), vec3(1.0));
+        v = fma(fixedRow(list, row, 0x70u).xyz, v, fixedRow(list, row, 0x60u).xyz);
         float flat2 = fma(v.x, v.x, v.y * v.y);
         float whole = size2(v);
-        if (w8.z == 1u) v.xy *= flat2 > FAINT ? inversesqrt(flat2) : 0.0;
-        else if (w8.z == 2u) v *= whole > FAINT ? inversesqrt(whole) : 0.0;
-        pushed = fma(vec3(level * v.xy, w2.y * v.z * steep), vec3(on), pushed);
+        if (mode.z == 1u) v.xy *= flat2 > FAINT ? inversesqrt(flat2) : 0.0;
+        else if (mode.z == 2u) v *= whole > FAINT ? inversesqrt(whole) : 0.0;
+        pushed = fma(vec3(level * v.xy, levels.z * v.z * steep), vec3(on), pushed);
     }
 
     vec3 total = fma(drift.xyz, vec3(speed), pushed);

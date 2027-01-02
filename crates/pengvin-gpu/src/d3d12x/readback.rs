@@ -898,6 +898,32 @@ pub(crate) fn capture(
     true
 }
 
+/// Like [`capture`], for whole images and title memory: `memory` is (address, offset in what `land` gets, bytes). The
+/// caller keeps the images alive as long as the list.
+#[cfg(feature = "frame-work")]
+pub(crate) fn capture_regions(
+    vk: &VkBackend, cmd: VkCommandBuffer, bytes: usize, land: Land,
+    images: &[(VkImage, Vec<VkBufferImageCopy2>)], memory: &[(u64, u64, u64)],
+) -> bool {
+    let Some(staging) = VALUES.pool.take(vk.ctx, bytes as u64) else { return false };
+    if !images.is_empty() {
+        before_copy(vk, cmd);
+        for (image, regions) in images {
+            // SAFETY: `cmd` is recording outside rendering, the image is alive with `TRANSFER_SRC_BIT`, and the caller
+            // laid the regions out within `bytes`.
+            unsafe { vk.ctx.image_to_buffer(cmd, (*image, VK_IMAGE_LAYOUT_GENERAL), staging.buffer, regions) };
+        }
+        after_copy(vk, cmd);
+    }
+    if !memory.is_empty() {
+        let spans: Vec<_> = memory.iter().map(|&(va, offset, len)| ValueSpan { va, offset, len }).collect();
+        copy_spans(vk, cmd, &spans, &staging);
+    }
+    let capture = Capture { pending: Mutex::new(Some(land)), bytes: bytes as u64 };
+    FRAMES.record(cmd, [FRAMES.stage(capture, staging)]);
+    true
+}
+
 fn around_compare(vk: &VkBackend, cmd: VkCommandBuffer, before: bool) {
     if before {
         super::pass_time::inner(cmd, super::pass_time::Inner::Readbacks);
@@ -1039,6 +1065,8 @@ fn copy_linear_rows(src: &[u8], dst: &mut [u8], layout: ConsoleLinearLayout) {
 
 fn write_to_title_ram(va: u64, layout: ConsoleLinearLayout, src: &[u8]) -> bool {
     let total = layout.copy_bytes as usize;
+    // The phone's photo lies in the pager's window for the card, which the CPU cannot open.
+    let va = crate::gpu_only::cpu_view(va as usize, total) as u64;
     let Ok(pinned) = pengvin_linux::mem::pin(va as usize, total, pengvin_linux::mem::Access::ReadWrite) else {
         return false;
     };
@@ -1206,6 +1234,14 @@ pub(crate) fn record_values_for_cmd(vk: &VkBackend, cmd: VkCommandBuffer, ranges
         }
         return 0;
     };
+    copy_spans(vk, cmd, &spans, &staging);
+    let count = spans.len();
+    tally(&VALUE_SPANS_RECORDED, count as u64);
+    VALUES.record(cmd, [VALUES.stage(spans, staging)]);
+    count
+}
+
+fn copy_spans(vk: &VkBackend, cmd: VkCommandBuffer, spans: &[ValueSpan], staging: &Pooled) {
     before_copy(vk, cmd);
     let regions: Vec<VkDeviceMemoryCopy> = spans
         .iter()
@@ -1225,13 +1261,9 @@ pub(crate) fn record_values_for_cmd(vk: &VkBackend, cmd: VkCommandBuffer, ranges
         regions: regions.as_ptr(),
     };
     // SAFETY: `cmd` is recording outside rendering; every source is a title range the list wrote,
-    // and every destination lies inside `staging` (`value_spans` sized it).
+    // and every destination lies inside `staging`, which the callers sized for `spans`.
     unsafe { (vk.fns.cmd_copy_memory)(cmd, &info) };
     after_copy(vk, cmd);
-    let count = spans.len();
-    tally(&VALUE_SPANS_RECORDED, count as u64);
-    VALUES.record(cmd, [VALUES.stage(spans, staging)]);
-    count
 }
 
 pub(crate) fn needs_reaper() -> bool {

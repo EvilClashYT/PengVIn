@@ -214,24 +214,12 @@ impl App {
         };
         let saves = resolved.settings.paths.saves.to_path_buf();
         let stamp = crate::run::clock::compact(crate::run::clock::now());
-        let mut done = pengvin_hle::modules::ImportedSaves::default();
-        for from in folders {
-            match pengvin_hle::modules::import_saves(game, &saves, from, &stamp) {
-                Ok(one) => {
-                    done.imported += one.imported;
-                    done.unchanged += one.unchanged;
-                    done.failed += one.failed;
-                    done.kept = done.kept.or(one.kept);
-                }
-                Err(error) => {
-                    let said = worded(&self.ui, en("Couldn’t import saves from {folder}: {error}"), &[("folder", &short(from)), ("error", &error.to_string())]);
-                    return self.app().set_message(s(said));
-                }
-            }
-        }
-        match super::view::imported_saves(&done) {
-            Ok(text) => self.success(text),
-            Err(text) => self.app().set_message(s(text)),
+        match pengvin_hle::modules::import_saves(game, &saves, folders, &stamp) {
+            Ok(done) => match super::view::imported_saves(&done) {
+                Ok(text) => self.success(text),
+                Err(text) => self.app().set_message(s(text)),
+            },
+            Err(error) => self.app().set_message(s(worded(&self.ui, en("Couldn’t import saves: {error}"), &[("error", &error.to_string())]))),
         }
     }
 

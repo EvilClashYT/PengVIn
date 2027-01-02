@@ -19,7 +19,7 @@ const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/5f64897f7
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
-const NVXRT: &[u8] = include_bytes!("../../../../vendor/dlssg-amd-784abb8c43f1.tar.gz");
+const NVXRT: &[u8] = include_bytes!("../../../../assets/dlssg-amd-784abb8c43f1.tar.gz");
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
 
 struct SdkLibrary {
@@ -27,6 +27,7 @@ struct SdkLibrary {
     sha256: &'static str,
 }
 
+// `pengvin_vk::vk::cuda` relies on the order of their Vulkan calls: trace it again when one of these changes
 const SR: SdkLibrary = SdkLibrary {
     name: "libnvidia-ngx-dlss.so",
     sha256: "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6",
@@ -40,6 +41,14 @@ const FG: SdkLibrary = SdkLibrary {
     sha256: "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
 };
 
+/// NVIDIA's own package with `ngx::CORE`, for NVK on a PC without it, and where the archive with its files is in it.
+const CORE_PACKAGE: &str = "libnvidia-ngx1_615.71.10-1_amd64.deb";
+const CORE_PACKAGE_SHA: &str = "b17a0585c227c617e999db499bde63213b9f3f2116b85aae113d1bda5a416cfc";
+const CORE_ARCHIVE_AT: u64 = 1196;
+const CORE_ARCHIVE_BYTES: u64 = 5_951_904;
+const CORE_FILE: &str = "./usr/lib/x86_64-linux-gnu/libnvidia-ngx.so.615.71.10";
+const CORE_SHA: &str = "3b67e9ccc009c3425b80111fb2acfe5d35c8722c9a7ae2f92eadd1bc49d7286e";
+
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
 const SCALAR_MMA: &str = include_str!("../../../../patches/dlssg-amd-scalar-mma.patch");
 const BUILD: &[tool::Need] = &[
@@ -52,8 +61,6 @@ const BUILD: &[tool::Need] = &[
     tool::library("vulkan", "vulkan-icd-loader", "vulkan-loader-devel", "libvulkan-dev"),
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
-
-const RUSTC: tool::Need = tool("rustc", "rust", "rust", "rustc");
 
 fn binary(path: &Path) -> bool {
     use std::io::Read;
@@ -170,6 +177,12 @@ fn engine(dir: &Path, preset: Active) -> bool {
         || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
 }
 
+/// Whether d4r was set up here before, for any preset: its files only arrive once all of them are built.
+pub fn d4r_installed(files: &Files) -> bool {
+    // This preset runs on the engine of every PengVIn version.
+    engine(files.folder(), Active::M)
+}
+
 pub(super) fn installed_models(files: &Files) -> Vec<Active> {
     let dir = files.folder();
     let native = native_ready(files, verified);
@@ -178,6 +191,16 @@ pub(super) fn installed_models(files: &Files) -> Vec<Active> {
         native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
             || (valid && files.supports(p) && engine(dir, p) && models(dir, p, &files.arithmetic))
     }).collect()
+}
+
+/// Lets versions of PengVIn from before Dec 29 2026 find the kernels that are installed.
+pub(super) fn kernels_for_older(files: &Files) -> Result<(), Failure> {
+    if let Some(card) = files.kernels {
+        for library in [&SR, &RR] {
+            kernels::list_for_older(files.folder(), card, library.sha256)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn native_ready(
@@ -191,7 +214,7 @@ pub(super) fn native_ready(
     if !reconstruction && files.native_reconstruction().is_some() {
         return None;
     }
-    if files.nvml && !nvml_ready(files.folder()) {
+    if files.nvml && !(nvml_ready(files.folder()) && core_ready(files.folder(), &verified)) {
         return None;
     }
     let compiled = |library: &SdkLibrary| files.kernels.is_none_or(|card| kernels::ready(files.folder(), card, library.sha256));
@@ -200,6 +223,24 @@ pub(super) fn native_ready(
     }
     let reconstruction = reconstruction && compiled(&RR);
     Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction, nvml: files.nvml })
+}
+
+fn core_ready(dir: &Path, verified: impl Fn(&Path, &str) -> bool) -> bool {
+    ngx::core_available() || verified(&dir.join(ngx::CORE), CORE_SHA)
+}
+
+fn unpack_core(package: &Path, work: &Path, reporter: &Reporter) -> Result<PathBuf, Failure> {
+    use std::io::{Read, Seek, SeekFrom};
+    let archive = work.join("core.tar.xz");
+    let copy = || {
+        let mut package = fs::File::open(package)?;
+        package.seek(SeekFrom::Start(CORE_ARCHIVE_AT))?;
+        std::io::copy(&mut package.take(CORE_ARCHIVE_BYTES), &mut fs::File::create(&archive)?)
+    };
+    copy().at(package.display())?;
+    run(Command::new("tar").arg("-xJf").arg(&archive).arg("-C").arg(work).arg(CORE_FILE), reporter)?;
+    let core = work.join(CORE_FILE);
+    if verified(&core, CORE_SHA) { Ok(core) } else { Err(Failure::Fetch(format!("SHA-256 mismatch for {}", ngx::CORE))) }
 }
 
 const NVML_STAMP: &str = ".pengvin-nvml";
@@ -211,21 +252,13 @@ fn nvml_ready(dir: &Path) -> bool {
 
 fn build_nvml(work: &Path, to: &Path, reporter: &Reporter) -> Result<(), Failure> {
     fs::write(work.join("nvml.rs"), SHIM).at("nvml.rs")?;
-    run(
-        Command::new("rustc")
-            .args([
-                "--crate-type=cdylib",
-                "--edition=2024",
-                "-O",
-                "-C",
-                "link-arg=-Wl,-soname,libnvidia-ml.so.1",
-                "nvml.rs",
-                "-o",
-            ])
-            .arg(to)
-            .current_dir(work),
-        reporter,
-    )
+    let mut rustc = Command::new("rustc");
+    tool::rust(reporter)?.apply(&mut rustc);
+    rustc
+        .args(["--crate-type=cdylib", "--edition=2024", "-O", "-C", "link-arg=-Wl,-soname,libnvidia-ml.so.1", "nvml.rs", "-o"])
+        .arg(to)
+        .current_dir(work);
+    run(&mut rustc, reporter)
 }
 
 pub fn dlss_ready(files: &Files) -> bool {
@@ -863,16 +896,21 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
         reporter.installing(en("Downloading DLSS…"));
         fs::create_dir_all(dir).at(dir.display())?;
         let temp = tempfile::tempdir_in(dir).at(dir.display())?;
-        for file in native_downloads(files) {
+        for file in native_downloads(files, !core_ready(dir, verified)) {
             if verified(&dir.join(&file.name), file.sha256) {
                 continue;
             }
             let path = temp.path().join(&file.name);
             fetch(&file.url, file.sha256, &path, reporter)?;
+            if file.name == CORE_PACKAGE {
+                let library = unpack_core(&path, temp.path(), reporter)?;
+                fs::rename(&library, dir.join(ngx::CORE)).at(library.display())?;
+                continue;
+            }
             fs::rename(&path, dir.join(&file.name)).at(path.display())?;
         }
         if files.nvml && !nvml_ready(dir) {
-            tool::require("DLSS", &[RUSTC])?;
+            tool::require("DLSS", &[tool::RUSTC])?;
             let work = temp.path().canonicalize().at(dir.display())?;
             let built = work.join(NVML);
             build_nvml(&work, &built, reporter)?;
@@ -959,13 +997,25 @@ impl SdkLibrary {
     }
 }
 
-pub fn native_downloads(files: &Files) -> Vec<Download> {
+fn core_download() -> Download {
+    Download {
+        name: CORE_PACKAGE.to_owned(),
+        url: format!("https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/{CORE_PACKAGE}"),
+        sha256: CORE_PACKAGE_SHA,
+    }
+}
+
+/// `core`: whether to include the library that loads the others, where NVK needs it.
+pub fn native_downloads(files: &Files, core: bool) -> Vec<Download> {
     let mut downloads = vec![sdk_license(), SR.download()];
     if files.native_reconstruction().is_some() {
         downloads.push(RR.download());
     }
     if files.kernels.is_some() {
         downloads.push(kernels::download());
+    }
+    if files.nvml && core {
+        downloads.push(core_download());
     }
     downloads
 }
@@ -983,7 +1033,7 @@ pub fn dlssg(dir: &Path, kernels: FrameGenerationKernels, reporter: &Reporter) -
         reporter.note("DLSS Frame Generation is up to date.");
         return Ok(());
     }
-    let mut needs = vec![RUSTC];
+    let mut needs = vec![tool::RUSTC];
     if kernels == FrameGenerationKernels::Nvxrt {
         needs.extend_from_slice(BUILD);
         needs.extend([tool("make", "make", "make", "make"), tool("spirv-val", "spirv-tools", "spirv-tools", "spirv-tools")]);

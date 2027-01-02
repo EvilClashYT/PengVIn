@@ -223,20 +223,6 @@ fn disk_budget(free: u64, floor: u64) -> u64 {
 /// The free space to leave on the store's disk.
 const FREE_FLOOR: u64 = 4 << 30;
 
-/// The bytes free to an unprivileged writer on the file system holding `dir`, or `u64::MAX`.
-fn disk_free(dir: &Path) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return u64::MAX;
-    };
-    // SAFETY: a zeroed out-struct and a NUL-terminated path.
-    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
-        return u64::MAX;
-    }
-    (vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64)
-}
-
 struct Entry {
     key: Key,
     path: Box<str>,
@@ -291,7 +277,7 @@ impl Store {
             cap,
             // Tests do not depend on the free space of the disk they run on.
             free_floor: (!cfg!(test)).then_some(FREE_FLOOR),
-            disk_free,
+            disk_free: pengvin_linux::sys::disk_free,
             low_space_logged: AtomicBool::new(false),
             index: Shards::default(),
             queue: Mutex::default(),

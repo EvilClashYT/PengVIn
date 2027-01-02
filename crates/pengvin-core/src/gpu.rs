@@ -1,5 +1,6 @@
 pub mod nvidia;
 pub mod phase;
+pub mod planar_mirror;
 pub mod shadows;
 pub mod streamed;
 
@@ -84,34 +85,72 @@ pub fn pci_window(dir: &Path) -> Option<u64> {
 }
 
 pub fn gpus() -> Vec<Gpu> {
-    let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
-        return Vec::new();
-    };
-    let mut found: Vec<Gpu> = devices
-        .flatten()
-        .filter_map(|entry| {
-            let dir = entry.path();
-            if !read(dir.join("class"))?.starts_with("0x03") {
-                return None;
-            }
-            Some(Gpu {
-                vendor: u32::try_from(hex(&read(dir.join("vendor"))?)?).ok()?,
-                device: read(dir.join("device")).unwrap_or_default(),
-                revision: read(dir.join("revision")).unwrap_or_default(),
-                boot: read(dir.join("boot_vga")).is_some_and(|flag| flag == "1"),
-                memory: memory(&dir),
-                sysfs: dir,
-            })
-        })
-        .collect();
-    found.sort_by(|a, b| a.sysfs.cmp(&b.sysfs));
+    let mut found: Vec<Gpu> = entries("/sys/bus/pci/devices").filter_map(gpu).collect();
+    if found.is_empty() {
+        found = entries("/sys/class/drm")
+            .filter_map(|node| gpu(std::fs::canonicalize(node.join("device")).ok()?))
+            .collect();
+    }
+    found.sort_by(|a, b| a.sysfs.file_name().cmp(&b.sysfs.file_name()));
+    found.dedup_by(|a, b| a.sysfs == b.sysfs);
     found
+}
+
+fn entries(dir: &str) -> impl Iterator<Item = PathBuf> + use<> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
+}
+
+fn gpu(dir: PathBuf) -> Option<Gpu> {
+    if !read(dir.join("class"))?.starts_with("0x03") {
+        return None;
+    }
+    Some(Gpu {
+        vendor: u32::try_from(hex(&read(dir.join("vendor"))?)?).ok()?,
+        device: read(dir.join("device")).unwrap_or_default(),
+        revision: read(dir.join("revision")).unwrap_or_default(),
+        boot: read(dir.join("boot_vga")).is_some_and(|flag| flag == "1"),
+        memory: memory(&dir),
+        sysfs: dir,
+    })
+}
+
+/// Intel's Arc B cards. The same graphics inside a processor have the machine's RAM and other numbers.
+pub fn arc_b(vendor: u32, device: u32) -> bool {
+    vendor == INTEL && device & 0xff00 == 0xe200
 }
 
 impl Gpu {
     pub fn device_id(&self) -> Option<u32> {
         hex(&self.device).and_then(|id| u32::try_from(id).ok())
     }
+
+    /// A Radeon's name in libdrm's table, where RADV takes it from. A line has device, revision and name.
+    pub fn radeon_name(&self) -> Option<String> {
+        let table = std::fs::read_to_string("/usr/share/libdrm/amdgpu.ids").ok()?;
+        let card = (hex(&self.device)?, hex(&self.revision)?);
+        table.lines().find_map(|line| {
+            let mut fields = line.splitn(3, ',');
+            let listed = (hex(fields.next()?)?, hex(fields.next()?)?);
+            fields.next().filter(|_| listed == card).map(|name| name.trim().to_owned())
+        })
+    }
+
+    /// The memory RADV reports as a card's own: all of it, or two thirds of what graphics that share the RAM can use.
+    pub fn radv_memory(&self, shares_ram: bool) -> Option<u64> {
+        if !shares_ram {
+            return vram(&self.sysfs);
+        }
+        let bytes = |name| read(self.sysfs.join(name))?.parse::<u64>().ok();
+        Some((bytes("mem_info_vis_vram_total")? + bytes("mem_info_gtt_total")?) * 2 / 3)
+    }
+}
+
+/// Whether an NVIDIA card has eight lanes, by its device ID: the GA107, AD106, AD107, GB206 and GB207 chips, and the
+/// RTX 3050 on a GA106.
+fn eight_lanes(dir: &Path) -> bool {
+    let id = |name| read(dir.join(name)).and_then(|text| hex(&text));
+    id("vendor") == Some(NVIDIA.into())
+        && matches!(id("device"), Some(0x2507 | 0x2508 | 0x2580..=0x25ff | 0x2800..=0x28ff | 0x2d00..=0x2dff))
 }
 
 /// The PCIe links between a card and the processor, from the root port down, as (the end facing the processor,
@@ -119,7 +158,8 @@ impl Gpu {
 /// downstream ports face the card, the card and a switch's upstream port face the processor. Each end of a link
 /// shows that link, so only the ends that face the processor are read: the device's own lanes, not a wider slot's.
 /// The last is the card's own, which behind a switch on the card can be one inside it. Empty for graphics inside
-/// the processor. `device` is the card's path under /sys/devices.
+/// the processor. An NVIDIA card with eight lanes counts as x8 also when it lists x16. `device` is the card's
+/// path under /sys/devices.
 pub fn pcie_ends(device: &Path) -> Vec<(PathBuf, u32, u32)> {
     let function = |dir: &&Path| {
         dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
@@ -138,7 +178,8 @@ pub fn pcie_ends(device: &Path) -> Vec<(PathBuf, u32, u32)> {
         .step_by(2)
         .filter_map(|dir| {
             let lanes = number(dir.join("current_link_width")).filter(|&lanes| lanes > 0)?;
-            Some((dir.to_path_buf(), lanes, number(dir.join("max_link_width")).unwrap_or(lanes)))
+            let most = number(dir.join("max_link_width")).unwrap_or(lanes);
+            Some((dir.to_path_buf(), lanes, if eight_lanes(dir) { most.min(lanes.max(8)) } else { most }))
         })
         .collect()
 }

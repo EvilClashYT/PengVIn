@@ -201,7 +201,7 @@ pub(super) fn analyze(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Origins {
     if cfg.blocks.is_empty() {
         return out;
     }
-    let tables = Tables(&opts.table_views);
+    let tables = Tables(if opts.asks_kinds() { &[] } else { &opts.table_views });
     let ins = cfg.scalar_inputs(user_sgpr(opts, first), From::Other, |state, inst| {
         step(state, inst, opts.wave64);
     }, |a, b| if a == b { a } else { From::Other });

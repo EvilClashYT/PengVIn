@@ -40,7 +40,8 @@ impl Views {
     fn see(&mut self, view: View) {
         self.0.retain(|v| v.sequence + KEPT as u64 > view.sequence);
         if self.0.iter().any(|v| {
-            v.depth == view.depth
+            v.sequence == view.sequence
+                && v.depth == view.depth
                 && v.motion == view.motion
                 && v.jitter_ndc == view.jitter_ndc
                 && v.vertical_scale == view.vertical_scale
@@ -118,6 +119,26 @@ pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
         look: pengvin_win32::look::origin(),
     };
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).see(view);
+}
+
+/// Projection of the frame about to be upscaled. The hair pass borrows the pose
+/// without consuming the view that frame generation may still need.
+pub struct Projection {
+    pub render: [u32; 2],
+    pub output: [u32; 2],
+    pub jitter: [f32; 2],
+    /// Motion points back in render pixels and excludes camera jitter.
+    pub render_pixel_motion: bool,
+    pub reset: bool,
+    pub fov: f32,
+}
+
+pub(super) fn hair_view(depth: VkImage, motion: VkImage, f: &Projection) -> Option<Pose> {
+    let seq = upscaler_dispatches();
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.0.iter().rev()
+        .find(|v| v.sequence + KEPT as u64 > seq && v.is(depth, motion, f.render, f.jitter, f.fov))
+        .map(|v| v.pose)
 }
 
 pub fn take(

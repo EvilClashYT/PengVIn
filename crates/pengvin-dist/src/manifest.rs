@@ -99,6 +99,10 @@ pub struct ReleaseManifest {
     pub d: Option<BundleRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i: Option<BundleRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<[String; 2]>,
 }
 
 impl ReleaseManifest {
@@ -137,6 +141,15 @@ impl ReleaseManifest {
             Channel::Main => Some(&self.m),
             Channel::Unstable => self.u.as_deref(),
         }
+    }
+
+    pub fn inline_torrent(&self, file: &BundleRef) -> Option<Vec<u8>> {
+        if self.d.as_ref().unwrap_or(&self.b) != file {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(self.torrent.as_ref()?)
+            .ok()
     }
 
     pub fn to_compact_bytes(&self) -> Result<Vec<u8>> {
@@ -226,10 +239,16 @@ impl SignedRecord {
         ReleaseManifest::from_bytes(&self.value)
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
+    pub fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        ensure!(
+            self.seq != other.seq || self.value == other.value,
+            "conflicting release payload for seq {}",
+            self.seq
+        );
+        Ok(self.seq.cmp(&other.seq))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let stored = StoredRecordJson {
             key: hex_encode(&self.key),
             salt: String::from_utf8(self.salt.clone()).context("non-utf8 salt")?,
@@ -237,20 +256,28 @@ impl SignedRecord {
             sig: hex_encode(&self.sig),
             value: String::from_utf8(self.value.clone()).context("non-utf8 manifest value")?,
         };
-        let body = serde_json::to_string_pretty(&stored)?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, format!("{body}\n"))
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+        Ok(serde_json::to_vec_pretty(&stored)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let parent = path.parent().context("missing release directory")?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&self.encode()?)?;
+        tmp.write_all(b"\n")?;
+        tmp.persist(path)?;
         Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let stored: StoredRecordJson =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Self::decode(text.as_bytes()).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let stored: StoredRecordJson = serde_json::from_slice(bytes)?;
         let key: [u8; 32] = hex_decode_exact(&stored.key).context("decoding key hex")?;
         let sig: [u8; 64] = hex_decode_exact(&stored.sig).context("decoding sig hex")?;
         Ok(Self {

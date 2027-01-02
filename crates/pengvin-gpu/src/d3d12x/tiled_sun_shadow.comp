@@ -17,10 +17,17 @@ layout(push_constant, std430) uniform Inputs {
     uint word[64];
 } root;
 
+#ifdef PENGVIN_ARC
+#include "module_arc.glsl"
+#define storedImage(slot, off) tableStored(root.word[slot], off)
+#else
 #include "nvk.glsl"
+#define Texels uvec3
+#define storedImage image
 
 spirv_instruction(set = "RADV.alu", id = 1) float sineTurns(float x);
 spirv_instruction(set = "RADV.alu", id = 2) float cosineTurns(float x);
+#endif
 
 layout(constant_id = 0) const uint wrapLinear = 0u;
 layout(constant_id = 1) const uint clampLinear = 0u;
@@ -668,8 +675,8 @@ bool standsApart(ivec2 pixel, uvec2 corner, Constants view, Constants sun) {
 #endif
 
 void show(ivec2 pixel, float vis, vec3 tint) {
-    write2F(image(scene, 0x7e0u), pixel, vec4(sqrt(vis)));
-    write2F(image(scene, 0x7c0u), pixel, tint.xyzx);
+    write2F(storedImage(scene, 0x7e0u), pixel, vec4(sqrt(vis)));
+    write2F(storedImage(scene, 0x7c0u), pixel, tint.xyzx);
 }
 
 void main() {
@@ -677,7 +684,7 @@ void main() {
     Constants view = constants(pass, 0x80u);
     Constants camera = constants(pass, 0x120u);
 
-    uvec3 tiles = tableTexels(root.word[scene], 0x780u);
+    Texels tiles = tableTexels(root.word[scene], 0x780u);
     uint list = (constant1(constants(pass, 0xc0u), 0u) & 31u) << 3;
     uint tile = texelU(tiles, load1(bytes(pass, 0x20u), list, 0u) + gl_WorkGroupID.x).x;
     uvec2 corner = uvec2(tile & 255u, tile >> 8 & 255u);

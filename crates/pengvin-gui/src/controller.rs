@@ -38,6 +38,9 @@ pub struct NavigationInput {
     repeat: Duration,
 }
 fn axis(x: f32, y: f32, previous: Option<Direction>) -> Option<Direction> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
     let magnitude = x.abs().max(y.abs());
     if !magnitude.is_finite() || magnitude < 0.35 {
         return None;
@@ -173,6 +176,8 @@ struct Flags {
     focused: bool,
     title_running: bool,
     dialogs: u32,
+    /// The buttons go to [`listen`]'s ear instead of moving the focus.
+    listening: bool,
     stopped: bool,
     generation: u64,
 }
@@ -197,6 +202,9 @@ impl FocusSession {
     }
     pub fn focused(&self, focused: bool) {
         self.update(|flags| flags.focused = focused);
+    }
+    fn listening(&self) -> bool {
+        self.flags.lock().unwrap().listening
     }
     fn suspend(&self) {
         self.update(|flags| flags.dialogs += 1);
@@ -234,7 +242,9 @@ impl FocusSession {
         );
     }
 }
+type Ear = std::rc::Rc<dyn Fn(u32)>;
 thread_local! { static SESSION: std::cell::RefCell<Option<Arc<FocusSession>>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { static EAR: std::cell::RefCell<Option<Ear>> = const { std::cell::RefCell::new(None) }; }
 // The title can start before the asynchronous controller worker has acquired its window.
 fn session() -> Arc<FocusSession> {
     SESSION.with(|s| s.borrow_mut().get_or_insert_default().clone())
@@ -242,6 +252,14 @@ fn session() -> Arc<FocusSession> {
 
 pub fn title_running(running: bool) {
     session().update(|flags| flags.title_running = running);
+}
+
+/// Gives `ear` the buttons that are down on all controllers together, whenever they change, until this is
+/// called again. It begins once none is down: the one that asked for it is not among them.
+pub fn listen(ear: Option<Ear>) {
+    let listening = ear.is_some();
+    EAR.with(|e| *e.borrow_mut() = ear);
+    session().update(|flags| flags.listening = listening);
 }
 
 /// Hiding a window need not produce a focus-loss event.
@@ -307,6 +325,7 @@ impl ControllerWorker {
                 let start = Instant::now();
                 let mut previous = None;
                 let mut shown_family = None;
+                let mut heard = None;
                 loop {
                     let Some(token) = session.token().or_else(|| {
                         pads = None;
@@ -317,6 +336,7 @@ impl ControllerWorker {
                     if previous != Some(token) {
                         input.reset();
                         shown_family = None;
+                        heard = None;
                         previous = Some(token);
                     }
                     let pads = pads.get_or_insert_with(Controllers::default);
@@ -326,6 +346,24 @@ impl ControllerWorker {
                         .filter(|(id, _)| pads.is_readable(*id))
                         .map(|(id, state)| (id, pads.by_label(id, state)))
                         .collect();
+                    if session.listening() {
+                        let buttons = connected.iter().fold(0, |all, (_, state)| all | state.buttons);
+                        if heard != Some(buttons) && (heard.is_some() || buttons == 0) {
+                            heard = Some(buttons);
+                            let focus = session.clone();
+                            let told = weak.upgrade_in_event_loop(move |_| {
+                                let ear = EAR.with(|e| e.borrow().clone());
+                                if let Some(ear) = ear.filter(|_| focus.accepts(token)) {
+                                    ear(buttons);
+                                }
+                            });
+                            if told.is_err() {
+                                return;
+                            }
+                        }
+                        session.pause(token, Duration::from_millis(8));
+                        continue;
+                    }
                     let actions = input.poll(start.elapsed(), &connected);
                     let family = match input.hint_device(&connected) {
                         None => ControllerFamily::Disconnected,

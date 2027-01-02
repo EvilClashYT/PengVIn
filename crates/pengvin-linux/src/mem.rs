@@ -25,8 +25,8 @@ pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
 pub use read::{Unmapped, read, read_rows32, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
-    Access, Anonymous, Around, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
-    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, hold,
+    Access, Anonymous, Around, Claim, Info, Kind, Moving, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
+    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, has_page, hold, hold_writes,
     holds, map, map_unpublished, next_reservation, page_back, page_gone, pin, protect,
     publish, query, ram, release, reservation, reserve, rows, showing, shown_bytes, store,
     transact, unmap, window, with_table_held,
@@ -123,6 +123,19 @@ pub fn before_limit() -> Option<u64> {
     here.ancestors().take_while(|dir| *dir != root).filter_map(left).min()
 }
 
+/// Our own group and the outermost one around it whose file cache we may give back: that one holds what other programs of
+/// the user read.
+pub(crate) fn cleaned_groups() -> Vec<PathBuf> {
+    let Some(here) = own_group() else { return Vec::new() };
+    let root = Path::new(GROUPS);
+    let may = |dir: &Path| std::fs::OpenOptions::new().write(true).open(dir.join("memory.reclaim")).is_ok();
+    let mut groups: Vec<_> = here.ancestors().take_while(|dir| *dir != root && may(dir)).map(Path::to_owned).collect();
+    if groups.len() > 2 {
+        groups.drain(1..groups.len() - 1);
+    }
+    groups
+}
+
 /// Takes `bytes` off the most memory this process's own group may use.
 pub fn lower_limit(bytes: u64) -> io::Result<()> {
     let limit = own_group().ok_or(io::ErrorKind::NotFound)?.join("memory.max");
@@ -152,13 +165,6 @@ fn limited_groups() -> Vec<Group> {
         .collect()
 }
 
-pub fn unused() -> usize {
-    limited_groups()
-        .iter()
-        .map(|group| group.limit.saturating_sub(group.used.unwrap_or(group.limit)))
-        .fold(machine("MemFree:"), usize::min)
-}
-
 pub fn available() -> usize {
     let mut free = machine_available();
     for group in limited_groups() {
@@ -180,6 +186,17 @@ pub fn total() -> usize {
     *TOTAL.get_or_init(|| {
         let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         counter(&info, "MemTotal:").unwrap_or_default().saturating_mul(1024)
+    })
+}
+
+pub fn ttm_ram_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            .ok()
+            .and_then(|pages| pages.trim().parse::<u64>().ok())
+            .filter(|&pages| pages != 0)
+            .map_or(total() as u64 / 2, |pages| pages.saturating_mul(4096))
     })
 }
 
@@ -335,6 +352,22 @@ pub fn next_mapping(at: usize) -> Option<KernelMapping> {
 }
 
 fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    queried_protections(pages).or_else(|_| listed_protections(pages))
+}
+
+fn queried_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    let mut out = Vec::new();
+    let mut at = pages.start;
+    while at < pages.end {
+        let own = queried_from(at)?.filter(|own| own.range.contains(&at)).ok_or(io::ErrorKind::NotFound)?;
+        let end = own.range.end.min(pages.end);
+        out.push((at..end, own.prot));
+        at = end;
+    }
+    Ok(out)
+}
+
+fn listed_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     let mut out = Vec::new();
     let mut at = pages.start;

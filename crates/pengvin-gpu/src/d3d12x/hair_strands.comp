@@ -1,0 +1,859 @@
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "title_buffers.glsl"
+#include "nan_limits.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 1) uniform sampler filters[];
+layout(set = 0, binding = 3) uniform texture2D planes[];
+layout(constant_id = 0) const uint WRAP_LINEAR = 0u;
+#ifdef STRAND_PAINTED
+const bool PAINTED = true;
+#else
+const bool PAINTED = false;
+#endif
+
+#if defined(STRAND_GUIDE)
+const uint SALT = 0xf0bbf5d4u;
+#elif defined(STRAND_CLUSTER)
+const uint SALT = 0xef58611eu;
+#elif defined(STRAND_CENTER)
+const uint SALT = 0xef8b2d38u;
+#else
+const uint SALT = 0xef3efb11u;
+#endif
+#if defined(STRAND_GUIDE) || defined(STRAND_CLUSTER) || defined(STRAND_CENTER)
+#define STRAND_SPREAD
+#endif
+#ifdef STRAND_GUIDE
+const uint ROOTS = 1u;
+#else
+const uint ROOTS = 3u;
+#endif
+const uint TRIES = 4u;
+const float BYTE = uintBitsToFloat(0x3b808081u);
+const float LEAST = uintBitsToFloat(0x34000000u);
+const float SHORT = uintBitsToFloat(0x3a800000u);
+const float TINY = uintBitsToFloat(0x358637bdu);
+const float UNIT24 = uintBitsToFloat(0x33800000u);
+
+const vec2 SCATTER[64] = vec2[](
+    vec2(-0.610766, 0.449018), vec2(-0.343364, -0.9410992), vec2(0.897336, -0.9235206), vec2(-0.072298, 0.386516),
+    vec2(0.270974, -0.138036), vec2(0.26719, -0.874813), vec2(-0.757622, -0.49211), vec2(-0.9953001, 0.096774),
+    vec2(-0.121434, -0.4503), vec2(-0.429242, -0.021088), vec2(-0.93408, 0.929442), vec2(-0.9980468, -0.9607532),
+    vec2(-0.540026, -0.274148), vec2(-0.677602, -0.85992), vec2(0.350566, 0.179662), vec2(-0.735038, 0.196874),
+    vec2(-0.659474, 0.730826), vec2(0.501876, -0.75628), vec2(-0.006134, -0.9727164), vec2(0.704398, -0.22666),
+    vec2(-0.292276, 0.55498), vec2(-0.03299, 0.132054), vec2(0.099338, -0.634388), vec2(-0.42961, -0.67388),
+    vec2(0.158178, 0.595264), vec2(-0.8177434, -0.222206), vec2(-0.9761956, 0.511582), vec2(-0.939024, -0.705436),
+    vec2(-0.186194, -0.16416), vec2(0.572618, -0.514634), vec2(-0.367656, 0.264504), vec2(-0.019562, -0.741752),
+    vec2(0.218482, -0.00705), vec2(-0.286234, -0.6469), vec2(0.816096, -0.675284), vec2(-0.516282, 0.701834),
+    vec2(0.209266, 0.264564), vec2(0.700674, -0.958739), vec2(-0.520982, 0.870236), vec2(0.691458, -0.724478),
+    vec2(0.464094, 0.003022), vec2(-0.075534, -0.326152), vec2(0.448042, -0.444808), vec2(-0.036226, 0.616566),
+    vec2(-0.9362164, 0.363628), vec2(-0.8899502, 0.216712), vec2(-0.553758, 0.036896), vec2(-0.7857, 0.835322),
+    vec2(-0.582934, -0.54625), vec2(0.72515, -0.515428), vec2(0.383648, -0.271768), vec2(-0.070712, -0.016388),
+    vec2(0.166844, -0.234534), vec2(0.428694, 0.321512), vec2(0.228676, -0.36436), vec2(-0.9693594, -0.383526),
+    vec2(0.97412, -0.760796), vec2(-0.31486, -0.21543), vec2(0.06302, -0.38432), vec2(-0.782648, 0.53264),
+    vec2(0.502488, -0.9337138), vec2(-0.608142, 0.22068), vec2(0.569872, -0.099276), vec2(0.12833, 0.132176)
+);
+
+const uint SEED_STEP = 0x2c9277b5u;
+
+uint next(uint s) {
+    return s * SEED_STEP + 0xac564b05u;
+}
+
+uint afterNext(uint s) {
+    return s * 0xfa6dc5f9u + 0x4712a88eu;
+}
+
+uint shuffled(uint s) {
+    uint w = ((s >> ((s >> 28) + 4u)) ^ s) * 0x108ef2d9u;
+    return (w >> 22) ^ w;
+}
+
+float chance(uint s) {
+    return float(shuffled(s) & 0xffffffu) * UNIT24;
+}
+
+vec3 inTriangle(uint s) {
+    const uint M = 0xffffffu;
+    const uint C = 0xc083c5u;
+    const uint I = 0x3c6ef35fu;
+    uint a = (s & M) * C + I;
+    uint b = (a & M) * C + I;
+    uint x = (b & M) * C + a;
+    uint y = (x & M) * C + b;
+    x ^= x >> 12;
+    y ^= y >> 12;
+    x += (y & M) * C;
+    y += (x & M) * C;
+    vec2 r = vec2((x & M) ^ (x >> 12), (y & M) ^ (y >> 12)) * UNIT24;
+    float q = sqrt(r.x);
+    return vec3(1.0 - q, (1.0 - r.y) * q, r.y * q);
+}
+
+vec4 bytes(uint w) {
+    return vec4(w & 0xffu, bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), w >> 24);
+}
+
+vec3 halves(uvec2 w) {
+    return vec3(unpackHalf2x16(w.x), unpackHalf2x16(w.y).x);
+}
+
+uint halfDown(float v) {
+    uint bits = floatBitsToUint(v);
+    uint size = bits & 0x7fffffffu;
+    uint low = size < 0x38800000u ? uint(abs(v) * 16777216.0) : min((size >> 13) - 0x1c000u, 0x7bffu);
+    if (size >= 0x7f800000u) low = size == 0x7f800000u ? 0x7c00u : 0x7e00u;
+    return (bits >> 16 & 0x8000u) | low;
+}
+
+vec3 unit(vec3 v) {
+    return v * inversesqrt(dot(v, v));
+}
+
+vec3 unitAbove(vec3 v) {
+    return v * inversesqrt(nmax(LEAST, dot(v, v)));
+}
+
+float enough(float v) {
+    return SHORT < v ? v : 0.0;
+}
+
+vec2 folded(vec3 v) {
+    float r = 1.0 / (abs(v.x) + abs(v.y) + abs(v.z));
+    float t = nsat(-v.z * r);
+    vec2 p = v.xy * r;
+    return vec2(p.x + (0.0 <= p.x ? t : -t), p.y + (0.0 <= p.y ? t : -t));
+}
+
+uint fourteen(vec3 v) {
+    vec2 q = fma(folded(v), vec2(63.5), vec2(64.0));
+    return toUint(q.y) << 7 | toUint(q.x);
+}
+
+struct Skin {
+    vec3 x;
+    vec3 y;
+    vec3 z;
+};
+
+vec3 turned(Skin s, vec3 v) {
+    return vec3(dot(s.x, v), dot(s.y, v), dot(s.z, v));
+}
+
+struct Node {
+    vec3 at;
+    uvec3 high;
+    float tail;
+};
+
+struct Sims {
+    Raw from;
+    uint start;
+    uint each;
+    vec3 low;
+    vec3 extent;
+};
+
+struct Halves {
+    vec3 at;
+    vec3 more;
+    float tail;
+};
+
+uint nodeAt(Sims s, uint root, uint point) {
+#ifdef STRAND_NODES
+    return (s.start + root * s.each + point) * 36u;
+#else
+    return s.start + (root * s.each + point) * 16u;
+#endif
+}
+
+vec3 packedPlace(Sims s, uvec2 v) {
+    const vec3 SCALE = vec3(uintBitsToFloat(0x35000004u), uintBitsToFloat(0x35000004u), uintBitsToFloat(0x34800002u));
+    vec3 q = vec3(v.x & 0x1fffffu, (v.y << 11 & 0x1ff800u) | v.x >> 21, v.y >> 10);
+    return fma(q * SCALE, s.extent, s.low);
+}
+
+vec3 placeOf(Sims s, uint root) {
+#ifdef STRAND_NODES
+    return uintBitsToFloat(read3(s.from, nodeAt(s, root, 0u)));
+#else
+    return packedPlace(s, read2(s.from, nodeAt(s, root, 0u)));
+#endif
+}
+
+#ifdef STRAND_NODES
+struct SimPoint {
+    uvec4 first;
+    uvec4 last;
+};
+
+SimPoint simPoint(Raw from, uint at) {
+    uint block = at & ~15u;
+    if (holds(from, block, 48u)) {
+        uint64_t address = from.at + uint64_t(block);
+        uvec4 a = ReadRow(address).v;
+        uvec4 b = ReadRow(address + 16ul).v;
+        uvec4 c = ReadRow(address + 32ul).v;
+        uint start = at & 15u;
+        if (start == 0u) return SimPoint(a, uvec4(b.xy, b.w, c.x));
+        if (start == 4u) return SimPoint(uvec4(a.yzw, b.x), uvec4(b.yz, c.xy));
+        if (start == 8u) return SimPoint(uvec4(a.zw, b.xy), uvec4(b.zw, c.yz));
+        return SimPoint(uvec4(a.w, b.xyz), uvec4(b.w, c.x, c.zw));
+    }
+    return SimPoint(read4(from, at), uvec4(read2(from, at + 16u), read1(from, at + 28u), read1(from, at + 32u)));
+}
+
+void simPoints(Sims s, uint root[ROOTS], uint point, out SimPoint data[ROOTS]) {
+    [[unroll]] for (uint i = 0u; i < ROOTS; ++i) data[i] = simPoint(s.from, nodeAt(s, root[i], point));
+}
+
+Node interpolatePoints(SimPoint data[ROOTS], float weight[ROOTS]) {
+#else
+Node nodeOf(Sims s, uint root[ROOTS], float weight[ROOTS], uint point) {
+#endif
+    Node n;
+#if defined(STRAND_GUIDE) && !defined(STRAND_NODES)
+    uvec4 w = read4(s.from, nodeAt(s, root[0], point));
+    n.at = packedPlace(s, w.xy);
+    n.high = uvec3(w.z << 16, w.z & 0xffff0000u, w.w << 16);
+    n.tail = unpackHalf2x16(bitfieldExtract(w.w, 16, 15)).x;
+#else
+    Halves all;
+    all.at = all.more = vec3(0.0);
+    all.tail = 0.0;
+    [[unroll]] for (uint i = 0u; i < ROOTS; ++i) {
+#ifdef STRAND_NODES
+        uvec4 a = data[i].first;
+        uvec4 b = data[i].last;
+        vec3 place = uintBitsToFloat(a.xyz);
+        vec3 more = place - uintBitsToFloat(uvec3(a.w, b.xy));
+        float tail = BYTE * bytes(b.z).z;
+#else
+        uvec4 a = read4(s.from, nodeAt(s, root[i], point));
+        vec3 place = packedPlace(s, a.xy);
+        vec3 more = halves(a.zw);
+        float tail = unpackHalf2x16(bitfieldExtract(a.w, 16, 15)).x;
+#endif
+        all.at = fma(place, vec3(weight[i]), all.at);
+        all.more = fma(more, vec3(weight[i]), all.more);
+        all.tail = fma(tail, weight[i], all.tail);
+    }
+    n.at = all.at;
+    n.high = uvec3(halfDown(all.more.x), halfDown(all.more.y), halfDown(all.more.z)) << 16;
+    n.tail = all.tail;
+#endif
+    return n;
+}
+
+#ifdef STRAND_NODES
+Node nodeOf(Sims s, uint root[ROOTS], float weight[ROOTS], uint point) {
+    SimPoint data[ROOTS];
+    simPoints(s, root, point, data);
+    return interpolatePoints(data, weight);
+}
+#endif
+
+struct Rests {
+    Raw from;
+    uint start;
+    uint each;
+};
+
+vec3 restAt(Rests r, uint root, uint point) {
+    uint at = r.start + (root * r.each + point) * 8u;
+    return halves((r.start & 7u) == 0u ? readPair(r.from, at) : read2(r.from, at));
+}
+
+vec3 restOf(Rests r, uint root[ROOTS], float weight[ROOTS], uint point) {
+#ifdef STRAND_GUIDE
+    return restAt(r, root[0], point);
+#else
+    vec3 all = vec3(0.0);
+    [[unroll]] for (uint i = 0u; i < ROOTS; ++i) all = fma(restAt(r, root[i], point), vec3(weight[i]), all);
+    return all;
+#endif
+}
+
+struct Curve {
+    uvec4 samples;
+    float scale;
+};
+
+float narrowing(Curve c, float along) {
+    float progress = c.scale * along;
+    float x = nsat(progress) * 15.0;
+    uint i = uint(x);
+    uint j = min(i + 1u, 15u);
+    float a = float(bitfieldExtract(c.samples[i >> 2], int((i & 3u) * 8u), 8));
+    float b = float(bitfieldExtract(c.samples[j >> 2], int((j & 3u) * 8u), 8));
+    float width = fma(-fract(x) * BYTE, b - a, fma(-BYTE, a, 1.0));
+    return width;
+}
+
+struct Side {
+    vec3 way;
+    vec4 angle;
+    float scale;
+    bool on;
+    uint code;
+};
+
+void spin(inout Side s, vec3 axis, float along) {
+    float x = nsat(along * s.scale) * 3.0;
+    uint i = uint(x);
+    float a = s.angle[i];
+    a = fma(s.angle[min(i + 1u, 3u)] - a, fract(x), a);
+    s.way = unit(fma(-axis, vec3(dot(s.way, axis)), s.way));
+    s.code = fourteen(fma(s.way, vec3(cos(a)), cross(axis, s.way) * sin(a)));
+}
+
+struct Turn {
+    vec4 real;
+    vec4 dual;
+};
+
+vec3 carried(Turn t, vec3 p) {
+    vec3 c = cross(t.real.xyz, p) + t.real.w * p;
+    return fma(vec3(2.0), t.real.w * t.dual.xyz - t.dual.w * t.real.xyz + cross(t.real.xyz, t.dual.xyz + c), p);
+}
+
+struct Out {
+    Raw to;
+    uint at;
+    vec3 low;
+    vec3 scale;
+};
+
+void put(Out o, uint point, vec3 p, Node n, uint code, uint low) {
+    vec3 q = nsat((p - o.low) * o.scale);
+    uvec3 w = uvec3(q * 65535.0 + mix(vec3(0.0), vec3(0.5), greaterThanEqual(q, vec3(0.5)))) | n.high;
+    uint tail = uint(fma(3.0, nsat(n.tail), 0.5));
+    uvec4 packed = uvec4(w, tail << 30 | code << 16 | low);
+    if ((o.at & 15u) == 0u) writeRow(o.to, o.at + point * 16u, packed);
+    else write4(o.to, o.at + point * 16u, packed);
+}
+
+vec4 scalp(uint heap, uint index, vec2 uv) {
+    uvec4 mask = heapView(heap, index);
+    uint slot = (mask.x & 0xffff007fu) == 0x4e560001u ? mask.y & 0x3fffffffu : 0u;
+    return textureLod(sampler2D(planes[slot], filters[WRAP_LINEAR]), uv, 0.0);
+}
+
+vec3 distribution(uint heap, uint index, vec2 uv) {
+    vec4 scale = scalp(heap, index, uv);
+    precise float sum = ((LEAST + scale.y) + scale.x) + scale.z + scale.w;
+    precise float pair = scale.x + scale.y;
+    return vec3(scale.x, pair, pair + scale.z) * (1.0 / sum);
+}
+
+void main() {
+    uint strand = (groupX() << 5) + gl_LocalInvocationID.x;
+    uint views = rootWord(4u);
+    float thinned = 1.0 / uintBitsToFloat(rootWord(5u));
+    uint own = rootWord(8u) * 0x150u;
+    uint heap = rootWord(9u);
+
+    Raw instances = rawBuffer(tableRow(views, 0x2a0u));
+    uvec4 i50 = readRow(instances, own + 0x50u);
+    uvec4 i60 = readRow(instances, own + 0x60u);
+    uvec4 ie0 = readRow(instances, own + 0xe0u);
+    uvec4 if0 = readRow(instances, own + 0xf0u);
+    uvec4 i100 = readRow(instances, own + 0x100u);
+    uvec4 i110 = readRow(instances, own + 0x110u);
+    uvec4 i120 = readRow(instances, own + 0x120u);
+#ifdef STRAND_SPREAD
+    uint strands = i100.y;
+    uint header = i100.x;
+    uint start = i60.w;
+#else
+    uint strands = i100.w;
+    uint header = i100.z;
+    uint start = i110.x;
+#endif
+    if (strand >= strands) return;
+
+    Raw asset = rawBuffer(heapRow(heap, i120.x));
+    uvec4 a00 = readRow(asset, 0x00u);
+    uvec4 a10 = readRow(asset, 0x10u);
+    uvec4 a20 = readRow(asset, 0x20u);
+    uint a30 = read1(asset, 0x30u) & ~3u;
+    uvec4 a40 = readRow(asset, 0x40u);
+    uvec4 a50 = readRow(asset, 0x50u);
+    uvec4 a60 = readRow(asset, 0x60u);
+    uvec4 a70 = readRow(asset, 0x70u);
+    uint a80 = read1(asset, 0x80u);
+    uvec4 a90 = readRow(asset, 0x90u);
+    uint a88 = read1(asset, 0xa8u);
+    uint abc = read1(asset, 0xbcu);
+    uint points = bitfieldExtract(i50.y, 16, 8);
+    uint rests = i50.y & 0xffu;
+    Raw target = rawBuffer(tableRow(views, 0x480u));
+    uint at = (start & ~3u) + strand * 16u * points;
+
+#ifdef STRAND_GUIDE
+    uint among = max(a50.z & 0xffffu, 1u);
+#else
+    uint among = max(a50.z >> 16, 1u);
+#endif
+    uint pick[TRIES];
+    uint face[TRIES];
+    uint tag[TRIES];
+    uint rate[TRIES];
+    uint salted[TRIES];
+    float draw[TRIES];
+    uint group[TRIES];
+    [[unroll]] for (uint j = 0u; j < TRIES; ++j) {
+        uint k = j * 0x19660du + 0x86945bedu;
+        uint a = k * 0x153e39ceu + SALT + strand * 0x19660du;
+        uint b = 0x31cd17d1u * a + 0x153e39ceu;
+        uint c = b * a + 0x31cd17d1u;
+        uint d = c * b + k;
+        a ^= a >> 16;
+        b ^= b >> 16;
+        c ^= c >> 16;
+        d ^= d >> 16;
+        uint e = d * b + a;
+        uint f = e * c + b;
+        uint g = f * e + c;
+        uint h = g * f + d;
+        pick[j] = (e >> 16) % among;
+        salted[j] = g >> 8;
+        draw[j] = float(h & 0xffffffu) * UNIT24;
+        group[j] = f >> 24;
+#ifdef STRAND_GUIDE
+        face[j] = read1(asset, (a00.y & ~3u) + pick[j] * 4u) & 0xffffu;
+        rate[j] = read1(asset, (a00.x & ~3u) + pick[j] * 4u);
+#else
+        face[j] = pick[j];
+        rate[j] = read1(asset, (a40.z & ~3u) + pick[j] * 4u);
+#endif
+    }
+#ifdef STRAND_CLUSTER
+    uvec2 joint[TRIES];
+#endif
+    [[unroll]] for (uint j = 0u; j < TRIES; ++j) {
+        tag[j] = bitfieldExtract(read1(asset, (a40.w & ~3u) + (face[j] & ~3u)), int((face[j] & 3u) * 8u), 8);
+#ifdef STRAND_CLUSTER
+        joint[j] = read2(asset, (a40.x & ~3u) + (face[j] * 6u & 0x7fffcu));
+#endif
+    }
+#ifdef STRAND_CLUSTER
+    vec2 merit[TRIES];
+    [[unroll]] for (uint j = 0u; j < TRIES; ++j) {
+        group[j] %= max(bitfieldExtract(rate[j], 16, 8), 1u);
+        vec3 w = inTriangle(group[j] * 37u + a80 * 0xa0c39u + face[j] * 0x559u);
+        uvec2 t = joint[j];
+        uvec3 corner = (face[j] & 1u) != 0u ? uvec3(t.x >> 16, t.y & 0xffffu, t.y >> 16) : uvec3(t.x & 0xffffu, t.x >> 16, t.y & 0xffffu);
+        merit[j] = vec2(0.0);
+        [[unroll]] for (uint i = 0u; i < 3u; ++i) merit[j] += w[i] * bytes(read1(asset, (a00.x & ~3u) + corner[i] * 4u)).xy;
+    }
+#endif
+    Raw masks = rawBuffer(tableRow(views, 0x240u));
+    bool hidden[TRIES];
+    bool taken[TRIES];
+    float density = unpackHalf2x16(i50.w).x;
+    [[unroll]] for (uint j = 0u; j < TRIES; ++j) {
+        uint bit = tag[j] - 1u;
+        hidden[j] = tag[j] != 0u && (read1(masks, i50.z * 0xb0u + 0x10u + (bit >> 5) * 4u) >> (bit & 31u) & 1u) != 0u;
+        vec4 b = bytes(rate[j]);
+#if defined(STRAND_CLUSTER)
+        float odds = b.z * density * merit[j].x;
+#elif defined(STRAND_CENTER)
+        float odds = b.y * density;
+#else
+        float odds = b.x * density;
+#endif
+        taken[j] = !hidden[j] && draw[j] < nsat(odds * thinned);
+    }
+    uint chosen = taken[0] ? 0u : taken[1] ? 1u : taken[2] ? 2u : 3u;
+    vec2 span = unpackHalf2x16(i110.w);
+    if (hidden[chosen] || !(SHORT < span.y)) {
+        write1(target, at + points * 16u - 4u, 0u);
+        return;
+    }
+    uint guide = pick[chosen];
+    uint tri = face[chosen];
+    uint salt = salted[chosen];
+#if defined(STRAND_CLUSTER)
+    uint cluster = group[chosen];
+    float width = uintBitsToFloat(0x3a83126fu) * merit[chosen].y;
+#elif defined(STRAND_CENTER)
+    float width = uintBitsToFloat(0x3a83126fu) * bytes(rate[chosen]).w;
+#elif defined(STRAND_GUIDE)
+    float width = uintBitsToFloat(0x3a83126fu) * bytes(rate[chosen]).y;
+#endif
+
+#ifdef STRAND_CLUSTER
+    uvec2 t = joint[chosen];
+#else
+    uvec2 t = read2(asset, (a40.x & ~3u) + (tri * 6u & 0x7fffcu));
+#endif
+    uvec3 corner = (tri & 1u) != 0u ? uvec3(t.x >> 16, t.y & 0xffffu, t.y >> 16) : uvec3(t.x & 0xffffu, t.x >> 16, t.y & 0xffffu);
+#if defined(STRAND_GUIDE)
+    uint seed = 37u * guide + a80 * 0xa0c39u;
+    uint spare = salt + a80 * 0x37d9u + 29u * guide;
+#elif defined(STRAND_CLUSTER)
+    uint seed = 37u * cluster + a80 * 0xa0c39u + 0x559u * tri;
+    uint spare = seed + salt;
+    vec3 part = inTriangle(seed);
+#elif defined(STRAND_CENTER)
+    uint seed = 0x559u * tri + a80 * 0xa0c39u;
+    uint spare = seed + salt;
+    vec3 part = vec3(uintBitsToFloat(0x3eaaaaabu));
+#else
+    uint seed = 0x3c1u * tri + a70.w * 0x8a30du + 31u * (salt & 0xffffffu);
+    vec3 part = inTriangle(seed);
+#endif
+    uint root[ROOTS];
+    float weight[ROOTS];
+#ifdef STRAND_GUIDE
+    root[0] = guide;
+    weight[0] = 1.0;
+#else
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        root[i] = corner[i];
+        weight[i] = part[i];
+    }
+#endif
+
+    Rests rest = Rests(asset, a40.y & ~3u, rests);
+#ifdef STRAND_NODES
+    Sims sims = Sims(rawBuffer(tableRow(views, 0x200u)), if0.x, rests, vec3(0.0), vec3(0.0));
+#else
+    vec2 reach[3];
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) reach[i] = unpackHalf2x16(i60[i]);
+    Sims sims = Sims(target, if0.w & ~3u, points, vec3(reach[0].x, reach[1].x, reach[2].x), vec3(reach[0].y, reach[1].y, reach[2].y));
+#endif
+    float stride = float(rests) - 1.0;
+    float perPoint = 1.0 / (float(points) - 1.0);
+    uint second = toUint(fma(stride, perPoint, 0.5));
+#ifdef STRAND_NODES
+    uint secondNode = second;
+#else
+    uint secondNode = 1u;
+#endif
+
+    vec3 restCorner[3];
+    vec3 simCorner[3];
+#if defined(STRAND_NODES) && !defined(STRAND_GUIDE)
+    SimPoint roots[3];
+    simPoints(sims, root, 0u, roots);
+#endif
+    vec2 uvs[3];
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        restCorner[i] = restAt(rest, corner[i], 0u);
+#if defined(STRAND_NODES) && !defined(STRAND_GUIDE)
+        simCorner[i] = holds(sims.from, nodeAt(sims, corner[i], 0u), 16u)
+            ? uintBitsToFloat(roots[i].first.xyz) : placeOf(sims, corner[i]);
+#else
+        simCorner[i] = placeOf(sims, corner[i]);
+#endif
+        uvs[i] = unpackHalf2x16(read1(asset, (a00.z & ~3u) + corner[i] * 4u));
+    }
+    vec3 restNow = restOf(rest, root, weight, second);
+#if defined(STRAND_NODES) && !defined(STRAND_GUIDE)
+    Node node = interpolatePoints(roots, weight);
+#else
+    Node node = nodeOf(sims, root, weight, 0u);
+#endif
+    Node ahead = nodeOf(sims, root, weight, secondNode);
+
+    Records remap = indexRecords(heapRow(heap, ie0.x));
+    Raw bones = rawBuffer(tableRow(views, 0x20u));
+    Skin skin = Skin(vec3(0.0), vec3(0.0), vec3(0.0));
+    vec2 uv = vec2(0.0);
+    vec3 odds1 = vec3(0.0);
+    vec3 odds2 = vec3(0.0);
+    float grown = 0.0;
+    uvec2 boneIds[ROOTS];
+    float bonePart[ROOTS * 8u];
+    [[unroll]] for (uint i = 0u; i < ROOTS; ++i) {
+        uint r = root[i];
+#ifdef STRAND_GUIDE
+        uv = unpackHalf2x16(read1(asset, (a00.z & ~3u) + r * 4u));
+#else
+        uv = fma(uvs[i], vec2(weight[i]), uv);
+#endif
+        if (!PAINTED || i120.w == 0u) odds1 += weight[i] * bytes(read1(asset, (a00.w & ~3u) + r * 4u)).xyz;
+        if (!PAINTED || i120.y == 0u) odds2 += weight[i] * bytes(read1(asset, (a20.z & ~3u) + r * 4u)).xyz;
+        uint size = read1(asset, a30 + (r * 2u & 0x1fffcu));
+        grown = fma(unpackHalf2x16(size >> ((r & 1u) * 16u)).x, weight[i], grown);
+        boneIds[i] = read2(asset, (a10.x & ~3u) + r * 8u);
+        uvec2 share = read2(asset, (a10.y & ~3u) + r * 8u);
+        vec4 s0 = bytes(share.x);
+        vec4 s1 = bytes(share.y);
+        float whole = s0.y + s0.x + s0.z + s0.w + s1.x + s1.y + s1.z + s1.w;
+        float scale = BYTE / fma(BYTE, whole, TINY) * weight[i];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            bonePart[i * 8u + k] = s0[k] * scale;
+            bonePart[i * 8u + 4u + k] = s1[k] * scale;
+        }
+    }
+    float shade = scalp(heap, i120.z, uv).y;
+    uint id[ROOTS * 8u];
+    [[unroll]] for (uint k = 0u; k < ROOTS * 8u; ++k) {
+        id[k] = bitfieldExtract(boneIds[k >> 3][k >> 2 & 1u], int((k & 3u) * 8u), 8);
+    }
+    uint bone[ROOTS * 8u];
+    [[unroll]] for (uint k = 0u; k < ROOTS * 8u; ++k) {
+        bone[k] = ((readIndex(remap, ie0.y + id[k]) & 0xfffu) + ie0.z) * 48u;
+    }
+    [[unroll]] for (uint k = 0u; k < ROOTS * 8u; ++k) {
+        skin.x = fma(uintBitsToFloat(readRow(bones, bone[k]).xyz), vec3(bonePart[k]), skin.x);
+        skin.y = fma(uintBitsToFloat(readRow(bones, bone[k] + 16u).xyz), vec3(bonePart[k]), skin.y);
+        skin.z = fma(uintBitsToFloat(readRow(bones, bone[k] + 32u).xyz), vec3(bonePart[k]), skin.z);
+    }
+    float size = sqrt((dot(skin.x, skin.x) + dot(skin.y, skin.y) + dot(skin.z, skin.z)) * uintBitsToFloat(0x3eaaaaabu));
+
+    float full = nmin(grown, fma(shade, span.y - span.x, span.x));
+#ifdef STRAND_SPREAD
+    uint seed1 = next(spare);
+    uint seed2 = next(seed1);
+    vec2 scatter = SCATTER[shuffled(seed2) & 63u];
+    uint later = afterNext(seed);
+    vec2 cut = unpackHalf2x16(a60.y);
+    full = fma(fma(full, fma(chance(later), 1.0 - cut.y, cut.y), -full), cut.x, full) * size;
+    vec2 cut2 = unpackHalf2x16(a60.z);
+    float most = fma(fma(full, fma(chance(seed1), 1.0 - cut2.y, cut2.y), -full), cut2.x, full);
+    float draw1 = chance(next(seed2));
+    float draw2 = chance(next(later));
+#else
+    uint seed1 = next(seed);
+    vec2 cut = unpackHalf2x16(a60.x);
+    float most = fma(fma(full, fma(chance(seed1), 1.0 - cut.y, cut.y), -full), cut.x, full) * size;
+    float draw1 = chance(afterNext(seed1));
+    float draw2 = chance(afterNext(seed));
+#endif
+    float cap = nmax(0.0, most);
+    odds1 = PAINTED && i120.w != 0u ? distribution(heap, i120.w, uv) : odds1 * BYTE;
+    odds2 = PAINTED && i120.y != 0u ? distribution(heap, i120.y, uv) : odds2 * BYTE;
+    uint low = uint(!(draw1 < odds1.x)) + uint(!(draw1 < odds1.y)) + uint(!(draw1 < odds1.z));
+    uint high = uint(!(draw2 < odds2.x)) + uint(!(draw2 < odds2.y)) + uint(!(draw2 < odds2.z));
+    low |= (high % max(a50.y & 0xffu, 1u)) << 2 & 12u;
+
+    vec3 e1 = unit(restCorner[1] - restCorner[0]);
+    vec3 e2 = restCorner[2] - restCorner[0];
+    e2 = unit(fma(-e1, vec3(dot(e2, e1)), e2));
+    vec3 restUp = cross(e2, e1);
+#ifdef STRAND_GUIDE
+    vec3 way = restNow - restAt(rest, guide, 0u);
+#else
+    vec3 way = restNow - (restCorner[0] * weight[0] + restCorner[1] * weight[1] + restCorner[2] * weight[2]);
+#endif
+    float restLength = nmax(LEAST, length(way));
+    way /= restLength;
+    float upright = dot(restUp, way);
+    vec3 f1 = unit(simCorner[1] - simCorner[0]);
+    vec3 f2 = simCorner[2] - simCorner[0];
+    f2 = unit(fma(-f1, vec3(dot(f2, f1)), f2));
+    vec3 up = cross(f2, f1);
+    vec3 across = f2;
+    vec3 origin = node.at;
+    vec3 along = ahead.at - origin;
+#ifdef STRAND_GUIDE
+    if (upright < 0.0) {
+        restUp = -restUp;
+        e2 = -e2;
+    }
+    if (dot(up, along) < 0.0) {
+        up = -up;
+        across = -across;
+        vec3 swap = simCorner[1];
+        simCorner[1] = simCorner[2];
+        simCorner[2] = swap;
+    }
+#endif
+    float square = dot(along, along);
+    float reached = nmax(SHORT, sqrt(square));
+    float walked = enough(nmin(restLength, cap));
+    along *= inversesqrt(nmax(LEAST, square));
+    float simWalked = enough(nmin(nmax(LEAST, reached), cap));
+    vec3 simPlace = fma(along, vec3(reached), origin);
+    vec3 limited = fma(along, vec3(simWalked), origin);
+    vec3 basis = abs(upright) < uintBitsToFloat(0x3f7fbe77u) ? unitAbove(cross(way, restUp)) : e1;
+    vec3 side = dot(basis, e1) * f1 + dot(basis, e2) * across;
+    vec3 edge = unitAbove(cross(along, side));
+    vec3 edge2 = cross(edge, along);
+
+    vec3 tip = origin;
+    vec3 center = fma(along, vec3(walked), origin);
+    vec3 aim = center;
+#ifdef STRAND_SPREAD
+    vec3 beside = unitAbove(cross(up, side));
+    vec2 stretch = BYTE * vec2(i110.y & 0xffu, bitfieldExtract(i110.y, 8, 8));
+    vec3 shift = (side * scatter.x + beside * scatter.y) * width;
+    vec3 offset = (side * (scatter.x * stretch.x) + beside * (scatter.y * stretch.y)) * width;
+    tip = fma(shift, vec3(fma(-BYTE, float(a90.x & 0xffu), 1.0)), origin);
+    float curveLength = unpackHalf2x16(a70.x).x;
+    curveLength = 0.0 <= curveLength ? curveLength : span.y;
+    Curve curve;
+    curve.samples = a90;
+    curve.scale = 1.0 / nmax(TINY, (a50.x & 0x40u) == 0u ? curveLength : full);
+    aim = fma(offset, vec3(narrowing(curve, walked)), aim);
+    vec3 b0 = simCorner[0] - tip;
+    vec3 b1 = simCorner[1] - tip;
+    vec3 b2 = simCorner[2] - tip;
+    vec3 area = vec3(dot(up, cross(b1, b2)), dot(up, cross(b2, b0)), dot(up, cross(b0, b1)));
+    area /= LEAST + area.x + area.y + area.z;
+    uv = uvs[0] * area.x + uvs[1] * area.y + uvs[2] * area.z;
+#endif
+    uint texel = halfDown(uv.x) | halfDown(uv.y) << 16;
+
+    vec3 normal = up;
+    if (a88 == 3u && abc != 0u) {
+#if defined(STRAND_SPREAD) && !defined(STRAND_GUIDE)
+        float share[3] = float[](area.x, area.y, area.z);
+#else
+        float share[ROOTS] = weight;
+#endif
+        vec3 b = vec3(0.0);
+        [[unroll]] for (uint i = 0u; i < ROOTS; ++i) {
+            uint index = root[i];
+            b += share[i] * bytes(read1(asset, (abc & ~3u) + index * 4u)).xyz;
+        }
+        normal = turned(skin, unit(fma(b, vec3(2.0 * BYTE), vec3(-1.0))));
+    }
+    uvec2 folds = uvec2(fma(nsat(fma(folded(normal), vec2(0.5), vec2(0.5))), vec2(255.0), vec2(0.5)));
+#if defined(STRAND_GUIDE)
+    uint where = guide | 0x1000000u;
+#elif defined(STRAND_CENTER)
+    uint where = 0x555555u;
+#else
+    uvec2 parts = uvec2(fma(nsat(part.xy), vec2(4095.0), vec2(0.5)));
+    uint where = (parts.y << 12 | parts.x) & 0xffffffu;
+#endif
+    write3(target, (header & ~3u) + strand * 12u, uvec3(tri | folds.x << 16 | folds.y << 24, where, texel));
+
+    Side lean = Side(vec3(0.0), vec4(0.0), 1.0 / most, a20.x != 0u, 0u);
+    if (lean.on) {
+        uint kind = a50.x & 7u;
+#if defined(STRAND_GUIDE)
+        uint whole = guide;
+#elif defined(STRAND_CLUSTER)
+        uint whole = cluster;
+#elif defined(STRAND_CENTER)
+        uint whole = 0u;
+#else
+        uint whole = salt;
+#endif
+        uint s = shuffled(next((kind == 2u ? salt : whole) + a70.z + 1u));
+        vec3 v = f1;
+        uint bit;
+        s = next(s);
+        if (kind == 2u || kind == 3u) {
+            vec2 c = SCATTER[shuffled(s) & 63u];
+            v = unit(c.x * f1 + c.y * f2);
+            s = next(s);
+        } else if (kind == 1u) {
+            v = edge2;
+        }
+        bit = kind == 1u ? 0u : shuffled(s) & 1u;
+        low |= bit << 4;
+        const float TURN = uintBitsToFloat(0x3cc9d9b5u);
+        [[unroll]] for (uint i = 0u; i < ROOTS; ++i) lean.angle += weight[i] * bytes(read1(asset, (a20.y & ~3u) + root[i] * 4u));
+        lean.angle = fma(lean.angle, vec4(TURN), vec4(uintBitsToFloat(0xc0490fdbu)));
+        v = unit(fma(-up, vec3(dot(v, up)), v));
+        lean.way = v;
+        lean.code = fourteen(fma(v, vec3(cos(lean.angle.x)), cross(up, v) * sin(lean.angle.x)));
+    }
+
+    Out into;
+    into.to = target;
+    into.at = at;
+#ifdef STRAND_NODES
+    vec2 reach[3];
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) reach[i] = unpackHalf2x16(i60[i]);
+#endif
+    into.low = vec3(reach[0].x, reach[1].x, reach[2].x);
+    into.scale = 1.0 / vec3(reach[0].y, reach[1].y, reach[2].y);
+    put(into, 0u, tip, node, lean.code, low);
+
+    Turn turn = Turn(vec4(0.0, 0.0, 0.0, 1.0), vec4(0.5 * (simWalked - walked) * along, 0.0));
+    vec3 heading = along;
+    vec3 simBefore = ahead.at;
+    vec3 restBefore = restNow;
+    vec3 place = tip;
+    float laid = 0.0;
+    node = ahead;
+    for (uint k = 2u; k < points; ++k) {
+        uint point = toUint(fma(float(k) * stride, perPoint, 0.5));
+        vec3 restNext = restOf(rest, root, weight, point);
+#if defined(STRAND_NODES)
+        ahead = nodeOf(sims, root, weight, point);
+#else
+        ahead = nodeOf(sims, root, weight, k);
+#endif
+        if (lean.on) spin(lean, turned(skin, way), walked);
+        vec3 left = nmax(vec3(most) - vec3(walked, simWalked, laid), vec3(0.0));
+
+        way = restNext - restBefore;
+        restBefore = restNext;
+        float span1 = nmax(LEAST, length(way));
+        way /= span1;
+        float pace = enough(nmin(span1, left.x));
+        walked += pace;
+        center = fma(along, vec3(pace), center);
+        vec3 aimNext = center;
+#ifdef STRAND_SPREAD
+        aimNext = fma(offset, vec3(narrowing(curve, walked)), aimNext);
+#endif
+
+        vec3 delta = ahead.at - simBefore;
+        simBefore = ahead.at;
+        float square2 = dot(delta, delta);
+        vec3 course = delta * inversesqrt(nmax(LEAST, square2));
+        simPlace = fma(course, vec3(nmax(SHORT, sqrt(square2))), simPlace);
+        vec3 toward = simPlace - limited;
+        float far = nmax(LEAST, length(toward));
+        float simPace = enough(nmin(far, left.y));
+        limited = fma(toward, vec3(simPace / far), limited);
+        simWalked += simPace;
+
+        vec3 axis = cross(heading, course);
+        float along1 = dot(heading, course);
+        heading = course;
+        float lift = dot(axis, axis);
+        float w = sqrt(nmax(0.0, fma(along1, along1, lift))) + along1;
+        vec4 q = vec4(axis, w) * (1.0 / nmax(TINY, sqrt(fma(w, w, lift))));
+        vec4 r = turn.real;
+        Turn then;
+        then.real = vec4(q.w * r.xyz + r.w * q.xyz + cross(q.xyz, r.xyz), fma(q.w, r.w, -dot(q.xyz, r.xyz)));
+        vec3 c = cross(then.real.xyz, center) + then.real.w * center;
+        vec3 shift = fma(vec3(-2.0), cross(then.real.xyz, c), limited - center);
+        then.dual = 0.5 * vec4(cross(shift, then.real.xyz) + shift * then.real.w, -dot(shift, then.real.xyz));
+        float half1 = dot(r, then.real) < 0.0 ? -0.5 : 0.5;
+        Turn both;
+        both.real = half1 * then.real + 0.5 * r;
+        both.dual = half1 * then.dual + 0.5 * turn.dual;
+        float even = 1.0 / nmax(TINY, length(both.real));
+        both.real *= even;
+        both.dual *= even;
+        turn = then;
+
+        vec3 go = carried(both, aim) - place;
+        aim = aimNext;
+        float gap = nmax(LEAST, length(go));
+        float laid1 = enough(nmin(gap, left.z));
+        laid += laid1;
+        place = fma(go, vec3(laid1 / gap), place);
+        put(into, k - 1u, place, node, lean.code, halfDown(laid));
+        node = ahead;
+    }
+    vec3 go = carried(turn, aim) - place;
+    float gap = nmax(LEAST, length(go));
+    float laid1 = enough(nmin(gap, nmax(0.0, most - laid)));
+    laid += laid1;
+    place = fma(go, vec3(laid1 / gap), place);
+    if (lean.on) spin(lean, turned(skin, way), walked);
+    put(into, points - 1u, place, node, lean.code, SHORT <= most ? halfDown(laid) : 0u);
+}

@@ -223,6 +223,9 @@ impl<'a> Movie<'a> {
         }
         let field_bits = usize::from(bytes.get(8)? >> 3);
         let first = 8 + (5 + 4 * field_bits).div_ceil(8) + 4;
+        if first > bytes.len() {
+            return None;
+        }
         let tags = tags(bytes, first..bytes.len())?;
         let mut shape_counts = HashMap::new();
         let shapes = tags.iter().filter(|tag| tag.code == DEFINE_SHAPE_3);

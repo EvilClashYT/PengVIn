@@ -537,6 +537,11 @@ fn collective(op: u32, a: &[u32], w: u32, portable: bool, base: usize, active: &
     }
 }
 
+thread_local! {
+    /// The workgroup the next run stands for.
+    pub(super) static GROUP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 struct State<'a> {
     shared: HashMap<u32, Vec<Value>>,
     trace: &'a mut Trace,
@@ -553,7 +558,8 @@ fn builtin_value(builtin: Option<u32>, lane: usize, at: usize) -> u64 {
         Some(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID) => [(lane % SUBGROUP) as u64, 0, 0],
         Some(BUILTIN_SUBGROUP_ID) => [(lane / SUBGROUP) as u64, 0, 0],
         Some(BUILTIN_SUBGROUP_SIZE) => [SUBGROUP as u64, 0, 0],
-        Some(BUILTIN_NUM_WORKGROUPS) => [1, 1, 1],
+        Some(BUILTIN_WORKGROUP_ID) => [GROUP.get(), 0, 0],
+        Some(BUILTIN_NUM_WORKGROUPS) => [GROUP.get() + 1, 1, 1],
         _ => [0, 0, 0],
     };
     v[at]

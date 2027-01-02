@@ -1,7 +1,7 @@
 import { RunDetails } from "study.slint";
-import { Ink, Locale, Pressable, Glyph, Action, ActionKind, Card, Select, Segmented, MonoText, IconButton, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Locale, TextField, Pressable, Glyph, Action, ActionKind, Card, Select, Segmented, MonoText, IconButton, SectionTitle, BodyText, Caption } from "kit.slint";
 import { ScrollView, ListView } from "kit.slint";
-import { Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, ActivityRow, AdminExperiment, AdminRun, Destination, StudioMachine, IndexRow } from "experiment-model.slint";
+import { Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, ActivityRow, AdminExperiment, AdminRun, Destination, StudioMachine, IndexRow, ReportRow } from "experiment-model.slint";
 import { Back, CenterIcon, Empty, Facts, FrameLine, Panel, Phases, Pin, Readout, Rule, Search, Selection } from "experiment-controls.slint";
 
 component RailTabs inherits Rectangle {
@@ -44,7 +44,7 @@ component IndexList inherits VerticalLayout {
     spacing: Ink.space-3;
     HorizontalLayout { spacing: Ink.space-2;
         Search { hint: root.machines ? Locale.t("Search machines") : root.results ? Locale.t("Search results") : Locale.t("Search experiments"); query <=> root.query; horizontal-stretch: 1; }
-        Select { width: 132px;
+        Select { width: 132px; accessible-label: Locale.t("Filter"); 
             model: root.machines ? [Locale.t("All"), Locale.t("Online"), Locale.t("Running"), Locale.t("Idle"), Locale.t("Offline")]
                 : root.results ? [Locale.t("All"), Locale.t("With data"), Locale.t("Failures"), Locale.t("Still open")]
                 : [Locale.t("All"), Locale.t("Open"), Locale.t("Running"), Locale.t("Waiting"), Locale.t("Completed"), Locale.t("Closed"), Locale.t("Unsigned"), Locale.t("Expired")];
@@ -202,12 +202,12 @@ component Measurements inherits Card {
         if root.measured && !root.single && (!root.entry.device || root.entry.runs.length > 1): HorizontalLayout { spacing: Ink.space-2;
             if root.entry.device: Rectangle { horizontal-stretch: 1; }
             if root.entry.metrics.length == 1 && !root.entry.device: Caption { text: root.entry.metrics[0]; horizontal-stretch: 1; vertical-alignment: center; }
-            if root.entry.metrics.length > 1: Select { horizontal-stretch: 1; model: root.entry.metrics; current-index: root.metric; picked(i) => { root.metric = i; } }
-            if root.entry.runs.length > 1: Select { width: 174px; model: [Locale.t("Latest first"), Locale.t("By GPU"), Locale.t("By CPU"), Locale.t("By driver"), root.compare ? Locale.t("Highest reference") : Locale.t("Highest value")]; current-index: root.sort; picked(i) => { root.sort = i; } }
+            if root.entry.metrics.length > 1: Select { horizontal-stretch: 1; accessible-label: Locale.t("Metric"); model: root.entry.metrics; current-index: root.metric; picked(i) => { root.metric = i; } }
+            if root.entry.runs.length > 1: Select { width: 174px; accessible-label: Locale.t("Sort order");  model: [Locale.t("Latest first"), Locale.t("By GPU"), Locale.t("By CPU"), Locale.t("By driver"), root.compare ? Locale.t("Highest reference") : Locale.t("Highest value")]; current-index: root.sort; picked(i) => { root.sort = i; } }
         }
         if root.compare && root.measured: HorizontalLayout { spacing: Ink.space-3;
             Caption { text: Locale.t("Compare with"); vertical-alignment: center; }
-            Select { horizontal-stretch: 1; model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
+            Select { horizontal-stretch: 1; accessible-label: Locale.t("Compare with"); model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
         }
         if !root.previous && root.entry.samples > 1: VerticalLayout { spacing: Ink.space-2;
             Caption { text: Locale.fill(Locale.t("Median across {count} runs"), "count", root.entry.samples); }
@@ -343,7 +343,7 @@ component ExperimentPane inherits VerticalLayout {
             }
             SectionTitle { text: root.entry.title; font-size: 22px; wrap: word-wrap; }
         }
-        if root.entry.open: VerticalLayout { alignment: center;
+        if root.entry.open && (!Dashboard.research || Dashboard.can-publish): VerticalLayout { alignment: center;
             QueueActions { entry: root.entry; busy: root.busy; change(kind, id, before) => { root.change(kind, id, before); } }
         }
     }
@@ -492,9 +492,8 @@ export component StudioStatus inherits HorizontalLayout {
     IconButton { icon: "refresh"; quiet: true; accessible-label: Locale.t("Refresh"); enabled: !Dashboard.busy; activate => { Dashboard.command("", "", ""); } }
 }
 
-export component Studio inherits HorizontalLayout {
+component Runs inherits HorizontalLayout {
     in property <bool> active;
-    Timer { interval: 1s; running: root.active; triggered => { Dashboard.now += 1; } }
     spacing: Ink.space-5;
     rail := StudioRail { width: clamp(root.width * 0.315, 334px, 416px); }
     property <Destination> anchor: rail.current;
@@ -502,6 +501,7 @@ export component Studio inherits HorizontalLayout {
     property <bool> reading: root.active && ExperimentNav.detail == ExperimentDetail.result;
     Rectangle { width: 1px; background: Ink.line-soft; }
     Rectangle { horizontal-stretch: 1; min-width: 0px;
+        if root.anchor.key == "" && rail.section == 0: Empty { title: Locale.t("No experiment selected"); }
         if root.anchor.key != "": Inspector { anchor: root.anchor; page: root.anchor; visible: root.trail.length == 0 && !root.reading; results-first: rail.section == 1; width: parent.width; height: parent.height; }
         for target[i] in root.trail: Inspector { anchor: root.anchor; page: target; parent-title: i > 0 ? root.trail[i - 1].title : root.anchor.title;
             visible: i + 1 == root.trail.length && !root.reading; width: parent.width; height: parent.height; }
@@ -511,4 +511,135 @@ export component Studio inherits HorizontalLayout {
             back => { ExperimentNav.back(); }
         }
     }
+}
+
+component StudyForm inherits ScrollView {
+    property <int> scenario;
+    property <int> gpu;
+    property <bool> compare;
+    content-width: self.visible-width;
+    VerticalLayout {
+        alignment: start; spacing: Ink.space-4;
+        HorizontalLayout { spacing: Ink.space-3; alignment: start;
+            Back { label: Locale.t("Experiments"); enabled: !Dashboard.publishing; activate => { Dashboard.show(0); } }
+        }
+        Card {
+            VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-4;
+                SectionTitle { text: Locale.t("New experiment"); }
+                VerticalLayout { spacing: Ink.space-2;
+                    Caption { text: Locale.t("Public title"); }
+                    title := TextField { label: Locale.t("Public title"); placeholder: Locale.t("What are you testing?"); enabled: !Dashboard.publishing; }
+                }
+                HorizontalLayout { spacing: Ink.space-4;
+                    Segmented { label: Locale.t("Test type"); width: 314px; model: [Locale.t("Single version"), Locale.t("A/B comparison")]; current: root.compare ? 1 : 0; enabled: !Dashboard.publishing; picked(i) => { root.compare = i == 1; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: Ink.space-4;
+                    VerticalLayout { spacing: Ink.space-2; horizontal-stretch: 1;
+                        Caption { text: root.compare ? Locale.t("Baseline") : Locale.t("Version"); }
+                        base := TextField { label: Locale.t("Version"); text: "main"; mono: true; placeholder: Locale.t("Branch or commit"); enabled: !Dashboard.publishing; }
+                    }
+                    VerticalLayout { visible: root.compare; spacing: Ink.space-2; horizontal-stretch: 1;
+                        Caption { text: Locale.t("Candidate"); }
+                        candidate := TextField { label: Locale.t("Candidate"); placeholder: Locale.t("Branch or commit"); mono: true; enabled: !Dashboard.publishing; }
+                    }
+                }
+                HorizontalLayout { spacing: Ink.space-4;
+                    VerticalLayout { spacing: Ink.space-2; horizontal-stretch: 1;
+                        Caption { text: Locale.t("Scenario"); }
+                        Select { accessible-label: Locale.t("Scenario"); model: [Locale.t("Rush hour"), Locale.t("Downtown"), Locale.t("Shader compilation"), Locale.t("First launch")]; current-index: root.scenario; enabled: !Dashboard.publishing; picked(i) => { root.scenario = i; } }
+                    }
+                    VerticalLayout { spacing: Ink.space-2; horizontal-stretch: 1;
+                        Caption { text: Locale.t("GPU"); }
+                        Select { accessible-label: Locale.t("GPU"); model: [Locale.t("All"), "AMD", "NVIDIA", "Intel"]; current-index: root.gpu; enabled: !Dashboard.publishing; picked(i) => { root.gpu = i; } }
+                    }
+                    VerticalLayout { spacing: Ink.space-2; width: 146px;
+                        Caption { text: Locale.t("Machines"); }
+                        count := TextField { label: Locale.t("Machines"); text: "1"; input-type: InputType.number; enabled: !Dashboard.publishing; }
+                    }
+                }
+                HorizontalLayout { spacing: Ink.space-4;
+                    Caption { text: root.compare ? Locale.t("Participants run the candidate first.") : ""; horizontal-stretch: 1; vertical-alignment: center; }
+                    Action { label: Dashboard.publishing ? Locale.t("Publishing experiment…") : Locale.t("Publish experiment"); kind: ActionKind.primary;
+                        enabled: !Dashboard.busy && !Dashboard.publishing && title.text != "" && base.text != "" && count.text != "" && (!root.compare || (candidate.text != "" && candidate.text != base.text));
+                        activate => { Dashboard.publish(title.text, base.text, root.compare ? candidate.text : "", count.text, root.scenario, root.gpu); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ReportsPane inherits HorizontalLayout {
+    property <string> query;
+    property <int> category;
+    property <[ReportRow]> rows: Dashboard.filter(Dashboard.reports, root.query, root.category);
+    changed query => { list.content-y = 0px; }
+    changed category => { list.content-y = 0px; }
+    spacing: Ink.space-5;
+    VerticalLayout { width: clamp(root.width * 0.36, 356px, 482px); spacing: Ink.space-3;
+        HorizontalLayout { spacing: Ink.space-2;
+            Search { hint: Locale.t("Search reports"); query <=> root.query; horizontal-stretch: 1; }
+            Select { width: 142px; accessible-label: Locale.t("Filter"); model: [Locale.t("All"), Locale.t("Performance"), Locale.t("Stability"), Locale.t("Crashes"), Locale.t("Problems")]; current-index: root.category; picked(i) => { root.category = i; } }
+        }
+        if root.rows.length == 0: Empty { vertical-stretch: 1; title: Dashboard.busy ? Locale.t("Reading reports…") : Dashboard.reports.length > 0 ? Locale.t("No matches") : Locale.t("No shared reports yet"); }
+        list := ListView { visible: root.rows.length > 0; vertical-stretch: 1;
+            for row in root.rows: Pressable {
+                height: 82px; accessible-label: Locale.t(row.kind) + " " + row.gpu; accessible-role: button; enabled: !Dashboard.busy;
+                activate => { Dashboard.read(row.key); }
+                if Dashboard.report.key == row.key: Selection {}
+                VerticalLayout { padding-left: Ink.space-3; padding-right: Ink.space-3; alignment: center; spacing: Ink.space-2;
+                    HorizontalLayout { spacing: Ink.space-2;
+                        BodyText { horizontal-stretch: 1; text: Locale.t(row.kind); font-weight: Ink.medium; overflow: elide; }
+                        Caption { text: row.date; vertical-alignment: center; }
+                    }
+                    HorizontalLayout { spacing: Ink.space-2;
+                        Caption { text: row.gpu; horizontal-stretch: 1; overflow: elide; }
+                        MonoText { text: row.version; color: Ink.muted; font-size: Ink.caption-size; }
+                        Caption { text: row.value; color: Ink.text; overflow: elide; }
+                    }
+                }
+            }
+        }
+        if Dashboard.reports.length == 200: Caption { text: Locale.t("200 most recent reports"); }
+    }
+    Rectangle { width: 1px; background: Ink.line-soft; }
+    Rectangle { min-width: 0px; horizontal-stretch: 1;
+        if Dashboard.report.key == "" && root.rows.length > 0: Empty { title: Locale.t("Select a report"); }
+        if Dashboard.report.key != "": ScrollView { content-width: self.visible-width;
+            VerticalLayout { spacing: Ink.space-4; alignment: start;
+                HorizontalLayout { spacing: Ink.space-3;
+                    SectionTitle { text: Locale.t(Dashboard.report.kind); horizontal-stretch: 1; vertical-alignment: center; }
+                    Action { label: Locale.t("Export report"); activate => { Dashboard.save(Dashboard.report.key, -1); } }
+                }
+                Card { VerticalLayout { padding: Ink.space-4; Facts { items: Dashboard.report.facts; label-width: 158px; } } }
+                if Dashboard.report.files.length > 0: SectionTitle { text: Locale.t("Attachments"); }
+                for name[i] in Dashboard.report.files: HorizontalLayout {
+                    BodyText { text: name; vertical-alignment: center; horizontal-stretch: 1; }
+                    Action { label: Locale.t("Save file"); activate => { Dashboard.save(Dashboard.report.key, i); } }
+                }
+                SectionTitle { text: Locale.t("Report data"); }
+                MonoText { text: Dashboard.report.body; wrap: char-wrap; font-size: Ink.caption-size; }
+            }
+        }
+    }
+}
+
+export component Studio inherits VerticalLayout {
+    in property <bool> active;
+    spacing: Ink.space-4;
+    Timer { interval: 1s; running: root.active; triggered => { Dashboard.now += 1; } }
+    if Dashboard.research && Dashboard.pane != 2: HorizontalLayout { spacing: Ink.space-4;
+        if Dashboard.can-read: Segmented { label: Locale.t("Research"); width: 288px; model: [Locale.t("Experiments"), Locale.t("Telemetry")]; current: Dashboard.pane; enabled: !Dashboard.busy; picked(i) => { Dashboard.show(i); } }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout { alignment: center;
+            Caption { vertical-alignment: center; text: Dashboard.synced == 0 ? Locale.t("Waiting for first sync") : Dashboard.now - Dashboard.synced < 60 ? Locale.t("Synced just now") : Locale.fill(Locale.t("Last sync {time} ago"), "time", ExperimentViews.clock(Dashboard.now - Dashboard.synced)); }
+            if Dashboard.public-offline && Dashboard.pane == 0: Caption { text: Locale.t("Couldn’t refresh public experiments."); color: Ink.warn-text; }
+        }
+        if Dashboard.can-publish: Action { label: Locale.t("New experiment"); kind: ActionKind.primary; enabled: !Dashboard.busy; activate => { Dashboard.show(2); } }
+    }
+    if Dashboard.pane == 0: Runs { active: root.active; vertical-stretch: 1; }
+    if Dashboard.pane == 1 && Dashboard.can-read: ReportsPane { vertical-stretch: 1; }
+    if Dashboard.pane == 2 && Dashboard.can-publish: StudyForm { vertical-stretch: 1; }
 }

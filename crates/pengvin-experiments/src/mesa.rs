@@ -18,12 +18,17 @@ use tokio::{process::Command, sync::watch};
 const BINARY_LIMIT: u64 = 128 << 20;
 
 pub fn recipe(driver: Driver) -> String {
+    build_recipe(driver, &driver.options())
+}
+
+fn build_recipe(driver: Driver, options: &str) -> String {
     let name = match driver {
         Driver::Radv => "radv-1".to_owned(),
         // Parts of NVK are written in Rust, so a build from another toolchain is another driver.
         Driver::Nvk => format!("nvk-1 rust-{}", sandbox::channel().unwrap_or_default()),
+        Driver::Anv => "anv-1".to_owned(),
     };
-    model::digest(format!("{name} {COMMIT} {}", driver.options()).as_bytes())
+    model::digest(format!("{name} {COMMIT} {options}").as_bytes())
 }
 
 /// The driver this PC can build and run.
@@ -31,7 +36,7 @@ pub fn available(profile: &sandbox::Profile) -> Option<Driver> {
     let ready = profile.builds_mesa
         && profile.deps.join("mesa/.git/objects").is_dir()
         && profile.deps.join("venv/bin/python").is_file();
-    profile.mesa.filter(|_| ready)
+    profile.mesa.filter(|driver| ready && *driver != Driver::Anv)
 }
 
 /// What of a setup's patch the driver is built from. RADV keeps taking all of it: launchers before protocol
@@ -39,7 +44,7 @@ pub fn available(profile: &sandbox::Profile) -> Option<Driver> {
 fn own(driver: Driver, patch: Vec<u8>) -> Vec<u8> {
     match driver {
         Driver::Radv => patch,
-        Driver::Nvk => part_for(driver, &patch),
+        Driver::Nvk | Driver::Anv => part_for(driver, &patch),
     }
 }
 
@@ -74,7 +79,7 @@ impl Plan {
     pub fn protocol(&self) -> u16 {
         match self.driver {
             Driver::Radv => 1,
-            Driver::Nvk => model::NVK_BUILDS,
+            Driver::Nvk | Driver::Anv => model::NVK_BUILDS,
         }
     }
     pub fn valid(&self, variants: usize) -> bool {
@@ -82,6 +87,16 @@ impl Plan {
             && model::hex(&self.recipe, 64)
             && self.patches.len() == variants
             && self.patches.iter().all(|v| model::hex(v, 64))
+    }
+    pub fn alternate_nouveau(&mut self) -> Result<()> {
+        ensure!(self.driver == Driver::Nvk && self.upstream == COMMIT, "Expected a current NVK source tree");
+        let options = Driver::Nvk.options();
+        let older = options.strip_suffix(" -Dnvk-rm=enabled").ok_or_else(|| anyhow::anyhow!("Unknown NVK build options"))?;
+        let old = build_recipe(Driver::Nvk, older);
+        let new = recipe(Driver::Nvk);
+        ensure!(self.recipe == old || self.recipe == new, "Unknown NVK recipe");
+        self.recipe = if self.recipe == old { new } else { old };
+        Ok(())
     }
     pub fn key(&self, variant: usize) -> String {
         model::digest(format!("{}:{}", self.recipe, self.patches[variant]).as_bytes())
@@ -189,25 +204,7 @@ pub fn prune(active: &Plan) {
     let protected = (0..active.patches.len())
         .map(|i| active.build_key(i))
         .collect::<Vec<_>>();
-    let mut entries = fs::read_dir(cache(active.driver))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            if !model::hex(&name, 64) || protected.contains(&name) {
-                return None;
-            }
-            Some((e.metadata().ok()?.modified().ok()?, e.path()))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, path) in entries
-        .into_iter()
-        .skip(12usize.saturating_sub(protected.len()))
-    {
-        let _ = fs::remove_dir_all(path);
-    }
+    crate::cache::keep_latest(&cache(active.driver), &protected);
 }
 
 fn checksum(path: &Path) -> Result<String> {

@@ -186,7 +186,7 @@ fn rewritten(insts: &[Inst], r: u16, span: &Span) -> bool {
 fn min_input_vgprs(program: &Program<'_>) -> u16 {
     match program.options.stage {
         ShaderStage::Compute => 3,
-        ShaderStage::Vertex => 4,
+        ShaderStage::Vertex => if program.card == Card::Rdna4 { 4 } else { 9 },
         ShaderStage::Mesh => 9,
         ShaderStage::Pixel => {
             let enabled = program

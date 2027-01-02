@@ -331,10 +331,11 @@ impl Capture {
         }
         for (label, value, unit) in [
             (
-                en("GPU clock"),
-                (|s: &super::System| s.gpu_mhz) as fn(&super::System) -> Option<u64>,
+                en("CPU clock"),
+                (|s: &super::System| s.cpu_mhz) as fn(&super::System) -> Option<u64>,
                 "MHz",
             ),
+            (en("GPU clock"), |s| s.gpu_mhz, "MHz"),
             (en("GPU power"), |s| s.gpu_watts, "W"),
             (en("GPU temperature"), |s| s.gpu_celsius, "°C"),
         ] {

@@ -31,15 +31,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
-use crate::um::{GTT_BIND_FLOOR, PagerHeap, PagerRequest};
+use crate::um::{GTT_BIND_FLOOR, NoPagerMemory, PagerHeap, PagerRequest};
 use crate::vk::sent::idle;
 
 pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, Live,
     "Keeps 8 empty blocks ready on the card for streamed models instead of 32, and makes more as soon as they run low.");
+
+pengvin_core::switch!(LINE_COPIES = "dev.gpu.line_copies", Always, Live,
+    "Copies streamed models to the card a line at a time. Off, the C library copies them, byte by byte on some processors.");
 
 pengvin_core::switch!(STREAMED_RETURNS = "dev.gpu.streamed_returns", Always, Live,
     "Streamed models that fell into RAM go back to the card once it has room. Off, each stays in RAM until the title frees it.");
@@ -60,7 +63,7 @@ pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 const FEW_BLOCKS: usize = 8;
 static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The smallest staging buffer made for an upload.
-const STAGING_MIN: u64 = 4 << 20;
+const STAGING_MIN: u64 = 64 << 10;
 
 #[derive(Default)]
 pub struct StockBudget {
@@ -146,6 +149,7 @@ impl Growth {
 }
 
 const STARVED_HOLD: Duration = Duration::from_secs(5);
+const REFUSAL_BACKOFF: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Budget {
@@ -159,6 +163,10 @@ struct Budget {
     share: u64,
     starved: bool,
     starved_until: Option<Instant>,
+    /// The driver refused a bind: nothing is handed out until then.
+    backoff_until: Option<Instant>,
+    /// The driver had no memory for a slab: only the blocks there are go out until then.
+    growth_stops_until: Option<Instant>,
     short: Option<Instant>,
 }
 
@@ -203,9 +211,11 @@ impl Budget {
         let mut owed = 0;
         let mut short = sample.displaced() != 0;
         let mut starved_drain = false;
+        let backing_off = self.backing_off(now);
+        let grows = self.grows(now);
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
             let heap = card.budget;
-            let free = sample.card_free(heap.free);
+            let free = heap.streaming_free(sample);
             let room = heap.beyond(sample, heap.reserve);
             let floor = heap.headroom + GROWTH;
             let promote_floor = promote_reserve.max(2 * heap.headroom).max(floor) + GROWTH;
@@ -248,6 +258,8 @@ impl Budget {
         let place = place.min(room.max(if starved { 0 } else { restorable }));
         self.pressure = if (urgent || evicting || starved_drain) && !keeps {
             Pressure::Drain
+        } else if backing_off {
+            Pressure::Tight
         } else if preallocate != 0 {
             self.ceiling += preallocate;
             Pressure::Open
@@ -260,10 +272,31 @@ impl Budget {
         } else {
             Pressure::Tight
         };
+        if !grows {
+            self.ceiling = issued;
+        }
     }
 
     fn admits(&self, after: u64) -> bool {
         after <= self.ceiling && self.sampled.is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    }
+
+    fn backing_off(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn grows(&self, now: Instant) -> bool {
+        !self.backing_off(now) && self.growth_stops_until.is_none_or(|until| now >= until)
+    }
+
+    fn back_off(&mut self, now: Instant, issued: u64) {
+        self.backoff_until = Some(now + REFUSAL_BACKOFF);
+        self.stop_growing(now, issued);
+    }
+
+    fn stop_growing(&mut self, now: Instant, issued: u64) {
+        self.growth_stops_until = Some(now + REFUSAL_BACKOFF);
+        self.ceiling = issued;
     }
 }
 
@@ -411,6 +444,9 @@ pub struct Counts {
     pub uploads: u64,
     pub uploaded_bytes: u64,
     pub upload_failed: u64,
+    /// Staging buffers there are now, waiting for an upload or out with one, and their bytes.
+    pub staging_buffers: u64,
+    pub staging_bytes: u64,
     /// Placed chunks' pieces (totals) and their bytes: waiting for the card's copy, and copied on
     /// the CPU at once (the card cannot read them at A, or a card memory wait was out).
     pub placed_card: u64,
@@ -419,6 +455,13 @@ pub struct Counts {
     pub placed_cpu_bytes: u64,
     pub bind_ns: u64,
     pub slowest_bind_ns: u64,
+}
+
+impl Counts {
+    fn staging_replaced(&mut self, was: Option<u64>, made: Option<u64>) {
+        self.staging_buffers = self.staging_buffers + u64::from(made.is_some()) - u64::from(was.is_some());
+        self.staging_bytes = self.staging_bytes + made.unwrap_or(0) - was.unwrap_or(0);
+    }
 }
 
 #[derive(Default)]
@@ -467,16 +510,18 @@ impl Store {
         Some(bytes)
     }
 
-    fn finish_slab(&mut self, bytes: usize, slab: Option<Slab>) -> bool {
+    fn finish_slab(&mut self, bytes: usize, slab: Result<Slab, NoPagerMemory>) -> bool {
         self.allocating -= bytes as u64;
-        if let Some(slab) = slab {
-            self.add_slab(slab);
-            true
-        } else {
-            self.counts.no_memory += 1;
-            self.budget.ceiling = self.issued;
-            false
+        match slab {
+            Ok(slab) => {
+                self.add_slab(slab);
+                return true;
+            }
+            Err(NoPagerMemory::Budget) => self.budget.ceiling = self.issued,
+            Err(NoPagerMemory::Driver) => self.budget.stop_growing(Instant::now(), self.issued),
         }
+        self.counts.no_memory += 1;
+        false
     }
 
     fn add_slab(&mut self, slab: Slab) {
@@ -543,6 +588,7 @@ impl Store {
         } else {
             self.slabs[g.slab as usize].stuck = true;
             self.counts.refused += 1;
+            self.budget.back_off(Instant::now(), self.issued);
         }
     }
 
@@ -565,18 +611,14 @@ impl Store {
                 return bound;
             }
         }
-        if self.counts.retiring != 0 {
-            return Vec::new();
-        }
-        // If any slab is already completely free, `release_free_slabs` can return it with zero live evictions.
-        if self.slabs.iter().enumerate().any(|(id, slab)| {
-            !slab.gone && self.free.range((id as u32, 0)..(id as u32 + 1, 0)).count() == slab.blocks as usize
-        }) {
-            return Vec::new();
-        }
         let mut bound_counts = vec![0u32; self.slabs.len()];
         for g in self.bound.values() {
             bound_counts[g.slab as usize] += 1;
+        }
+        // A slab with nothing bound is free or will be once its blocks have retired: `release_free_slabs` returns it
+        // with no live eviction. Blocks retiring in other slabs are no reason to wait: while the title streams, some always do.
+        if self.slabs.iter().zip(&bound_counts).any(|(slab, &n)| !slab.gone && !slab.stuck && n == 0) {
+            return Vec::new();
         }
         let mut best: Option<(bool, u32, std::cmp::Reverse<u32>, u32)> = None;
         for (id, slab) in self.slabs.iter().enumerate() {
@@ -780,19 +822,23 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 /// Whether writes are staged (a prologue has work).
 static STAGED: AtomicBool = AtomicBool::new(false);
 
+/// Blocks that hold the chunks only the CPU reads, and the bytes of blocks in plain RAM, as the pager last counted them.
+pub static CPU_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static PLAIN_RAM: AtomicU64 = AtomicU64::new(0);
+
 fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
     f(STORE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Store::default))
 }
 
 /// Makes a slab: card memory with a CPU mapping and a copy buffer over it.
-fn make_slab(bytes: usize, request: PagerRequest) -> Option<Slab> {
+fn make_slab(bytes: usize, request: PagerRequest) -> Result<Slab, NoPagerMemory> {
     let (memory, cpu) = crate::um::pager_memory(bytes, request)?;
     let blocks = (bytes / BLOCK) as u32;
     match crate::um::keep_cpu_buffer(memory, bytes as u64, crate::vk::ffi::VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-        Some(buffer) => Some(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
+        Some(buffer) => Ok(Slab { blocks, memory, cpu, buffer, faulted: 0, gone: false, stuck: false }),
         None => {
             crate::um::free_card_memory_for_keep_cpu(memory);
-            None
+            Err(NoPagerMemory::Driver)
         }
     }
 }
@@ -844,14 +890,15 @@ pub fn drain_slab_blocks() -> Vec<usize> {
     store(Store::drain_slab_blocks)
 }
 
-pub fn cold_pool_limit(integrated: bool) -> usize {
+pub fn cold_pool_limit(integrated: bool) -> (usize, bool) {
     let sample = crate::d3d12x::accounts::ram_side_budget();
-    let shortage = if integrated {
-        sample.reclaim()
+    let (shortage, ram_short) = if integrated {
+        (sample.reclaim(), false)
     } else {
-        sample.ram_side_room().min(host_room()).min(0).unsigned_abs()
+        let room = host_room();
+        (sample.ram_side_room().min(room).min(0).unsigned_abs(), room < 0)
     };
-    shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize
+    (shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize, ram_short)
 }
 
 pub fn can_pregrow_pools(integrated: bool) -> bool {
@@ -895,6 +942,10 @@ fn grant() -> Result<Grant, Bind> {
         Budget,
     }
     let source = store(|s| {
+        if s.budget.backing_off(Instant::now()) {
+            s.counts.budget_skips += 1;
+            return Source::Budget;
+        }
         if let Some(g) = s.take(s.budget.pressure) {
             Source::Free(g)
         } else if let Some(bytes) = s.reserve_slab() {
@@ -964,17 +1015,34 @@ pub fn reserve() -> Result<Reserved, Bind> {
 /// `[a, a + BLOCK)` is readable, and no write into it is told before this returns.
 pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
     let to = store(|s| s.slabs[g.slab as usize].cpu) + Store::offset(g) as usize;
+    let started = std::time::Instant::now();
     unsafe { copy_fenced(a, to, BLOCK) };
+    let took = started.elapsed();
+    static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // The title's threads wait meanwhile.
+    if took.as_millis() >= 5 {
+        let times = SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times <= 64 || times.is_power_of_two() {
+            tracing::info!(took_us = took.as_micros() as u64, times, "stream pager: a block's copy back to the card was slow");
+        }
+    }
     show_block(g, b)
 }
 
 pub fn returns_one() -> bool {
-    let (pressure, keeps, fills) = store(|s| {
+    let (pressure, keeps, fills, stopped) = store(|s| {
+        let now = Instant::now();
         let target_share = if s.budget.starved { (s.budget.share / 4 / GROWTH) * GROWTH } else { s.budget.share };
         let held = s.counts.slab_bytes;
-        (s.budget.pressure, held < target_share, held <= target_share && !s.free.is_empty())
+        (
+            s.budget.pressure,
+            held < target_share,
+            held <= target_share && !s.free.is_empty(),
+            s.budget.backing_off(now) || (!s.budget.grows(now) && s.free.is_empty()),
+        )
     });
     STREAMED_RETURNS.on()
+        && !stopped
         && ((fills && pressure != Pressure::Drain)
             || (matches!(pressure, Pressure::Open | Pressure::OnDemand)
                 && (keeps || crate::um::take_streamed_room(BLOCK as u64))))
@@ -1185,7 +1253,13 @@ pub fn covers(va: usize) -> bool {
 /// Both ranges are mapped, readable and writable respectively, and do not overlap.
 unsafe fn copy_fenced(from: usize, to: usize, len: usize) {
     // SAFETY: the caller's.
-    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+    unsafe {
+        if LINE_COPIES.on() {
+            pengvin_vk::um::arena::stream(from as *const u8, to as *mut u8, len);
+        } else {
+            std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+        }
+    }
     // SAFETY: a store fence has no precondition (x86_64 always has SSE).
     unsafe { std::arch::x86_64::_mm_sfence() };
 }
@@ -1450,8 +1524,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         STAGED.store(false, Ordering::Release);
         let total: u64 = writes.iter().filter(|w| !w.is_title()).map(|w| w.len() as u64).sum();
         let spare = (total != 0)
-            .then(|| s.staging.iter().position(|b| b.size >= total).map(|i| s.staging.swap_remove(i)))
-            .flatten();
+            .then(|| s.staging.iter().position(|b| b.size >= total).or(s.staging.len().checked_sub(1)))
+            .flatten()
+            .map(|i| s.staging.swap_remove(i));
         let id = s.next_upload;
         s.next_upload += 1;
         s.outstanding.insert(id);
@@ -1464,19 +1539,25 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
     }
     let (steps, total, all) = plan(&writes);
     let staging = match spare {
-        Some(b) => Some(b),
-        None if total == 0 => None,
-        None => {
+        Some(b) if b.size >= total => Some(b),
+        _ if total == 0 => None,
+        // A spare one that is too small makes room for the one made here.
+        small => {
+            let was = small.as_ref().map(|b| b.size);
+            drop(small);
             use crate::vk::ffi::{VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT};
             let size = total.max(STAGING_MIN).next_power_of_two();
-            match vk.ctx.create_shared_buffer(
+            let made = vk.ctx.create_shared_buffer(
                 size,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 false,
-            ) {
-                Ok(b) if !b.mapped.is_null() => Some(b),
-                _ => {
+            );
+            let made = made.ok().filter(|b| !b.mapped.is_null());
+            store(|s| s.counts.staging_replaced(was, made.as_ref().map(|b| b.size)));
+            match made {
+                Some(b) => Some(b),
+                None => {
                     store(|s| {
                         s.requeue(id, writes);
                         STAGED.store(!s.pending.is_empty(), Ordering::Release);

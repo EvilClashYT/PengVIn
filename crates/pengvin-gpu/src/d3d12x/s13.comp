@@ -6,11 +6,21 @@
 #extension GL_EXT_spirv_intrinsics : require
 #include "buffer_format.glsl"
 #define COMPACT [[dont_unroll]]
+#ifdef PENGVIN_ARC
+#include "turns.glsl"
+#include "raw_words_arc.glsl"
+// DenormPreserve for 16 bits, as the translated program has it: without it the card takes a half under 6.1e-5 for 0.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+#define load_pair(f, d, vo, so, ix, b) loadWords2(d, vo)
+#define load_triple(f, d, vo, so, ix, b) loadWords3(d, vo)
+#define load_row(f, d, vo, so, ix, b) loadWords4(d, vo)
+#else
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
+#endif
 #ifdef PENGVIN_NVK
 #include "nvk.glsl"
-#else
+#elif !defined(PENGVIN_ARC)
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load_pair(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load_triple(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load_row(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
@@ -1073,6 +1083,20 @@ void main() {
     }
     uvec2 range = load2(batch_tbl.bytes, batch_idx * 176u, 64u, 8u);
     {
+#elif defined(PENGVIN_ARC)
+    uint batch_idx = 0xffffffffu;
+    uvec2 range = uvec2(0u);
+    for (uint i = 0u; i < batch_count; i++) {
+        range = raw_load_uvec2(batch_tbl, (batch_start + i) * 176u + 64u);
+        if (gid >= range.x && gid < range.x + range.y) {
+            batch_idx = batch_start + i;
+            break;
+        }
+    }
+    if (batch_idx == 0xffffffffu) {
+        return;
+    }
+    {
 #else
     for (uint i = 0u; i < batch_count; i++) {
         uint batch_idx = batch_start + i;
@@ -1304,7 +1328,7 @@ void main() {
         uint packed_vel = pack_velocity(vel);
         format_store_splat_u32_idxen(out_uav, out_elem + 1u, packed_vel);
     }
-#ifndef PENGVIN_NVK
+#if !defined(PENGVIN_NVK) && !defined(PENGVIN_ARC)
         break;
 #endif
     }

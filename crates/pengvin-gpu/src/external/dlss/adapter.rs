@@ -99,14 +99,13 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub fn new(files: &Files, active: Active, flags: u32) -> Result<Self, String> {
+    pub fn new(files: &Files, active: Active, flags: u32) -> Result<Self, Refused> {
         let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
         let ext = &ctx.extensions;
         let compute = crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT;
-        if !ext.dlss_basic || !ctx.vulkan_memory_model || !ctx.subgroups.full
-            || ctx.subgroups.required(compute, 32).is_none()
-        {
-            return Err("DLSS needs 16-bit storage and 32-lane compute subgroups".into());
+        let missing = super::missing_for_adapter(ctx);
+        if !missing.is_empty() {
+            return Err(Refused::device(format!("DLSS needs {}", missing.join(", "))));
         }
         if flags & FFX_JITTERED_MOTION != 0 && !active.pwin() {
             return Err("model needs unjittered motion".into());
@@ -122,10 +121,10 @@ impl Slot {
             name = arithmetic(ext.fp8_cooperative_matrix, ext.dlss_matrix, ext.dlss_dot2)
                 .filter(|&card| active.runs_on(card))
                 .map(|card| active.variant(card))
-                .ok_or_else(|| match active {
+                .ok_or_else(|| Refused::device(match active {
                     Active::RayF => format!("{} needs cooperative matrices or dot2", active.name()),
                     _ => format!("{} needs cooperative matrices", active.name()),
-                })?;
+                }))?;
         }
         let mut matrix = ext.dlss_matrix && wave64;
         if active.pwin() {
@@ -137,10 +136,10 @@ impl Slot {
                 || (!wave64
                     && std::env::var_os("D4R_ENGINE_K_STAGE_WAVE").is_none_or(|v| v != "32"))
             {
-                return Err(format!(
+                return Err(Refused::device(format!(
                     "{} needs cooperative matrices with wave64 or dot2",
                     active.name()
-                ));
+                )));
             }
         }
         if active.pwin() && flags & FFX_HDR == 0 {
@@ -153,7 +152,7 @@ impl Slot {
         Ok(Self {
             active,
             directory,
-            api: api(files.folder(), active)?,
+            api: api(files.folder(), active).map_err(Refused::files)?,
             flags,
             instance: None,
             _tracking: active.ray().then(guides::track),

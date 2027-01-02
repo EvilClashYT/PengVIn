@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use pengvin_core::config::{Choice, Entry, Shape, Source};
 use pengvin_core::diagnostics::FileFault;
 use pengvin_gui::locale::en;
-use pengvin_gui::slint::{Color, ModelRc, SharedString, VecModel};
+use pengvin_gui::slint::{Color, Model, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
-    CheckAction, CheckItem, CheckPart, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
+    ButtonCell, CheckAction, CheckItem, CheckPart, ChoiceStyle, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
     StepState,
 };
 
@@ -15,6 +16,7 @@ use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_game::frame_rate::Interval;
 use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 use pengvin_gpu::external::dlss::Reconstruction;
+use pengvin_gpu::settings::FrameStart;
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
@@ -25,8 +27,9 @@ use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::nouveau;
-use crate::run::plan::{Note, Plan};
+use crate::run::plan::{Note, Plan, memory_refused};
 use crate::run::preview::{self, Stage};
+use crate::settings::needs::{Blocked, Need, Now};
 use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
@@ -47,13 +50,27 @@ pub struct Loaded {
     pub neural_candidate: bool,
     pub neural_installed: bool,
     pub native_dlss: bool,
+    /// What the picked upscaler and frame generation download before the title starts, by key. Read here and not
+    /// where the rows are filled: asking the cards wakes one that sleeps, which can take seconds.
+    pub installs: [(&'static str, &'static str); 2],
+    /// DLSS is picked and can't run here, and whether NVIDIA's file would change that.
+    pub no_dlss: Option<bool>,
+    /// What the graphics rows wait for.
+    pub now: Now,
     pub preview: Option<Stage>,
+    /// NVK runs the title while NVIDIA's own kernel driver holds the card.
+    pub nvk_on_nvidia: bool,
+    nvk_rebar_off: bool,
     /// The firmware folder that a card runs much slower without after the switch, when the system lacks it.
     pub slower_without: Option<String>,
+    /// A switch can move the card back to NVIDIA's driver.
+    pub way_back: bool,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
     pub components: Vec<Status>,
     pub last: Option<Last>,
+    /// The settings pick NVIDIA's kernel driver, and Nouveau holds the card.
+    pub nvidia_waits: bool,
 }
 
 pub struct Snapshot {
@@ -73,7 +90,7 @@ pub struct Snapshot {
 impl Loaded {
     /// Whether the card runs the driver the NVIDIA preview put it on, so there is one to go back from.
     pub fn preview_driver(&self) -> bool {
-        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk)
+        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk) && !self.nvk_on_nvidia
     }
 }
 
@@ -93,38 +110,90 @@ impl Snapshot {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
+            let nvk_on_nvidia = driver.nvk_on_nvidia(&resolved.settings, &gpus);
+            let nvk_rebar_off = nvk_on_nvidia
+                && driver.selected_gpu(&resolved.settings, &gpus)
+                    .and_then(Bus::read)
+                    .and_then(|bus| bus.rebar()) == Some(false);
             let values = resolved.values();
             let graphics = graphics_ui::rows(&resolved, &values);
             let resettable = resettable(&resolved, &values, &graphics);
             let inherited_monitor = values.inherited.iter().find(|entry| entry.key == "display.monitor")
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
-            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
-                entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength"));
+            let files = driver.dlss_files(&resolved.settings, &gpus);
+            let regeneration = driver.supports_ray_regeneration(&resolved.settings, &gpus);
+            let reconstruction = (regeneration || driver.family == settings::Family::Nvidia)
+                && driver.dlss_refusal(&resolved.settings, &files, pengvin_gpu::vk::ngx::core_available()).is_none();
+            let now = Now::of(&resolved.settings, regeneration, reconstruction);
+            entries.retain(|entry| now.check(&entry.key) != Err(Blocked::Card));
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.key == shared::FRAME_START)
+                && let Shape::Choice { options, .. } = &mut entry.shape
+            {
+                let missing = |start| match start {
+                    FrameStart::AntiLag => driver.family != settings::Family::Radv,
+                    FrameStart::Reflex => !driver.is_proprietary_nvidia(&resolved.settings),
+                    _ => false,
+                };
+                options.retain(|option| option.value.clone().try_into::<FrameStart>().is_ok_and(|start| !missing(start)));
+                // What the title runs then.
+                if missing(resolved.settings.display.frame_start) {
+                    entry.value = Some(Choice::new(&FrameStart::PresentTimed, "").value);
+                }
             }
-            if !crate::priority::docks() {
-                entries.retain(|entry| entry.key != "title.docked_power");
+            // Whoever picked another driver than the card's own gets back here.
+            if resolved.settings.driver.vulkan == settings::Vulkan::Auto && !gpus.iter().any(|gpu| gpu.vendor == pengvin_core::gpu::NVIDIA) {
+                entries.retain(|entry| entry.key != "driver.vulkan");
             }
-            let selected = resolved.settings.driver.gpu;
-            let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
-                selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
-                    && driver::rdna4(gpu)
+            // Auto leads an NVIDIA card to Nouveau, one of the two kernel drivers NVK runs on.
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.key == "driver.vulkan")
+                && Driver::automatic(&resolved.settings, &gpus).family == settings::Family::Nvidia
+                && let Shape::Choice { options, .. } = &mut entry.shape
+            {
+                entry.help = en("NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620 or 621.");
+                for option in options.iter_mut().filter(|option| option.value.as_str() == Some("auto")) {
+                    *option = Choice::new(&settings::Vulkan::Auto, NVK_ON_NOUVEAU);
+                }
+            }
+            let raises = driver.selected_gpu(&resolved.settings, &gpus).is_some_and(crate::card_power::raises);
+            entries.retain(|entry| match entry.key.as_str() {
+                settings::RAISED_POWER => raises,
+                settings::POWER_MODE => raises && resolved.settings.driver.raised_power,
+                _ => true,
             });
-            let preview = preview::stage(&resolved.settings, &driver, &gpus, install::stable_release());
+            let neural = driver.neural_gpu(&resolved.settings, &gpus);
+            let preview = preview::stage(&resolved.settings, &driver, &gpus);
             Loaded {
-                neural_candidate: supported,
-                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
-                native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
+                neural_candidate: neural.is_some(),
+                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr(), neural.is_some_and(driver::rdna3)),
+                native_dlss: files.native,
+                installs: [shared::UPSCALER, shared::FRAME_GENERATION].map(|key| (key, installs(key, &resolved.settings, &files))),
+                no_dlss: (resolved.settings.display.upscaler == Upscaler::Dlss
+                    && driver.dlss_refusal(&resolved.settings, &files, pengvin_gpu::vk::ngx::core_available()).is_some())
+                .then(|| driver.dlss_asks(&resolved.settings)),
+                now,
                 preview,
+                nvk_on_nvidia,
+                nvk_rebar_off,
+                way_back: driver.mesa(&resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk)
+                    && !nvk_on_nvidia
+                    && nouveau::way_back(&gpus),
                 slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
                 entries,
                 resettable,
                 inherited_monitor,
                 graphics,
-                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
+                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, mut notes)| {
+                    if !notes.iter().any(|note| matches!(note, Note::Memory)) {
+                        notes.extend(memory_refused());
+                    }
+                    notes
+                }),
                 bus,
                 components: setup::status(&resolved.settings, &Driver::preferred(&resolved.settings, &gpus)),
                 last: record::last(&resolved.settings.paths.logs),
+                nvidia_waits: resolved.settings.driver.vulkan == settings::Vulkan::Nvk
+                    && driver.selected_gpu(&resolved.settings, &gpus).and_then(driver::kernel_driver).as_deref() == Some("nouveau"),
                 driver,
                 resolved,
             }
@@ -136,7 +205,7 @@ impl Snapshot {
                 let (key, _) = settings::repair_line(&text)?;
                 Some((key, text))
             }).flatten(),
-            played: crate::playtime::read(profile.as_deref()),
+            played: crate::playtime::overall(),
             achievements: pengvin_win32::achievements::list_for_profile(profile.as_deref()),
             profile,
             requested: file.map(Path::to_path_buf),
@@ -178,15 +247,39 @@ impl Snapshot {
         self.loaded.iter().flat_map(|loaded| loaded.resolved.entries()).any(|entry| entry.key == key && entry.source == own)
     }
 
+    /// The keys that pick the driver, where the open profile can leave it to PengVIn again: a name in `driver.env`
+    /// that it inherits can't be taken out of it.
+    pub fn driver_picks(&self) -> Option<Vec<String>> {
+        let picks = self.loaded.as_ref().ok()?.resolved.settings.driver.picks();
+        (!picks.is_empty() && picks.iter().all(|key| key == "driver.vulkan" || self.sets(key))).then_some(picks)
+    }
+
+    /// What Auto is called here. None where there is no Vulkan driver to pick.
+    pub fn automatic_driver(&self) -> Option<&str> {
+        let Shape::Choice { options, .. } = &self.entry("driver.vulkan")?.shape else { return None };
+        options.iter().find(|option| option.value.as_str() == Some("auto")).map(|option| &*option.label)
+    }
+
     pub fn reset(&self, group: &str) -> Vec<String> {
         let own = self.own();
         self.loaded
             .iter()
-            .filter(|_| group == "Graphics")
+            .filter(|_| layout::graphics(group))
             .flat_map(|loaded| loaded.resolved.entries())
-            .filter(|entry| entry.source == own && self::group(entry) == group)
+            .filter(|entry| entry.source == own && self::group(entry) == group && !hidden(&entry.key))
+            .filter(|entry| group != layout::GRAPHICS || section(entry).1 != "Window")
             .map(|entry| entry.key)
             .collect()
+    }
+
+    /// The value to write for `need`: for Ray Reconstruction the first preset that the installed files offer.
+    pub fn meets(&self, need: Need) -> Option<toml::Value> {
+        need.value().or_else(|| match &self.entry(shared::RECONSTRUCTION)?.shape {
+            Shape::Choice { options, .. } if need.key() == shared::RECONSTRUCTION => {
+                options.iter().map(|option| &option.value).find(|value| value.as_str() != Some("off")).cloned()
+            }
+            _ => None,
+        })
     }
 
     pub fn groups(&self, diagnostics: bool) -> Vec<&'static str> {
@@ -217,6 +310,10 @@ fn resettable(resolved: &Resolved, values: &settings::Values, graphics: &[graphi
             keys.insert(entry.key.clone());
         }
     }
+    // A reset of it takes its parts back too.
+    if settings::POPULATION_PARTS.iter().any(|part| keys.contains(*part)) {
+        keys.insert(shared::POPULATION.to_owned());
+    }
     keys
 }
 
@@ -225,10 +322,28 @@ pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
-pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option<&'static str> {
+/// Whether the launcher never shows the setting, so resetting its page must leave it alone.
+fn hidden(key: &str) -> bool {
+    layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden)
+}
+
+/// Whether an upscaling row belongs to the upscaler picked now.
+pub(super) fn suits(key: &str, display: &settings::Display) -> bool {
+    match key {
+        "display.dlss_preset" | "display.dlss_sharpness" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
+        "display.apex_ray_reconstruction" | "display.apex_sharpness" => display.upscaler == Upscaler::ApexNr,
+        "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
+        "display.render_scale" => display.upscaler == Upscaler::Title,
+        "display.ray_regeneration" => !display.reconstructs(),
+        "display.upscaler_quality" => display.upscaler != Upscaler::Off,
+        _ => true,
+    }
+}
+
+pub(super) fn neural_rendering_issue(supported: bool, installed: bool) -> Option<&'static str> {
     use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
-    neural_issue(supported, loaded.neural_installed).map(|issue| match issue {
-        NeuralIssue::Gpu => en("Requires an AMD Radeon RX 9000 card on RADV."),
+    neural_issue(supported, installed).map(|issue| match issue {
+        NeuralIssue::Gpu => en("Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."),
         NeuralIssue::Model => en("Install DLSSNR-AMD in Graphics Components."),
     })
 }
@@ -236,7 +351,6 @@ pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option
 fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
     use crate::settings::{FrameGeneration, NeuralLayers, NeuralModel};
     let display = &resolved.settings.display;
-    let fsr_path = resolved.settings.paths.fsr4();
     let neural = pengvin_gpu::vk::dlssnr::inspect(&resolved.settings.paths.dlssnr());
     let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
     let neural_model = neural.as_ref().map(|install| display.neural_model.running(install.models));
@@ -246,7 +360,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         && display.fsr_motion != pengvin_gpu::settings::FsrMotion::Off;
     let fsr_paces = display.fsr_paced || fsr_motion_on || mfg || display.hud;
     entries.retain(|entry| match entry.key.as_str() {
-        key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
+        key if hidden(key) => false,
         shared::NEURAL_RENDERING => true,
         shared::NEURAL_MODEL => display.neural_rendering && neural_model.is_some() && NeuralModel::ALL.iter().filter(|model| neural.as_ref().is_some_and(|install| model.installed(install.models))).count() > 1,
         shared::NEURAL_LAYERS => adjustable && neural_model.is_some_and(NeuralModel::optimized),
@@ -255,14 +369,9 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
         shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
         key if key.starts_with("display.neural_") => adjustable,
-        "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
-        "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => display.can_regenerate(),
-        "display.full_reflections" => !resolved.settings.reconstructs_rays(),
-        "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
-        "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
-        "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
+        "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.frame_warp" => display.supports_frame_warp() && resolved.settings.input.keyboard_mouse,
         shared::XEFG_ASYNC => display.frame_generation == FrameGeneration::Xefg && resolved.settings.dev.compute_lanes,
         shared::FRAME_CATCH_UP => display.frame_generation != FrameGeneration::Off && (!fsr_gen || fsr_paces),
@@ -285,11 +394,17 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     _ => "",
                 };
             }
+            // Auto picks it for the cards it runs on.
+            "driver.vulkan" if resolved.settings.driver.vulkan != settings::Vulkan::Radv => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.as_str() != Some("radv"));
+                }
+            }
             "display.render_scale" => entry.help = en("Custom scale for built-in TAAU (0.5 to 1.0)."),
             "game" => entry.help = "",
             shared::FRAME_INTERVAL => {
                 let mut options = vec![Choice::new(&Interval::Title, pengvin_core::config::TITLE_DEFAULT)];
-                // The launcher's caps and the screen's whole-refresh ones, fastest first.
+                // The launcher's caps and the screen's whole-refresh ones, slowest first, and the one typed in.
                 let mut rates: Vec<(String, f64)> = shared::RATES.iter().map(|&(label, ms)| (label.to_owned(), ms)).collect();
                 for fps in shared::screen_hz(connectors, display.monitor.as_ref().map(|m| m.as_str())).into_iter().flat_map(shared::refresh_caps) {
                     let ms = 1000.0 / f64::from(fps);
@@ -297,7 +412,10 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                         rates.push((format!("{fps} FPS"), ms));
                     }
                 }
-                rates.sort_by(|a, b| a.1.total_cmp(&b.1));
+                if let Interval::Ms(own) = display.frame_interval && !rates.iter().any(|r| shared::same_interval(Interval::Ms(r.1), Interval::Ms(own))) {
+                    rates.push((format!("{} FPS", shared::fps(own)), own));
+                }
+                rates.sort_by(|a, b| b.1.total_cmp(&a.1));
                 for (label, ms) in rates {
                     let interval = if shared::same_interval(display.frame_interval, Interval::Ms(ms)) {
                         display.frame_interval
@@ -306,7 +424,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     };
                     options.push(Choice::new(&interval, label));
                 }
-                entry.shape = Shape::Choice { options, open: true };
+                entry.shape = Shape::Choice { options, open: false };
             }
             shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
                 entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock tuning.");
@@ -328,33 +446,59 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
             }
             shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
             | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
-            | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
+            | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS
+            | shared::HAPTICS_STRENGTH | shared::POPULATION | shared::POPULATION_PEOPLE | shared::POPULATION_TRAFFIC | shared::POPULATION_PARKED
+            | shared::MOUSE_SENSITIVITY | shared::AIM_SENSITIVITY => {
                 let steps = match entry.key.as_str() {
                     shared::PERF_HUD_ALPHA => Shape::Slider { min: 0.1, max: 1.0, step: 0.05 },
                     shared::PERF_HUD_BACKGROUND => Shape::Slider { min: 0.0, max: 1.0, step: 0.05 },
                     shared::PERF_HUD_SCALE => Shape::Slider { min: 0.5, max: 2.0, step: 0.05 },
+                    shared::MOUSE_SENSITIVITY | shared::AIM_SENSITIVITY => Shape::Slider { min: 0.1, max: 3.0, step: 0.1 },
                     _ => entry.shape.clone(),
                 };
+                let title = &resolved.settings.title;
+                if settings::POPULATION_PARTS.contains(&entry.key.as_str()) && entry.value.is_none() {
+                    entry.value = Some(Choice::new(&title.population, "").value);
+                }
                 entry.value = entry.value.as_ref().map(graphics_ui::shortest);
                 entry.shape = percent_choices(&steps, entry.value.as_ref());
+                if entry.key == shared::POPULATION && title.population_custom() {
+                    entry.value = None;
+                }
                 match entry.key.as_str() {
                     shared::PERF_HUD_ALPHA => entry.help = en("Level default is 90% in Ultra, 100% otherwise."),
                     shared::PERF_HUD_BACKGROUND => entry.help = en("The figures stay as opaque as the overlay."),
                     _ => {}
                 }
             }
-            "display.output" => {
-                if let Some(aspect) = crate::pengvin_menu::config::aspect_ratio_value(display.aspect_ratio.row())
-                    && let Shape::Choice { options, .. } = &mut entry.shape
+            shared::LIGHT_BAR_COLOR => {
+                entry.help = en("Follow the title or choose a color. Right-click to type a color code.");
+                if let (Shape::Choice { options, .. }, Some(value)) = (&mut entry.shape, &entry.value)
+                    && !options.iter().any(|option| option.value == *value)
                 {
-                    use pengvin_game::resolution::{Output, common_sizes};
-                    let current = entry.value.as_ref().and_then(|value| options.iter().find(|option| &option.value == value)).cloned();
-                    *options = common_sizes(aspect).iter().rev()
-                        .map(|&(w, h)| Choice::new(&Output::Size(w, h), format!("{w} × {h}")))
-                        .collect();
-                    if let Some(current) = current && !options.contains(&current) {
-                        options.push(current);
+                    options.push(Choice::new(value, plain(value)));
+                }
+            }
+            "display.frame_latency" => {
+                let options = [1u32, 2].iter().map(|frames| Choice::new(frames, frames.to_string())).collect();
+                entry.shape = Shape::Choice { options, open: false };
+            }
+            "display.output" => {
+                let monitor = display.monitor.as_ref().map(|monitor| monitor.as_str());
+                let aspect = crate::pengvin_menu::config::aspect_ratio_value(display.aspect_ratio.row())
+                    .or_else(|| {
+                        let screen = connectors.iter().filter(|c| monitor.is_none_or(|name| c.name.eq_ignore_ascii_case(name))).find_map(|c| c.mode.as_ref())?;
+                        Some(f32::from(screen.width) / f32::from(screen.height))
+                    })
+                    .unwrap_or(16.0 / 9.0);
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    use pengvin_game::resolution::Output;
+                    let mut sizes = shared::sizes(display.aspect_ratio, aspect);
+                    if let Some(Output::Size(width, height)) = display.output && !sizes.contains(&(width, height)) {
+                        sizes.push((width, height));
                     }
+                    sizes.sort_by_key(|&(width, height)| (u64::from(width) * u64::from(height), width));
+                    *options = sizes.iter().map(|&(w, h)| Choice::new(&Output::Size(w, h), format!("{w} × {h}"))).collect();
                 }
             }
             shared::GAMMA => entry.shape = whole_steps(&entry.shape, None, |step| step.to_string()),
@@ -365,19 +509,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
             shared::UPSCALER => {
                 let selected = display.upscaler;
                 entry.value = Some(Choice::new(&selected, "").value);
-                entry.help = match selected {
-                    Upscaler::Xess if !resolved.settings.verified_xess() => en("XeSS installs before launch."),
-                    Upscaler::Xess => en("Intel XeSS on Vulkan."),
-                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => {
-                        if setup::dlss_files(&resolved.settings).native_only() {
-                            en("DLSS installs before launch.")
-                        } else {
-                            en("Missing models install before launch. The first download can exceed 1 GB.")
-                        }
-                    }
-                    _ if fsr && !fsr_path.join(DLL).is_file() => en("AMD FSR installs before launch."),
-                    _ => en("Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."),
-                };
+                entry.help = en("Draws fewer pixels, then rebuilds the full picture.");
                 // Also with d4r's files in place: they don't make it run.
                 if selected == Upscaler::Dlss && let Some(why) = setup::dlss_refusal(&resolved.settings) {
                     entry.help = why;
@@ -397,39 +529,29 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 entry.help = en("After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.");
             }
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = en("Fallback DLSS Preset").into(),
+            // It runs at its named steps only.
+            shared::REGENERATION_QUALITY => entry.value = Some(Choice::new(&display.regeneration_quality.named(), "").value),
             shared::UPSCALER_QUALITY => {
                 if display.upscaler == Upscaler::Title {
                     entry.shape = Fsr4Preset::choices(display.upscaler);
-                    if display.upscaler_quality == Fsr4Preset::UltraPerformance {
-                        entry.value = Some(Choice::new(&Fsr4Preset::Performance, "").value);
-                    }
+                    let named = display.upscaler_quality.named();
+                    let runs = if named.runs_on(display.upscaler) { named } else { Fsr4Preset::Performance };
+                    entry.value = Some(Choice::new(&runs, "").value);
+                } else if let (Fsr4Preset::Custom(_), Shape::Choice { options, .. }) = (display.upscaler_quality, &mut entry.shape) {
+                    let after = Fsr4Preset::ALL.iter().filter(|preset| preset.scale() > display.upscaler_quality.scale()).count();
+                    options.insert(after, Choice::new(&display.upscaler_quality, display.upscaler_quality.label(display.upscaler)));
                 }
                 entry.help = match display.upscaler {
-                    Upscaler::Off => en("Requires upscaling."),
                     Upscaler::Title if display.render_scale.is_some() => en("Overridden by Render Scale."),
-                    Upscaler::Title if !resolved.settings.title.menu => en("Requires the PengVIn page in the pause menu (General)."),
-                    _ => "",
+                    Upscaler::Title if !resolved.settings.title.menu => en("Requires the PengVIn page in the pause menu."),
+                    _ => en("Lower is faster and blurrier."),
                 };
             }
             shared::FRAME_GENERATION => {
                 if let Shape::Choice { options, .. } = &mut entry.shape {
                     options.retain(|option| fsr || option.value.as_str() == Some("off"));
                 }
-                let missing = match display.frame_generation {
-                    FrameGeneration::Off => false,
-                    FrameGeneration::Fsr => !fsr_path.join(FRAMEGEN_DLL).is_file(),
-                    FrameGeneration::Lite | FrameGeneration::Full => !Step::Dlssg.installed(&resolved.settings),
-                    FrameGeneration::Xefg => !Step::Xefg.installed(&resolved.settings),
-                    FrameGeneration::ApexNr => !Step::ApexNr.installed(&resolved.settings),
-                };
-                entry.help = match display.frame_generation {
-                    _ if !fsr => en("Choose FSR, DLSS or XeSS upscaling."),
-                    FrameGeneration::ApexNr if missing => en("Downloads Apex NR FG Beta from Apex Compute before launch."),
-                    FrameGeneration::Xefg if missing => en("Intel XeFG installs before launch."),
-                    FrameGeneration::Fsr if missing => en("FSR frame generation installs before launch."),
-                    FrameGeneration::Lite | FrameGeneration::Full if missing => en("DLSS Frame Generation installs before launch."),
-                    _ => en("Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."),
-                };
+                entry.help = en("Smoother motion, slightly more latency.");
             }
             "display.frame_generation_frames" => {
                 entry.title = en("Multiplier").into();
@@ -440,9 +562,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
                     .map(|(i,label)| Choice::new(&(i+2),*label)).collect() };
-                entry.help = if mfg && !Step::FsrMfg.installed(&resolved.settings) { en("FSR Multi-Frame Generation installs before launch.") }
-                    else if fsr_gen { en("Includes the rendered frame. The screen shows at most its refresh rate.") }
-                    else { en("Includes the rendered frame. Limited by the driver and swapchain.") };
+                entry.help = en("Shown frames for each rendered one.");
             }
             _ => {}
         }
@@ -533,6 +653,7 @@ pub fn unset_choice(key: &str) -> Option<&'static str> {
     match key {
         shared::PERF_HUD_ALPHA => Some(en("Level default")),
         shared::GAMMA => Some(pengvin_core::config::TITLE_DEFAULT),
+        shared::OUTPUT => Some(shared::match_monitor()),
         _ if key.starts_with("display.fov_") => Some(pengvin_core::config::TITLE_DEFAULT),
         _ => None,
     }
@@ -541,7 +662,7 @@ pub fn unset_choice(key: &str) -> Option<&'static str> {
 fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
         return match entry.key.as_str() {
-            shared::OUTPUT => shared::match_monitor(),
+            shared::POPULATION => en("Custom"),
             key => unset_choice(key).unwrap_or(en("Unset")),
         }
         .to_owned();
@@ -564,6 +685,18 @@ fn label(entry: &Entry) -> String {
     }
 }
 
+pub(super) fn disk_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1 << 20 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else if bytes < 1 << 30 {
+        format!("{:.1} MiB", bytes as f64 / 1048576.)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / 1073741824.)
+    }
+}
+
 pub(super) fn bytes(count: u64) -> String {
     match count {
         0 => "empty".to_owned(),
@@ -583,17 +716,17 @@ pub fn played(seconds: u64) -> (&'static str, String) {
     }
 }
 
+pub(super) fn local_day(at: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&at, &mut tm) };
+    (at + tm.tm_gmtoff).div_euclid(86_400)
+}
+
 /// "Today", "Yesterday", or the date `date` writes; `last` and `now` are Unix times, compared as local days.
 pub fn played_last(last: i64, now: i64, date: impl Fn(i64) -> String) -> String {
     if last == 0 {
         return en("Never").to_owned();
     }
-    let local_day = |at: i64| {
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r fills `tm` from a valid time.
-        unsafe { libc::localtime_r(&at, &mut tm) };
-        (at + tm.tm_gmtoff).div_euclid(86_400)
-    };
     match local_day(now) - local_day(last) {
         0 => en("Today").to_owned(),
         1 => en("Yesterday").to_owned(),
@@ -640,6 +773,9 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
     entries.iter().find(|entry| entry.key == key).map(|entry| (entry.group, entry.diagnostic))
 }
 
+/// What Auto is called on an NVIDIA card.
+pub const NVK_ON_NOUVEAU: &str = en("NVK on Nouveau");
+
 pub const RADV_MISSING: &str = en("Install Patched RADV in Graphics Components.");
 
 pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
@@ -653,6 +789,7 @@ pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> 
     Some(match driver.mesa(settings)? {
         pengvin_core::mesa::Driver::Radv => RADV_MISSING,
         pengvin_core::mesa::Driver::Nvk => en("Install Patched NVK in Graphics Components."),
+        pengvin_core::mesa::Driver::Anv => en("Install Patched ANV in Graphics Components."),
     })
 }
 
@@ -692,12 +829,29 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         }
     };
     let settings = &loaded.resolved.settings;
+    let unpick = match snapshot.driver_picks() {
+        Some(_) if snapshot.automatic_driver() == Some(NVK_ON_NOUVEAU) => CheckAction::NvkOnNouveau,
+        Some(_) => CheckAction::AutomaticDriver,
+        None => CheckAction::None,
+    };
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
         if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
-            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, unpick);
             item.detail_value = s(version);
             return item;
+        }
+        if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.unfit_modules(settings) {
+            let mut item = check(settings::title("driver.vulkan"), en("Needs NVIDIA’s open kernel modules 620 or 621, not {version}.").to_owned(), Mark::Problem, unpick);
+            item.detail_value = s(version);
+            return item;
+        }
+        if matches!(problem, Failure::Driver(_)) && let Some(why) = loaded.driver.unfit_card(settings) {
+            return check(settings::title("driver.vulkan"), why.to_owned(), Mark::Problem, unpick);
+        }
+        if matches!(problem, Failure::Driver(_)) && loaded.driver.lacks_manifest(settings) {
+            let why = en("NVIDIA’s driver has no Vulkan file on this PC. Reinstall the driver.");
+            return check(settings::title("driver.vulkan"), why.to_owned(), Mark::Problem, CheckAction::None);
         }
         let (title, detail, action) = match problem {
             Failure::Game(_) => {
@@ -714,6 +868,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (settings::title("driver.vulkan"), en("Patched NVK not installed.").to_owned(), CheckAction::Setup)
             }
+            Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Anv) => {
+                (settings::title("driver.vulkan"), en("Patched ANV not installed.").to_owned(), CheckAction::Setup)
+            }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
                 (settings::title("driver.vulkan"), en("Patched RADV not installed.").to_owned(), CheckAction::Setup)
             }
@@ -723,36 +880,108 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         check(title, detail, Mark::Problem, action)
     }).collect();
     // Not from the plan's notes: with d4r's files in place there is nothing to install, and it still can't run.
-    let no_dlss = loaded.plan.is_ok() && settings.display.upscaler == Upscaler::Dlss && setup::dlss_refusal(settings).is_some();
-    if no_dlss {
-        checks.push(check(Step::Dlss.title(), en("Can't run here. The title starts with FSR.").to_owned(), Mark::Note, CheckAction::None));
+    let no_dlss = loaded.no_dlss.filter(|_| loaded.plan.is_ok());
+    if let Some(asks) = no_dlss {
+        let (detail, action) = if asks {
+            (en("Needs a file from NVIDIA. The title starts with FSR."), CheckAction::Setup)
+        } else {
+            (en("Can't run here. The title starts with FSR."), CheckAction::None)
+        };
+        checks.push(check(Step::Dlss.title(), detail.to_owned(), Mark::Note, action));
     }
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (settings::title("driver.vulkan"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
             }
+            Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Anv) => {
+                (settings::title("driver.vulkan"), en("Patched ANV rebuilds before launch."), CheckAction::Setup)
+            }
             Note::Graphics(Step::Mesa, _) => (settings::title("driver.vulkan"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
-            Note::Graphics(Step::Dlss, _) if no_dlss => continue,
+            Note::Graphics(Step::Dlss, _) if no_dlss.is_some() => continue,
             Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
             Note::HudCrashed => ("MangoHud", en("It closed the title last time."), CheckAction::Mangohud),
             Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
+            Note::MemoryRefused(_) => (en("Memory limit unavailable"), en("Refused by systemd, see the log."), CheckAction::None),
             Note::Settings(message) => (en("Settings"), message.as_str(), CheckAction::None),
             Note::PageTables(_) => (
                 "amdgpu.vm_update_mode",
                 en("Makes the title stutter. Remove it from the kernel command line."),
                 CheckAction::None,
             ),
+            // The last row, below the card's.
+            Note::SlowClock(..) => continue,
             Note::Module(_) => (Step::Nouveau.title(), en("From another PengVIn version."), CheckAction::Setup),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
+            Note::DamagedFiles(files, _) => match files.as_slice() {
+                [only] => {
+                    let name = only.rsplit('/').next().unwrap_or(only);
+                    checks.push(check(
+                        name,
+                        en("Damaged or incomplete. Restore it from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    ));
+                    continue;
+                }
+                many => {
+                    let mut item = check(
+                        en("Title files"),
+                        en("{count} files are damaged or incomplete. Restore them from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    );
+                    item.detail_value = s(many.len().to_string());
+                    checks.push(item);
+                    continue;
+                }
+            },
             Note::Bink(_) => ("Bink2Scarlett.dll", en("Not the original file. The title may not start."), CheckAction::None),
+            Note::Runtime(dll, Some(version), _) => {
+                let detail = en(
+                    "Version {version}, not the title’s own. Restore it from the original files.",
+                );
+                let mut item = check(*dll, detail.to_owned(), Mark::Note, CheckAction::None);
+                item.detail_value = s(version);
+                checks.push(item);
+                continue;
+            }
+            Note::Runtime(dll, None, _) => (
+                *dll,
+                en("Not the original file. The title may not start."),
+                CheckAction::None,
+            ),
             Note::Controller(pad) => {
                 let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(&pad.off);
                 item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
+            Note::DualSenseHid => (en("Controller access"), note.message(), CheckAction::None),
+            Note::DualSenseEncoder => ("Opus", note.message(), CheckAction::None),
+            Note::DualSenseOpus => {
+                use setup::tool::OpusInstall;
+                let (detail, command) = match setup::tool::opus() {
+                    OpusInstall::Host(command) => {
+                        (en("Install Opus for DualSense Bluetooth audio and haptics."), command.to_owned())
+                    }
+                    OpusInstall::Container(command) => match install::distrobox_command(command) {
+                        Some(command) => (en("Run this on the host for DualSense Bluetooth audio and haptics."), command),
+                        None => (en("Run this inside PengVIn's container for DualSense Bluetooth audio and haptics."), command.to_owned()),
+                    },
+                    OpusInstall::Image => {
+                        (en("Run PengVIn in a Distrobox with libopus.so.0 for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                    OpusInstall::Unknown => {
+                        (en("Install libopus.so.0 where PengVIn runs for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                };
+                let mut item = check("Opus", detail.to_owned(), Mark::Note, CheckAction::None);
+                item.command = s(command);
                 checks.push(item);
                 continue;
             }
@@ -787,22 +1016,53 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             None => check(settings::title("game"), short(game), Mark::Ok, CheckAction::None),
         });
     }
-    if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
+    let driver_runs = !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)));
+    // NVIDIA's kernel driver keeps a part of the CPU's window for every title page on the card, and the title stops
+    // when the window is full.
+    if driver_runs && loaded.nvk_rebar_off && !settings.driver.overrides_icd() {
+        let detail = en("The title may not start with this driver while Resizable BAR is off.");
+        checks.push(check(settings::title("driver.vulkan"), detail.to_owned(), Mark::Note, unpick));
+    } else if driver_runs
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
-        let (driver, mark) = driver(loaded.driver.family);
-        let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
-        checks.push(check(settings::title("driver.vulkan"), driver.to_owned(), mark, action));
+        let picks = settings.driver.picks();
+        checks.push(match picks.first().filter(|_| loaded.preview == Some(Stage::Picked)) {
+            Some(key) => {
+                let mut item = check(settings::title("driver.vulkan"), en("{setting} keeps you on NVIDIA’s own driver.").to_owned(), Mark::Note, unpick);
+                item.detail_value = s(key);
+                item
+            }
+            None => {
+                let (driver, mark) = match loaded.nvk_on_nvidia {
+                    true => (en("Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."), Mark::Note),
+                    false if loaded.nvidia_waits => (en("Nouveau is running."), Mark::Note),
+                    false => match loaded.preview.and_then(still_to_go) {
+                        Some(left) => (left, Mark::Note),
+                        None => driver(loaded.driver.family),
+                    },
+                };
+                let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
+                check(settings::title("driver.vulkan"), driver.to_owned(), mark, action)
+            }
+        });
     }
     checks.extend(loaded.bus.as_ref().map(card));
+    checks.extend(loaded.plan.iter().flatten().find_map(|note| {
+        let Note::SlowClock(source, _) = note else { return None };
+        let detail = en("Linux is using a slow clock ({clock}), which lowers the frame rate.").to_owned();
+        let mut item = check(en("System Clock"), detail, Mark::Note, CheckAction::None);
+        item.detail_value = s(source);
+        Some(item)
+    }));
     checks
 }
 
-/// The Vulkan driver row. NVIDIA is a preview, so it is a warning rather than a tick.
+/// The Vulkan driver row.
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
         settings::Family::Radv => ("RADV", Mark::Ok),
-        settings::Family::Nvidia => (en("NVIDIA preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
+        settings::Family::Nvidia => ("NVK", Mark::Ok),
+        settings::Family::Intel => (en("Intel preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
     }
 }
 
@@ -819,14 +1079,16 @@ fn card(bus: &Bus) -> CheckItem {
     if bus.rebar() == Some(false) {
         let detail = if bus.runs_out() {
             en("The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
+        } else if !bus.bar_grows() && bus.turing {
+            widen_fix(bus)
         } else if !bus.bar_grows() {
-            en("Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower.")
+            en("Only a VBIOS update can turn it on, so the title runs slower.")
         } else {
             en("The title runs slower without it. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
         };
         short.push(CheckPart { title: s(en("Resizable BAR off")), detail: s(detail), detail_value: SharedString::default(), mark: Mark::Note });
     }
-    if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
+    if short_of_lanes(bus).is_some() && let Some(lanes) = &lanes {
         let lanes_short = card_lanes(bus);
         let detail = if lanes_short.cause.is_empty() { en("Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.") } else { lanes_short.cause };
         short.push(CheckPart { title: s(lanes), detail: s(detail), detail_value: s(lanes_short.cause_value), mark: Mark::Note });
@@ -852,16 +1114,35 @@ pub fn checks_mark(checks: &[CheckItem], ready: bool) -> Mark {
     }
 }
 
+/// What an NVIDIA card still needs, in the words of Home's `PreviewNote`.
+fn still_to_go(stage: Stage) -> Option<&'static str> {
+    Some(match stage {
+        Stage::Card => en("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."),
+        Stage::Kernel => en("Needs Linux 7.2, 7.3 or 7.4."),
+        Stage::Firmware => en("Your card needs newer firmware."),
+        Stage::Setup => en("Not set up yet."),
+        Stage::Update => en("Needs a driver update."),
+        Stage::Switch => en("NVIDIA’s own driver is running."),
+        Stage::Keep => en("Keep this driver, or your PC restarts with NVIDIA’s."),
+        Stage::Picked | Stage::Ready => return None,
+    })
+}
+
 pub fn headline(snapshot: &Snapshot) -> &'static str {
     let Ok(loaded) = &snapshot.loaded else {
         return en("Configuration error");
     };
     match &loaded.plan {
-        Ok(_) if loaded.preview.is_some() => en("NVIDIA preview, not ready to play"),
+        // Ready and Picked can start the title, as Home's Play says: only a stage still to go keeps it from playing.
+        Ok(_) if !matches!(loaded.preview, None | Some(Stage::Ready | Stage::Picked)) => match loaded.preview {
+            Some(Stage::Firmware | Stage::Setup) => en("NVIDIA card not set up yet"),
+            Some(Stage::Switch) => en("NVIDIA’s own driver is running"),
+            _ => en("Not ready"),
+        },
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
-            Some(bus) if bus.narrowed.is_some() && !intended(bus) => en("PCIe lanes reduced"),
+            Some(bus) if short_of_lanes(bus).is_some() => en("PCIe lanes reduced"),
             _ => en("Ready to play"),
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
@@ -881,6 +1162,12 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
 /// Whether a narrowed link is the one meant: the processor's lanes split between two graphics cards.
 fn intended(bus: &Bus) -> bool {
     bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
+}
+
+/// The lanes of a narrowed link worth a warning: not a meant one, nor one that still carries enough. Some cards
+/// with only eight lanes list sixteen.
+fn short_of_lanes(bus: &Bus) -> Option<(u32, u32)> {
+    bus.narrowed.filter(|_| !intended(bus) && !bus.link.as_ref().is_some_and(Link::plenty))
 }
 
 /// What PengVIn found about the card's lanes, for the notice's details.
@@ -925,6 +1212,8 @@ pub struct CardNotice {
     pub lanes: String,
     pub max: String,
     pub fix: &'static str,
+    /// It says the card is short of lanes, so its Details can explain them.
+    pub short: bool,
 }
 
 impl CardNotice {
@@ -941,9 +1230,17 @@ pub fn card_warning(snapshot: &Snapshot) -> CardNotice {
     card_notice(bus)
 }
 
+/// On Nouveau the switch has already tried, and its log says why the window stayed small.
+fn widen_fix(bus: &Bus) -> &'static str {
+    if bus.nouveau {
+        en("Switching to Nouveau couldn't widen its window: the switch's log says why.")
+    } else {
+        en("In the BIOS, turn on Above 4G Decoding and turn off CSM, then switch to Nouveau.")
+    }
+}
+
 fn card_notice(bus: &Bus) -> CardNotice {
-    let narrowed = bus.narrowed.filter(|_| !intended(bus));
-    let plenty = bus.link.as_ref().is_some_and(Link::plenty);
+    let narrowed = short_of_lanes(bus);
     let cause = bus.link.as_ref().map(|link| &link.cause);
     let fix = || match cause {
         Some(Cause::Drive(_)) => en("Its lanes are split with an M.2 drive."),
@@ -959,13 +1256,14 @@ fn card_notice(bus: &Bus) -> CardNotice {
         _ => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."),
     };
     let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
-    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix() };
+    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix(), short: true };
     match (bus.rebar() == Some(false), narrowed) {
-        (true, None) if !bus.bar_grows() => notice(en("This card has no Resizable BAR: the title may run poorly"), ""),
+        (true, None) if !bus.bar_grows() => {
+            notice(en("This card has no Resizable BAR: the title may run poorly"), if bus.turing { widen_fix(bus) } else { "" })
+        }
         (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
-        (true, Some(_)) => notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()),
+        (true, Some(_)) => CardNotice { short: true, ..notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()) },
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
-        (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
         (false, Some(lanes)) => short(en("The card runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (false, None) => CardNotice::default(),
     }
@@ -1011,6 +1309,8 @@ pub fn last(last: &Last) -> LastRun {
             Some(record::Cause::NeedsRestart) => en("GPU device lost: restart the computer").to_owned(),
             _ => en("GPU device lost").to_owned(),
         },
+        Outcome::Killed if pengvin_experiments::crashed(last.exit_code) => en("Crashed").to_owned(),
+        Outcome::Killed if last.exit_code == 128 + libc::SIGABRT => en("Ended itself after an error").to_owned(),
         Outcome::Killed => en("Stopped").to_owned(),
         Outcome::Interrupted => en("Interrupted").to_owned(),
         Outcome::Failed => match &last.cause {
@@ -1066,13 +1366,88 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
         .collect()
 }
 
-/// Whether a ray tracing row has nothing to switch: a part needs Custom.
-pub fn ray_tracing_unavailable(key: &str, mode: crate::settings::RayTracing) -> bool {
-    match key {
-        "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows" => {
-            mode != crate::settings::RayTracing::Custom
+/// What a row that waits for other settings says under its title.
+pub fn needs(steps: &[Need]) -> String {
+    let mut lines = Vec::new();
+    let mut wanted = Vec::new();
+    for step in steps {
+        let title = said(settings::title(step.key()), &[]);
+        match *step {
+            Need::Off(_) => lines.push(said(en("Not with {setting}"), &[("setting", &title)])),
+            Need::Higher(_) => lines.push(said(en("Needs higher {setting}"), &[("setting", &title)])),
+            Need::On(_) => wanted.push(title),
+            Need::Upscaler(upscaler) => wanted.push(upscaler_name(upscaler).to_owned()),
+            Need::AnyUpscaler(_) => wanted.push(said(en("an upscaler"), &[])),
+            Need::ExternalUpscaler(_) => wanted.push(said(en("an external upscaler"), &[])),
         }
-        _ => false,
+    }
+    if !wanted.is_empty() {
+        lines.insert(0, said(en("Needs {setting}"), &[("setting", &wanted.join(", "))]));
+    }
+    lines.join(" · ")
+}
+
+/// The button that makes the changes `steps` asks for.
+pub fn fix(steps: &[Need]) -> String {
+    match steps {
+        [Need::Upscaler(upscaler) | Need::AnyUpscaler(upscaler) | Need::ExternalUpscaler(upscaler)] => {
+            said(en("Use {upscaler}"), &[("upscaler", upscaler_name(*upscaler))])
+        }
+        [Need::Off(_)] => said(en("Turn it off"), &[]),
+        [Need::Higher(_)] => said(en("Raise it"), &[]),
+        _ => said(en("Turn on"), &[]),
+    }
+}
+
+/// What the pick downloads before the title starts, said in the field that shows the pick.
+fn installs(key: &str, settings: &settings::Settings, dlss: &pengvin_gpu::external::dlss::Files) -> &'static str {
+    use crate::settings::FrameGeneration;
+    let display = &settings.display;
+    let missing = |step: Step| !step.installed(settings);
+    let fsr = settings.paths.fsr4();
+    match key {
+        shared::UPSCALER => match display.upscaler {
+            Upscaler::Dlss if missing(Step::Dlss) && dlss.native_only() => en("Installs before launch"),
+            Upscaler::Dlss if missing(Step::Dlss) => en("Can download over 1 GB"),
+            Upscaler::Xess if !settings.verified_xess() => en("Installs before launch"),
+            Upscaler::ApexNr if missing(Step::ApexNr) => en("From Apex Compute"),
+            Upscaler::Fsr4 | Upscaler::Fsr3 if !fsr.join(DLL).is_file() => en("Installs before launch"),
+            _ => "",
+        },
+        shared::FRAME_GENERATION => match display.frame_generation {
+            FrameGeneration::ApexNr if missing(Step::ApexNr) => en("From Apex Compute"),
+            FrameGeneration::Fsr if !fsr.join(FRAMEGEN_DLL).is_file() => en("Installs before launch"),
+            FrameGeneration::Fsr if display.frame_generation_frames.get() >= 3 && missing(Step::FsrMfg) => en("Installs before launch"),
+            FrameGeneration::Xefg if missing(Step::Xefg) => en("Installs before launch"),
+            FrameGeneration::Lite | FrameGeneration::Full if missing(Step::Dlssg) => en("Installs before launch"),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+/// The place of `value` among the choices of a row, or -1.
+pub fn place_of(entry: &Entry, value: &toml::Value) -> i32 {
+    let Shape::Choice { options, .. } = &entry.shape else { return -1 };
+    let unset = usize::from(unset_choice(&entry.key).is_some());
+    options.iter().position(|option| option.value == *value).map_or(-1, |index| (index + unset) as i32)
+}
+
+/// As the Upscaler row names it.
+fn upscaler_name(upscaler: Upscaler) -> &'static str {
+    match upscaler {
+        Upscaler::Dlss => "DLSS",
+        other => crate::pengvin_menu::gpu_caps::name(other),
+    }
+}
+
+/// Whether the title traces the part `key` as `display` has it, or None for any other setting.
+pub fn traced(key: &str, display: &settings::Display) -> Option<bool> {
+    match key {
+        "display.ray_traced_reflections" => Some(display.traces_reflections()),
+        "display.ray_traced_lighting" => Some(!display.title_gi_off()),
+        "display.ray_traced_shadows" => Some(display.traces_shadows()),
+        _ => None,
     }
 }
 
@@ -1088,7 +1463,13 @@ pub fn section(entry: &Entry) -> ((usize, usize), &'static str) {
 /// Whether a row answers a search: every word of the query is in its title, its key or its help line, in any case.
 /// An empty query matches every row.
 pub fn matches(entry: &Entry, query: &str) -> bool {
-    let text = format!("{}\n{}\n{}", entry.title, entry.key, entry.help).to_lowercase();
+    let under = if entry.key == "game" { "Add to Steam" } else { "" };
+    let text = format!("{}\n{}\n{}\n{under}", entry.title, entry.key, entry.help).to_lowercase();
+    says(&text, query)
+}
+
+/// Whether every word of a query is in a text, which is lower case.
+pub fn says(text: &str, query: &str) -> bool {
     query.to_lowercase().split_whitespace().all(|word| text.contains(word))
 }
 
@@ -1102,16 +1483,11 @@ pub fn searching(query: &str) -> bool {
 /// from two groups do not read as one section.
 pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], group: &str, query: &str) -> Vec<(&'a Entry, String)> {
     let searching = searching(query);
-    let entries: Vec<&Entry> = entries.into_iter().collect();
-    // The title's own graphics settings show under "Show Advanced"; a search finds them either way.
-    let advanced = entries
-        .iter()
-        .any(|entry| entry.key == "display.advanced_graphics" && entry.value == Some(toml::Value::Boolean(true)));
     let mut rows: Vec<&Entry> = entries
         .into_iter()
         .filter(|entry| match searching {
             true => groups.contains(&entry.group) && matches(entry, query),
-            false => entry.group == group && (advanced || !crate::settings::layout::advanced(&entry.key)),
+            false => entry.group == group,
         })
         .collect();
     rows.sort_by_key(|entry| (groups.iter().position(|shown| *shown == entry.group), section(entry).0));
@@ -1169,17 +1545,298 @@ pub fn impact(key: &str) -> pengvin_gui::GraphicsImpact {
         .unwrap_or_default()
 }
 
+type Pixels = pengvin_gui::slint::SharedPixelBuffer<pengvin_gui::slint::Rgb8Pixel>;
+
+/// The decoded pictures of the setting the pointer was on last, by their value.
+static DECODED: Mutex<(String, Vec<(&str, Pixels)>)> = Mutex::new((String::new(), Vec::new()));
+
+fn pixels(key: &str, picture: &graphics_ui::pictures::Picture) -> Pixels {
+    let kept = |decoded: &(String, Vec<(&str, Pixels)>)| {
+        decoded.1.iter().find(|(value, _)| decoded.0 == key && *value == picture.value).map(|(_, pixels)| pixels.clone())
+    };
+    if let Some(pixels) = kept(&DECODED.lock().unwrap_or_else(PoisonError::into_inner)) {
+        return pixels;
+    }
+    let rgb = graphics_ui::pictures::decoded(picture).into_rgb8();
+    let pixels = Pixels::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height());
+    let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
+    if decoded.0 == key && kept(&decoded).is_none() {
+        decoded.1.push((picture.value, pixels.clone()));
+    }
+    pixels
+}
+
+/// Decodes a setting's pictures away from the window's thread, so moving along its values doesn't wait for them.
+pub fn prepare_pictures(key: &str) {
+    {
+        let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
+        if decoded.0 == key {
+            return;
+        }
+        *decoded = (key.to_owned(), Vec::new());
+    }
+    let key = key.to_owned();
+    std::thread::spawn(move || {
+        for picture in graphics_ui::pictures::of(&key) {
+            pixels(&key, picture);
+        }
+    });
+}
+
+/// The picture of a setting at `value`, which is written as the launcher shows it.
+pub fn picture(key: &str, value: &str) -> pengvin_gui::GraphicsPicture {
+    let Some(picture) = graphics_ui::pictures::at(key, value) else { return Default::default() };
+    pengvin_gui::GraphicsPicture {
+        value: s(picture.value),
+        source: s(picture.source),
+        picture: pengvin_gui::slint::Image::from_rgb8(pixels(key, picture)),
+    }
+}
+
+/// What the steps of a slider read as: fractions as percentages, anything else as its number.
+fn step_labels(min: f64, max: f64, step: f64) -> Vec<String> {
+    let count = ((max - min) / step).round() as u32;
+    (0..=count)
+        .map(|index| min + f64::from(index) * step)
+        .map(|at| match step {
+            _ if step < 1.0 && max <= 2.0 => format!("{:.0}%", at * 100.0),
+            _ if step < 0.1 => format!("{at:.2}"),
+            _ if step < 1.0 => format!("{at:.1}"),
+            _ => format!("{at:.0}"),
+        })
+        .collect()
+}
+
+/// The most buttons under one setting, and the most lines of them.
+const BUTTONS: usize = 12;
+const BUTTON_LINES: usize = 4;
+
+/// The width of the buttons under a setting, in logical pixels.
+const BUTTONS_WIDTH: usize = 340;
+
+/// How much narrower each setting they sit under leaves them.
+const INDENT: usize = 24;
+
+/// The buttons for labels of these many characters, in as few lines as leave every label its room, or None when that
+/// takes too many. Lines of the same count share their width evenly, so the buttons stand under one another; otherwise
+/// each button is as wide as its label needs and all of a line grow by the same to fill it.
+fn button_cells(lengths: &[usize], room: usize) -> Option<Vec<ButtonCell>> {
+    let needs: Vec<usize> = lengths.iter().map(|length| length * 7 + 18).collect();
+    let place = |line: usize, x: f32, width: f32| ButtonCell { line: line as i32, x, width };
+    if needs.len() > BUTTONS {
+        return None;
+    }
+    for lines in 1..=BUTTON_LINES.min(needs.len()) {
+        let per_line = needs.len() / lines;
+        if needs.len().is_multiple_of(lines) && needs.iter().all(|need| need * per_line <= room) {
+            let share = 1.0 / per_line as f32;
+            return Some((0..needs.len()).map(|at| place(at / per_line, (at % per_line) as f32 * share, share)).collect());
+        }
+        // The narrowest width at which the labels, taken in their order, need no more lines than these.
+        let count = |width: usize| {
+            let mut used = 0;
+            1 + needs.iter().filter(|need| {
+                let full = used + **need > width;
+                used = if full { **need } else { used + **need };
+                full
+            }).count()
+        };
+        let widest = needs.iter().copied().max().unwrap_or(0);
+        let Some(width) = (widest..=room).find(|width| count(*width) <= lines) else { continue };
+        let mut split: Vec<Vec<usize>> = vec![Vec::new()];
+        for &need in &needs {
+            if split.last().is_some_and(|line| !line.is_empty() && line.iter().sum::<usize>() + need > width) {
+                split.push(Vec::new());
+            }
+            split.last_mut().expect("a line").push(need);
+        }
+        let mut cells = Vec::with_capacity(needs.len());
+        for (at, line) in split.iter().enumerate() {
+            let spare = (room - line.iter().sum::<usize>()) as f32 / line.len() as f32;
+            let mut x = 0.0;
+            for &need in line {
+                let width = (need as f32 + spare) / room as f32;
+                cells.push(place(at, x, width));
+                x += width;
+            }
+        }
+        return Some(cells);
+    }
+    None
+}
+
+/// How a choice is shown: ordered values on a slider, the others as buttons with these places, and what is too much for
+/// those as a list. An `open` choice also takes a typed value, which its last button asks for.
+fn choice_style(key: &str, labels: &[&str], open: bool) -> (ChoiceStyle, Vec<ButtonCell>) {
+    let first = |label: &str| label.split(" (").next().unwrap_or_default().trim_end_matches(graphics_ui::INHERITED_MARK).to_owned();
+    let number = |label: &&str| first(label).trim_end_matches(['%', '°', '×']).parse::<f64>().is_ok();
+    if labels.len() < 2 {
+        return (ChoiceStyle::List, Vec::new());
+    }
+    if key == shared::OUTPUT {
+        return (ChoiceStyle::Rising, Vec::new());
+    }
+    if !open {
+        if matches!(key, shared::UPSCALER_QUALITY | "display.texture_detail" | "display.small_objects") {
+            return (ChoiceStyle::Falling, Vec::new());
+        }
+        if key == shared::FRAME_INTERVAL {
+            return (ChoiceStyle::Rising, Vec::new());
+        }
+        // The first can be "Title Default".
+        if labels.len() > 3 && (labels[1..].iter().all(number) || first(labels[0]) == said("Low", &[])) {
+            return (ChoiceStyle::Rising, Vec::new());
+        }
+    }
+    let lengths: Vec<usize> = labels.iter().map(|label| said(label, &[]).chars().count()).collect();
+    let row = layout::find(key).map(|(row, _)| row);
+    let room = BUTTONS_WIDTH - INDENT * row.map_or(0, |row| usize::from(row.depth));
+    // What no picture can show has no need for every choice in sight, only for little room.
+    let unseen = row.is_some_and(|row| {
+        matches!(row.group, "General" | "Performance" | "PengVIn") || matches!(row.section, "Behavior" | "VSync and Latency")
+    }) || matches!(key, "display.monitor" | shared::ASPECT_RATIO);
+    let unseen = unseen && !graphics_ui::pictures::has(key);
+    button_cells(&lengths, room)
+        .filter(|cells| !unseen || cells.iter().all(|cell| cell.line == 0))
+        .map_or((ChoiceStyle::List, Vec::new()), |cells| (ChoiceStyle::Buttons, cells))
+}
+
+/// Shows the choices of `item` as they stand now. A typed value stands on the button that asks for one.
+pub fn restyle(item: &mut SettingItem) {
+    let mut labels: Vec<SharedString> = item.choices.iter().collect();
+    let typed = item.open && item.chosen < 0 && !item.text.is_empty();
+    if typed && let Some(last) = labels.last_mut() {
+        *last = item.shown.clone();
+    }
+    let (style, cells) = choice_style(&item.key, &labels.iter().map(SharedString::as_str).collect::<Vec<_>>(), item.open);
+    if typed && style == ChoiceStyle::Buttons {
+        item.chosen = labels.len() as i32 - 1;
+        item.choices = model(labels);
+    }
+    (item.style, item.cells) = (style, model(cells));
+}
+
+/// The numbers that a slider's setting takes between its notches, as they are typed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    low: f64,
+    high: f64,
+    /// How much larger the typed number is than the one the config holds.
+    scale: f64,
+    unit: &'static str,
+    whole: bool,
+}
+
+impl Range {
+    fn percent(low: f64, high: f64) -> Self {
+        Self { low: low * 100.0, high: high * 100.0, scale: 100.0, unit: "%", whole: false }
+    }
+
+    fn plain(number: f64) -> String {
+        ((number * 100.0).round() / 100.0).to_string()
+    }
+
+    fn shown(&self, value: f64) -> String {
+        match self.unit {
+            // The config holds how long a frame lasts.
+            "FPS" => shared::fps(value),
+            _ => Self::plain(value * self.scale),
+        }
+    }
+
+    fn said(&self) -> String {
+        if self.unit == "FPS" {
+            return said(en("1 to 1000, or 0 for no limit"), &[]);
+        }
+        said(en("{low} to {high}"), &[("low", &Self::plain(self.low)), ("high", &Self::plain(self.high))])
+    }
+
+    /// The value for a typed number, or None when it is none or outside the range.
+    pub fn read(&self, raw: &str) -> Option<toml::Value> {
+        let raw = raw.trim().trim_end_matches(self.unit).trim().replace(',', ".");
+        if self.unit == "FPS" {
+            return frame_interval(&raw).ok();
+        }
+        let number = raw.parse::<f64>().ok().filter(|number| (self.low - 1e-6..=self.high + 1e-6).contains(number))?;
+        if self.whole {
+            return Some(toml::Value::Integer(number.round() as i64));
+        }
+        Some(toml::Value::Float((number / self.scale * 1e4).round() / 1e4))
+    }
+}
+
+/// None for a setting that takes only its choices.
+pub fn range(key: &str) -> Option<Range> {
+    static SLIDERS: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+    match key {
+        shared::FRAME_INTERVAL => return Some(Range { low: 0.0, high: 1000.0, scale: 1.0, unit: "FPS", whole: false }),
+        shared::PERF_HUD_ALPHA => return Some(Range::percent(0.1, 1.0)),
+        shared::PERF_HUD_BACKGROUND => return Some(Range::percent(0.0, 1.0)),
+        shared::PERF_HUD_SCALE => return Some(Range::percent(0.5, 2.0)),
+        shared::MOUSE_SENSITIVITY | shared::AIM_SENSITIVITY => return Some(Range::percent(0.05, 10.0)),
+        shared::UPSCALER_QUALITY => return Some(Range { low: 33.0, high: 100.0, scale: 1.0, unit: "%", whole: true }),
+        _ => {}
+    }
+    if let Some((low, high)) = graphics_ui::counts(key) {
+        return Some(Range { low, high, scale: 1.0, unit: "", whole: true });
+    }
+    if let Some((low, high)) = graphics_ui::ends(key) {
+        return Some(match graphics_ui::PERCENT.contains(&key) {
+            true => Range::percent(low, high),
+            false => Range { low, high, scale: 1.0, unit: "", whole: false },
+        });
+    }
+    let entry = SLIDERS.get_or_init(settings::defaults).iter().find(|entry| entry.key == key)?;
+    let Shape::Slider { min, max, step } = entry.shape else { return None };
+    if step < 1.0 && max <= 2.0 {
+        return Some(Range::percent(min, max));
+    }
+    if key.starts_with("display.fov_") {
+        return Some(Range { low: min, high: max, scale: 1.0, unit: "°", whole: true });
+    }
+    if step >= 1.0 && !entry.value.as_ref().is_some_and(toml::Value::is_float) {
+        return Some(Range { low: min, high: max, scale: 1.0, unit: "", whole: true });
+    }
+    Some(Range { low: min, high: max, scale: 1.0, unit: if key == "display.window_glass_distance" { "m" } else { "" }, whole: false })
+}
+
+/// Whether the value is one of the listed ones, so the field for a typed one starts empty.
+fn chosen_name(entry: &Entry) -> bool {
+    entry.value.as_ref().is_some_and(|value| place_of(entry, value) >= 0)
+}
+
 pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
     let text = if entry.key == shared::FRAME_INTERVAL {
         entry.value.as_ref().and_then(toml::Value::as_float).map(shared::fps).unwrap_or_default()
+    } else if entry.key == shared::ASPECT_RATIO && chosen_name(entry) {
+        String::new()
     } else {
         entry.value.as_ref().map(plain).unwrap_or_default()
     };
+    let size = matches!(entry.key.as_str(), "run.shader_cache" | "run.keep_free" | "run.compile_keep_free" | "run.swap_max")
+        .then(|| entry.value.clone()?.try_into::<settings::Memory>().ok())
+        .flatten();
+    let number = entry.value.as_ref().and_then(|value| value.as_float().or_else(|| value.as_integer().map(|n| n as f64)));
+    let number = size.map(|size| size.mib() as f64).or(number);
+    let quality = (entry.key == shared::UPSCALER_QUALITY).then(|| entry.value.clone()?.try_into::<Fsr4Preset>().ok()).flatten();
+    let number = quality.map(|quality| f64::from(quality.percent())).or(number);
+    let range = range(&entry.key);
+    let mut between = -1.0;
+    let mut style = (ChoiceStyle::List, Vec::new());
     let (kind, choices, chosen, open) = match &entry.shape {
         Shape::Switch => (SettingKind::Toggle, Vec::new(), -1, false),
+        Shape::Text if size.is_some() => (SettingKind::Size, Vec::new(), -1, false),
         Shape::Text => (SettingKind::Text, Vec::new(), -1, false),
         Shape::Path => (SettingKind::Path, Vec::new(), -1, false),
-        Shape::Slider { .. } => (SettingKind::Slider, Vec::new(), -1, false),
+        Shape::Slider { min, step, .. } => {
+            style = (ChoiceStyle::Rising, Vec::new());
+            let place = number.map(|number| (number - min) / step);
+            let index = place.filter(|index| (index - index.round()).abs() < 1e-3);
+            if let (Some(place), None) = (place, index) {
+                between = place.max(0.0) as f32;
+            }
+            (SettingKind::Slider, Vec::new(), index.map_or(-1, |index| index.round() as i32), false)
+        }
         Shape::Choice { options, open } => {
             let unset = unset_choice(&entry.key);
             let chosen = match &entry.value {
@@ -1190,15 +1847,21 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
                     .map(|index| index + usize::from(unset.is_some())),
                 None => None,
             };
-            let labels = unset.into_iter().chain(options.iter().map(|option| option.label.as_ref())).collect();
+            let labels: Vec<&str> = unset.into_iter().chain(options.iter().map(|option| option.label.as_ref())).collect();
+            style = choice_style(&entry.key, &labels, *open);
             (SettingKind::Choice, labels, chosen.map_or(-1, |index| index as i32), *open)
         }
+    };
+    let steps = match entry.shape {
+        Shape::Slider { min, max, step } => Some(step_labels(min, max, step)),
+        _ => None,
     };
     let (low, high, step) = match entry.shape {
         Shape::Slider { min, max, step } => (min, max, step),
         _ => (0.0, 0.0, 0.0),
     };
-    let number = entry.value.as_ref().and_then(|value| value.as_float().or_else(|| value.as_integer().map(|n| n as f64)));
+    let typed_size = (entry.key == shared::OUTPUT).then(|| entry.value.as_ref().map(plain).unwrap_or_default());
+    let typed_color = (entry.key == shared::LIGHT_BAR_COLOR).then(|| entry.value.as_ref().map(plain).filter(|text| text.starts_with('#')).unwrap_or_default());
     SettingItem {
         key: s(&entry.key),
         section: s(section),
@@ -1207,6 +1870,9 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         help: s(entry.help),
         problem: s(""),
         kind,
+        style: style.0,
+        cells: model(style.1),
+        inherited: -1,
         on: entry.value == Some(toml::Value::Boolean(true)),
         number: number.unwrap_or(low) as f32,
         low: low as f32,
@@ -1216,10 +1882,11 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         placeholder: s(match entry.key.as_str() {
             shared::FRAME_INTERVAL => "0",
             shared::OUTPUT => "2560x1440",
+            shared::ASPECT_RATIO => "24:10",
             "discord.custom_icon" | "discord.custom_small_icon" => "https://...",
             _ => en("Unset"),
         }),
-        choices: strings(choices),
+        choices: steps.map_or_else(|| strings(choices), strings),
         chosen,
         shown: s(label(entry)),
         open,
@@ -1227,11 +1894,28 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         // Until the snapshot says otherwise: a set key offers a reset.
         resettable: entry.source == *own,
         unavailable: false,
+        needs: s(""),
+        fix: s(""),
+        depth: 0,
+        folds: 0,
+        holds: s(""),
+        unfolded: false,
         warn: false,
+        note: s(""),
+        suggested: -1,
+        between,
+        range: s(match (&typed_size, &typed_color) {
+            (Some(_), _) => said(en("Width x height, e.g. 2560x1440"), &[]),
+            (_, Some(_)) => said(en("Color code, e.g. #ff8800"), &[]),
+            _ => range.as_ref().map(Range::said).unwrap_or_default(),
+        }),
+        exact: s(typed_size.or(typed_color).unwrap_or_else(|| range.as_ref().zip(number).map(|(range, number)| range.shown(number)).unwrap_or_default())),
+        unit: s(range.map(|range| range.unit).unwrap_or_default()),
+        led_by: s(if settings::POPULATION_PARTS.contains(&entry.key.as_str()) { shared::POPULATION } else { "" }),
     }
 }
 
-/// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what aborted.
+/// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what is wrong with it.
 pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     let entry = &row.entry;
     if graphics_ui::next_launch(&entry.key) {
@@ -1243,8 +1927,9 @@ pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     if !note.is_empty() {
         item.help = s(format!("{}\n{note}", say(&entry.help, &[])));
     }
-    item.problem = s(graphics_ui::warning(&entry.key, entry.value.as_ref()).unwrap_or_default());
-    if entry.shape == Shape::Text && !graphics_ui::PERCENT.contains(&entry.key.as_str()) {
+    // The value says itself that it is experimental.
+    item.problem = s(row.problem().filter(|problem| *problem != graphics_ui::EXPERIMENTAL).unwrap_or_default());
+    if entry.shape == Shape::Text && graphics_ui::offered(entry).is_empty() {
         // An unset number stays empty, so its placeholder names the value it takes.
         let own = entry.value.as_ref().filter(|_| row.here);
         item.text = s(own.map(|value| graphics_ui::label(entry, value)).unwrap_or_default());
@@ -1256,6 +1941,13 @@ pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     item.chosen = chosen as i32;
     item.shown = s(&picks[chosen].label);
     item.choices = strings(picks.iter().map(|pick| &pick.label));
+    let inherited = row.inherited();
+    let same = picks.iter().position(|pick| pick.value.as_ref() == Some(&inherited)).filter(|_| picks[0].value.is_none());
+    // The preset's value then shows at its own place, rather than once more ahead of the others.
+    let labels: Vec<&str> = picks.iter().skip(usize::from(same.is_some())).map(|pick| pick.label.as_ref()).collect();
+    let (style, cells) = choice_style(&entry.key, &labels, false);
+    (item.style, item.cells) = (style, model(cells));
+    item.inherited = same.filter(|_| item.style != ChoiceStyle::List).map_or(-1, |index| index as i32);
 }
 
 pub fn settings_place(snapshot: &Snapshot) -> String {
@@ -1308,7 +2000,7 @@ pub fn step(status: &Status) -> StepItem {
 }
 
 /// A running step's text as `fetched` writes it, `Downloading Mesa · 45% · 23.40 MiB · 390.00 KiB/s`: the words
-/// for under its title, and its size and speed for beside its ring. The percent is the ring's.
+/// for under its title, and its size and speed. The percent comes from the step's progress.
 pub fn step_job(job: &str) -> (String, String, String) {
     let mut parts = job.split(" · ");
     let words = parts.next().unwrap_or_default().to_owned();
@@ -1363,11 +2055,17 @@ pub fn running() -> String {
 }
 
 pub fn log_item(file: &logs::File) -> LogItem {
+    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+    // "20261230-151042-62512" and ".kernel.log"; a name without a type has no tail.
+    let (stem, tail) = name.find('.').filter(|&at| at > 0).map_or((&name[..], ""), |at| name.split_at(at));
     LogItem {
-        name: s(file.path.file_name().unwrap_or_default().to_string_lossy()),
+        stem: s(stem),
+        tail: s(tail),
+        name: s(&name),
         path: s(file.path.to_string_lossy()),
         when: s(format!("{} · {}", ago(file.modified), bytes(file.size))),
         live: false,
+        large: file.size > logs::COPIED,
     }
 }
 
@@ -1377,5 +2075,8 @@ pub fn live_item() -> LogItem {
         path: s(""),
         when: s(en("running")),
         live: true,
+        large: false,
+        stem: s(""),
+        tail: s(""),
     }
 }

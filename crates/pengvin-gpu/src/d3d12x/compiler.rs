@@ -20,6 +20,8 @@ struct Queues {
     soon: VecDeque<Job>,
     following: VecDeque<Job>,
     specializations: VecDeque<Job>,
+    joins: VecDeque<Job>,
+    open_joins: usize,
     specializing: usize,
     specialization_limit: usize,
     joining: usize,
@@ -39,6 +41,7 @@ impl Queues {
             && self.soon.is_empty()
             && self.following.is_empty()
             && self.specializations.is_empty()
+            && self.joins.is_empty()
     }
 
     fn take(&mut self, place: Place) -> Option<(Job, Lane)> {
@@ -78,12 +81,22 @@ impl Queues {
             self.scanning += 1;
             return Some((job, Lane::Scan));
         }
-        if self.specializing >= self.specialization_limit {
+        if self.specializing < self.specialization_limit
+            && let Some(job) = self.specializations.pop_front()
+        {
+            self.specializing += 1;
+            return Some((job, Lane::Specialize));
+        }
+        if self.joining >= soon_workers() || !self.soon.is_empty() {
             return None;
         }
-        let job = self.specializations.pop_front()?;
-        self.specializing += 1;
-        Some((job, Lane::Specialize))
+        let job = self.joins.pop_front()?;
+        self.joining += 1;
+        Some((job, Lane::Join))
+    }
+
+    fn background(&self) -> usize {
+        self.later.len() + self.scans.len() + self.soon.len() + self.following.len() + self.specializations.len() + self.joins.len()
     }
 }
 
@@ -195,12 +208,29 @@ impl Tally {
 
 static TALLY: Tally = Tally::new();
 
-pub fn building() -> (usize, u64) {
-    let left = POOL.get().map_or(0, |pool| {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Building {
+    /// Jobs that run or wait, without `joins`.
+    pub left: usize,
+    /// Jobs that read ray hit programs or join them. The picture is complete without them.
+    pub joins: usize,
+    /// Joins that gave the title another shader, since the start.
+    pub joined: u64,
+    pub built: u64,
+}
+
+static JOINED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn joined_hits() {
+    JOINED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn building() -> Building {
+    let (left, joins) = POOL.get().map_or((0, 0), |pool| {
         let q = lock(pool);
-        q.running + q.urgent.len() + q.first.len() + q.later.len() + q.scans.len() + q.soon.len() + q.following.len() + q.specializations.len()
+        (q.running + q.urgent.len() + q.first.len() + q.background() - q.open_joins, q.open_joins)
     });
-    (left, TALLY.built_total.load(Ordering::Relaxed))
+    Building { left, joins, joined: JOINED.load(Ordering::Relaxed), built: TALLY.built_total.load(Ordering::Relaxed) }
 }
 
 pub fn compiled() -> u64 {
@@ -250,7 +280,7 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.later.len() + q.scans.len() + q.soon.len() + q.following.len() + q.specializations.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.background()];
     }
     w
 }
@@ -343,15 +373,30 @@ pub(super) fn working_ahead() -> bool {
     on_worker() && STAGE.with_borrow(|stage| stage.as_ref().is_some_and(|priority| !priority.urgent()))
 }
 
+/// Asked once: every answer reads the files of each control group the process is in, and draws ask for it.
 pub(crate) fn host_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 static BESIDE: AtomicBool = AtomicBool::new(false);
+static YIELD_CPU: AtomicBool = AtomicBool::new(false);
+static PASS_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn beside() {
     BESIDE.store(true, Ordering::Relaxed);
     let _ = pengvin_linux::thread::fall_behind();
+}
+
+/// Lowers scheduling priority for foreground shader preparation without pinning to non-title cores
+/// or enabling in-game background RAM throttling (`BESIDE`).
+pub(crate) fn yield_cpu() {
+    YIELD_CPU.store(true, Ordering::Relaxed);
+    fall_behind("shader preparation");
+}
+
+pub(crate) fn set_pass_threads(n: usize) {
+    PASS_THREADS.store(n.max(1), Ordering::Relaxed);
 }
 
 pub(crate) fn is_beside() -> bool {
@@ -359,7 +404,14 @@ pub(crate) fn is_beside() -> bool {
 }
 
 pub(crate) fn pass_threads() -> usize {
-    if is_beside() { workers() } else { host_threads() }
+    if is_beside() {
+        workers()
+    } else {
+        match PASS_THREADS.load(Ordering::Relaxed) {
+            0 => host_threads(),
+            n => n.min(host_threads()),
+        }
+    }
 }
 
 pub(crate) fn wait_for_room() {
@@ -650,21 +702,6 @@ struct ByRss {
 pub(super) struct StagePriority {
     urgent: AtomicBool,
     dependency: Mutex<Option<Weak<Self>>>,
-    maker: Mutex<Maker>,
-}
-
-#[derive(Default)]
-struct Maker {
-    tid: Option<u32>,
-    awaited: Option<pengvin_linux::priority::Awaited>,
-}
-
-impl Maker {
-    fn hurry(&mut self) {
-        if self.awaited.is_none() {
-            self.awaited = self.tid.map(pengvin_linux::priority::await_thread);
-        }
-    }
 }
 
 impl StagePriority {
@@ -676,37 +713,24 @@ impl StagePriority {
         STAGE.with_borrow(Clone::clone).unwrap_or_else(|| Arc::new(Self {
             urgent: AtomicBool::new(Self::on_title()),
             dependency: Mutex::new(None),
-            maker: Mutex::default(),
         }))
-    }
-
-    fn maker(&self) -> MutexGuard<'_, Maker> {
-        self.maker.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn behind() -> Arc<Self> {
         Arc::new(Self {
             urgent: AtomicBool::new(false),
             dependency: Mutex::new(None),
-            maker: Mutex::default(),
         })
     }
 
     pub(super) fn make<T>(self: Arc<Self>, make: impl FnOnce() -> T) -> T {
-        struct Restore(Option<Arc<StagePriority>>, Arc<StagePriority>, Maker);
+        struct Restore(Option<Arc<StagePriority>>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                *self.1.maker() = std::mem::take(&mut self.2);
                 STAGE.set(self.0.take());
             }
         }
-        let mut maker = self.maker();
-        let before = std::mem::replace(&mut *maker, Maker { tid: Some(pengvin_linux::thread::tid()), awaited: None });
-        if self.urgent() {
-            maker.hurry();
-        }
-        drop(maker);
-        let _restore = Restore(STAGE.replace(Some(Arc::clone(&self))), self, before);
+        let _restore = Restore(STAGE.replace(Some(self)));
         make()
     }
 
@@ -718,7 +742,6 @@ impl StagePriority {
         if self.urgent.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.maker().hurry();
         let dependency = self.dependency.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(producer) = dependency.and_then(|task| task.upgrade()) {
             producer.promote();
@@ -1188,6 +1211,9 @@ fn lock(p: &Pool) -> MutexGuard<'_, Queues> {
 /// title's threads leave. Full width (the title waits on the pool) keeps both.
 fn beside_the_title() {
     if FULL_WIDTH.load(Ordering::Relaxed) {
+        if YIELD_CPU.load(Ordering::Relaxed) {
+            fall_behind("a pipeline compile worker");
+        }
         return;
     }
     crate::topology::pin_background_worker();
@@ -1324,6 +1350,10 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
         Lane::Ahead => q.making_ahead -= 1,
         Lane::Scan => q.scanning -= 1,
         Lane::Soon => q.joining -= 1,
+        Lane::Join => {
+            q.joining -= 1;
+            q.open_joins -= 1;
+        }
         Lane::Specialize | Lane::Follow => q.specializing -= 1,
         _ => {}
     }
@@ -1359,6 +1389,11 @@ pub(super) fn soon_workers() -> usize {
 
 pub(super) fn specialize_soon(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Soon);
+}
+
+/// Reading a ray hit program takes seconds, joining some up to a minute, so it starts when a worker finds nothing else to do.
+pub(super) fn join_hits(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Join);
 }
 
 pub(super) fn follow(job: impl FnOnce() + Send + 'static) {
@@ -1422,6 +1457,7 @@ enum Lane {
     Scan,
     Follow,
     Soon,
+    Join,
     Specialize,
 }
 
@@ -1461,9 +1497,10 @@ fn push(job: Job, lane: Lane) {
             }
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
-            Lane::Soon => {
-                q.soon.push_back(job);
-                if q.joining + q.soon.len() > soon_workers() {
+            Lane::Soon | Lane::Join => {
+                q.open_joins += usize::from(matches!(lane, Lane::Join));
+                if matches!(lane, Lane::Join) { &mut q.joins } else { &mut q.soon }.push_back(job);
+                if q.joining + q.soon.len() + q.joins.len() > soon_workers() {
                     return;
                 }
             }

@@ -1,0 +1,463 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
+
+// CS_GeneratePrecisionVolume (479c11b0): how finely the fog march has to step in every cell of the view volume, and for
+// each pixel the nearest distance at which cloud, mist, haze and water begin. An invocation does four cells in depth.
+// The local volumes are looked at in ten places along a cell. Most of these fall in the same depth slice of the
+// volume lists, so places of one slice go together: the lists are read once for them, and so is each volume.
+layout(local_size_x = 32) in;
+// As the translated program has it: halves too small for the normal form stay, and what is not a number stays so.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+
+layout(push_constant, std430) uniform Root {
+    uint sgpr[64];
+} root;
+
+#include "fog_rows.glsl"
+
+#define real precise float
+#define real2 precise vec2
+#define real3 precise vec3
+
+layout(constant_id = 0) const uint LINEAR_REPEAT = 0u;
+layout(constant_id = 1) const uint COLUMN_BORDER = 0u;
+layout(constant_id = 2) const uint TRILINEAR_BORDER = 0u;
+layout(constant_id = 3) const uint TRILINEAR_REPEAT = 0u;
+layout(constant_id = 4) const uint POINT_CLAMP = 0u;
+
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 3) uniform texture2D planes[];
+layout(set = 0, binding = 4) uniform texture3D volumes[];
+layout(set = 0, binding = 13) uniform utexture3D volumesU[];
+layout(set = 0, binding = 31) uniform writeonly image3D froxels[];
+layout(set = 0, binding = 51, r32ui) uniform uimage2D atomicU[];
+
+struct Layer {
+    vec4 low, high, ramp, first, second, spare, self;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Air {
+    layout(offset = 0x1f0) vec2 above;
+    layout(offset = 0x210) vec2 waterScale;
+    layout(offset = 0x220) vec2 waterShift;
+    layout(offset = 0x320) vec4 hazeScatter;
+    layout(offset = 0x3e0) vec4 cloudShell;
+    layout(offset = 0x3f0) float cloudMap;
+    layout(offset = 0x41c) float reach;
+    layout(offset = 0x420) vec4 hazeLow;
+    layout(offset = 0x430) vec4 hazeHigh;
+    layout(offset = 0x7b0) vec4 coarseShift;
+    layout(offset = 0x7c0) vec4 middleShift;
+    layout(offset = 0x7f0) vec4 waveShift;
+    layout(offset = 0x83c) float mistBase;
+    layout(offset = 0x848) vec2 mistLean;
+    layout(offset = 0x918) float radius;
+    layout(offset = 0x950) vec4 erosion;
+    layout(offset = 0x960) vec2 noiseScale;
+    layout(offset = 0x9bc) float growth;
+    layout(offset = 0x9c0) vec2 texel;
+    layout(offset = 0x9c8) float slice;
+    layout(offset = 0x9d0) float depth;
+    layout(offset = 0x9d4) uint parts;
+    layout(offset = 0x9e0) vec4 gain;
+    layout(offset = 0x9f0) vec4 most;
+    layout(offset = 0xa40) vec2 warp;
+    layout(offset = 0xa58) float waveScale;
+    layout(offset = 0xa7c) float waterSoft;
+    layout(offset = 0xa9c) float mistAmount;
+    layout(offset = 0xab0) vec2 mistEdge;
+    layout(offset = 0xba0) Layer layer0;
+    layout(offset = 0xc10) Layer layer1;
+    layout(offset = 0xc80) Layer layer2;
+    layout(offset = 0xcf0) Layer layer3;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Camera {
+    layout(offset = 0x10) vec4 rayA;
+    layout(offset = 0x20) vec4 rayB;
+    layout(offset = 0x30) vec2 rayC;
+    layout(offset = 0x44) float columns;
+    layout(offset = 0x48) float rows;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer View {
+    layout(offset = 0x90) vec4 mapScale;
+    layout(offset = 0xa0) vec2 mapShift;
+    layout(offset = 0x258) vec2 center;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Eye {
+    layout(offset = 0xc0) vec4 position;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lists {
+    layout(offset = 0x510) uvec4 size;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Cells {
+    layout(offset = 0x08) vec2 size;
+    layout(offset = 0x10) vec2 range;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Volume {
+    vec3 center;
+    uint shape;
+    layout(offset = 0x1c) uint look;
+    layout(offset = 0x4c) uint amount;
+    layout(offset = 0x50) vec4 axis0;
+    vec4 axis1;
+    vec4 axis2;
+    vec4 bend;
+};
+
+const float FAR = uintBitsToFloat(0x7f7fffffu);
+
+#define PLANE(slot, s, at) textureLod(sampler2D(planes[slot], samplers[s]), at, 0.0)
+#define VOLUME(slot, s, at, lod) textureLod(sampler3D(volumes[slot], samplers[s]), at, lod)
+
+float bits(uint v) { return uintBitsToFloat(v); }
+
+// The slot of a picture for atomics sits in the high half. Positive floats keep their order as whole numbers.
+void nearest(uint table, uint off, ivec2 place, float v) {
+    uvec2 h = imageRow(table, off);
+    uint slot = (h.x & 0xffff0040u) == 0x4e560040u ? bitfieldExtract(h.y, 16, 14) : 0u;
+    if (slot != 0u) imageAtomicMin(atomicU[slot], place, floatBitsToUint(v));
+}
+
+// The pixel and its ends on the screen. They are made again where they are used, which is cheaper than to keep them.
+ivec2 own() {
+    uint lane = gl_LocalInvocationIndex;
+    return ivec2(gl_WorkGroupID.xy * 2u + uvec2(lane & 1u, lane >> 1 & 1u));
+}
+
+vec2 screen(vec2 texel) {
+    real2 uv = texel * (vec2(uvec2(own())) + 0.5);
+    return uv;
+}
+
+vec2 left(vec2 texel) {
+    vec2 at = vec2(uvec2(own()));
+    real2 v = vec2(fma(texel.x * at.x, 2.0, -1.0), 1.0 - at.y * texel.y * 2.0);
+    return v;
+}
+
+vec2 right(vec2 texel) {
+    vec2 at = vec2(uvec2(own()));
+    real2 v = vec2(fma(texel.x, (1.0 + at.x) * 2.0, -1.0), fma(-texel.y, (1.0 + at.y) * 2.0, 1.0));
+    return v;
+}
+
+vec3 ray(vec3 byX, vec3 byY, vec3 base, vec2 place) {
+    real3 v = fma(byX, place.xxx, fma(byY, place.yyy, base));
+    return v;
+}
+
+float cloudLayer(Layer l, vec4 erosion, float height, vec2 even, vec2 odd, float cover) {
+    if (!(0.0 < cover)) return 0.0;
+    real rise = sat(fma(l.ramp.w, height, l.ramp.z));
+    precise vec4 blend = fma(l.high - l.low, vec4(rise), l.low);
+    real2 detail = fma(l.second.xy, odd, l.first.xy * even);
+    real body = fma(detail.x, blend.x, fma(detail.y, blend.y, fma(l.second.w - l.first.w, cover, l.first.w)));
+    real density = nmax(0.0, blend.w * sat(l.ramp.x * cover) * body) * l.self.x;
+    real left = sat(fma(erosion.y, abs(cover - density), erosion.x));
+    real thick = fma(erosion.w - erosion.z, left, erosion.z) * density;
+    return thick;
+}
+
+// How dense a local volume is at a place in its own axes, 0 outside.
+struct Shape {
+    vec3 slope;
+    uint powers;
+    uint look;
+    vec4 bend;
+    float amount;
+};
+
+float inside(Shape s, vec3 local) {
+    float curve = s.bend.z == 0.0 ? bits(0x38d1b717u) : s.bend.z;
+    real lift = fma(-s.bend.z, local.y, fma(s.bend.y, local.z, 1.0));
+    real y = (sqrt(fma(lift, lift, 4.0 * (local.y * curve))) - lift) * (1.0 / (2.0 * curve));
+    real z = local.z * (1.0 / fma(y, s.bend.z, 1.0));
+    real x = local.x * (1.0 / fma(z, s.bend.x, fma(y, s.bend.w, 1.0)));
+    real ball = sqrt(fma(x, x, fma(y, y, z * z)));
+    vec3 edge = (s.look & 4u) != 0u ? abs(vec3(x, y, z)) : vec3(ball);
+    real3 inner = sat(fma(-edge, s.slope, s.slope));
+    inner = sat(exp2(log2(inner) * vec3(unpackHalf2x16(s.powers).yx, unpackHalf2x16(s.look).y)));
+    real v = bits(0x3b808081u) * inner.x * inner.y * inner.z * s.amount;
+    return v;
+}
+
+// Where the words of a depth slice of the volume lists begin, ~0 behind the last one.
+uint sliceOf(float far) { return 1.0 > nmax(0.0, far) ? uint(32.0 * sat(far)) * 6u : ~0u; }
+
+void main() {
+    uint scene = root.sgpr[4], pass = root.sgpr[5];
+    Air air = Air(bufferAt(tableRow(scene, 0xca0u), 0xd60u) & ~15ul);
+    Camera camera = Camera(bufferAt(tableRow(pass, 0x0u), 0x4cu) & ~15ul);
+    View view = View(bufferAt(tableRow(scene, 0x100u), 0x260u) & ~15ul);
+    Eye eyes = Eye(bufferAt(tableRow(pass, 0xe0u), 0xd0u) & ~15ul);
+
+    uint first = (gl_WorkGroupID.z * 8u + (gl_LocalInvocationIndex >> 2)) * 4u;
+    float deepest = texelFetch(planes[sampledSlot(pass, 0x20u)], own(), 0).x;
+
+    vec3 eye = eyes.position.xyz;
+    vec2 center = view.center;
+    float radius = air.radius, growth = air.growth, depth = air.depth, slices = air.slice, map = air.cloudMap;
+    vec2 texel = air.texel;
+    vec4 shell = air.cloudShell;
+    uint parts = air.parts;
+
+    vec3 byX = vec3(camera.rayA.x, camera.rayA.w, camera.rayB.z), byY = vec3(camera.rayA.y, camera.rayB.x, camera.rayB.w);
+    vec3 base = vec3(camera.rayA.z, camera.rayB.y, camera.rayC.x);
+
+    // What the lists of lamps and of volumes need of this pixel.
+    float nearLimit = camera.rayC.y, lampReach = 0.0, lampRate = 0.0;
+    uint lampColumn = 0u, lampSlices = 0u;
+    uvec4 lampSpans = tableRow(scene, 0x60u), lampWords = tableRow(scene, 0x1c0u);
+    uint tiles = sampledSlot(scene, 0x6c0u);
+    if ((parts & 1u) != 0u) {
+        uvec4 size = Lists(bufferAt(tableRow(scene, 0x120u), 0x520u) & ~15ul).size;
+        uvec2 cell = uvec2(vec2(camera.columns, camera.rows) * screen(texel)) / size.z;
+        lampReach = unpackHalf2x16(typedUint(lampSpans, 1024u)).x;
+        lampRate = 1.0 / median(texelFetch(planes[tiles], ivec2(cell), 0).y, nearLimit, lampReach);
+        lampSlices = size.y;
+        lampColumn = size.y * cell.x * size.x + size.y * cell.y;
+    }
+    uvec4 cellRow = tableRow(scene, 0xc80u);
+    uint64_t cellsAt = bufferAt(cellRow, 0x20u) & ~15ul;
+    uint cellBytes = bytesOf(cellRow), lists = sampledSlot(scene, 0x740u, 16383u);
+    vec2 cellSize = vec2(0.0);
+    float sliceNear = 0.0, sliceRate = 0.0;
+    if ((parts & 2u) != 0u) {
+        Cells cells = Cells(cellsAt);
+        cellSize = cells.size;
+        vec2 range = cells.range;
+        sliceNear = range.x;
+        sliceRate = 1.0 / (median(texelFetch(planes[tiles], ivec2(uvec2(cellSize * screen(texel))), 0).y, nearLimit, range.y) - sliceNear);
+    }
+
+    float cloudAt = FAR, mistAt = FAR, hazeAt = FAR, waterAt = FAR;
+    bool seen = false;
+    uvec2 target = storedView(pass, 0x80u);
+    for (uint i = 0u; i < 4u; i++) {
+        uint slice = first + i;
+        float value = 0.0;
+        real number = float(slice);
+        real growNear = exp2(growth * slices * number) - 1.0, growFar = exp2(growth * (slices * (1.0 + number))) - 1.0;
+        real from = depth * growNear;
+        if (deepest >= from) {
+            seen = true;
+            real mid = depth * (exp2(growth * (slices * (0.5 + number))) - 1.0), to = depth * growFar;
+            vec2 uv = screen(texel);
+            real3 p = fma(ray(byX, byY, base, vec2(fma(2.0, uv.x, -1.0), fma(-2.0, uv.y, 1.0))), vec3(mid), -eye);
+            real3 ray00 = ray(byX, byY, base, left(texel)), ray11 = ray(byX, byY, base, right(texel));
+            real3 a = fma(ray00, vec3(from), -eye), b = fma(ray11, vec3(to), -eye);
+            vec4 coarse = air.coarseShift;
+
+            vec2 push = vec2(0.0);
+            vec2 warp = air.warp;
+            real bend = sat(fma(warp.x, mid, warp.y)) * coarse.w;
+            if (0.0 < bend) {
+                real2 wave = (VOLUME(sampledSlot(scene, 0x300u, 32767u), LINEAR_REPEAT, fma(vec3(air.waveScale), p, air.waveShift.xyz), 1.0).xy - 0.5) * bend;
+                push = wave;
+            }
+
+            // The eight corners of the cell: clouds and haze by height. The four of them in x and y: water.
+            vec4 cover = vec4(0.0);
+            float haze = 0.0, water = 0.0;
+            {
+                vec4 hazeLow = air.hazeLow, hazeHigh = air.hazeHigh;
+                vec2 waterScale = air.waterScale, waterShift = air.waterShift;
+                real2 fromX = vec2(a.x, b.x) - center.x, fromY = vec2(a.y, b.y) - center.y, fromZ = vec2(a.z, b.z) + radius;
+                real2 waterU = fma(vec2(waterScale.x), push.x + vec2(a.x, b.x), vec2(waterShift.x));
+                real2 waterV = fma(vec2(-waterScale.y), push.y + vec2(a.y, b.y), vec2(1.0 - waterShift.y));
+                real2 under = -vec2(a.z, b.z) - push.x;
+                real soft = 1.0 / (air.waterSoft + bits(0x33d6bf95u));
+                uint waters = sampledSlot(scene, 0x320u), clouds = sampledSlot(scene, 0x340u, 32767u);
+                [[unroll]] for (int k = 0; k < 4; k++) {
+                    int kx = k & 1, ky = k >> 1;
+                    real flat_ = fma(fromX[kx], fromX[kx], fromY[ky] * fromY[ky]);
+                    vec2 level = PLANE(waters, TRILINEAR_BORDER, vec2(waterU[kx], waterV[ky])).xz;
+                    [[unroll]] for (int kz = 0; kz < 2; kz++) {
+                        real height = sqrt(fma(fromZ[kz], fromZ[kz], flat_)) - radius;
+                        real rise = shell.z * (height - shell.x);
+                        if (1.0 > rise && 0.0 < rise)
+                            cover = max(cover, VOLUME(clouds, COLUMN_BORDER, vec3(fma(vec2(map), vec2(kx == 0 ? a.x : b.x, ky == 0 ? a.y : b.y), vec2(0.5)), rise), 0.0));
+                        real2 left = 1.0 - vec2(sat(hazeLow.y * (height - hazeLow.x)), sat(hazeHigh.y * (height - hazeHigh.x)));
+                        real2 cubed = left * left * left;
+                        real there = fma(hazeHigh.z, cubed.y, hazeLow.z * cubed.x);
+                        haze = nmax(haze, there);
+                        real wet = sat((under[kz] + level.x) * soft) * level.y;
+                        water = nmax(water, wet);
+                    }
+                }
+            }
+
+            real height = sqrt(squareZ(vec3(p.xy - center, p.z + radius))) - radius;
+            real rise = sat(shell.z * (height - shell.x));
+            float cloud = 0.0;
+            if (0.0 < nmax(nmax(cover.x, cover.y), nmax(cover.z, cover.w))) {
+                uint noises = sampledSlot(scene, 0xbc0u, 32767u);
+                vec2 scale = air.noiseScale;
+                vec2 n0 = VOLUME(noises, TRILINEAR_REPEAT, fma(vec3(scale.x), p, coarse.xyz), 0.0).xy;
+                vec2 n1 = VOLUME(noises, TRILINEAR_REPEAT, fma(vec3(scale.y), p, air.middleShift.xyz), 0.0).xy;
+                real2 even = fma(vec2(2.0), vec2(n0.x, n1.x), vec2(-1.0)), odd = fma(vec2(2.0), vec2(n0.y, n1.y), vec2(-1.0));
+                vec4 erosion = air.erosion;
+                cloud = nmax(0.0, cloudLayer(air.layer0, erosion, rise, even, odd, cover.x));
+                cloud = nmax(cloud, cloudLayer(air.layer1, erosion, rise, even, odd, cover.y));
+                cloud = nmax(cloud, cloudLayer(air.layer2, erosion, rise, even, odd, cover.z));
+                cloud = nmax(cloud, cloudLayer(air.layer3, erosion, rise, even, odd, cover.w));
+            }
+
+            real2 lean = fma(air.mistLean, vec2(1.0 - sat(height * (1.0 / shell.x))), p.xy);
+            float patch_ = PLANE(sampledSlot(scene, 0x400u), LINEAR_REPEAT, fma(vec2(map), lean, vec2(0.5))).x;
+            float mist = 0.0;
+            if (patch_ != 0.0) {
+                real thick = air.mistAmount * ((1.0 - sat(20.0 * (rise - (air.mistBase + bits(0xbd4ccccdu))))) * patch_);
+                mist = thick;
+            }
+            if (0.0 < mist) {
+                real2 place = fma(view.mapScale.yz, p.xy, view.mapShift);
+                vec2 edge = air.mistEdge;
+                real inner = sat(4.0 * (0.5 - nmax(abs(place.x - 0.5), abs(place.y - 0.5))));
+                if (0.0 < inner && 0.0 < edge.x) {
+                    real close = 1.0 - sat((p.z - PLANE(sampledSlot(scene, 0xb40u), POINT_CLAMP, place).x) * (1.0 / edge.x));
+                    real more = fma(edge.y, 0.25 * mist * inner * close, mist);
+                    mist = more;
+                }
+            }
+
+            if (0.0 < cloud) cloudAt = nmin(cloudAt, from);
+            if (0.0 < haze) hazeAt = nmin(hazeAt, from);
+            if (0.0 < mist) mistAt = nmin(mistAt, from);
+            if (0.0 < water) waterAt = nmin(waterAt, from);
+
+            vec4 gain = air.gain, most = air.most;
+            if ((parts & 4u) != 0u) value = nmax(0.0, most.y * sat(gain.y * cloud));
+            if ((parts & 32u) != 0u) {
+                vec3 scatter = air.hazeScatter.xyz;
+                real thick = nmax(scatter.x, nmax(scatter.y, scatter.z)) * haze;
+                value = nmax(value, most.w * sat(gain.w * fma(-thick, sat(bits(0x3ba3d70au) * mid), thick)));
+            }
+            if ((parts & 16u) != 0u) value = nmax(value, mist);
+            if ((parts & 8u) != 0u) {
+                vec2 above = air.above;
+                value = nmax(value, most.z * sat(gain.z * (water * (above.y > -(above.x * mid) ? 5.0 : 1.0))));
+            }
+            if ((parts & 1u) != 0u) {
+                uint lamps = typedUint(lampSpans, min(uint(1024.0 * sat(mid * (1.0 / lampReach))), 1023u));
+                uint word = (lamps & 0xffffu) >> 5, last = lamps >> 21;
+                uint row = 13u * (lampColumn + min(lampSlices - 1u, uint(float(lampSlices) * sat(mid * lampRate))));
+                for (; word <= last; word++) {
+                    if (typedUint(lampWords, row + word + 1u) == 0u) continue;
+                    value = sat(sat(bits(0x3ca3d70au) * mid) + value);
+                    break;
+                }
+            }
+
+            if ((parts & 2u) != 0u) {
+                // The words of the lists that hold a volume anywhere along the cell.
+                real along = depth * (growFar - growNear);
+                ivec2 cell = ivec2(uvec2(cellSize * screen(texel)));
+                uint words = 0u, before = ~0u;
+                float t = 0.0;
+                [[dont_unroll]] for (uint k = 0u; k < 10u; k++) {
+                    uint here = sliceOf((fma(t, along, from) - sliceNear) * sliceRate);
+                    if (here != before && here != ~0u) words |= texelFetch(volumesU[lists], ivec3(cell, here + 5u), 0).x;
+                    before = here;
+                    t += bits(0x3dcccccdu);
+                }
+                uint counts = 0u; // met, and lit from bit 16 on
+                real squares = 0.0, cubes = 0.0;
+                uvec4 colors = tableRow(scene, 0xa0u);
+                while (words != 0u) {
+                    uint w = uint(findLSB(words)), metHere = 0u, hitHere = 0u, step_ = 0u;
+                    words &= words - 1u;
+                    t = 0.0;
+                    do {
+                        // The places from this one on that lie in the same slice.
+                        float start = t;
+                        uint here = sliceOf((fma(t, along, from) - sliceNear) * sliceRate), until = step_;
+                        do {
+                            until++;
+                            t += bits(0x3dcccccdu);
+                        } while (until < 10u && sliceOf((fma(t, along, from) - sliceNear) * sliceRate) == here);
+                        uint left = here != ~0u ? texelFetch(volumesU[lists], ivec3(cell, here + w), 0).x : 0u;
+                        metHere |= left;
+                        while (left != 0u) {
+                            uint id = uint(findLSB(left)) + w * 32u, place = 0x20u + id * 0x90u;
+                            left &= left - 1u;
+                            Volume v = Volume(place + 0x90u <= cellBytes ? cellsAt + uint64_t(place) : ZEROES);
+                            vec3 middle_ = v.center, color = typedRgb(colors, id * 2u);
+                            vec4 ax = v.axis0, ay = v.axis1, az = v.axis2;
+                            Shape s;
+                            s.slope = vec3(ax.w, ay.w, az.w);
+                            s.powers = v.shape;
+                            s.look = v.look;
+                            s.bend = v.bend;
+                            s.amount = float(v.amount & 0xffu);
+                            float u = start;
+                            for (uint k = step_; k < until; k++) {
+                                real far = fma(u, along, from);
+                                real2 dx = fma(vec2(ray00.x, ray11.x), vec2(far), -middle_.xx), dy = fma(vec2(ray00.y, ray11.y), vec2(far), -middle_.yy);
+                                real dz = fma(far, ray00.z, -middle_.z);
+                                [[dont_unroll]] for (int c = 0; c < 4; c++) {
+                                    real3 local = fma(vec3(dz), az.xyz, fma(vec3(dy[c >> 1]), ay.xyz, dx[c & 1] * ax.xyz));
+                                    real dense = inside(s, local);
+                                    real3 lit = dense * color;
+                                    real brightest = nmax3(lit.y, lit.z, lit.x);
+                                    real square_ = brightest * brightest;
+                                    cubes = fma(square_, brightest, cubes);
+                                    squares = square_ + squares;
+                                    if (0.0 < brightest) hitHere |= 1u << (id & 31u);
+                                }
+                                u += bits(0x3dcccccdu);
+                            }
+                        }
+                        step_ = until;
+                    } while (step_ < 10u);
+                    counts += uint(bitCount(metHere) | bitCount(hitHere) << 16);
+                }
+                real mean = 0.0 < squares ? float(counts >> 16) * cubes * (1.0 / squares) : 0.0;
+                real share = most.x * sat(nmax(1.0, gain.x * (1.0 / nmax(1.0, float(counts & 0xffffu) - 5.0))) * mean);
+                value = nmax(value, share);
+            }
+        }
+        if (target.x != 0u && target.y == 0u) imageStore(froxels[target.x], ivec3(own(), slice), vec4(value));
+    }
+    if (!seen) return;
+
+    // Without cloud in these cells: where the rays through the corners go into the cloud layer, if they do.
+    bool begins = true;
+    if (cloudAt == FAR) {
+        real3 origin = vec3(-eye.xy - center, radius - eye.z);
+        real away = square(origin);
+        real2 both = vec2(shell.x + radius, shell.y + radius);
+        vec2 low = left(texel), high = right(texel), enter = vec2(FAR), leave = vec2(-FAR);
+        [[unroll]] for (int k = 0; k < 4; k++) {
+            vec3 along = ray(byX, byY, base, vec2((k & 1) == 0 ? low.x : high.x, k < 2 ? low.y : high.y));
+            real quad = square(along), halved = 1.0 / (2.0 * quad);
+            real b = 2.0 * fma(origin.x, along.x, fma(origin.y, along.y, origin.z * along.z));
+            [[unroll]] for (int r = 0; r < 2; r++) {
+                real inner = fma(-(4.0 * quad), fma(-both[r], both[r], away), b * b);
+                if (quad == 0.0 || 0.0 > inner) continue;
+                real root_ = sqrt(inner), in_ = (-b - root_) * halved, out_ = (root_ - b) * halved;
+                if (in_ == -1.0 && out_ == -1.0) continue;
+                enter[r] = nmin(enter[r], in_);
+                leave[r] = nmax(leave[r], out_);
+            }
+        }
+        bool low_ = enter.x < leave.x;
+        float near = low_ ? nmin(enter.x, enter.y) : enter.y, far = low_ ? nmax(enter.x, enter.y) : leave.y;
+        begins = near < far && deepest >= near && air.reach <= nmax(near, far);
+        cloudAt = 0.0 <= near ? near : far;
+    }
+    if (begins) nearest(pass, 0xc0u, own(), cloudAt);
+    if (mistAt < FAR) nearest(pass, 0x60u, own(), mistAt);
+    if (hazeAt < FAR) nearest(pass, 0xa0u, own(), hazeAt);
+    if (waterAt < FAR) nearest(pass, 0x40u, own(), waterAt);
+}

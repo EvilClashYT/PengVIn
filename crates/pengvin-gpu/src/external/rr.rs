@@ -161,9 +161,15 @@ pub(crate) fn wants(role: Role) -> bool {
         Role::Fog(_) => return super::fog::enabled(),
         Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
         Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
+        Role::Light(light) if smooths(light) => return active(role.part()),
         _ => {}
     }
     active(role.part()) && (attached() && on() || role == Role::Reflections && guides::native_enabled())
+}
+
+/// Whether the title filters its own light, and what it has just uncovered is smoothed for it.
+pub(crate) fn smooths(light: Light) -> bool {
+    !light.checkerboard && !(attached() && on()) && !guides::native_enabled() && super::uncovered::wanted()
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -550,6 +556,23 @@ impl Frame {
         ];
         std::array::from_fn(|i| rows[i / 4][i % 4])
     }
+
+    /// What `setup/rr/geometry.glsl` reads in the passes for window glass: the same with where the camera is, two
+    /// numbers of the pass, and where the exposure is.
+    pub(super) fn placed(&self, own: [f32; 2]) -> [u32; 32] {
+        let mut geometry = self.geometry();
+        for (at, place) in [19, 23, 27].into_iter().zip(self.place) {
+            geometry[at] = place;
+        }
+        let mut words = [0; 32];
+        words[..28].copy_from_slice(&geometry.map(f32::to_bits));
+        words[28..].copy_from_slice(&[own[0].to_bits(), own[1].to_bits(), self.exposure as u32, (self.exposure >> 32) as u32]);
+        words
+    }
+
+    pub(super) fn views(&self) -> [VkImageView; 8] {
+        self.inputs
+    }
 }
 
 const _: () = {
@@ -719,7 +742,7 @@ pub(super) struct Inputs {
     pattern: u32,
     pub(super) exposure: u64,
     pub(super) glare: Option<(Arc<NativeImage>, u64)>,
-    /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
+    /// What bringing half size reflections to full size reads and writes besides, or the rough reflections of layered surfaces.
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
     own: Option<Arc<NativeImage>>,
@@ -846,7 +869,7 @@ impl Inputs {
                     other => other?,
                 };
                 pattern = u32::from(light.checkerboard);
-                // The light of both sides of thin cloth and leaves, which the title lights with it instead.
+                // What rough surfaces under a layer of their own reflect, such as wet skin and some cloth. The title adds it to the light.
                 let held = [radiance.desc.width, radiance.desc.height];
                 mask = light.thin.and_then(|_| bound(pass, THIN_MASK)).and_then(|image| super::thin::Mask::of(image, full))
                     .map(|mask| mask.skipping(skipped_tiles(global)));
@@ -856,10 +879,10 @@ impl Inputs {
                         let found = bound(pass, THIN_MASK).map(|image| (image.desc.dxgi_format, image.desc.width, image.desc.height));
                         let held = words::<8>(u64::from(pass) + THIN_MASK * 32);
                         let view = held.as_ref().and_then(release_slots::view_of);
-                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the light in thin surfaces, which is left out");
+                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the rough reflections of layered surfaces, which are left out");
                     });
                 }
-                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
+                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "rough reflections of layered surfaces").ok());
                 enlarged = thin.as_ref().and_then(|thin| Some(([0, thin.typed_storage_view().ok()?], thin.clone())));
                 let thin = thin.unwrap_or_else(|| normal.clone());
                 [radiance, specular, depth.clone(), motion, normal.clone(), base, thin, normal]
@@ -1268,6 +1291,7 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         Role::Waves => return super::water::record(cmd, global, pass),
         Role::Fog(moved) => return super::fog::record(cmd, pass, moved.into()),
         Role::FogRays(_) | Role::FogOver => return false,
+        Role::Light(light) if smooths(light) => return super::uncovered::record(cmd, global, pass),
         _ => {}
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))

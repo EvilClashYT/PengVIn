@@ -43,7 +43,7 @@ fn detail(xid: &record::Xid) -> Option<String> {
     Some(said)
 }
 
-fn driver_line(line: &str) -> Option<&str> {
+pub(super) fn driver_line(line: &str) -> Option<&str> {
     let said = match line.split_once("nouveau ") {
         Some((_, rest)) => rest.split_once(": ")?.1,
         None => line.split_once("NVRM: ")?.1,
@@ -84,17 +84,33 @@ pub(super) fn turned_down(log: &Path) -> Vec<String> {
     let Ok(log) = std::fs::read(log) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&log)
+    let log = String::from_utf8_lossy(&log);
+    let mut notes = Vec::new();
+    if let Some((_, attempt)) = log.rsplit_once("NVK: creating DLSS-G ")
+        && !attempt.contains("NVK: DLSS-G creation returned ")
+        && let Some(start) = attempt.lines().next()
+    {
+        notes.push(format!("Creating DLSS-G {}", crash::reason(start)));
+        if let Some((_, refused)) = attempt.rsplit_once("NVK: RM allocation refused: ")
+            && let Some(request) = refused.lines().next()
+        {
+            notes.push(format!("RM allocation refused: {}", crash::reason(request)));
+        }
+    }
+    let refused = log
         .lines()
         .filter_map(|line| {
+            if let Some((_, said)) = line.split_once("NVK: probe failed: ") {
+                return Some(format!("NVK: {}", crash::reason(said)));
+            }
             let (what, said) = match line.split_once("first refusal at ") {
                 Some((_, said)) => ("refused at", said),
                 None => ("ran out of", line.split_once("NVK: ran out of ")?.1),
             };
             Some(format!("The graphics driver {what} {}", crash::reason(said)))
-        })
-        .take(REFUSALS)
-        .collect()
+        });
+    notes.extend(refused.take(REFUSALS));
+    notes
 }
 
 pub(super) fn oversized(log: &Path) -> Vec<String> {

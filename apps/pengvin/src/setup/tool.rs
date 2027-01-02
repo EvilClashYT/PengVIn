@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -7,13 +8,16 @@ use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
+use anyhow::Context as _;
 use pengvin_core::config::en;
+use pengvin_core::paths;
 
 use crate::run::Event;
 use crate::run::Reporter;
 use crate::run::child::{self, Tracked};
 use crate::run::failure::{Failure, MissingPackages};
 use crate::run::plan::on_path;
+use crate::setup::mesa::NVK_NEEDS;
 
 const TAIL: usize = 30;
 const LLVM_VERSION: char = '*';
@@ -34,6 +38,7 @@ pub struct Need {
 #[derive(Clone, Copy)]
 enum Kind {
     Tool,
+    Rustc,
     Python,
     Module,
     LlvmModule,
@@ -44,6 +49,11 @@ enum Kind {
 pub const fn tool(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Tool, arch, fedora, debian }
 }
+
+/// The oldest Rust that Mesa builds NVK with, which is also the first one with the 2024 edition.
+const RUST_VERSION: (u32, u32) = (1, 85);
+/// The Rust compiler, for steps that run it as [`rust`] says.
+pub const RUSTC: Need = Need { what: "rustc >= 1.85", kind: Kind::Rustc, arch: "rust", fedora: "rust", debian: "rustc" };
 
 pub const fn python(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Python, arch, fedora, debian }
@@ -82,6 +92,7 @@ impl Need {
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
             Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
+            Kind::Rustc => Rust::find().is_some() || std::env::split_paths(&search_path()).any(|dir| dir.join("rustup").is_file()),
             Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
@@ -103,6 +114,82 @@ impl Need {
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
         }
     }
+}
+
+/// `PATH` with Rustup's folder at its end: a launcher started from the application menu often has a `PATH` without it.
+pub(crate) fn search_path() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .unwrap_or_else(|| paths::home().join(".cargo"));
+    let cargo_bin = cargo_home.join("bin");
+    if !dirs.contains(&cargo_bin) {
+        dirs.push(cargo_bin);
+    }
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
+/// The Rust version PengVIn is built with, which its installer sets up without making it Rustup's default.
+pub(crate) fn rust_channel() -> anyhow::Result<String> {
+    let toolchain: toml::Table = toml::from_str(include_str!("../../../../rust-toolchain.toml"))?;
+    toolchain["toolchain"]["channel"].as_str().map(str::to_owned).context("missing Rust toolchain")
+}
+
+/// How a build runs `rustc`.
+pub(super) struct Rust {
+    /// Its folder, if an earlier one in [`search_path`] has a `rustc` that is not the one to run.
+    ahead: Option<PathBuf>,
+    toolchain: Option<String>,
+}
+
+impl Rust {
+    /// The first `rustc` that runs and is new enough. Rustup may have no default toolchain, or an old one: then it is
+    /// told to use PengVIn's, if that is installed.
+    fn find() -> Option<Self> {
+        let path = search_path();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).filter(|dir| dir.join("rustc").is_file()).collect();
+        [None, rust_channel().ok()].into_iter().find_map(|toolchain| {
+            let at = dirs.iter().position(|dir| rustc_fits(&dir.join("rustc"), toolchain.as_deref()))?;
+            Some(Self { ahead: (at != 0).then(|| dirs[at].clone()), toolchain })
+        })
+    }
+
+    pub(super) fn apply(&self, command: &mut Command) {
+        let set = command.get_envs().find(|(name, _)| *name == "PATH").and_then(|(_, path)| path.map(OsString::from));
+        let path = set.unwrap_or_else(search_path);
+        command.env("PATH", std::env::join_paths(self.ahead.iter().cloned().chain(std::env::split_paths(&path))).unwrap_or(path));
+        if let Some(toolchain) = &self.toolchain {
+            command.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+    }
+}
+
+/// Asked outside PengVIn's source, whose own choice of a toolchain does not reach a build elsewhere, and without Rustup
+/// installing one to answer.
+fn rustc_fits(rustc: &Path, toolchain: Option<&str>) -> bool {
+    let mut version = Command::new(rustc);
+    version.arg("--version").env("RUSTUP_AUTO_INSTALL", "0").current_dir("/");
+    if let Some(toolchain) = toolchain {
+        version.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    output(version).is_ok_and(|version| {
+        let mut numbers = version.trim_start_matches("rustc ").split('.').map_while(|part| part.parse::<u32>().ok());
+        numbers.next().zip(numbers.next()) >= Some(RUST_VERSION)
+    })
+}
+
+/// The Rust for a build, from Rustup if PengVIn's version has to be installed first.
+pub(super) fn rust(reporter: &Reporter) -> Result<Rust, Failure> {
+    if let Some(rust) = Rust::find() {
+        return Ok(rust);
+    }
+    let channel = rust_channel().map_err(|why| Failure::Tool(why.to_string()))?;
+    let mut rustup = Command::new("rustup");
+    rustup.env("PATH", search_path()).args(["toolchain", "install", &channel, "--profile", "minimal", "--no-self-update"]);
+    fetched(&mut rustup, &format!("Rust {channel}"), reporter).map_err(Failure::Fetch)?;
+    Rust::find().ok_or_else(|| Failure::Tool(format!("rustc does not run with Rust {channel}")))
 }
 
 fn resolved_library(soname: &str, output: &str) -> bool {
@@ -162,9 +249,11 @@ pub(super) enum Distro {
     Fedora,
     Debian,
     Immutable,
+    Nix,
 }
 
 pub(crate) const IMMUTABLE_DISTROBOX_NOTE: &str = en("Run PengVIn in a Distrobox (install.sh sets one up).");
+const NIX_NOTE: &str = en("NVIDIA cards need PengVIn's nvk package.");
 
 fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
     text.lines()
@@ -181,6 +270,11 @@ fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a s
 
 pub(crate) fn in_container() -> bool {
     Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
+}
+
+/// Whether this build is in the Nix store.
+pub(crate) fn by_nix() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.starts_with("/nix/store"))
 }
 
 pub(crate) fn host() -> PathBuf {
@@ -204,6 +298,11 @@ pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))
 }
 
+/// These name a family with packages, but their system is an image, too.
+fn is_image(os_release: &str) -> bool {
+    os_release_values(os_release, "ID").any(|id| matches!(id, "chimeraos" | "vanilla"))
+}
+
 fn detect_distro(os_release: &str, ostree_booted: bool, contained: bool) -> Option<Distro> {
     if is_immutable_host(os_release, ostree_booted, contained) {
         return Some(Distro::Immutable);
@@ -219,9 +318,40 @@ fn detect_distro(os_release: &str, ostree_booted: bool, contained: bool) -> Opti
 }
 
 fn distro() -> Option<Distro> {
+    if by_nix() {
+        return Some(Distro::Nix);
+    }
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let ostree_booted = Path::new("/run/ostree-booted").exists();
     detect_distro(&text, ostree_booted, in_container())
+}
+
+pub(crate) fn nvidia_firmware_package() -> &'static str {
+    let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
+    match os_release_values(&text, "ID").next() {
+        Some("debian") => "firmware-nvidia-graphics",
+        Some("ubuntu" | "pop" | "linuxmint") => "linux-firmware",
+        _ => match detect_distro(&text, false, true) {
+            Some(Distro::Arch) => "linux-firmware-nvidia",
+            Some(Distro::Fedora) => "nvidia-gpu-firmware",
+            _ => "your distribution’s NVIDIA firmware package",
+        },
+    }
+}
+
+/// The command that installs the distribution's own NVK, for the desktop. Arch only supports installing together with an
+/// update: a newer Mesa on older libraries does not load.
+pub(crate) fn desktop_nvk_command() -> Option<&'static str> {
+    let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
+    if is_image(&text) {
+        return None;
+    }
+    match detect_distro(&text, host().join("run/ostree-booted").exists(), false)? {
+        Distro::Arch => Some("sudo pacman -Syu vulkan-nouveau"),
+        Distro::Fedora => Some("sudo dnf install mesa-vulkan-drivers"),
+        Distro::Debian => Some("sudo apt install mesa-vulkan-drivers"),
+        Distro::Immutable | Distro::Nix => None,
+    }
 }
 
 fn apt_shows(package: &str) -> Option<String> {
@@ -276,7 +406,32 @@ fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     names.join(" ")
 }
 
-pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
+/// How to get Opus, which has to be installed where PengVIn runs.
+#[cfg(feature = "launcher")]
+pub(crate) enum OpusInstall {
+    Host(&'static str),
+    Container(&'static str),
+    Image,
+    Unknown,
+}
+
+#[cfg(feature = "launcher")]
+pub(crate) fn opus() -> OpusInstall {
+    let (distro, contained) = (distro(), in_container());
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    if matches!(distro, Some(Distro::Immutable)) || (is_image(&os_release) && !contained) {
+        return OpusInstall::Image;
+    }
+    let command = match distro {
+        Some(Distro::Arch) => "sudo pacman -S --needed opus",
+        Some(Distro::Fedora) => "sudo dnf install opus",
+        Some(Distro::Debian) => "sudo apt install libopus0",
+        Some(Distro::Immutable | Distro::Nix) | None => return OpusInstall::Unknown,
+    };
+    if contained { OpusInstall::Container(command) } else { OpusInstall::Host(command) }
+}
+
+pub(super) fn missing_for(needs: &[Need], lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
     if lacking.is_empty() {
         return None;
     }
@@ -287,16 +442,25 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
         Some(Distro::Debian) => Some(format!("sudo apt install {}", apt_packages(lacking))),
-        Some(Distro::Immutable) | None => None,
+        Some(Distro::Immutable | Distro::Nix) | None => None,
     };
-    let note = matches!(distro, Some(Distro::Immutable)).then(|| IMMUTABLE_DISTROBOX_NOTE.to_owned());
+    let has = |nvk: &Need| needs.iter().any(|need| need.what == nvk.what);
+    let note = match distro {
+        Some(Distro::Immutable) => Some(IMMUTABLE_DISTROBOX_NOTE.to_owned()),
+        // ANV's build has some of these needs, too, but not all of them.
+        Some(Distro::Nix) if NVK_NEEDS.iter().all(has) && lacking.iter().any(|need| NVK_NEEDS.iter().any(|nvk| nvk.what == need.what)) => {
+            Some(NIX_NOTE.to_owned())
+        }
+        _ => None,
+    };
     let names = what.join(", ");
-    let install = note.as_deref().or(command.as_deref()).map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
-        str::to_owned,
-    );
+    let install = match note.as_deref().or(command.as_deref()) {
+        Some(install) => format!("\n  {install}"),
+        None if matches!(distro, Some(Distro::Nix)) => String::new(),
+        None => format!("\n  Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
+    };
     Some(MissingPackages {
-        message: format!("install first: {names}\n  {install}"),
+        message: format!("install first: {names}{install}"),
         names,
         command,
         note,
@@ -344,7 +508,7 @@ fn check(needs: &[Need]) -> Result<PkgConfig, MissingPackages> {
             }
         }
     }
-    match missing_for(&lacking, distro()) {
+    match missing_for(needs, &lacking, distro()) {
         Some(missing) => Err(missing),
         None => Ok(config),
     }
@@ -369,7 +533,9 @@ pub(super) fn require_for_root(step: &str, needs: &[Need]) -> Result<(), Failure
     let absent = output(probe).map_err(Failure::Tool)?;
     let lacking: Vec<&Need> = needs.iter().filter(|need| absent.lines().any(|name| name == need.what)).collect();
     let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
-    let Some(mut missing) = missing_for(&lacking, detect_distro(&text, false, true)) else {
+    // These come from the host, which may be another distribution with Nix on it.
+    let distro = detect_distro(&text, false, true).or_else(|| by_nix().then_some(Distro::Nix));
+    let Some(mut missing) = missing_for(needs, &lacking, distro) else {
         return Ok(());
     };
     if host().join("run/ostree-booted").exists() {
@@ -632,7 +798,7 @@ fn ninja_step(line: &str) -> Option<(u64, u64)> {
 pub fn logged(mut command: Command, log: &mut File, what: &'static str, reporter: &Reporter) -> Result<(), String> {
     let shown = shown(&command);
     let failed = |error: std::io::Error| format!("{shown}: {error}");
-    let _ = writeln!(log, "$ {shown}");
+    let _ = log.write_all(&crate::identity::for_log(format!("$ {shown}\n").as_bytes()));
     reporter.detail(&format!("$ {shown}"));
     let (output, sink) = std::io::pipe().map_err(failed)?;
     command
@@ -644,7 +810,7 @@ pub fn logged(mut command: Command, log: &mut File, what: &'static str, reporter
     let mut tail = VecDeque::with_capacity(TAIL);
     for line in BufReader::new(output).split(b'\n') {
         let Ok(line) = line else { break };
-        let _ = log.write_all(&line).and_then(|()| log.write_all(b"\n"));
+        let _ = log.write_all(&crate::identity::for_log(&line)).and_then(|()| log.write_all(b"\n"));
         let text = String::from_utf8_lossy(&line).into_owned();
         reporter.detail(&text);
         if let Some((done, total)) = ninja_step(&text) {

@@ -76,6 +76,9 @@ pub(crate) fn unwind_info_at(bytes: &[u8]) -> Option<UnwindInfo> {
         return None;
     }
     let version = bytes[0] & 0x07;
+    if version != 1 && version != 2 {
+        return None;
+    }
     let flags = bytes[0] >> 3;
     let prolog_size = bytes[1];
     let count = bytes[2] as usize;

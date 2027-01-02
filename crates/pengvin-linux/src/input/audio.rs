@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use super::pad::{Found, Kind};
 
+pub mod dualsense;
+pub mod feel;
+
 pub fn usb_card(sys: &Path, pad: &Found) -> Option<u32> {
     if !pad.is_usb() || !matches!(pad.kind, Kind::DualSense | Kind::DualSenseEdge) {
         return None;
@@ -101,6 +104,7 @@ struct BufferAttr {
 
 type SinkInfoCallback = unsafe extern "C" fn(*mut c_void, *const SinkInfo, c_int, *mut c_void);
 type FreeCallback = unsafe extern "C" fn(*mut c_void);
+type SuccessCallback = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
 
 macro_rules! pulse_api {
     ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
@@ -111,7 +115,7 @@ macro_rules! pulse_api {
 
         impl Backend {
             pub fn load() -> io::Result<Self> {
-                let library = Library::open()?;
+                let library = Library::open(c"libpulse.so.0")?;
                 Ok(Self {
                     $($name: {
                         let symbol = library.symbol(concat!(stringify!($name), "\0").as_bytes())?;
@@ -136,6 +140,7 @@ pulse_api! {
     pa_context_disconnect(*mut c_void);
     pa_context_unref(*mut c_void);
     pa_context_get_sink_info_list(*mut c_void, SinkInfoCallback, *mut c_void) -> *mut c_void;
+    pa_context_suspend_sink_by_index(*mut c_void, u32, c_int, Option<SuccessCallback>, *mut c_void) -> *mut c_void;
     pa_operation_get_state(*const c_void) -> c_int;
     pa_operation_cancel(*mut c_void);
     pa_operation_unref(*mut c_void);
@@ -153,20 +158,18 @@ pulse_api! {
 struct Library(NonNull<c_void>);
 
 impl Library {
-    fn open() -> io::Result<Self> {
+    fn open(name: &CStr) -> io::Result<Self> {
         // SAFETY: an installed library, with private symbol visibility.
-        NonNull::new(unsafe {
-            libc::dlopen(c"libpulse.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
-        })
-        .map(Self)
-        .ok_or_else(|| io::Error::other("libpulse.so.0 unavailable"))
+        NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) })
+            .map(Self)
+            .ok_or_else(|| io::Error::other(format!("{name:?} unavailable")))
     }
 
     fn symbol(&self, name: &[u8]) -> io::Result<NonNull<c_void>> {
-        let name = CStr::from_bytes_with_nul(name).expect("libpulse symbol");
+        let name = CStr::from_bytes_with_nul(name).expect("library symbol");
         // SAFETY: the handle remains open and the symbol name is NUL-terminated.
         NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
-            .ok_or_else(|| io::Error::other(format!("libpulse symbol {name:?} unavailable")))
+            .ok_or_else(|| io::Error::other(format!("symbol {name:?} unavailable")))
     }
 }
 
@@ -181,6 +184,35 @@ struct Sink {
     name: CString,
     index: u32,
     map: ChannelMap,
+    raise: [f32; 2],
+}
+
+/// How often the sink's volume is looked at again. Until then a volume turned up is made up for twice.
+const WATCH: Duration = Duration::from_millis(200);
+const NORMAL_VOLUME: f32 = 65536.0;
+
+/// A DualSense plugged in while the title runs takes the samples of its sink's first opening and plays none of them. It
+/// plays from the second opening on, so every player closes and opens the sink's device once, soon after its start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reopen {
+    Close(Instant),
+    Open(Instant),
+    /// Under way until then.
+    Settle(Instant),
+    Done,
+}
+const PLAYS_FIRST: Duration = Duration::from_millis(500);
+const STAYS_CLOSED: Duration = Duration::from_millis(150);
+const SETTLES: Duration = Duration::from_millis(500);
+
+/// What the actuators' samples are multiplied by to reach the pad at full. The desktop starts every new sink at 40 %,
+/// which is a gain of 0.064, and hardly any of the haptics is felt through that. A silent side stays silent. Only
+/// PipeWire is known to hold samples beyond full until the sink's volume is applied.
+fn raise(volume: &Volume, pipewire: bool) -> [f32; 2] {
+    [2, 3].map(|side| {
+        let level = volume.values[side] as f32 / NORMAL_VOLUME;
+        if pipewire && side < usize::from(volume.channels) && level > 0.0 && level < 1.0 { level.powi(-3).min(1e4) } else { 1.0 }
+    })
 }
 
 struct Discovery<'a> {
@@ -225,7 +257,10 @@ unsafe extern "C" fn sink_info(
     if card == Some(discovery.card) && discovery.sink.is_none() {
         // SAFETY: the sink name is a non-null C string owned by libpulse for this call.
         let name = unsafe { CStr::from_ptr(info.name) }.to_owned();
+        // SAFETY: as above, where there is one.
+        let pipewire = !info.driver.is_null() && unsafe { CStr::from_ptr(info.driver) } == c"PipeWire";
         discovery.sink = Some(Sink {
+            raise: raise(&info.volume, pipewire),
             name,
             index: info.index,
             map: info.channel_map,
@@ -239,6 +274,12 @@ pub struct Player<'a> {
     context: *mut c_void,
     stream: *mut c_void,
     sink_index: u32,
+    card: u32,
+    raise: [f32; 2],
+    /// A look at the sink on its way, and where its callback writes. Both are this player's to free.
+    look: Option<(NonNull<c_void>, NonNull<Discovery<'a>>)>,
+    looked: Instant,
+    reopen: Reopen,
 }
 
 impl<'a> Player<'a> {
@@ -249,6 +290,11 @@ impl<'a> Player<'a> {
             context: null_mut(),
             stream: null_mut(),
             sink_index: 0,
+            card,
+            raise: [1.0; 2],
+            look: None,
+            looked: Instant::now(),
+            reopen: Reopen::Done,
         };
         // SAFETY: libpulse owns these handles. Player drops each allocated handle on error.
         unsafe {
@@ -304,9 +350,11 @@ impl<'a> Player<'a> {
                 ));
             }
             player.sink_index = sink.index;
+            player.set_raise(sink.raise);
             player.await_state(STREAM_READY, || (api.pa_stream_get_state)(player.stream))?;
         }
         player.check_target()?;
+        player.reopen = Reopen::Close(Instant::now() + PLAYS_FIRST);
         Ok(Some(player))
     }
 
@@ -367,6 +415,89 @@ impl<'a> Player<'a> {
         result.map(|()| data.sink)
     }
 
+    fn set_raise(&mut self, raise: [f32; 2]) {
+        if self.raise != raise {
+            tracing::info!(left = raise[0], right = raise[1], "DualSense: haptics raised by what the desktop's volume takes");
+            self.raise = raise;
+        }
+    }
+
+    /// Follows the sink's volume without waiting for the server.
+    fn watch_volume(&mut self) {
+        if let Some((op, data)) = self.look {
+            // SAFETY: our operation, unreferenced only in `end_look`.
+            if unsafe { (self.api.pa_operation_get_state)(op.as_ptr()) } == OPERATION_RUNNING {
+                return;
+            }
+            // SAFETY: the operation is over, so nothing else reaches its data.
+            let raise = unsafe { &*data.as_ptr() }.sink.as_ref().map(|sink| sink.raise);
+            self.end_look();
+            if let Some(raise) = raise {
+                self.set_raise(raise);
+            }
+        } else if self.looked.elapsed() >= WATCH {
+            self.looked = Instant::now();
+            let data = NonNull::from(Box::leak(Box::new(Discovery { api: self.api, card: self.card, sink: None })));
+            // SAFETY: the data lives until `end_look`, and callbacks run within iterate, on this thread.
+            let op = unsafe { (self.api.pa_context_get_sink_info_list)(self.context, sink_info, data.as_ptr().cast()) };
+            match NonNull::new(op) {
+                Some(op) => self.look = Some((op, data)),
+                // SAFETY: leaked above, and no operation has it.
+                None => drop(unsafe { Box::from_raw(data.as_ptr()) }),
+            }
+        }
+    }
+
+    /// Whether the sink's device is being opened again, during which it takes no samples.
+    pub fn reopening(&self) -> bool {
+        matches!(self.reopen, Reopen::Open(_) | Reopen::Settle(_))
+    }
+
+    fn reopen(&mut self) {
+        let now = Instant::now();
+        self.reopen = match self.reopen {
+            Reopen::Close(at) if now >= at => {
+                self.suspend(true);
+                Reopen::Open(now + STAYS_CLOSED)
+            }
+            Reopen::Open(at) if now >= at => {
+                self.suspend(false);
+                Reopen::Settle(now + SETTLES)
+            }
+            Reopen::Settle(at) if now >= at => Reopen::Done,
+            waiting => waiting,
+        };
+    }
+
+    fn suspend(&self, suspend: bool) {
+        // SAFETY: the context is live, and without a callback the operation needs nothing of ours.
+        unsafe {
+            let op = (self.api.pa_context_suspend_sink_by_index)(
+                self.context,
+                self.sink_index,
+                c_int::from(suspend),
+                None,
+                null_mut(),
+            );
+            if !op.is_null() {
+                (self.api.pa_operation_unref)(op);
+            }
+        }
+    }
+
+    fn end_look(&mut self) {
+        if let Some((op, data)) = self.look.take() {
+            // SAFETY: both are ours, and a cancelled operation makes no more callbacks.
+            unsafe {
+                if (self.api.pa_operation_get_state)(op.as_ptr()) == OPERATION_RUNNING {
+                    (self.api.pa_operation_cancel)(op.as_ptr());
+                }
+                (self.api.pa_operation_unref)(op.as_ptr());
+                drop(Box::from_raw(data.as_ptr()));
+            }
+        }
+    }
+
     fn check_target(&self) -> io::Result<()> {
         // SAFETY: stream and context are both live handles.
         let ready = unsafe {
@@ -390,6 +521,8 @@ impl<'a> Player<'a> {
     ) -> io::Result<usize> {
         self.drain_events()?;
         self.check_target()?;
+        self.watch_volume();
+        self.reopen();
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -407,6 +540,10 @@ impl<'a> Player<'a> {
                 }
                 let data = &mut buffer[..frames];
                 fill(data);
+                for frame in data.iter_mut() {
+                    frame[2] *= self.raise[0];
+                    frame[3] *= self.raise[1];
+                }
                 if (self.api.pa_stream_write)(
                     self.stream,
                     data.as_ptr().cast(),
@@ -427,6 +564,12 @@ impl<'a> Player<'a> {
 
 impl Drop for Player<'_> {
     fn drop(&mut self) {
+        self.end_look();
+        if matches!(self.reopen, Reopen::Open(_)) {
+            // Other programs may play on it too.
+            self.suspend(false);
+            let _ = self.drain_events();
+        }
         // SAFETY: handles were allocated in order and have no other owners.
         unsafe {
             if !self.stream.is_null() {

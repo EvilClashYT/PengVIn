@@ -487,13 +487,25 @@ pub(super) fn is_open(at: usize, end: usize) -> bool {
     faults::is_open(at, end)
 }
 
+/// Whether the watch of the page at `at` waits for a write to it. For the fault handler.
+pub(super) fn armed(at: usize) -> bool {
+    faults::armed(at)
+}
+
 /// Gives `[at, at + len)` write access until the value drops, for a system call about to write
 /// them: under [`Faults::Every`] a write into a page since its reset is `EFAULT` without it.
 pub fn open(at: usize, len: usize) -> Opened {
     let Ok(range) = pages(at, len) else {
         return Opened::default();
     };
-    let (open, armed) = faults::OpenRange::new(range.start, range.end);
+    let (open, armed) = loop {
+        super::table::waited(range.start, range.end);
+        let opened = faults::OpenRange::new(range.start, range.end);
+        // A move that began in between saw this range or is seen here.
+        if !super::table::held_off(range.start, range.end) {
+            break opened;
+        }
+    };
     super::far::open(range.start, range.end);
     if !armed {
         return Opened {
@@ -550,6 +562,16 @@ pub(super) fn committed(at: usize, end: usize, watch: Faults, access: Access) ->
 
 pub(super) fn gone(at: usize, end: usize) {
     faults::gone(at, end);
+}
+
+/// No fault gives pages of `[at, end)` their write access back until [`let_go`].
+pub(super) fn hold_back(at: usize, end: usize) {
+    faults::hold_back(at, end);
+}
+
+/// Pages mapped again after [`hold_back`] take the protection their watch gives them.
+pub(super) fn let_go(at: usize, end: usize, access: Access) -> bool {
+    faults::let_go(at, end, access)
 }
 
 pub(super) fn replace<E>(

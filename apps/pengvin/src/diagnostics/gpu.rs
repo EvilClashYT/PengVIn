@@ -41,6 +41,23 @@ fn number(text: &str) -> Option<u64> {
     u64::from_str_radix(&digits[..end], radix).ok()
 }
 
+/// What the report takes from a kernel log, without the driver's own words.
+pub(crate) fn read(log: &str, title: Option<u32>) -> impl PartialEq + use<> {
+    let kernel = record::parse_kernel(log, title, &[]);
+    let xids: Vec<_> = kernel
+        .xids
+        .into_iter()
+        .map(|xid| (xid.number, xid.pci, xid.pid, xid.channel, xid.error.is_some()))
+        .collect();
+    let amd = amd::scan(log, title, &[]);
+    (
+        (kernel.reset, kernel.out_of_memory, kernel.compute_dead, xids),
+        (amd.amd, amd.refused_last, amd.reached.is_some()),
+        log.lines().filter_map(nvidia::driver_line).count(),
+        memory::facts(None, None, Some(log), title).oom_kills,
+    )
+}
+
 fn attribution(pid: Option<u32>, title: Option<u32>) -> Attribution {
     match (pid, title) {
         (Some(pid), Some(title)) if pid == title => Attribution::Title,

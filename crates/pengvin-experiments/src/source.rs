@@ -133,6 +133,53 @@ impl Sources {
         }
     }
 
+    pub(super) fn studio_revision(&self, checkout: &Path, name: &str) -> Result<(PathBuf, String)> {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 192
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_/~^.".contains(&c)),
+            "Enter a branch or commit."
+        );
+        if let Some(offset) = name.find(['~', '^']) {
+            let (base, suffix) = name.split_at(offset);
+            ensure!(!base.is_empty(), "Enter a branch or commit.");
+            let (repo, id) = self.studio_revision(checkout, base)?;
+            let commit = revision(&repo, &format!("{id}{suffix}"))
+                .with_context(|| format!("Version not found on this PC: {name}"))?;
+            return Ok((repo, commit));
+        }
+        let local = |r: &str| {
+            revision(checkout, r)
+                .ok()
+                .map(|id| (checkout.to_owned(), id))
+        };
+        let installed = |i: usize| {
+            self.refs
+                .get(i)
+                .and_then(|(repo, r)| revision(repo, r).ok().map(|id| (repo.clone(), id)))
+        };
+        let found = match name {
+            "main" => local("refs/remotes/origin/main")
+                .or_else(|| installed(0))
+                .or_else(|| local(name))
+                .or_else(|| installed(3)),
+            "unstable" => installed(1)
+                .or_else(|| local("refs/remotes/origin/unstable"))
+                .or_else(|| local(name))
+                .or_else(|| installed(4)),
+            _ => local(name).or_else(|| {
+                self.refs
+                    .iter()
+                    .take(5)
+                    .find_map(|(repo, _)| revision(repo, name).ok().map(|id| (repo.clone(), id)))
+            }),
+        };
+        found.with_context(|| format!("Version not found on this PC: {name}"))
+    }
+
     pub fn bases(&self) -> Vec<Base> {
         let mut result = Vec::new();
         for (repo, reference) in &self.refs {

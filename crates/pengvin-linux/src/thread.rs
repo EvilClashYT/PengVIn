@@ -11,7 +11,6 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
-use crate::priority::{self, Hint};
 use crate::{clock, sys};
 
 /// The longest name the registry keeps. The kernel's name for a thread stops at 15 bytes, so the
@@ -110,7 +109,6 @@ impl Slice {
             Slice::Usual => 0,
         };
         let _ = sys::set_fair_slice(tid, ns);
-        priority::hint(tid, if self == Slice::Prompt { Hint::Prompt } else { Hint::Usual });
     }
 }
 
@@ -395,7 +393,6 @@ fn leave(number: Option<u64>) {
     };
     let tid = tid();
     unregister(tid);
-    priority::forget(tid);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     pengvin_probe::leave();
     log('-', tid, class, &name);
@@ -517,7 +514,6 @@ pub fn lower_current(nice: i32) -> i32 {
 pub fn fall_behind() -> std::io::Result<()> {
     BEHIND.set(true);
     lower_current(19);
-    priority::hint(tid(), Hint::Behind);
     sys::set_idle_policy(tid())
 }
 

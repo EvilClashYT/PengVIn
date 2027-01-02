@@ -2,19 +2,12 @@
 
 use super::config;
 use super::gpu_caps;
-use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
+use super::hook::{hook_vtable_slot, read64};
 use super::sys;
 use pengvin_hle::modules::fidelityfx;
 use pengvin_game::raw_reflections;
 use pengvin_game::resolution::{self, Fsr4Preset, Scaling, Upscaler};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-const FN_SET_VIEWPORT_RVA: usize = 0x13CBCA0;
-const MOVIE_TABLE_RVA: usize = 0x74E4070;
-const MOVIE_REC: usize = 0x1350;
-const WRAPPER_VT_RVA: usize = 0x6568900;
-const HASH_HUD: u32 = 0x944FA9D9;
-const HASH_MINIMAP: u32 = 0x3D88F3F5;
 
 const VT_UPSCALER_GET_RENDER_SIZE_SLOT_RVA: usize = 0x6300C40;
 const FN_UPSCALER_GET_RENDER_SIZE_RVA: usize = 0x007E9440;
@@ -25,7 +18,6 @@ const VT_FSR_GET_RENDER_SIZE_SLOT_RVA: usize = 0x6300BA0;
 const FN_FSR_GET_RENDER_SIZE_RVA: usize = 0x028EF680;
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_SET_VIEWPORT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FSR_GET_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_MAX_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -64,94 +56,6 @@ impl LoggedOnce {
         }
         false
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SfViewport {
-    buf_w: i32,
-    buf_h: i32,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-    scissor_l: i32,
-    scissor_t: i32,
-    scissor_w: i32,
-    scissor_h: i32,
-    flags: u32,
-    scale: f32,
-    aspect: f32,
-}
-
-fn is_hud_movie(movie: usize) -> bool {
-    let base = GAME_BASE.load(Ordering::Relaxed);
-    if base == 0 || movie < 0x10000 {
-        return false;
-    }
-    for i in 0..14 {
-        let Some(wrapper) = read64(base + MOVIE_TABLE_RVA + i * MOVIE_REC) else { continue };
-        if wrapper < 0x10000 || read64(wrapper).unwrap_or(0) != base + WRAPPER_VT_RVA {
-            continue;
-        }
-        if read64(wrapper + 0xc0).unwrap_or(0) == movie {
-            let fe = read64(wrapper + 0xb0).unwrap_or(0);
-            let hash = if fe > 0x10000 { read32(fe).unwrap_or(0) } else { 0 };
-            return hash == HASH_HUD || hash == HASH_MINIMAP;
-        }
-    }
-    false
-}
-
-unsafe extern "win64" fn hk_set_viewport(movie: usize, vp_ptr: *const SfViewport) {
-    let orig: extern "win64" fn(usize, *const SfViewport) =
-        unsafe { std::mem::transmute(ORIG_SET_VIEWPORT.load(Ordering::Acquire)) };
-    let hs = config::hud_scale();
-    if !vp_ptr.is_null() && (hs - 1.0).abs() > 0.005 && is_hud_movie(movie) {
-        let mut vp = unsafe { *vp_ptr };
-        if vp.width > 0 && vp.height > 0 && vp.buf_w > 0 && vp.buf_h > 0 {
-            let inv = 1.0 / hs;
-            let new_w = ((vp.width as f32) * inv).round().clamp(320.0, 16384.0) as i32;
-            let new_h = ((vp.height as f32) * inv).round().clamp(180.0, 16384.0) as i32;
-            vp.left += (vp.width - new_w) / 2;
-            vp.top += (vp.height - new_h) / 2;
-            vp.width = new_w;
-            vp.height = new_h;
-            if vp.scale > 0.0 {
-                vp.scale *= hs;
-            }
-            orig(movie, &vp);
-            return;
-        }
-    }
-    orig(movie, vp_ptr);
-}
-
-pub fn apply_hud_scale(scale: f32) {
-    let base = GAME_BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return;
-    }
-    let mut dirtied = 0u32;
-    for i in 0..14 {
-        let Some(wrapper) = read64(base + MOVIE_TABLE_RVA + i * MOVIE_REC) else { continue };
-        if wrapper < 0x10000 || read64(wrapper).unwrap_or(0) != base + WRAPPER_VT_RVA {
-            continue;
-        }
-        let fe = read64(wrapper + 0xb0).unwrap_or(0);
-        let hash = if fe > 0x10000 { read32(fe).unwrap_or(0) } else { 0 };
-        if hash == HASH_HUD || hash == HASH_MINIMAP {
-            unsafe {
-                let flags_ptr = (wrapper + 0xcc) as *mut u8;
-                let cur = std::ptr::read_volatile(flags_ptr);
-                std::ptr::write_volatile(flags_ptr, cur | 0x40);
-            }
-            dirtied += 1;
-        }
-    }
-    super::log(&format!(
-        "ultrawide: HUD scale set to {scale:.2}x (dirtied {dirtied} HUD/minimap wrappers)"
-    ));
 }
 
 pub(crate) fn internal_scale(backend: i32, quality: i32) -> f32 {
@@ -209,11 +113,12 @@ fn apply_selection() {
 const DEVICE_RESET_RVA: usize = 0x75DE420;
 
 fn external(backend: i32) -> bool {
-    matches!(gpu_caps::upscaler(backend), Upscaler::Fsr3 | Upscaler::Fsr4 | Upscaler::Dlss | Upscaler::Xess)
+    matches!(gpu_caps::upscaler(backend), Upscaler::Fsr3 | Upscaler::Fsr4 | Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)
 }
 
 fn remember(backend: i32, quality: i32) {
     RUNNING_UPSCALER.store(((backend as u64 + 1) << 32) | u64::from(quality as u32), Ordering::Release);
+    pengvin_gpu::d3d12x::samplers_follow_upscaler();
 }
 
 /// Whether the title can switch to `picked` at `quality` while it runs. Every upscaler is rebuilt by the title's
@@ -317,16 +222,20 @@ pub(super) fn fits(capacity: Option<pengvin_game::pool_sizes::Capacity>, output:
 pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     let Some(boot) = super::BOOT.get() else { return false };
     let st = boot.state;
-    if !fidelityfx::switching() && (matches!(gpu_caps::upscaler(picked), Upscaler::Dlss | Upscaler::Xess)
-        || matches!(gpu_caps::upscaler(st.upscaler), Upscaler::Dlss | Upscaler::Xess)) {
+    if !fidelityfx::switching() && (matches!(gpu_caps::upscaler(picked), Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)
+        || matches!(gpu_caps::upscaler(st.upscaler), Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)) {
         return false;
     }
     let settings = crate::settings::get();
+    // Crossing between the title's and external upscaling changes the compiled hair shaders.
+    if settings.display.fine_hair && external(picked) != boot.scaling.external.is_some() {
+        return false;
+    }
     let output = scene_output(st);
     if !fits(boot.capacity, output, choice(picked, quality)) {
         return false;
     }
-    let small_pool = !st.native_pool && (st.use_vi_ultrawide || !fits(boot.capacity, output, choice(Upscaler::Off as i32, 0)));
+    let small_pool = !st.native_pool && (boot.capacity.is_none() || !fits(boot.capacity, output, choice(Upscaler::Off as i32, 0)));
     GAME_BASE.load(Ordering::Relaxed) != 0
         // A mismatched OWN_SCALE prevents a live switch.
         && boot.scaling.own.is_some()
@@ -398,9 +307,11 @@ fn sync_upscaler_scale() {
 /// Whether reflections are to be full size with the upscaler `picked`.
 fn full_reflections(picked: i32) -> bool {
     use pengvin_gpu::host_rt::parts::{Part, parts_off};
-    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss
-        && config::dlss_selection().1.active().is_some()
-        && pengvin_gpu::external::raw::FULL_RAYS.on();
+    let reconstructs = match gpu_caps::upscaler(picked) {
+        Upscaler::Dlss => config::dlss_selection().1.active().is_some(),
+        Upscaler::ApexNr => config::apex_rr(),
+        _ => false,
+    } && pengvin_gpu::external::raw::FULL_RAYS.on();
     reconstructs || config::full_reflections() && parts_off() & Part::Reflections.bit() == 0
 }
 
@@ -585,25 +496,10 @@ fn install_size_hooks(base: usize) {
     );
 }
 
-pub fn install(base: usize, cave_cursor: &mut usize) {
+pub fn install(base: usize) {
     GAME_BASE.store(base, Ordering::SeqCst);
     super::gameplay_fov::install(base);
     install_size_hooks(base);
-
-    // If vi_ultrawide already installed menu_cave at SetViewport (0x13CBCA0 -> 0xe9 ...),
-    // skip our duplicate SetViewport hook so 4K-proportion submenu scaling stays intact!
-    if sys::peek(base + FN_SET_VIEWPORT_RVA, 1).as_deref() == Some(&[0xe9]) {
-        super::log("ultrawide: SetViewport already owned by vi_ultrawide::menu_cave -> keeping 4K submenu scaling");
-    } else {
-        hook_inline_n(
-            "Scaleform::MovieImpl::SetViewport",
-            base + FN_SET_VIEWPORT_RVA,
-            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68],
-            hk_set_viewport as *const () as usize,
-            &ORIG_SET_VIEWPORT,
-            cave_cursor,
-        );
-    }
 }
 
 #[cfg(test)]

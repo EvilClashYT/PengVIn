@@ -42,6 +42,8 @@ keys! {
     VSYNC = "display.vsync";
     UPSCALER = "display.upscaler";
     UPSCALER_QUALITY = "display.upscaler_quality";
+    FINE_HAIR = "display.fine_hair";
+    STRAND_WIDTH = "display.strand_width";
     NEURAL_RENDERING = "display.neural_rendering";
     NEURAL_MODEL = "display.neural_model";
     NEURAL_LAYERS = "display.neural_layers";
@@ -62,23 +64,38 @@ keys! {
     FSR_SHARPNESS = "display.fsr_sharpness";
     FRAME_GENERATION = crate::settings::FrameGeneration::KEY;
     DLSS_PRESET = "display.dlss_preset";
+    DLSS_SHARPNESS = "display.dlss_sharpness";
     RECONSTRUCTION = "display.ray_reconstruction";
+    APEX_RR = "display.apex_ray_reconstruction";
+    APEX_SHARPNESS = "display.apex_sharpness";
     MULTIPLIER = "display.frame_generation_frames";
     HDR = "display.hdr";
     PHONE_WALK = "input.phone_walk";
     ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
     TRIGGER_STRENGTH = "input.trigger_strength";
+    THROTTLE_NOTCH = "input.throttle_notch";
     RUMBLE_STRENGTH = "input.rumble_strength";
-    STEAM_HAPTICS = "input.steam_haptics";
     HAPTICS_STRENGTH = "input.haptics_strength";
+    POPULATION = "title.population";
+    POPULATION_PEOPLE = "title.population_people";
+    POPULATION_TRAFFIC = "title.population_traffic";
+    POPULATION_PARKED = "title.population_parked";
     LIGHT_BAR_COLOR = "input.light_bar_color";
     LIGHT_BAR_LEVEL = "input.light_bar_level";
     LIGHT_BAR_BRIGHTNESS = "input.light_bar_brightness";
     CONTROLLER_SPEAKER = "audio.controller_speaker";
+    SPEAKER_GAIN_DB = "audio.speaker_gain_db";
+    POLICE_RADIO = "audio.police_radio";
+    POLICE_SCANNER = "audio.police_scanner";
+    CONTROLLER_HAPTICS = "audio.controller_haptics";
+    QUIET_HAPTICS = "audio.quiet_haptics";
+    MIX_RUMBLE = "audio.mix_rumble";
+    HAPTICS_GAIN_DB = "audio.haptics_gain_db";
     FRAME_START = "display.frame_start";
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
     WATER_FILTER = "display.water_filter";
+    STRONGER_WATER_REFLECTIONS = "display.stronger_water_reflections";
     WINDOW_GLASS = "display.window_glass";
     WINDOW_GLASS_STRENGTH = "display.window_glass_strength";
     WINDOW_GLASS_DISTANCE = "display.window_glass_distance";
@@ -88,7 +105,6 @@ keys! {
     FULL_REFLECTIONS = "display.full_reflections";
     CAR_PAINT = "display.car_paint";
     CAR_PAINT_STRENGTH = "display.car_paint_strength";
-    ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
     RAY_TRACING = crate::settings::RayTracing::KEY;
@@ -151,9 +167,9 @@ pub fn frame_start_last(offered: bool) -> i32 {
     (if offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
 }
 
-/// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
-pub fn nearest_size(height: u32, aspect: f32) -> Option<Output> {
-    common_sizes(aspect).iter().min_by_key(|&&(_, h)| h.abs_diff(height)).map(|&(w, h)| Output::Size(w, h))
+/// The one of `sizes` whose height is nearest `height`: a picked size kept across an aspect change.
+pub fn nearest_size(height: u32, sizes: &[(u32, u32)]) -> Option<Output> {
+    sizes.iter().min_by_key(|&&(_, h)| h.abs_diff(height)).map(|&(w, h)| Output::Size(w, h))
 }
 
 /// The rows of pengvin-menu.ini's old `output_res_preset`, which the move to config.toml reads.
@@ -170,9 +186,11 @@ const OLD_OUTPUTS: [(Output, &str); 9] = [
 ];
 
 /// The frame rate caps the launcher offers: a label and the least milliseconds between frames.
-pub const RATES: [(&str, f64); 10] = [
+pub const RATES: [(&str, f64); 12] = [
     (Interval::UNCAPPED, 0.0),
     ("240 FPS", 1000.0 / 240.0),
+    ("180 FPS", 1000.0 / 180.0),
+    ("165 FPS", 1000.0 / 165.0),
     ("144 FPS", 1000.0 / 144.0),
     ("120 FPS", 1000.0 / 120.0),
     ("100 FPS", 10.0),
@@ -309,14 +327,23 @@ impl<T: Copy> Rows<T> {
 
 /// The name of the output size that follows the screen, as the aspect ratio's.
 pub fn match_monitor() -> &'static str {
-    crate::settings::AspectRatio::Auto.label()
+    static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::settings::AspectRatio::Auto.label());
+    &NAME
 }
 
-/// The output rows: None (the monitor's size), the common sizes of `aspect`, then each of `configs` (the run's value,
+/// The sizes to pick from at `ratio`, whose width over height is `aspect` here.
+pub fn sizes(ratio: crate::settings::AspectRatio, aspect: f32) -> Vec<(u32, u32)> {
+    match ratio {
+        crate::settings::AspectRatio::Custom(..) => pengvin_game::resolution::own_sizes(aspect),
+        _ => common_sizes(aspect).to_vec(),
+    }
+}
+
+/// The output rows: None (the monitor's size), `sizes`, then each of `configs` (the run's value,
 /// and what a reset goes back to) as a row of its own when it is none of those.
-pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
+pub fn output_rows(sizes: &[(u32, u32)], configs: &[Option<Output>]) -> Rows<Option<Output>> {
     let mut values: Vec<Option<Output>> = vec![None];
-    values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
+    values.extend(sizes.iter().map(|&(w, h)| Some(Output::Size(w, h))));
     let mut labels: Vec<String> = vec![match_monitor().to_owned()];
     labels.extend(values[1..].iter().flatten().map(Output::to_string));
     for &config in configs {
@@ -368,7 +395,11 @@ pub fn title_rate(interval: Interval) -> Option<u32> {
     }
 }
 
+/// The quality's place in the list. A percentage of the player's own is its own index.
 pub fn quality_index(quality: Fsr4Preset) -> i32 {
+    if let Fsr4Preset::Custom(percent) = quality {
+        return percent.into();
+    }
     Fsr4Preset::ALL.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
 }
 
@@ -378,7 +409,8 @@ pub fn running_quality(runs_at: fn(f32) -> bool) -> i32 {
 }
 
 pub fn quality_of(index: i32) -> Fsr4Preset {
-    Fsr4Preset::ALL[usize::try_from(index).unwrap_or(0).min(Fsr4Preset::ALL.len() - 1)]
+    let named = Fsr4Preset::ALL.get(usize::try_from(index).unwrap_or(0)).copied();
+    named.or_else(|| Fsr4Preset::from_percent(index.into())).unwrap_or(Fsr4Preset::UltraPerformance)
 }
 
 /// What a pause-menu ini from before the menu shared these settings held for them, as config keys and values.

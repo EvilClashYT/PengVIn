@@ -18,6 +18,9 @@ use x11rb::{
     xcb_ffi::{XCBConnection, load_libxcb},
 };
 
+mod answer;
+pub use answer::Question;
+
 fn normal_hints_at(x: i32, y: i32, width: u16, height: u16) -> [u32; 18] {
     let mut hints = [0u32; 18];
     hints[0] = 1 | 2;
@@ -198,6 +201,7 @@ x11rb::atom_manager! { Atoms: AtomCookies {
     net_workarea: b"_NET_WORKAREA".as_slice(),
     net_current_desktop: b"_NET_CURRENT_DESKTOP".as_slice(),
     net_supported: b"_NET_SUPPORTED".as_slice(),
+    net_active_window: b"_NET_ACTIVE_WINDOW".as_slice(),
     net_wm_fullscreen_monitors: b"_NET_WM_FULLSCREEN_MONITORS".as_slice(),
 }}
 
@@ -731,12 +735,42 @@ impl Display {
         self.set_focus(x::InputFocus::POINTER_ROOT.into());
     }
 
+    /// The EWMH `_NET_ACTIVE_WINDOW` on the root window when the window manager maintains it:
+    /// `Some(0)` means no X11 client is active (a Wayland surface has focus), `Some(window)` names
+    /// the active X11 client, and `None` means the property is absent, malformed, or unreadable.
+    fn active_window(&self) -> Option<u32> {
+        let reply = self
+            .xcb
+            .get_property(
+                false,
+                self.root,
+                self.atoms.net_active_window,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.bytes_after != 0 {
+            return None;
+        }
+        reply.value32()?.next()
+    }
+
     /// Whether `focus` is a window some X11 client shows, such as the Steam client, as opposed
     /// to no window or the override-redirect window Xwayland and compositors park the focus on
     /// while a Wayland window has the keyboard. A window that vanished counts as shown, so a
     /// race never takes the focus from a real one.
     pub fn focus_is_on_app(&self, focus: u32) -> bool {
         if focus == 0 || focus == u32::from(x::InputFocus::POINTER_ROOT) || focus == self.root {
+            return false;
+        }
+        // Compositors such as Hyprland clear `_NET_ACTIVE_WINDOW` to 0 when focus returns to a
+        // native Wayland window while leaving X11's input focus parked on the previous Xwayland
+        // client (e.g. Steam). When `_NET_ACTIVE_WINDOW` explicitly reports no active X11 window,
+        // that stale X11 focus does not belong to an active app.
+        if self.active_window() == Some(0) {
             return false;
         }
         let mut top = focus;

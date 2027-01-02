@@ -6,6 +6,7 @@ pub const COMMIT: &str = "fec8830e9c94b1d67f3d8469467d5529fb2978cd";
 pub enum Driver {
     Radv,
     Nvk,
+    Anv,
 }
 
 impl Driver {
@@ -13,6 +14,7 @@ impl Driver {
         match self {
             Self::Radv => "Patched RADV",
             Self::Nvk => "Patched NVK",
+            Self::Anv => "Patched ANV",
         }
     }
 
@@ -20,6 +22,7 @@ impl Driver {
         match self {
             Self::Radv => "RADV",
             Self::Nvk => "NVK",
+            Self::Anv => "ANV",
         }
     }
 
@@ -28,6 +31,7 @@ impl Driver {
         match self {
             Self::Radv => "radv",
             Self::Nvk => "nvk",
+            Self::Anv => "anv",
         }
     }
 
@@ -35,6 +39,7 @@ impl Driver {
         match self {
             Self::Radv => "libvulkan_radeon.so",
             Self::Nvk => "libvulkan_nouveau.so",
+            Self::Anv => "libvulkan_intel.so",
         }
     }
 
@@ -43,6 +48,7 @@ impl Driver {
         match self {
             Self::Radv => "src/amd/vulkan/libvulkan_radeon.so",
             Self::Nvk => "src/nouveau/vulkan/libvulkan_nouveau.so",
+            Self::Anv => "src/intel/vulkan/libvulkan_intel.so",
         }
     }
 
@@ -50,6 +56,7 @@ impl Driver {
         match self {
             Self::Radv => "mesa-inst",
             Self::Nvk => "nvk-inst",
+            Self::Anv => "anv-inst",
         }
     }
 
@@ -57,6 +64,7 @@ impl Driver {
         let file = match self {
             Self::Radv => "radeon_icd.x86_64.json",
             Self::Nvk => "nouveau_icd.x86_64.json",
+            Self::Anv => "intel_icd.x86_64.json",
         };
         std::path::Path::new(self.install_dir()).join("share/vulkan/icd.d").join(file)
     }
@@ -65,6 +73,7 @@ impl Driver {
         let (vulkan, llvm, spirv) = match self {
             Self::Radv => ("-Dvulkan-drivers=amd", "-Dllvm=disabled", "-Dspirv-tools=disabled"),
             Self::Nvk => ("-Dvulkan-drivers=nouveau", "-Dllvm=enabled", "-Dspirv-tools=enabled"),
+            Self::Anv => ("-Dvulkan-drivers=intel", "-Dllvm=enabled", "-Dspirv-tools=enabled"),
         };
         [
             "--buildtype",
@@ -94,8 +103,8 @@ impl Driver {
 
     fn own_flags(self) -> &'static [&'static str] {
         match self {
-            Self::Radv => &[],
-            Self::Nvk => &["-Drust_args=-Ccodegen-units=1 -Ctarget-cpu=native"],
+            Self::Radv | Self::Anv => &[],
+            Self::Nvk => &["-Drust_args=-Ccodegen-units=1 -Ctarget-cpu=native", "-Dnvk-rm=enabled"],
         }
     }
 
@@ -104,16 +113,22 @@ impl Driver {
     }
 
     pub fn meson(self, build_id: &str) -> impl Iterator<Item = String> {
-        let id = (self == Self::Radv).then(|| format!("-Dradv-build-id={build_id}"));
+        let id = match self {
+            Self::Radv => Some(format!("-Dradv-build-id={build_id}")),
+            Self::Nvk => Some(format!("-Dnvk-build-id={build_id}")),
+            // ANV keys its shaders by the library's own build ID.
+            Self::Anv => None,
+        };
         self.flags().into_iter().chain(self.own_flags().iter().copied()).map(str::to_owned).chain(id)
     }
 }
 
-/// What of Mesa only the other driver is built from. A change there leaves this one as it is.
+/// What of Mesa only the other drivers are built from. A change there leaves this one as it is.
 pub fn foreign(driver: Driver) -> &'static [&'static str] {
     match driver {
-        Driver::Radv => &["src/nouveau/", "include/drm-uapi/nouveau_drm.h"],
-        Driver::Nvk => &["src/amd/"],
+        Driver::Radv => &["src/nouveau/", "include/drm-uapi/nouveau_drm.h", "src/intel/"],
+        Driver::Nvk => &["src/amd/", "src/intel/"],
+        Driver::Anv => &["src/amd/", "src/nouveau/", "include/drm-uapi/nouveau_drm.h"],
     }
 }
 

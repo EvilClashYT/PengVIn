@@ -115,6 +115,11 @@ mod on {
         .chain(machine)
         .collect::<Vec<_>>();
         let knobs = Knobs {
+            history: pengvin_profile::record::History {
+                threshold_ms: settings.hitch_ms,
+                before: settings.hitch_before,
+                after: settings.hitch_after,
+            },
             bare_every: settings.bare_every,
             sample_hz: settings.sample_hz.get(),
             stack_bytes: settings.stack_bytes.get(),

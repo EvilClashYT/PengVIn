@@ -782,6 +782,8 @@ struct CompactDrain<'a> {
     plain: Vec<u64>,
     stragglers: Vec<u64>,
     prev_epoch: u64,
+    /// Drains that found records overwritten.
+    losses: u64,
 }
 
 struct Drained {
@@ -941,6 +943,7 @@ impl<'a> CompactDrain<'a> {
             plain: Vec::with_capacity(INITIAL_CAP),
             stragglers: Vec::new(),
             prev_epoch: 0,
+            losses: 0,
         }
     }
 
@@ -1086,13 +1089,29 @@ fn drain_with_guard(mut guard: MutexGuard<'static, Option<Box<CompactDrain<'stat
     let Some(d) = guard.as_mut() else {
         return DrainPace::Idle;
     };
+    let started = std::time::Instant::now();
     let Drained { lost, unmapped, next, epoch } = d.drain_batch();
     let count = d.records.len() + d.plain.len();
+    let reread = d.stragglers.len();
     if count != 0 || lost != 0 {
         (d.sink)(&d.records, &d.plain, unmapped, next, d.prev_epoch, &d.stragglers);
         d.records.clear();
         d.plain.clear();
         d.stragglers.clear();
+    }
+    if lost != 0 {
+        d.losses += 1;
+        if d.losses.is_power_of_two() {
+            tracing::warn!(
+                times = d.losses,
+                lost,
+                unmapped,
+                count,
+                reread,
+                took_ms = started.elapsed().as_millis() as u64,
+                "table copies: the title overran the rings its table writes go through"
+            );
+        }
     }
     d.prev_epoch = if unmapped == 0 { epoch } else { 0 };
     if lost != 0 || count >= LANE_RECORDS / 4 {

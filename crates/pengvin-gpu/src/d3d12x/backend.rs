@@ -567,6 +567,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) if indexed.texel_windows());
     shader_target.joined_images = matches!(&descriptors,
         crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) if indexed.joined_images());
+    shader_target.wide_atomics = matches!(&descriptors,
+        crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) if indexed.wide_atomics());
     shader_target.card_cells = descriptors.cells().is_some_and(|cells| cells.in_sets());
     shader_target.flat_images = descriptors.heap().is_some();
     shader_target.lane_ir = matches!(&descriptors,
@@ -603,6 +605,9 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         && !shader_target.nvk_ir
         && shader_target.descriptors == pengvin_shader::spirv::Descriptors::Indexed
         && crate::d3d12x::descriptors::indexed::roots::VIEW_FACTS.on();
+    if shader_target.reads_ahead && ARC_LEAN_CHECKS.on() {
+        shader_target.lean_checks = pengvin_shader::spirv::LEAN_ZEROS | pengvin_shader::spirv::LEAN_VIEWS | pengvin_shader::spirv::LEAN_ROWS;
+    }
     let set_layouts = descriptors.set_layouts();
 
     let push_range = VkPushConstantRange {
@@ -650,6 +655,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         nvk_ir = shader_target.nvk_ir,
         texel_windows = shader_target.texel_windows,
         lane_ir = shader_target.lane_ir,
+        card_cells = shader_target.card_cells,
         module_identifiers = ctx.module_identifier_fn().is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
@@ -676,10 +682,9 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     tracing::info!(
         dir = %object_store.root().display(),
         shader_binary_version = ctx.shader_binary_version,
-        entries = object_store.entry_count(),
         "shader object store opened (#1701 D33)"
     );
-    object_store.prune_other_identities();
+    object_store.prune_other_identities(shader_target.nvk_ir);
 
     let clocks = match super::sync::Clocks::new(ctx) {
         Ok(clocks) => clocks,
@@ -693,7 +698,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         && crate::vk::stalls::nvk_scratch_of(ctx).is_some_and(|scratch| !scratch.beside);
     crate::vk::tape::takes_turns(turns);
     if turns {
-        tracing::info!(on_graphics = crate::vk::tape::one_queue(), "the driver runs compute in turns with graphics");
+        tracing::info!(own_work_prefers_graphics = crate::vk::tape::one_queue(), "the driver runs compute in turns with graphics");
     }
     Some(VkBackend {
         clocks,
@@ -818,6 +823,13 @@ impl VkBackend {
 
 pub(crate) fn object_store_stats() -> Option<String> {
     Some(initialized()?.object_store.stats().summary())
+}
+
+pub(crate) fn finish_shader_cache() {
+    super::pipeline::hits::closed();
+    if let Some(vk) = initialized() {
+        vk.object_store.finish_maintenance();
+    }
 }
 
 pub(crate) fn ready() -> Result<(), String> {
@@ -1034,6 +1046,7 @@ impl VkBackend {
         let info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
+            // `empty_lists` counts on it: ANV sends a list with this flag as a job of its own.
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
             pInheritanceInfo: std::ptr::null(),
         };
@@ -1313,6 +1326,20 @@ impl VkBackend {
                     .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true, around.fence)
                     .map(|_| true);
             }
+            if lane != super::sync::GRAPHICS && PROLOGUE_FIRST.on() {
+                let prologue = SubmitBatch::new(prologue_cmds, &merged_waits, prologue_signals, card_waits);
+                let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
+                for seg in segments {
+                    main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
+                }
+                let timing = title.then(|| TitleBatch {
+                    suffix_cmds: around.behind,
+                    ..TitleBatch::new(true, segments.len(), completion, mark)
+                });
+                return self
+                    .send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true, around.fence)
+                    .map(|_| false);
+            }
             let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
             main.push(SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits));
             for seg in &segments[1..] {
@@ -1565,7 +1592,9 @@ impl VkBackend {
             submission
         };
         let _named = if inline { super::sends::naming_uploads() } else { None };
-        let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
+        let (res, delivery) = crate::vk::probe::Delivery::time(|| {
+            queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false))
+        });
         if res == VK_SUCCESS {
             if let Some(commands) = super::command_stats::read(self.ctx, batches) {
                 commands.sent();
@@ -1577,7 +1606,7 @@ impl VkBackend {
             if crate::vk::probe::on() {
                 let mut cursor = 0usize;
                 crate::vk::probe::submitted_with_copies(
-                    *queue, self.lane_family(lane), lane as u32, batches,
+                    *queue, self.lane_family(lane), lane as u32, batches, delivery,
                     |recording, list, count| {
                         if let Some((_, pending)) = &mut readbacks {
                             while cursor + 1 < pending.len() && pending[cursor].is_done() {
@@ -2015,14 +2044,18 @@ impl VkBackend {
         Some(std::sync::Arc::new(image))
     }
 
-    pub(super) fn plan_sharing(&self, targets: Vec<(u64, crate::resource::ResourceDesc, crate::vk::shared_targets::Member)>) {
+    pub(super) fn plan_sharing(&self, targets: Vec<(u64, u64, crate::resource::ResourceDesc, crate::vk::shared_targets::Member)>) {
         let mut needs = std::collections::HashMap::new();
-        let wanted = targets.into_iter().filter_map(|(va, desc, member)| {
+        let wanted = targets.into_iter().filter_map(|(va, room, desc, member)| {
             let key = (desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.sample_count, desc.flags);
             let needs = *needs.entry(key).or_insert_with(|| {
                 crate::vk::NativeImage::query_memory_requirements(self.ctx, &Self::native_image_desc(&desc)?, false).ok()
             });
-            Some(crate::vk::shared_targets::Wanted { va, needs: needs?, member })
+            let needs = needs?;
+            let bound = needs.size <= room
+                && va.is_multiple_of(needs.alignment.max(1))
+                && Self::native_image_desc(&desc).is_some_and(|img_desc| self.lies_in_title_pool(&desc, &img_desc, (va, room)));
+            (!bound).then_some(crate::vk::shared_targets::Wanted { va, needs, member })
         });
         crate::vk::shared_targets::plan(self.ctx, wanted.collect());
     }
@@ -2133,13 +2166,12 @@ impl VkBackend {
             })
     }
 
-    fn create_native_image_placed(
+    fn held_for_the_card(
         &self,
         desc: &crate::resource::ResourceDesc,
+        img_desc: &crate::vk::NativeImageDesc,
         place: Option<(u64, u64)>,
-        by_level: bool,
-    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
-        let img_desc = Self::native_image_desc(desc)?;
+    ) -> bool {
         let private_depth = (matches!(self.ctx.host().shader_facts.nvk_shader_version, 6 | 7) || crate::vk::memory::compresses_depth(self.ctx))
             && desc.flags & 2 != 0
             && img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_2D
@@ -2148,7 +2180,41 @@ impl VkBackend {
             && img_desc.samples == 1
             && u64::from(img_desc.width) * u64::from(img_desc.height) >= 512 * 512
             && crate::resource::console_linear_row_pitch(desc).is_none();
-        let reason = if private_depth || targets_on_card::kept_off_title_address(desc) {
+        private_depth || targets_on_card::kept_off_title_address(desc, place)
+    }
+
+    /// Whether a target may lie in the title's own pool instead of memory of ours that it shares with others: the pool
+    /// is on the card anyway, and the title lays its targets over each other there. Not where targets stay out of the
+    /// title's memory to be compressed.
+    fn lies_in_title_pool(&self, desc: &crate::resource::ResourceDesc, img_desc: &crate::vk::NativeImageDesc, (va, room): (u64, u64)) -> bool {
+        self.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK
+            && !targets_on_card::on()
+            && !self.held_for_the_card(desc, img_desc, Some((va, room)))
+            && crate::um::title_pages_on_card(va as usize, room as usize)
+    }
+
+    pub(super) fn create_native_image_in_title_pool(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        place: Option<(u64, u64)>,
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
+        let img_desc = Self::native_image_desc(desc)?;
+        if !self.lies_in_title_pool(desc, &img_desc, place?) {
+            return None;
+        }
+        let (image, reason) = self.bind_native_image(desc, img_desc, place).ok()?;
+        targets_on_card::note(desc, &image, reason);
+        Some((image, reason))
+    }
+
+    fn create_native_image_placed(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        place: Option<(u64, u64)>,
+        by_level: bool,
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
+        let img_desc = Self::native_image_desc(desc)?;
+        let reason = if self.held_for_the_card(desc, &img_desc, place) {
             "held_for_the_card"
         } else {
             match self.bind_native_image(desc, img_desc, place) {
@@ -2332,9 +2398,16 @@ impl<'a> Recipe<'a> {
 
     pub(super) fn use_title(&mut self) {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
+            .or_else(|| super::raindrops::enlarge(&self.code))
+            .or_else(|| super::fine_hair::apply(self.id, &self.code))
+            .or_else(|| super::highlights::soften(&self.code, &self.options))
             .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
+            .or_else(|| super::cloud_detail::add(&self.code, &self.options))
             .or_else(|| super::hit_cutouts::take_turns(self.id, &self.code))
             .or_else(|| super::fog_tiles::keep_on_screen(self.id, &self.code))
+            .or_else(|| super::water_detail::keep(self.id, &self.code))
+            .or_else(|| super::haze_detail::keep(self.id, &self.code))
+            .or_else(|| super::cables::keep_whole(self.id, &self.code))
             .map_or(Program::Title, Program::Corrected);
     }
 
@@ -2513,6 +2586,11 @@ pengvin_core::switch!(
 );
 
 pengvin_core::switch!(
+    ARC_EARLY_DEPTH = "dev.gpu.arc_early_depth", Intel, Launch,
+    "Tests depth before a pixel is shaded wherever the console does, on an Arc card."
+);
+
+pengvin_core::switch!(
     SHARED_LOADS = "dev.gpu.shared_loads", Nvidia, Launch,
     "Reads the buffers of skinning and ray hit shaders in one pass instead of one buffer at a time.",
     suspect
@@ -2528,8 +2606,20 @@ pub(crate) fn translate_for(target: pengvin_shader::Target) {
     TRANSLATED_FOR.set(target).expect("the target a tool translates for is set once");
 }
 
+pengvin_core::switch!(pub(crate) ARC_SHORT_SINE = "dev.gpu.arc_short_sine", Intel, Launch, "Arc: compute and pixel shaders work out sines and cosines with a third of the instructions.");
+pengvin_core::switch!(pub(crate) ARC_SHORT_FORMATS = "dev.gpu.arc_short_formats", Intel, Launch, "Arc: shaders read a buffer once whatever format its descriptor names.");
+pengvin_core::switch!(ARC_LEAN_CHECKS = "dev.gpu.arc_lean_checks", Intel, Launch, "Arc: checks each row of a constant buffer once and asks each descriptor once for its kind.");
+pengvin_core::switch!(pub(crate) ARC_LANE_MASKS = "dev.gpu.arc_lane_masks", Intel, Launch, "Arc: keeps the lane masks of shaders as a flag of each lane.");
 pengvin_core::switch!(pub(crate) CARD_WINDOWS = "dev.gpu.card_windows", Never, Launch, "Checks each buffer once per descriptor and reads its rows whole.");
 pengvin_core::switch!(HALF_BY_BIT = "dev.gpu.half_by_bit", Nvidia, Launch, "Tells the halves of a wide wave apart the way builds before the hang did.", suspect, fix);
+pengvin_core::switch!(
+    CULL_BY_AREA = "dev.gpu.arc_cull_by_area", Intel, Launch,
+    "Mesh shaders drop a triangle by giving it three equal corners instead of a cull flag, so more mesh groups fit at once."
+);
+pengvin_core::switch!(
+    pub(crate) ARC_KNOWN_GROUP = "dev.gpu.arc_known_group", Intel, Launch,
+    "Arc: mesh shaders take the number of their group from the card, and shaders work out the sine and the cosine of one angle together."
+);
 pengvin_core::switch!(LANE_FLOW = "dev.gpu.lane_flow", NvidiaAndNvk, Launch, "Lets each shader lane follow its own branches instead of a mask for the whole wave.");
 pengvin_core::switch!(CARD_MATH = "dev.gpu.card_math", Nvk, Launch, "Shaders use the card's own logarithm, sine, rounding and half-float conversions.");
 pengvin_core::switch!(SHORT_STORES = "dev.gpu.short_stores", Nvidia, Launch, "Converts only what a buffer's format needs when a shader writes to it.");
@@ -2541,8 +2631,8 @@ pengvin_core::switch!(
     suspect
 );
 
-pengvin_core::switch!(LANE_PIXELS = "dev.gpu.lane_pixels", NvidiaAndNvk, Launch, "Translates pixel shaders one lane at a time.", suspect);
-pengvin_core::switch!(LANE_COMPUTE = "dev.gpu.lane_compute", NvidiaAndNvk, Launch, "Translates compute shaders one lane at a time.", suspect);
+pengvin_core::switch!(LANE_PIXELS = "dev.gpu.lane_pixels", NvidiaNvkAndIntel, Launch, "Translates pixel shaders one lane at a time.", suspect);
+pengvin_core::switch!(LANE_COMPUTE = "dev.gpu.lane_compute", NvidiaNvkAndIntel, Launch, "Translates compute shaders one lane at a time.", suspect);
 pengvin_core::switch!(pub(crate) LONG_MESHES = "dev.gpu.long_meshes", Nvk, Launch, "Makes the triangles of very long mesh shaders in a compute pass instead of the mesh stage.");
 pengvin_core::switch!(pub(crate) LEAVES_FIRST = "dev.gpu.leaves_first", Nvk, Launch, "Draws the depth of leaves before their colours, so that only the leaves in front are shaded.");
 pengvin_core::switch!(LANE_GEOMETRY = "dev.gpu.lane_geometry", NvidiaAndNvk, Launch, "Translates mesh and vertex shaders one lane at a time.", suspect);
@@ -2555,6 +2645,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     if let Some(&target) = TRANSLATED_FOR.get() {
         return target;
     }
+    let settled = initialized().is_some() && crate::host_rt::settled();
     let target = match get() {
         Some(vk) => vk.shader_target,
         None => pengvin_shader::Target {
@@ -2563,6 +2654,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         },
     };
     let recode = target.recode && crate::settings::settings().recoded_shaders;
+    let known_group = ARC_KNOWN_GROUP.on() && get().is_some_and(|vk| vk.ctx.host().intel());
     let asked = crate::settings::settings().fast_shaders.or(target.nvk_ir.then_some(true));
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
@@ -2577,6 +2669,9 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         rdna1_compact_streams: crate::settings::settings().rdna1_compact_streams,
         card_windows: target.indexed_nvidia() && !target.nvk_ir && CARD_WINDOWS.on(),
         half_by_bit: HALF_BY_BIT.on(),
+        cull_by_area: CULL_BY_AREA.on(),
+        shared_turns: known_group,
+        known_mesh_group: known_group,
         lane_flow: LANE_FLOW.on(),
         lone_lanes: ray_hits(),
         whole_waves: pengvin_shader::spirv::WholeWaves {
@@ -2585,7 +2680,8 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
             geometry: !LANE_GEOMETRY.on(),
         },
         pixels: pengvin_shader::spirv::PixelPaths {
-            early_depth: EARLY_DEPTH.on() && (target.nvidia_shapes || target.nvk_ir),
+            early_depth: EARLY_DEPTH.on() && (target.nvidia_shapes || target.nvk_ir)
+                || ARC_EARLY_DEPTH.on() && get().is_some_and(|vk| vk.ctx.host().intel()),
         },
         shared_loads: SHARED_LOADS.on() || !target.nvidia_shapes,
         card_math: CARD_MATH.on(),
@@ -2593,12 +2689,61 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         lane_textures: (target.nvidia_shapes || target.nvk_ir) && LANE_TEXTURES.on(),
         ..target
     };
-    pengvin_shader::Target {
+    let target = pengvin_shader::Target {
         ray_nodes: crate::host_rt::ray_nodes_now(target.ray_nodes),
         ray_lanes: (target.nvidia_shapes || target.nvk_ir) && crate::host_rt::ray_lanes_now(),
         ray_triangles: (target.nvidia_shapes || target.nvk_ir) && crate::host_rt::ray_triangles_now(),
         ray_traversal_primitive_culling: get().is_some_and(|vk| vk.ctx.extensions.ray_traversal_primitive_culling),
         ..target
+    };
+    if settled { *TRANSLATED_FOR.get_or_init(|| target) } else { target }
+}
+
+/// Compute programs besides the ray hits that took at least 5 % less of an Arc B570's time lane by lane, at every place
+/// measured that runs them.
+const GAINS_LANES: [u32; 61] = [
+    0x01c5_3eaa, 0x11cd_92c1, 0x11cd_9f3b, 0x1605_9392, 0x2504_349c, 0x2af2_55ac, 0x2b21_87a5, 0x2d99_6a40, 0x32c8_a47d,
+    0x3bad_5ce5, 0x40a7_fd3a, 0x426a_2d24, 0x453b_00e5, 0x4d51_0de4, 0x5208_f2f8, 0x5f28_e5a8, 0x5fd0_0999, 0x6104_9e37,
+    0x623c_2506, 0x660f_761d, 0x6b90_7872, 0x6fb6_c034, 0x76da_7073, 0x76db_3f48, 0x79ac_76f3, 0x7ba9_6a15, 0x7c12_5902,
+    0x7c60_4bce, 0x82f7_73cd, 0x83a4_dc52, 0x86cb_8a08, 0x8c6c_4540, 0x8ca2_dddf, 0x8ec6_9bdb, 0x8f65_b62d, 0x917d_bdff,
+    0x92b9_cbbd, 0x98f4_0ea7, 0x9cf9_09b0, 0xa483_fde5, 0xa8d1_be39, 0xaa5f_b043, 0xaca0_aab7, 0xad9a_c11b, 0xb156_211d,
+    0xbb9a_a696, 0xbd9f_8d64, 0xbe30_d5cb, 0xc490_d485, 0xcdd1_3b62, 0xcdf1_a81c, 0xd2f2_2b21, 0xe265_34bc,
+    0xe447_400e, 0xea66_71fd, 0xebff_ebbd, 0xf089_320b, 0xf34e_3e86, 0xf9e7_33df, 0xff62_5777, 0xffe0_c0cb,
+];
+
+pengvin_core::switch!(
+    PROBE_LEVELS = "dev.gpu.arc_probe_levels", Intel, Launch,
+    "Makes the smaller levels of the screen probes' light a whole wave at a time, so the shine on cloth does not flicker."
+);
+
+/// `CS_ScreenProbes_PrefilterRadianceMips`. Its lanes read what the others put in group memory, without a barrier between.
+const PROBE_LEVELS_MAKER: u32 = 0x1605_9392;
+
+/// Whether an Arc card takes a compute program lane by lane: the shading of one material's ray hits, nearly all of which
+/// gains, and `GAINS_LANES`. More of the others get slower than faster.
+fn gains_by_lanes(id: u32, code: &[u8], input: &StageInputs) -> bool {
+    if id == PROBE_LEVELS_MAKER && PROBE_LEVELS.on() {
+        return false;
+    }
+    !input.wave64 && input.threads == [32, 1, 1] && pengvin_shader::spirv::resolves_hits(code) || GAINS_LANES.contains(&id)
+}
+
+/// Pixel programs that send at most 0.8 times as many messages a pixel lane by lane on an Arc card in every pipeline
+/// compiled. None of them votes in a quad, which needs an extension that is off there.
+const PIXELS_GAIN_LANES: [u32; 38] = [
+    0x07d4_1941, 0x0a9f_3636, 0x0b6f_1db4, 0x1023_f8e2, 0x1c8f_3dd9, 0x1d9b_6706, 0x22b7_ad66, 0x256a_269c, 0x25db_3e4a,
+    0x3be1_b779, 0x3ddf_a165, 0x3fc0_2a17, 0x498f_d3fc, 0x5d36_e8ac, 0x61c3_4749, 0x6719_e3a8, 0x6a4e_4b8c, 0x7d23_e1ea,
+    0x80b0_55c7, 0x851b_c090, 0x8b33_c76b, 0x9171_3ca1, 0x92bd_f50d, 0x9fdc_610a, 0xa6b3_3d16, 0xa71f_dbfe, 0xa874_3af1,
+    0xaad5_695f, 0xae2d_09c0, 0xae2e_53c4, 0xc8a0_9f0d, 0xcd06_7f9a, 0xd225_8fbe, 0xd793_9059, 0xdb2a_82ce, 0xdd82_cbfd,
+    0xfcfe_c25b, 0xfd77_c0b6,
+];
+
+/// Says once for each pixel program that an Arc card takes it lane by lane.
+fn told_by_lanes(id: u32) {
+    static TOLD: std::sync::Mutex<std::collections::BTreeSet<u32>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.insert(id) {
+        tracing::info!(program = format_args!("{id:08x}"), programs = told.len(), "dev.gpu.lane_pixels: a pixel program goes lane by lane");
     }
 }
 
@@ -2606,40 +2751,57 @@ pub(super) fn shader_options(code: &[u8], stage: HwStage, input: &StageInputs) -
     options_for(pengvin_shader::spirv::program_id(code), code, stage, input.clone())
 }
 
-fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> ShaderOptions {
-    let target = shader_target();
+/// Compute programs that lose with `flatten_lanes`: the first is slower by the Intel compiler's own count, the second needs
+/// 15 % more spills.
+const KEEPS_LANE_BRANCHES: [u32; 2] = [0x6b90_7872, 0x8a2e_5f1a];
+
+fn options_for(id: u32, code: &[u8], stage: HwStage, mut input: StageInputs) -> ShaderOptions {
+    let mut target = shader_target();
+    target.format_arms = target.format_arms && pengvin_shader::spirv::few_format_accesses(code);
+    target.short_formats = target.arc && target.format_arms && ARC_SHORT_FORMATS.on();
+    target.wide_atomics = target.wide_atomics && pengvin_shader::spirv::has_wide_image_atomics(code);
+    // The one program with a million lanes at a few texels.
+    target.reads_before_minmax &= id == 0xeb9c_3206;
+    // Positions keep the long form: two programs that place the same corner must agree.
+    target.short_turns = target.arc && matches!(stage, HwStage::Cs | HwStage::Ps) && ARC_SHORT_SINE.on() && pengvin_shader::spirv::has_turns(code);
+    if target.picks_lanes() {
+        if stage == HwStage::Cs && !target.whole_waves.compute && gains_by_lanes(id, code, &input) {
+            (target.lane_ir, target.nvidia_tuning) = (true, nvidia::ON_ARC);
+        } else if stage == HwStage::Ps && !target.whole_waves.pixels && PIXELS_GAIN_LANES.contains(&id) {
+            told_by_lanes(id);
+            (target.lane_ir, target.nvidia_tuning) = (true, nvidia::ON_ARC);
+        } else if stage == HwStage::Cs || target.lean_checks == 0 {
+            input.table_views.clear();
+        }
+    }
+    if target.lean_checks != 0 && (stage == HwStage::Cs || target.lane_ir) {
+        // Of the dearest compute programs one in five gets longer with them, of those of draws one in twenty.
+        target.lean_checks = 0;
+        if !target.reads_views() {
+            input.table_views.clear();
+        }
+    }
+    if target.picks_lanes() && !target.lane_ir && ARC_LANE_MASKS.on() {
+        target.lane_masks = pengvin_shader::spirv::MASKS_FLAGS | pengvin_shader::spirv::MASKS_RETURNS;
+    }
     ShaderOptions {
         separate_sun_depth: super::c2::resolve(id),
         long_sun_depth: super::c2::long_program(id),
         tree_fade: pengvin_shader::spirv::tree_cull(id, code),
         child_fade: pengvin_shader::spirv::child_cull(id, code),
+        softer: super::road_detail::softer(id, input.mip_bias),
         sun_alpha: super::pro_shadows::sun_alpha(id),
         sun_alpha_full: super::pro_shadows::sun_alpha(id) && super::sun_rays::every_pixel(id),
         raw_reflections: crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(id)
             || crate::external::raw::light_program(id),
-        target,
+        target: pengvin_shader::Target { flatten_lanes: target.flatten_lanes && !KEEPS_LANE_BRANCHES.contains(&id), ..target },
         gfx115_buffers: initialized().is_some_and(|vk| vk.gfx115_buffers),
         card_formats: super::card_formats::formats(),
         card_missed: super::card_formats::missed(),
         rq_null_tlas_counter: super::rq_null_tlas::counter(&target),
         rq_part_off: super::rq_null_tlas::part_switch(&target, id),
         rq_living_tops: super::rq_null_tlas::living_tops(&target),
-        loop_cap: super::loop_cap::of(&target, super::pro_shadows::shipped_id(id)),
-        rq_force_opaque: super::rq_null_tlas::force_opaque(&target, id),
-        rq_tmax_cap: super::rq_null_tlas::tmax_cap(&target, id),
-        fast_lighting_gather: crate::settings::settings().fast_lighting
-            && matches!(id, 0x89df_75bf | 0xa119_f4b5 | 0x845c_3237),
-        fast_lighting_ray_binning: crate::settings::settings().fast_lighting
-            && matches!(
-                id,
-                0x8654_95e4
-                    | 0xf5ac_780e
-                    | 0x7530_5ff8
-                    | 0x7aeb_02d1
-                    | 0x7092_fb0d
-                    | 0xcfd1_43c2
-                    | 0xc778_b5f2
-            ),
+        loop_cap: super::loop_cap::of(&target, stage, super::pro_shadows::shipped_id(id)),
         ..input.into_options(stage)
     }
 }
@@ -2723,6 +2885,7 @@ pub(crate) fn slow_line_due(last_us: Option<u64>, now_us: u64) -> bool {
     last_us.is_none_or(|last| now_us.saturating_sub(last) >= 1_000_000)
 }
 
+pengvin_core::switch!(PROLOGUE_FIRST = "dev.gpu.prologue_first", Intel, Live, "Lets drawing go on once the copies in front of a compute submission are done, not at the end of its lists.");
 pengvin_core::switch!(SHORT_PRESENT = "dev.gpu.short_present", NvidiaAndNvk, Live, "Ends a frame without an empty submission.");
 
 pub(super) fn present_planes(
@@ -2833,6 +2996,9 @@ pub(super) fn present_planes(
     if crate::frame::first_presented(&FIRST, presented) {
         pengvin_linux::crash::external::presented();
         tracing::info!("first frame presented");
+        if let Some(tell) = crate::d3d12x::ON_FIRST_PRESENT.get() {
+            tell();
+        }
     }
     if presented && accepted_present_reaches_limit(&ACCEPTED_PRESENTS, crate::frame::present_limit()) {
         stop_at_present_limit();
@@ -3163,17 +3329,23 @@ mod targets_on_card {
     use crate::vk::NativeImage;
     use crate::vk::memory::{ImageUse, note_image_created};
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         crate::vk::VkContext::global().is_ok_and(crate::vk::memory::targets_on_card)
     }
 
     /// When on: a render target or depth buffer is held (at an address of ours) instead of bound at the title's
-    /// address, unless the console lays it out linear (the title's CPU reads those) or it is a shared depth alias.
-    pub(super) fn kept_off_title_address(desc: &crate::resource::ResourceDesc) -> bool {
+    /// address, unless the console lays it out linear (the title's CPU reads those), it is a shared depth alias, or it
+    /// may stay ([`crate::vk::memory::stays_in_title_memory`]) and the title has all of it on the card.
+    pub(super) fn kept_off_title_address(desc: &crate::resource::ResourceDesc, place: Option<(u64, u64)>) -> bool {
+        let stays = || {
+            crate::vk::VkContext::global().is_ok_and(|ctx| crate::vk::memory::stays_in_title_memory(ctx, desc.flags))
+                && place.is_some_and(|(at, room)| crate::um::placed(at as usize, room as usize).card == room)
+        };
         on()
             && desc.dimension >= 2
             && desc.flags & 0x3 != 0
             && crate::resource::console_linear_row_pitch(desc).is_none()
+            && !stays()
     }
 
     #[derive(Default)]

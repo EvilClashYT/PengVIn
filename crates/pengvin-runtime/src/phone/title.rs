@@ -9,9 +9,16 @@ use super::grid::{
 use super::landing;
 use super::state::{Focus, GRID_FIELD, Home, Pill, SPARE_ID};
 use super::{COLUMNS, ROWS};
+use crate::mods::start::Start;
 
-/// Code of the title's: what it is, where, and the bytes there.
-pub(super) type Code = (&'static str, usize, &'static [u8]);
+/// Code of the title's: what it is, where, and how it starts.
+pub(super) type Code = (&'static str, usize, Start);
+
+/// The title's direct call at `at` of what is at `to`.
+pub(super) fn call_of(at: usize, to: usize) -> [u8; 5] {
+    let [a, b, c, d] = (to.wrapping_sub(at + 5) as i32).to_le_bytes();
+    [0xE8, a, b, c, d]
+}
 
 /// The size of the title's image.
 const IMAGE: usize = 184_995_840;
@@ -20,9 +27,7 @@ pub(super) const NEW: usize = 0x7C_D470;
 pub(super) const ARRAY_STORE: usize = 0x3DF_DBB0;
 /// Makes an array: its length, its room and the class of what it holds.
 pub(super) const NEW_ARRAY: usize = 0xAE_B590;
-pub(super) const NEW_ARRAY_BYTES: [u8; 16] = [
-    0x56, 0x48, 0x83, 0xEC, 0x20, 0x85, 0xD2, 0x89, 0xCE, 0x0F, 0x44, 0xD1, 0x4C, 0x89, 0xC1, 0xE8,
-];
+pub(super) const NEW_ARRAY_START: Start = Start::new(16, 0x067E_6BF3_96D7_6CEE);
 /// Where the scripts' new objects are and where the older ones, and how much of each there is.
 pub(super) const YOUNG: usize = 0xABC_E178;
 const YOUNG_SIZE: u64 = 0x20_0000;
@@ -45,77 +50,43 @@ pub(super) const UNLOCK: usize = 0x4D9_DAB0;
 const LOCK_OBJECT: usize = 0xAAD_44E0;
 
 pub(super) const FUNCTIONS: [Code; 8] = [
-    (
-        "new",
-        NEW,
-        &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x5C, 0x24, 0x28, 0x48, 0x89,
-            0xCE, 0x48, 0x89, 0xD7,
-        ],
-    ),
+    ("new", NEW, Start::new(18, 0x4891_33BC_AAF6_3C43)),
     (
         "array store",
         ARRAY_STORE,
-        &[
-            0x4C, 0x8B, 0x49, 0x20, 0x48, 0x89, 0xC8, 0x45, 0x8B, 0x51, 0x6C, 0x41, 0xF6, 0xC2,
-            0x1C, 0x74, 0x50,
-        ],
+        Start::new(17, 0x320F_71C1_C6EE_9D1A),
     ),
     (
         "field notify",
         NOTIFY_FIELD,
-        &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0xE8,
-        ],
+        Start::new(11, 0x452C_CB65_FB0A_B466),
     ),
     (
         "append notify",
         NOTIFY_APPENDED,
-        &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0xC7,
-            0x02, 0, 0, 0, 0, 0xE8,
-        ],
+        Start::new(20, 0xA6CF_E178_5C33_476B),
     ),
     (
         "clear notify",
         NOTIFY_CLEARED,
-        &[
-            0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48, 0xC7, 0x02, 0, 0, 0,
-            0, 0xE8,
-        ],
+        Start::new(18, 0x2C31_2626_3912_8580),
     ),
-    (
-        "UI lock",
-        LOCK,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69,
-            0x1C,
-        ],
-    ),
-    (
-        "UI unlock",
-        UNLOCK,
-        &[
-            0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0, 0, 0, 0, 0xFF, 0xFF,
-        ],
-    ),
+    ("UI lock", LOCK, Start::new(15, 0x9D8C_703C_F430_2475)),
+    ("UI unlock", UNLOCK, Start::new(16, 0x8327_4E59_9D34_0E03)),
     (
         "object of a number",
         NUMBERED,
-        &[
-            0x56, 0x48, 0x83, 0xEC, 0x30, 0x85, 0xC9, 0x0F, 0x84, 0x8D, 0, 0, 0, 0x89, 0xCE,
-        ],
+        Start::new(15, 0xA1D7_11F2_ECF8_CB74),
     ),
 ];
 
 /// The title's check for a text: it takes the texts' lock and looks in any table.
 pub(super) const TEXT_EXISTS: usize = 0x1CD_5270;
-const TEXT_EXISTS_BYTES: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x3D];
+const TEXT_EXISTS_LENGTH: usize = 10;
+const TEXT_EXISTS_START: Start = Start::new(10, 0xB943_9CF8_C224_8B40);
 /// Finds a text's entry in the tables its first argument points to the number of.
 pub(super) const FIND_TEXT: usize = 0x375_80D0;
-pub(super) const FIND_TEXT_BYTES: [u8; 16] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
-];
+pub(super) const FIND_TEXT_START: Start = Start::new(16, 0x3AFD_5ADA_35A2_C1A7);
 pub(super) const ANY_TABLE: u64 = 0xFFFF_FFFF_0000_0000;
 /// The second function of the class of an entry that is plain text; its words are its first field.
 pub(super) const TEXT_WORDS: usize = 0x375_6770;
@@ -219,18 +190,30 @@ struct Grid {
 }
 
 impl Title {
-    /// Whether the title has `bytes` at `rva`.
-    fn has(self, rva: usize, bytes: &[u8]) -> bool {
-        let mut seen = vec![0; bytes.len()];
-        title_read::read((self.base + rva) as u64, &mut seen) && seen == bytes
+    /// Whether the title's code at `rva` starts so.
+    fn has(self, rva: usize, start: Start) -> bool {
+        #[cfg(test)]
+        if super::tests::stands_in(self.base + rva) {
+            return true;
+        }
+        start.mapped(self.base + rva).is_some()
     }
 
     /// Whether the title has each of `code`, named, at its place.
     pub(super) fn known(self, code: &[Code]) -> Result<(), String> {
-        match code.iter().find(|(_, rva, bytes)| !self.has(*rva, bytes)) {
+        match code.iter().find(|&&(_, rva, start)| !self.has(rva, start)) {
             Some((name, ..)) => Err(format!("the title's {name} is not as known")),
             None => Ok(()),
         }
+    }
+
+    /// [`Self::known`] for code given by its bytes.
+    pub(super) fn holds(self, code: &[(&'static str, usize, &[u8])]) -> Result<(), String> {
+        let code: Vec<Code> = code
+            .iter()
+            .map(|&(what, rva, bytes)| (what, rva, Start::of(bytes)))
+            .collect();
+        self.known(&code)
     }
 
     fn call(self, rva: usize, args: [u64; 3], what: &'static str) -> Result<u64, Fault> {
@@ -313,8 +296,8 @@ impl Title {
     pub(super) fn text_lock(self) -> Option<usize> {
         let exists = (self.base + TEXT_EXISTS) as u64;
         let known =
-            self.has(TEXT_EXISTS, &TEXT_EXISTS_BYTES) && self.has(FIND_TEXT, &FIND_TEXT_BYTES);
-        let next = exists + TEXT_EXISTS_BYTES.len() as u64;
+            self.has(TEXT_EXISTS, TEXT_EXISTS_START) && self.has(FIND_TEXT, FIND_TEXT_START);
+        let next = exists + TEXT_EXISTS_LENGTH as u64;
         let far = read::<i32>(next).filter(|_| known)?;
         Some((next + 4).wrapping_add_signed(far.into()) as usize)
     }
@@ -518,7 +501,7 @@ impl Title {
     /// more, as the title does when a list is full.
     fn grow(self, home: Home, board: &Board, room: u32) -> Result<Result<(), Refused>, Fault> {
         let grid = || self.grid(home).filter(|g| g.count as usize == board.shown);
-        let known = self.has(NEW_ARRAY, &NEW_ARRAY_BYTES);
+        let known = self.has(NEW_ARRAY, NEW_ARRAY_START);
         let Some(was) = grid().filter(|_| known) else {
             return Ok(Err("larger storage"));
         };

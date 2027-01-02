@@ -15,6 +15,48 @@ const ICON_RED_CHIP_BG: Colour = Colour(0x36, 0x14, 0x1b, 255);
 const ICON_RED_CHIP_TEXT: Colour = Colour(0xf4, 0x5c, 0x72, 255);
 const PANEL_BG_ALPHA: u8 = 240;
 
+/// A picture for the part of the settings page that the title leaves empty, below the focused row's text.
+pub struct Preview {
+    /// Of the text above it: a long one leaves less room.
+    pub lines: usize,
+    /// The title's own layout height, where it isn't the one that fits a 16:9 page into the window.
+    pub ui_height: Option<f32>,
+    pub(crate) size: (u32, u32),
+    pub(crate) pixels: Vec<[u8; 4]>,
+}
+
+impl Preview {
+    /// Keep the caption outside the picture so it never hides the detail being compared.
+    pub fn new(
+        lines: usize, ui_height: Option<f32>, (width, height): (u32, u32), mut pixels: Vec<[u8; 4]>, source: &str,
+        value: &str,
+    ) -> Self {
+        let mut caption = Canvas::new(width as usize, 52, PAGE, font::atlas_for_rows(2160));
+        caption.text(16, 36, Font::Label, source, TEXT, Align::Left, 0);
+        // Intermediate slider values use the nearest picture. Label its actual value.
+        if value.starts_with(|c: char| c.is_ascii_digit()) {
+            caption.text(width as i32 - 16, 36, Font::Value, value, TEXT, Align::Right, 0);
+        }
+        let size = (width, height + caption.height as u32);
+        pixels.extend(caption.pixels.into_iter().map(|[r, g, b]| [r, g, b, 255]));
+        Self { lines, ui_height, size, pixels }
+    }
+
+    /// The title lays its page out for 3840x2160 and keeps the row's text at the top right and the buttons at the
+    /// bottom. The picture goes between the two.
+    pub(crate) fn placement(&self, extent: VkExtent2D) -> [f32; 4] {
+        let (w, h) = (extent.width.max(1) as f32, extent.height.max(1) as f32);
+        let ui_height = self.ui_height.unwrap_or(2160.0 * (h * 16.0 / 9.0 / w).max(1.0));
+        let (across, down) = (3840.0 * h / (ui_height * w), 2160.0 / ui_height);
+        let left = 1.0 - 0.385 * across;
+        let bottom = 1.0 - 0.08 * down;
+        let text = (0.254 + 0.036 * self.lines as f32) * down;
+        let height = (bottom - text).clamp(0.12 * down, 0.365 * down);
+        let width = height * h * self.size.0 as f32 / (self.size.1 as f32 * w);
+        [left, bottom - height, left + width, bottom]
+    }
+}
+
 pub enum Notice {
     Exit(f32, u32),
     Toast(ToastView),
@@ -176,7 +218,7 @@ pub(crate) fn paint_achievement_toast(
     if !toast.content
         .icon
         .as_deref()
-        .is_some_and(|path| draw_badge_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r - ring_t * 0.4, path))
+        .is_some_and(|path| draw_badge_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_r - ring_t * 0.4, &toast.content.id, path))
     {
         draw_trophy_icon(&mut canvas, &mut alpha, badge_cx, badge_cy, badge_d as f32 * 0.45, scale, ICON_RED);
     }
@@ -663,10 +705,11 @@ fn draw_badge_icon(
     cx: f32,
     cy: f32,
     r: f32,
+    id: &str,
     path: &str,
 ) -> bool {
     let side = (r * 2.0).ceil().max(1.0) as u32;
-    let Some(img) = load_cached_badge_icon(path, side) else {
+    let Some(img) = load_cached_badge_icon(id, path, side) else {
         return false;
     };
     let left = (cx - r).floor() as i32;
@@ -697,21 +740,19 @@ fn draw_badge_icon(
     true
 }
 
-fn load_cached_badge_icon(path: &str, side: u32) -> Option<image::RgbaImage> {
-    static CACHE: Mutex<Option<(String, u32, Option<image::RgbaImage>)>> = Mutex::new(None);
+fn load_cached_badge_icon(id: &str, path: &str, side: u32) -> Option<image::RgbaImage> {
+    static CACHE: Mutex<Option<(String, String, u32, Option<image::RgbaImage>)>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_path, cached_side, cached_img)) = guard.as_ref()
+    if let Some((cached_id, cached_path, cached_side, cached_img)) = guard.as_ref()
+        && cached_id == id
         && cached_path == path
         && *cached_side == side
     {
         return cached_img.clone();
     }
-    let loaded = image::ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .and_then(|r| r.decode().ok())
+    let loaded = pengvin_win32::achievements::load_icon(id, path)
         .map(|decoded| decoded.resize_to_fill(side, side, image::imageops::FilterType::Triangle).to_rgba8());
-    *guard = Some((path.to_owned(), side, loaded.clone()));
+    *guard = Some((id.to_owned(), path.to_owned(), side, loaded.clone()));
     loaded
 }
 

@@ -654,6 +654,7 @@ fn merges(v: &super::Valu, name: &str) -> bool {
         )
         || name.starts_with("v_fmac_")
         || name.starts_with("v_mac_")
+        || name.starts_with("v_pk_fmac_")
         || name.contains("dot2c")
         || name.contains("dot4c")
         || name.contains("dot8c")

@@ -94,17 +94,22 @@ pub(crate) extern "win64" fn add_ref(_: *const Object) -> u32 {
     1
 }
 
-/// A slot nobody has needed yet; logged with its area. Wrong for a slot
-/// that returns `bool` or a value.
-pub(crate) extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
+#[inline(never)]
+extern "win64" fn report_missing(this: *const Object, slot: usize) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
     tracing::warn!(
         area,
-        slot = format_args!("{:#x}", SLOT * 8),
+        slot = format_args!("{:#x}", slot * 8),
         "runtime method not implemented"
     );
     xasync::E_NOTIMPL
+}
+
+/// A slot nobody has needed yet; logged with its area. Wrong for a slot
+/// that returns `bool` or a value.
+pub(crate) extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
+    report_missing(this, SLOT)
 }
 
 pub(crate) fn put<T>(out: *mut T, value: T) -> HRESULT {

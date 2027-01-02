@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex};
 use super::title::{self, Code, Fault, Title};
 use super::turn::Place;
 use super::{lock, now_ms};
+use crate::mods::start::Start;
 
 mod hands;
 use hands::Bend::{self, By, To};
 
 /// The title's job that poses a body, where it calls the function that does.
 const POSE_CALL: usize = 0x48A_B436;
-const POSE_CALL_BYTES: [u8; 5] = [0xE8, 0x05, 0xA3, 0x4F, 0x00];
+const POSE_TO: usize = 0x4DA_5740;
 /// Works out where one bone is from its parent: (the skeleton, the bone).
 const PLACE: usize = 0x4DA_4E20;
 /// The bone of a name's hash: (the skeleton, the hash, out) whether there is one.
@@ -24,17 +25,12 @@ const KNOWN: [Code; 2] = [
     (
         "place of a bone",
         PLACE,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xD8, 0, 0, 0,
-        ],
+        Start::new(16, 0x2340_2F0E_323B_3372),
     ),
     (
         "bone of a name",
         BONE,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
-            0xEC, 0x38,
-        ],
+        Start::new(16, 0x2796_5FAA_B861_E91A),
     ),
 ];
 /// Where an entity's class gives its skeleton.
@@ -217,8 +213,9 @@ pub(super) fn install(base: usize) -> Result<(), String> {
     (Title { base }).known(&KNOWN)?;
     let hook = posed as *const () as usize;
     let at = base + POSE_CALL;
+    let call = title::call_of(POSE_CALL, POSE_TO);
     // SAFETY: a direct call in the title's code, checked by its bytes, which nothing runs yet.
-    let pose = unsafe { pengvin_loader::replace::chain_call(at, &POSE_CALL_BYTES, hook) }
+    let pose = unsafe { pengvin_loader::replace::chain_call(at, &call, hook) }
         .map_err(|why| why.to_string())?;
     POSE.store(pose, Ordering::Release);
     BASE.store(base, Ordering::Release);

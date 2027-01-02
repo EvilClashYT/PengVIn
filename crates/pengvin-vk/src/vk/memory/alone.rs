@@ -1,8 +1,11 @@
 use super::*;
 use crate::vk::ffi::{
-    VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, VkImage,
-    VkImageMemoryRequirementsInfo2, VkMemoryDedicatedAllocateInfo, VkMemoryDedicatedRequirements, VkMemoryRequirements2,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SHARING_MODE_EXCLUSIVE,
+    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+    VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+    VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, VkExtent3D, VkImage, VkImageCreateInfo, VkImageMemoryRequirementsInfo2,
+    VkMemoryDedicatedAllocateInfo, VkMemoryDedicatedRequirements, VkMemoryRequirements2,
 };
 
 pengvin_core::switch!(
@@ -18,11 +21,68 @@ pengvin_core::switch!(
     COMPRESSED_ON_12_GB = "dev.gpu.compressed_on_12_gb", NvidiaAndNvk, Launch,
     "Gives render targets memory of their own on 12 GB cards too, where NVK compresses them. Off, only from 14 GiB up."
 );
+pengvin_core::switch!(
+    ASK_COMPRESSION = "dev.gpu.ask_compression", NvidiaAndNvk, Launch,
+    "Asks NVK whether it compresses render targets on this kernel driver before they get memory of their own for it on 12 GB cards. Off, goes by the card alone."
+);
 
 const TWELVE_GB: std::ops::Range<u64> = 11 << 10..14 << 10;
 
-pub(super) fn compresses_on_12_gb(ctx: &VkContext, local_mib: u64) -> bool {
+/// Whether NVK compresses a render target in memory of its own here. The card alone does not tell: NVK leaves compression
+/// off where its kernel driver's side of it is missing. It then prefers no dedicated memory for a target either.
+fn compresses(ctx: &VkContext) -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    !ASK_COMPRESSION.on()
+        || *ANSWER.get_or_init(|| {
+            let Some(compresses) = asked(ctx) else {
+                tracing::warn!("render targets: NVK probe image creation failed, keeping the previous allocation policy");
+                return true;
+            };
+            tracing::info!(compresses, "render targets: whether NVK compresses them on this kernel driver");
+            compresses
+        })
+}
+
+/// NVK's answer for a target that is made only to ask and never gets memory, or None when it cannot be made.
+fn asked(ctx: &VkContext) -> Option<bool> {
+    let info = VkImageCreateInfo {
+        sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        imageType: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: VkExtent3D { width: 1024, height: 1024, depth: 1 },
+        mipLevels: 1,
+        arrayLayers: 1,
+        samples: VK_SAMPLE_COUNT_1_BIT,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+        queueFamilyIndexCount: 0,
+        pQueueFamilyIndices: std::ptr::null(),
+        initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image = VK_NULL_HANDLE;
+    if unsafe { (ctx.dev.create_image)(ctx.device, &info, std::ptr::null(), &mut image) } != VK_SUCCESS {
+        return None;
+    }
+    let compresses = prefers(ctx, image);
+    unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
+    Some(compresses)
+}
+
+fn may_compress_on_12_gb(ctx: &VkContext, local_mib: u64) -> bool {
     TARGETS_ALONE.on() && COMPRESSED_ON_12_GB.on() && ctx.host().compresses_alone() && TWELVE_GB.contains(&local_mib)
+}
+
+pub(super) fn compresses_on_12_gb(ctx: &VkContext, local_mib: u64) -> bool {
+    may_compress_on_12_gb(ctx, local_mib) && compresses(ctx)
+}
+
+/// Whether depth held apart from the title's memory still goes to card-only memory first where the other targets no longer
+/// do: it takes the same room either way, and must not start in RAM on a full card.
+pub fn keeps_depth_on_card(ctx: &VkContext) -> bool {
+    may_compress_on_12_gb(ctx, ctx.local_vram_mib())
 }
 
 pub fn compresses_depth(ctx: &VkContext) -> bool {

@@ -16,6 +16,10 @@ layout(binding = 4) uniform texture2D surfaces;
 #if WATER
 layout(binding = 5) uniform texture2D depths;
 #endif
+#if defined(CALM) && CALM
+// The depth of the scene, 0 in the sky.
+layout(binding = 5) uniform texture2D scene;
+#endif
 layout(binding = 6, r32ui) uniform writeonly uimage2D lit;
 layout(binding = 7, rgba32ui) uniform writeonly uimage2D guide;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Value { float value; float next; };
@@ -34,7 +38,19 @@ const int SIDE = 8 + 2 * REACH;
 #ifndef STEP
 #define STEP 1
 #endif
+// Whether bright rays on a bumpy surface are held down to what is around them.
+#ifndef CALM
+#define CALM 0
+#endif
+#if CALM
+// How many times brighter than its surroundings such a ray may be.
+const float ROOM = 2.0;
+// Below the first roughness a surface is a mirror, from the second on it is not.
+const vec2 MIRROR = vec2(0.02, 0.08);
+const float OUTSIDE = -1e30, MOST = 1e29;
+#endif
 
+// With CALM a pixel without a ray has -1 less its brightness, and OUTSIDE is where there is nothing to compare with.
 shared float brightness[SIDE * SIDE];
 shared vec4 facing[SIDE * SIDE];
 
@@ -67,6 +83,30 @@ uint surface(ivec2 p, out float depth) {
 #endif
 }
 
+#if CALM
+// How much `count` normals that add up to `facings` differ, times `count`.
+float spread(vec3 facings, float count) {
+    float together = max(length(facings), 1e-3 * count);
+    return count > 0.0 ? 2.0 * count * max(count - together, 0.0) / together : 0.0;
+}
+
+// Only pixels that are glossy enough get a ray. In grain or chipped paint those are a few among many that show the title's
+// own dimmer light, and bumps that mirror the same lamp are all bright: either way no other ray holds them down, and Ray
+// Reconstruction takes each for detail, so the surface glitters. There all that is around a pixel counts, with a ray or
+// without, and one without a ray is held down as well. `spread` is how much the normals there differ, `held` the mean of the
+// weights, `alike` the share that is as rough and `rays` the share with a ray. A mirror keeps its light, but not a few glossy
+// pixels of a rougher surface.
+float calmed(float brightness, float k, float rough, float spread, float held, float alike, float rays) {
+    if (!(k > 0.0 && brightness > 0.0)) return 1.0;
+    float gloss = max(rough, MIRROR.y) * max(rough, MIRROR.y);
+    float bumpy = smoothstep(0.1, 0.5, spread / (gloss * gloss));
+    float lone = 1.0 - smoothstep(0.25, 0.75, rays);
+    float mirror = (1.0 - smoothstep(MIRROR.x, MIRROR.y, rough)) * smoothstep(0.25, 0.5, alike);
+    float around = max(1.0 / held - 1.0, 0.0) / k;
+    return mix(1.0, min(1.0, ROOM * around / brightness), max(bumpy, lone) * (1.0 - mirror));
+}
+#endif
+
 bool traced(uint ray) {
     return ray != NONE && (ray & UNTRACED) == 0u;
 }
@@ -89,14 +129,30 @@ void main() {
     c *= min(1.0, BRIGHTEST / max(max(c.r, c.g), max(c.b, 1e-6)));
     imageStore(lit, p, uvec4(traced(ray) ? rgb9e5(c * scaled()) : 0u));
 #else
+#if CALM
+    float scale = scaled();
+#endif
     ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
     for (uint i = gl_LocalInvocationIndex; i < uint(SIDE * SIDE); i += 64u) {
         ivec2 q = corner + ivec2(int(i) % SIDE, int(i) / SIDE);
+#if CALM
+        uint near = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) ? texelFetch(rays, q, 0).x : UNTRACED;
+        bool hit = traced(near);
+        // The sky has no ray either. Things in front of it are not to be held down to its lack of light.
+        bool known = hit || (near == NONE && texelFetch(scene, q, 0).x != 0.0);
+        float unused;
+        uint word = known ? surface(q, unused) : 0u;
+        float shown = known ? dot(light(q), vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+        // Without a ray the title has scaled it already.
+        brightness[i] = hit ? shown : known ? -1.0 - min(shown / scale, MOST) : OUTSIDE;
+        facing[i] = known ? vec4(octahedral(word), float(word >> 24) / 255.0) : vec4(0.0);
+#else
         bool hit = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) && traced(texelFetch(rays, q, 0).x);
         float unused;
         uint word = hit ? surface(q, unused) : 0u;
         brightness[i] = hit ? dot(light(q), vec3(0.2126, 0.7152, 0.0722)) : -1.0;
         facing[i] = hit ? vec4(octahedral(word), float(word >> 24) / 255.0) : vec4(0.0);
+#endif
     }
     barrier();
     if (!inside) return;
@@ -105,6 +161,60 @@ void main() {
     if (traced(ray)) {
         float t = texelFetch(distances, p, 0).x;
         distance = t > 0.0 && t < FAR ? t : FAR;
+#if CALM
+    }
+    ivec2 at = ivec2(gl_LocalInvocationID.xy) + REACH;
+    if (brightness[at.y * SIDE + at.x] != OUTSIDE) {
+        float k = push.weight.value * push.scale.value * texelFetch(exposure, ivec2(0), 0).x;
+        k = k > 0.0 && k < 1e30 ? k : 0.0;
+        vec4 self = facing[at.y * SIDE + at.x];
+        float total = 0.0;
+        float count = 0.0;
+        vec3 facings = vec3(0.0);
+        float toward = 0.0;
+        vec3 others = vec3(0.0);
+        float away = 0.0;
+        float held = 0.0;
+        float alike = 0.0;
+        float all = 0.0;
+        float rayed = 0.0;
+        for (int y = -REACH; y <= REACH; y += STEP) {
+            for (int x = -REACH; x <= REACH; x += STEP) {
+                int i = (at.y + y) * SIDE + at.x + x;
+                float near = brightness[i];
+                if (near == OUTSIDE) continue;
+                bool hit = near >= 0.0;
+                float weight = 1.0 / (1.0 + k * (hit ? near : -1.0 - near));
+                bool similar = abs(facing[i].w - self.w) <= 0.1;
+                bool level = dot(facing[i].xyz, self.xyz) >= 0.9;
+                if (level) {
+                    facings += facing[i].xyz;
+                    toward += 1.0;
+                } else {
+                    others += facing[i].xyz;
+                    away += 1.0;
+                }
+                held += weight;
+                alike += similar ? 1.0 : 0.0;
+                all += 1.0;
+                if (!hit) continue;
+                rayed += 1.0;
+                if (!similar || !level) continue;
+                total += weight;
+                count += 1.0;
+            }
+        }
+        float bright = brightness[at.y * SIDE + at.x];
+        // Two flat surfaces that meet at an edge are not a bump, so those that face elsewhere are only compared with each other.
+        float bumps = (spread(facings, toward) + spread(others, away)) / all;
+        if (bright >= 0.0) {
+            float kept = count / (total * (1.0 + k * bright));
+            c *= scale * kept * calmed(bright * kept, k, self.w, bumps, held / all, alike / all, rayed / all);
+        } else {
+            c *= calmed(-1.0 - bright, k, self.w, bumps, held / all, alike / all, 1.0);
+        }
+    }
+#else
         float k = push.weight.value * push.scale.value * texelFetch(exposure, ivec2(0), 0).x;
         k = k > 0.0 && k < 1e30 ? k : 0.0;
         ivec2 at = ivec2(gl_LocalInvocationID.xy) + REACH;
@@ -121,6 +231,7 @@ void main() {
         }
         c *= scaled() * count / (total * (1.0 + k * brightness[at.y * SIDE + at.x]));
     }
+#endif
     imageStore(lit, p, uvec4(rgb9e5(c)));
     imageStore(guide, p, uvec4(own, 0u, floatBitsToUint(distance), 0u));
 #endif

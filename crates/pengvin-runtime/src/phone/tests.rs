@@ -7,11 +7,11 @@ use std::sync::Once;
 use super::grid::{ITEM_DOT, ITEM_ICON, ITEM_ID, ITEM_LABEL};
 use super::state::{GRID_FIELD, LAUNCH};
 use super::title::{
-    ANY_TABLE, ARRAY_STORE, CARDS, FIND_TEXT, FIND_TEXT_BYTES, LOCK, NEW, NEW_ARRAY,
-    NEW_ARRAY_BYTES, NOTIFY_APPENDED, NOTIFY_FIELD, OLD, TEXT_EXISTS, TEXT_WORDS, UNLOCK, YOUNG,
-    read, write,
+    ANY_TABLE, ARRAY_STORE, CARDS, FIND_TEXT, LOCK, NEW, NEW_ARRAY, NOTIFY_APPENDED, NOTIFY_FIELD,
+    OLD, TEXT_EXISTS, TEXT_WORDS, UNLOCK, YOUNG, read, write,
 };
 use super::*;
+use crate::mods::start::Start;
 
 const NOTIFY_CLEARED: usize = 0x5A7_4BB0;
 const STOCK: [u32; 12] = [
@@ -108,6 +108,12 @@ fn get<T: Copy + Default>(at: u64) -> T {
     read(at).unwrap()
 }
 
+/// How the functions here start, where the title's own start in ways of their own: mov rax, …
+const STAND_IN: [u8; 2] = [0x48, 0xB8];
+pub(super) fn stands_in(at: usize) -> bool {
+    read(at as u64) == Some(STAND_IN)
+}
+
 fn put_in<T: Copy>(at: u64, value: T) {
     assert!(write(at, value));
 }
@@ -128,9 +134,9 @@ extern "win64" fn new(out: *mut u64, class: u64) {
     put_in(made, class);
     put_in(out as u64, made);
 }
-/// What the title's own calls to make an array of `room`, once it has its length.
-extern "win64" fn array(class: u64, room: u32) -> u64 {
+extern "win64" fn array(length: u32, room: u32, class: u64) -> u64 {
     let made = object(5 + room as usize);
+    put_in(made + 8, length);
     put_in(made + 0xC, room);
     put_in(made + 0x20, class);
     put_in((BASE.load(Ordering::Acquire) + YOUNG) as u64, made - 0x100);
@@ -221,17 +227,17 @@ impl Script {
             )
         } as usize;
         let far = (TEXT_LOCK - TEXT_EXISTS - 14) as i32;
-        let exists = [0x56u8, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x3D];
         let t = Title { base };
-        put_in((base + FIND_TEXT) as u64, FIND_TEXT_BYTES);
+        put_in((base + FIND_TEXT) as u64, STAND_IN);
         assert_eq!(t.text_lock(), None, "the check for a text is another");
-        put_in((base + TEXT_EXISTS) as u64, exists);
+        put_in((base + TEXT_EXISTS) as u64, STAND_IN);
         put_in((base + TEXT_EXISTS + 10) as u64, far);
         assert_eq!(t.text_lock(), Some(base + TEXT_LOCK));
         TEXTS.store(base + TEXT_LOCK, Ordering::Release);
         for (rva, function) in [
             (FIND_TEXT, find_text as *const () as usize),
             (NEW, new as *const () as usize),
+            (NEW_ARRAY, array as *const () as usize),
             (ARRAY_STORE, store as *const () as usize),
             (NOTIFY_FIELD, field as *const () as usize),
             (NOTIFY_APPENDED, appended as *const () as usize),
@@ -240,7 +246,7 @@ impl Script {
             (UNLOCK, unlock as *const () as usize),
         ] {
             // mov rax, function; jmp rax
-            let mut jump = vec![0x48, 0xB8];
+            let mut jump = STAND_IN.to_vec();
             jump.extend(function.to_le_bytes());
             jump.extend([0xFF, 0xE0]);
             // SAFETY: within the mapping.
@@ -248,19 +254,6 @@ impl Script {
                 std::ptr::copy_nonoverlapping(jump.as_ptr(), (base + rva) as *mut u8, jump.len());
             }
         }
-        // The call it goes on to, and then: mov [rax + 8], esi; add rsp, 0x20; pop rsi; ret
-        const ARRAY: usize = 0x100;
-        let (calls, far) = (NEW_ARRAY + 16, (ARRAY as i32).to_le_bytes());
-        let far = i32::from_le_bytes(far) - (calls as i32 + 4);
-        put_in((base + NEW_ARRAY) as u64, NEW_ARRAY_BYTES);
-        put_in((base + calls) as u64, far);
-        put_in(
-            (base + calls + 4) as u64,
-            [0x89u8, 0x70, 8, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3],
-        );
-        put_in((base + ARRAY) as u64, [0x48u8, 0xB8]);
-        put_in((base + ARRAY + 2) as u64, array as *const () as u64);
-        put_in((base + ARRAY + 10) as u64, [0xFFu8, 0xE0]);
         BASE.store(base, Ordering::Release);
         // The hooks are the test's own calls.
         WATCHING.store(true, Ordering::Release);
@@ -449,9 +442,11 @@ fn a_title_with_other_code_is_not_known() {
     let title = Title {
         base: CODE.as_ptr() as usize,
     };
-    let first = ("first", 0, &[1, 2][..]);
-    assert_eq!(title.known(&[first, ("last", 2, &[3])]), Ok(()));
-    let why = title.known(&[first, ("last", 2, &[4])]).unwrap_err();
+    let first = ("first", 0, Start::of(&[1, 2]));
+    assert_eq!(title.known(&[first, ("last", 2, Start::of(&[3]))]), Ok(()));
+    let why = title
+        .known(&[first, ("last", 2, Start::of(&[4]))])
+        .unwrap_err();
     assert!(why.contains("last"), "{why}");
 }
 

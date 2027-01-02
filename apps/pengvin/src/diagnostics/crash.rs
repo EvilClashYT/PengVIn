@@ -23,7 +23,7 @@ use pengvin_linux::clock;
 use pengvin_linux::crash::external::{self, EVENTS, Host, Panicked, Reported, Watchdog};
 use pengvin_linux::thread::collect::{Syscall, syscall_name};
 
-use modules::{Code, File, Modules};
+use modules::{Code, File, Files, Modules};
 use process::{Region, Seen, Snapshot};
 
 const TITLE_FRAMES: usize = 4;
@@ -107,6 +107,7 @@ struct State {
 pub struct Collector {
     host: Host,
     options: Options,
+    files: Files,
     state: Mutex<State>,
 }
 
@@ -232,6 +233,36 @@ fn nearby_mapping(
         _ => return None,
     };
     Some(format!("Clearing bit {} reaches a {access} mapping in title space", high.trailing_zeros()))
+}
+
+/// What is mapped by now where nothing was at the fault, and right beside it: whoever has the memory may have taken it.
+/// Without addresses. Linux begins a mapping of whole 2 MiB blocks at a block, so the place in the block is told too.
+fn around(regions: &[Region], event: &Reported) -> Option<[String; 2]> {
+    const NOT_MAPPED: i32 = 1;
+    const BLOCK: u64 = 2 << 20;
+    if event.signal != libc::SIGSEGV || event.si_code != NOT_MAPPED {
+        return None;
+    }
+    let at = event.address;
+    let told = |region: &Region| {
+        let kind = if region.shared { "shared" } else { "private" };
+        let named = ["/dev/", "/memfd:"].iter().any(|start| region.path.starts_with(start));
+        let name = region.path.rsplit('/').next().filter(|_| named).unwrap_or("memory");
+        format!("{kind} {name} of {:#x} bytes", region.end - region.start)
+    };
+    let there = process::within(regions, at);
+    let (low, high) = there.map_or((at, at), |region| (region.start, region.end));
+    let below = regions.iter().rev().find(|region| region.end <= low).filter(|region| low - region.end < BLOCK);
+    let above = regions.iter().find(|region| region.start >= high).filter(|region| region.start - high < BLOCK);
+    if there.is_none() && below.is_none() && above.is_none() {
+        return None;
+    }
+    let beside = |region: Option<&Region>| region.map_or("nothing near".to_owned(), told);
+    let there = there.map_or("nothing".to_owned(), |region| format!("{}, {:#x} into it", told(region), at - region.start));
+    Some([
+        format!("Not mapped at the fault, {:#x} into a 2 MiB block. There now: {there}", at % BLOCK),
+        format!("Below it: {}. Above it: {}", beside(below), beside(above)),
+    ])
 }
 
 fn target(regions: &[Region], modules: &Modules, event: &Reported) -> (Target, String) {
@@ -415,7 +446,7 @@ fn lines(modules: &Modules, threads: &mut [Walked]) {
     if wanted.is_empty() {
         return;
     }
-    let found = pengvin_profile::lines::lines(file.data, &wanted);
+    let found = pengvin_profile::lines::lines(file.data(), &wanted);
     for placed in threads
         .iter_mut()
         .flat_map(|thread| &mut thread.frames)
@@ -651,6 +682,7 @@ impl Collector {
         Ok(Self {
             host: Host::create(PATIENCE)?,
             options,
+            files: Files::default(),
             state: Mutex::default(),
         })
     }
@@ -760,7 +792,7 @@ impl Collector {
                 }
             });
         }
-        let modules = Modules::load(&regions, &snapshot.images, pid, &self.options);
+        let modules = Modules::load(&regions, &snapshot.images, pid, &self.options, &self.files);
         let frozen = match lead {
             Lead::Hang(_) => true,
             Lead::Event(_, event) => event.watchdog != Watchdog::None,
@@ -983,7 +1015,7 @@ impl Collector {
     }
 
     fn build_id(&self) -> String {
-        File::of(&self.options.exe)
+        File::of(&self.files, &self.options.exe)
             .map(|file| {
                 file.build_id()
                     .iter()
@@ -1111,6 +1143,7 @@ impl Collector {
         related.extend(captured.event.as_ref().and_then(|event| {
             nearby_mapping(&regions, event.address, event.operation)
         }));
+        related.extend(captured.event.as_ref().and_then(|event| around(&regions, event)).into_iter().flatten());
         related.extend(captured.found.lines.iter().cloned());
         related.extend(captured.notes.iter().cloned());
         let crash = Crash {

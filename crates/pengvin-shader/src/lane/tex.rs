@@ -64,7 +64,12 @@ impl Lane<'_> {
 
     pub fn picture(&mut self, view: &[V], number: usize) -> V {
         if !self.opts.texture_mirror() {
-            return view[number];
+            if !self.opts.target.picks_lanes() {
+                return view[number];
+            }
+            // No numbers of the card's own: the slot in the joined arrays.
+            let mask = self.f.word(IMAGE_NUMBER_MASK);
+            return self.f.u(Op::And, &[view[JOINED_WORD], mask]);
         }
         self.f.u(if number == ATOMIC { Op::Twin } else { Op::Image }, &view[..8])
     }
@@ -341,6 +346,9 @@ impl Lane<'_> {
                 if wide && !super::module(self.opts) {
                     return refuse("a 64-bit image atomic without a numbered view");
                 }
+                if self.opts.target.picks_lanes() {
+                    return refuse("an image atomic in the array that the view's type picks");
+                }
                 let at = self.parts(&mut words, coords, *a16, false)?;
                 let sdim = if sdim == SDIM_CUBE as u8 { SDIM_2D_ARRAY as u8 } else { sdim };
                 let mut args = vec![self.picture(&view, ATOMIC)];
@@ -428,6 +436,7 @@ impl Lane<'_> {
             gfx10::Lod::Gradients => Lod::Gradients,
             _ => return refuse("a level chosen by the quad outside a pixel"),
         };
+        let (lod, bias) = self.softened(filter.gather, lod, bias);
         if filter.gather && lod == Lod::Level && !last.is_some_and(|l| self.f.is(l, 0)) {
             if filter.clamp || !matches!(u32::from(sdim), SDIM_2D | SDIM_2D_ARRAY) {
                 return refuse("a gather at a level");
@@ -456,6 +465,14 @@ impl Lane<'_> {
         let v = self.look(Op::Sample(how), Ty::Floats(4), &args);
         self.spread(v, reg, if filter.gather { 15 } else { dmask }, d16, if filter.shadow && !filter.gather { 1 } else { 4 });
         Ok(())
+    }
+
+    fn softened(&mut self, gather: bool, lod: Lod, bias: Option<V>) -> (Lod, Option<V>) {
+        if self.opts.softer == 0 || gather || !self.pixel() || !matches!(lod, Lod::Implicit | Lod::Bias) {
+            return (lod, bias);
+        }
+        let more = self.f.float(f32::from(self.opts.softer) / 8.0);
+        (Lod::Bias, Some(bias.map_or(more, |own| self.f.f(Op::FAdd, &[own, more]))))
     }
 
     fn cube_slopes(&mut self, dir: &[V], face: &[V]) -> Vec<V> {

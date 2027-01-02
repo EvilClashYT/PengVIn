@@ -1,0 +1,1208 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// The fog march of four of the title's programs, written out for Arc (3489092f, 57071f64, 7415700a, b62e062a).
+// CLASS says what is in the tile: 1 = local volumes, 2 = clouds, 4 = mist, 8 = haze. Same steps, same samples and
+// same order of operations as the program it stands for; what is saved is the reading of descriptors and ranges.
+layout(local_size_x = 8, local_size_y = 4) in;
+// DenormPreserve for 16 bits, as the translated program has it: without it the card takes a half under 6.1e-5 for 0.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+
+layout(push_constant, std430) uniform Root {
+    uint sgpr[64];
+} root;
+
+#include "fog_rows.glsl"
+
+layout(constant_id = 0) const uint LINEAR_CLAMP = 0u;
+layout(constant_id = 1) const uint TRILINEAR_CLAMP = 0u;
+layout(constant_id = 2) const uint POINT_CLAMP = 0u;
+layout(constant_id = 3) const uint COLUMN_BORDER = 0u;
+layout(constant_id = 4) const uint LINEAR_REPEAT = 0u;
+layout(constant_id = 5) const uint TRILINEAR_REPEAT = 0u;
+layout(constant_id = 6) const uint TRILINEAR_BORDER = 0u;
+layout(constant_id = 7) const uint SHADOW = 0u;
+
+const bool VOLUMES = (CLASS & 1u) != 0u;
+const bool CLOUDS = (CLASS & 2u) != 0u;
+const bool MIST = (CLASS & 4u) != 0u;
+const bool HAZE = (CLASS & 8u) != 0u;
+
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 1) uniform samplerShadow comparers[];
+layout(set = 0, binding = 2) uniform texture1D lines[];
+layout(set = 0, binding = 3) uniform texture2D planes[];
+layout(set = 0, binding = 4) uniform texture3D volumes[];
+layout(set = 0, binding = 7) uniform texture2DArray stacks[];
+layout(set = 0, binding = 12) uniform utexture2D planesU[];
+layout(set = 0, binding = 13) uniform utexture3D volumesU[];
+layout(set = 0, binding = 30) uniform image2D targets[];
+layout(set = 0, binding = 31) uniform image3D froxels[];
+layout(set = 0, binding = 37) uniform uimage2D targetsU[];
+layout(set = 0, binding = 38) uniform uimage3D froxelsU[];
+layout(set = 0, binding = 44) uniform iimage2D targetsI[];
+layout(set = 0, binding = 45) uniform iimage3D froxelsI[];
+
+struct Layer {
+    vec4 low, high, ramp, first, second, spare, self;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Air {
+    layout(offset = 0x1b0) vec2 texel;
+    layout(offset = 0x1e8) vec2 wispScale;
+    layout(offset = 0x1f0) vec2 wispRise;
+    layout(offset = 0x1f8) uint wispAxes;
+    layout(offset = 0x1fc) float wispPhase;
+    layout(offset = 0x200) vec4 wispDrift;
+    layout(offset = 0x210) vec2 waterScale;
+    layout(offset = 0x220) vec2 waterShift;
+    layout(offset = 0x260) vec4 hazeTint;
+    layout(offset = 0x270) vec4 waterTint;
+    layout(offset = 0x280) vec4 mistTint;
+    layout(offset = 0x290) vec4 cloudTint;
+    layout(offset = 0x2c0) vec2 hazeWisp;
+    layout(offset = 0x2d0) vec2 waterWisp;
+    layout(offset = 0x2e0) vec2 mistWisp;
+    layout(offset = 0x320) vec4 hazeScatter;
+    layout(offset = 0x330) vec4 waterScatter;
+    layout(offset = 0x340) vec4 mistScatter;
+    layout(offset = 0x350) vec4 cloudScatter;
+    layout(offset = 0x380) vec4 hazeExtinct;
+    layout(offset = 0x390) vec4 waterExtinct;
+    layout(offset = 0x3a0) vec4 mistExtinct;
+    layout(offset = 0x3b0) vec4 cloudExtinct;
+    layout(offset = 0x3e0) vec4 cloudShell;
+    layout(offset = 0x3f0) float cloudMap;
+    layout(offset = 0x418) float opaque;
+    layout(offset = 0x41c) float reach;
+    layout(offset = 0x420) vec4 hazeLow;
+    layout(offset = 0x430) vec4 hazeHigh;
+    layout(offset = 0x444) float shadowNear;
+    layout(offset = 0x448) float shadowFar;
+    layout(offset = 0x450) vec4 sunTint;
+    layout(offset = 0x470) vec2 haloTint;
+    layout(offset = 0x480) vec2 forward;
+    layout(offset = 0x490) vec4 sunward;
+    layout(offset = 0x4a0) vec4 lightward;
+    layout(offset = 0x4b0) float frame;
+    layout(offset = 0x7a0) vec4 wind;
+    layout(offset = 0x7b0) vec4 coarseShift;
+    layout(offset = 0x7c0) vec4 middleShift;
+    layout(offset = 0x7d0) vec4 fineShift;
+    layout(offset = 0x7e0) vec4 warpShift;
+    layout(offset = 0x7f0) vec4 waveShift;
+    layout(offset = 0x800) vec4 march;
+    layout(offset = 0x820) vec4 rampScale;
+    layout(offset = 0x830) vec4 rampBase;
+    layout(offset = 0x848) vec2 mistLean;
+    layout(offset = 0x850) vec4 mistDrift;
+    layout(offset = 0x86c) float ambientRise;
+    layout(offset = 0x880) vec4 bounceScale;
+    layout(offset = 0x890) vec4 bounceRise;
+    layout(offset = 0x8a8) float bounceUnit;
+    layout(offset = 0x8b0) vec4 bounceMap;
+    layout(offset = 0x8c0) vec4 bounceFade;
+    layout(offset = 0x8d0) vec4 bounceHole;
+    layout(offset = 0x910) vec4 start;
+    layout(offset = 0x948) vec2 spread;
+    layout(offset = 0x950) vec4 erosion;
+    layout(offset = 0x960) vec4 noiseScale;
+    layout(offset = 0x970) uvec2 tiles;
+    layout(offset = 0x990) vec4 stride;
+    layout(offset = 0x9a0) vec4 slices;
+    layout(offset = 0x9b0) uvec4 grid;
+    layout(offset = 0x9c8) float gridBias;
+    layout(offset = 0x9d0) float gridSlack;
+    layout(offset = 0xa00) vec4 glow;
+    layout(offset = 0xa10) vec2 skyFade;
+    layout(offset = 0xa18) float shelter;
+    layout(offset = 0xa20) vec4 skyTint;
+    layout(offset = 0xa30) vec4 warpLayers;
+    layout(offset = 0xa40) vec4 warp;
+    layout(offset = 0xa50) float mistFadeEnd;
+    layout(offset = 0xa58) float waveScale;
+    layout(offset = 0xa7c) float waterSoft;
+    layout(offset = 0xa9c) float mistAmount;
+    layout(offset = 0xab0) vec2 mistEdge;
+    layout(offset = 0xb20) vec2 cloudTop;
+    layout(offset = 0xb30) float waterDepth;
+    layout(offset = 0xb40) vec4 bounceAdd;
+    layout(offset = 0xb98) vec2 shadowFade;
+    layout(offset = 0xba0) Layer layer0;
+    layout(offset = 0xc10) Layer layer1;
+    layout(offset = 0xc80) Layer layer2;
+    layout(offset = 0xcf0) Layer layer3;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Frame {
+    layout(offset = 0x384) int wide;
+    layout(offset = 0x388) int tall;
+    layout(offset = 0x4c8) float brightest;
+    layout(offset = 0x52c) uint nearCascade;
+    layout(offset = 0x6dc) float sea;
+    layout(offset = 0x6e0) vec4 skyMap;
+    layout(offset = 0x6f0) float skyShift;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Camera {
+    layout(offset = 0x08) vec2 depth;
+    layout(offset = 0x10) vec4 rayA;
+    layout(offset = 0x20) vec4 rayB;
+    layout(offset = 0x30) vec4 rayC;
+    layout(offset = 0x44) float columns;
+    layout(offset = 0x48) float rows;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer View {
+    layout(offset = 0x90) vec4 mapScale;
+    layout(offset = 0xa0) vec4 mapShift;
+    layout(offset = 0x240) float columnReach;
+    layout(offset = 0x250) vec2 columnCurve;
+    layout(offset = 0x258) vec2 center;
+    layout(offset = 0x3f4) uint skySlices;
+    layout(offset = 0x400) vec2 skyCurve;
+    layout(offset = 0x7c0) vec4 ambientA;
+    layout(offset = 0x7d0) vec4 ambientB;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Eye {
+    layout(offset = 0xc0) vec4 position;
+    layout(offset = 0x1a0) vec4 row0;
+    layout(offset = 0x1b0) vec4 row1;
+    layout(offset = 0x1c0) vec4 row2;
+    layout(offset = 0x1d0) vec4 row3;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Planet {
+    layout(offset = 0x20) vec4 body;
+    layout(offset = 0x50) float ceiling;
+    layout(offset = 0x6c) float mie;
+    layout(offset = 0xb0) vec4 bias;
+    layout(offset = 0xc0) vec2 density;
+    layout(offset = 0xe0) vec4 distance;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Cells {
+    layout(offset = 0x08) vec2 size;
+    layout(offset = 0x10) vec2 range;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Volume {
+    vec3 center;
+    uint shape;
+    uvec4 look;
+    uvec4 noise;
+    uvec4 wisp;
+    uvec4 amount;
+    vec4 axis0;
+    vec4 axis1;
+    vec4 axis2;
+    vec4 bend;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sun {
+    layout(offset = 0x00) vec4 axis0;
+    layout(offset = 0x10) vec4 axis1;
+    layout(offset = 0x20) vec4 axis2;
+    layout(offset = 0x3c) uint shadowed;
+    layout(offset = 0x90) vec4 scale0;
+    layout(offset = 0xa0) vec4 scale1;
+    layout(offset = 0xb0) vec4 scale2;
+    layout(offset = 0xc0) vec4 scale3;
+    layout(offset = 0xd0) vec4 shift0;
+    layout(offset = 0xe0) vec4 shift1;
+    layout(offset = 0xf0) vec4 shift2;
+    layout(offset = 0x100) vec4 shift3;
+    layout(offset = 0x178) float margin;
+    layout(offset = 0x1c4) uint capped;
+    layout(offset = 0x210) vec4 cover0;
+    layout(offset = 0x220) vec4 cover1;
+    layout(offset = 0x230) vec4 cover2;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Light {
+    layout(offset = 0x90) vec4 glow;
+    layout(offset = 0xf0) float direct;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Exposure {
+    layout(offset = 0x00) vec4 v;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Pass {
+    layout(offset = 0x110) vec4 sunward;
+    layout(offset = 0x140) vec4 tintA;
+    layout(offset = 0x150) float tintB;
+};
+
+const float INV4PI = uintBitsToFloat(0x3da2f983u);
+const float ORDER0 = uintBitsToFloat(0x3f62dfcfu);
+const float NATS = uintBitsToFloat(0xbfb8aa3bu);
+const int SLICES = 68;
+const int MAX_STEPS = 10000;
+
+#define PLANE(slot, s, at) textureLod(sampler2D(planes[slot], samplers[s]), at, 0.0)
+#define VOLUME(slot, s, at) textureLod(sampler3D(volumes[slot], samplers[s]), at, 0.0)
+#define VOLUME_AT(slot, s, at, lod) textureLod(sampler3D(volumes[slot], samplers[s]), at, lod)
+#define LIT(at) textureLod(sampler2DShadow(planes[shadowMap], comparers[SHADOW]), at, 0.0)
+
+// Every kind of number has its own table of images.
+void putColumn(uvec2 image, ivec3 p, uvec4 bits) {
+    if (image.x == 0u) return;
+    if (image.y == 0u) imageStore(froxels[image.x], p, uintBitsToFloat(bits));
+    else if (image.y == 2u) imageStore(froxelsI[image.x], p, ivec4(bits));
+    else imageStore(froxelsU[image.x], p, bits);
+}
+
+void put(uvec2 image, ivec2 p, vec4 v) {
+    if (image.x == 0u) return;
+    uvec4 bits = toTexel(image.y, v);
+    if (image.y == 0u) imageStore(targets[image.x], p, uintBitsToFloat(bits));
+    else if (image.y == 2u) imageStore(targetsI[image.x], p, ivec4(bits));
+    else imageStore(targetsU[image.x], p, bits);
+}
+
+vec4 stored(uvec2 image, ivec2 p) {
+    if (image.y == 0u) return imageLoad(targets[image.x], p);
+    if (image.y == 2u) return intBitsToFloat(imageLoad(targetsI[image.x], p));
+    return fromTexel(image.y, imageLoad(targetsU[image.x], p));
+}
+
+float lobe(float g, float twoCos) {
+    return exp2(-(1.5 * log2(fma(-g, twoCos, fma(g, g, 1.0)))));
+}
+
+float cascadeEdge(vec3 at, bool capped) {
+    float side = nmax(abs(at.x), abs(at.y));
+    float cap = uintBitsToFloat(0x40a00001u) * nmax(0.0, uintBitsToFloat(0xbecccccdu) + abs(at.z - 0.5));
+    return capped ? nmax(cap, side) : side;
+}
+
+vec4 cascadeOf(vec3 p, Sun sun, bool capped, bool nearest, float limit, out float edge) {
+    vec3 a = fma(sun.scale0.xyz, p, sun.shift0.xyz);
+    vec3 b = fma(sun.scale1.xyz, p, sun.shift1.xyz);
+    vec3 c = fma(sun.scale2.xyz, p, sun.shift2.xyz);
+    vec3 d = fma(sun.scale3.xyz, p, sun.shift3.xyz);
+    float ea = cascadeEdge(a, capped);
+    float eb = cascadeEdge(b, capped);
+    float ec = cascadeEdge(c, capped);
+    float ed = cascadeEdge(d, capped);
+    bool ina = nearest && ea < limit;
+    bool inb = eb < limit;
+    bool inc = ec < limit;
+    float index = ina ? 0.0 : inb ? 1.0 : inc ? 2.0 : 3.0;
+    vec3 at = ina ? a : inb ? b : inc ? c : d;
+    edge = ina ? ea : inb ? eb : inc ? ec : ed;
+    return vec4(0.5 + at.x, 0.25 * (index + 0.5 + at.y), at.z, index);
+}
+
+bool outside(vec4 at, float edge) {
+    return 0.0 > at.z || 1.0 < at.z || 0.5 < edge;
+}
+
+float cloudLayer(Layer l, vec4 erosion, float height, vec3 even, vec3 odd, bool self, inout float left) {
+    if (!(0.0 < left)) return 0.0;
+    float rise = sat(fma(l.ramp.w, height, l.ramp.z));
+    vec4 blend = fma(l.high - l.low, vec4(rise), l.low);
+    vec3 detail = fma(l.second.xyz, odd, l.first.xyz * even);
+    float body = fma(l.second.w - l.first.w, left, l.first.w);
+    if (!self) body = fma(detail.z, blend.z, body);
+    body = fma(detail.y, blend.y, body);
+    body = fma(detail.x, blend.x, body);
+    float density = nmax(0.0, blend.w * sat(l.ramp.x * left) * body);
+    if (self) density *= l.self.x;
+    left = sat(fma(erosion.y, abs(left - density), erosion.x));
+    return fma(erosion.w - erosion.z, left, erosion.z) * density;
+}
+
+void main() {
+    uint scene = root.sgpr[4];
+    uint pass = root.sgpr[5];
+    Air air = Air(bufferAt(tableRow(scene, 0xca0u), 0xd60u) & ~15ul);
+    Frame frame = Frame(bufferAt(tableRow(scene, 0x120u), 0x6f4u) & ~15ul);
+    Camera camera = Camera(bufferAt(tableRow(pass, 0x40u), 0x4cu) & ~15ul);
+    View view = View(bufferAt(tableRow(scene, 0x100u), 0x7d8u) & ~15ul);
+    Eye eye = Eye(bufferAt(tableRow(pass, 0x280u), 0x1e0u) & ~15ul);
+    Planet planet = Planet(bufferAt(tableRow(scene, 0xc60u), 0xf0u) & ~15ul);
+    uvec4 cellRow = tableRow(scene, 0xc80u);
+    uint64_t cellsAt = bufferAt(cellRow, 0x20u) & ~15ul;
+    uint cellBytes = bytesOf(cellRow);
+    Cells cells = Cells(cellsAt);
+    Sun sun = Sun(bufferAt(tableRow(pass, 0x260u), 0x240u) & ~15ul);
+    Light light = Light(bufferAt(tableRow(scene, 0x160u), 0xf4u) & ~15ul);
+    vec4 exposure = Exposure(bufferAt(tableRow(scene, 0xc0u), 0xcu) & ~15ul).v;
+    Pass shared_ = Pass(bufferAt(tableRow(pass, 0x0u), 0x154u) & ~15ul);
+
+    uint tile = typedUint(tableRow(pass, 0x20u), air.tiles.x * CLASS * air.tiles.y + gl_WorkGroupID.x);
+    ivec2 pixel = ivec2(((tile << 3) & 0x7f8u) + gl_LocalInvocationID.x, ((tile >> 6) & 0x3fcu) + gl_LocalInvocationID.y);
+    ivec2 column = pixel / 3;
+    ivec2 corner = column * 3;
+
+    uint depths = sampledSlot(pass, 0xa0u);
+    float deepest = 0.0;
+    [[unroll]] for (int i = 0; i < 9; ++i)
+        deepest = nmax(deepest, texelFetch(planes[depths], corner + ivec2(i % 3, i / 3), 0).y);
+    vec2 own = texelFetch(planes[depths], pixel, 0).xy;
+    float ownDepth = own.y;
+
+    int quarter = int(uint(own.x));
+    ivec2 sub = ivec2(quarter < 2 ? (quarter < 1 ? 0 : 1) : (quarter < 3 ? 1 : 0), quarter < 2 ? 0 : 1);
+    ivec2 full = (pixel << 1) | sub;
+    vec2 uv = air.texel * (vec2(uvec2(full)) + 0.5);
+    vec2 ndc = vec2(fma(2.0, uv.x, -1.0), fma(-2.0, uv.y, 1.0));
+    vec4 ra = camera.rayA, rb = camera.rayB, rc = camera.rayC;
+    vec3 ray = fma(vec3(ra.x, ra.w, rb.z), vec3(ndc.x), fma(vec3(ra.y, rb.x, rb.w), vec3(ndc.y), vec3(ra.z, rb.y, rc.x)));
+    float nearLimit = rc.y;
+    float farLimit = rc.z;
+
+    float start = 0.0;
+    {
+        uint rowOf = uint(camera.rows * uv.y);
+        uvec2 at = min(uvec2(frame.wide - 1, frame.tall - 1), uvec2(uint(camera.columns * uv.x), rowOf >> 4));
+        if (((texelFetch(planesU[sampledSlot(scene, 0x8e0u, 32767u)], ivec2(at), 0).x >> (rowOf & 15u)) & 1u) != 0u) {
+            vec4 four = textureGather(sampler2D(planes[sampledSlot(pass, 0x80u)], samplers[LINEAR_CLAMP]), uv);
+            float least = nmin(nmin3(four.y, four.z, four.x), four.w);
+            start = 0.0 < least ? nmax(0.0, camera.depth.x / (camera.depth.y + 1.0 - least)) : 0.0;
+        }
+    }
+
+    vec3 eyeAt = eye.position.xyz;
+    vec2 center = view.center;
+    vec4 body = planet.body;
+    float groundRadius = air.start.z;
+    vec3 shell = air.cloudShell.xyz;
+    float rayLength = square(ray);
+    float limit;
+    {
+        float outer = shell.y + groundRadius;
+        float quad = 4.0 * rayLength;
+        float half_ = 1.0 / (2.0 * rayLength);
+        bool still = rayLength == 0.0;
+        vec3 o = vec3(-center.x - eyeAt.x, -center.y - eyeAt.y, groundRadius - eyeAt.z);
+        vec3 k = vec3(fma(-eyeAt.x, 0.001, -body.y), fma(-eyeAt.y, 0.001, -body.z), body.x + fma(-eyeAt.z, 0.001, -body.w));
+        float b0 = 2.0 * fma(o.x, ray.x, fma(o.y, ray.y, o.z * ray.z));
+        float b1 = 2.0 * fma(k.x, ray.x, fma(k.y, ray.y, k.z * ray.z));
+        float d0 = fma(b0, b0, -(quad * fma(-outer, outer, square(o))));
+        float d1 = fma(b1, b1, -(quad * fma(-body.x, body.x, square(k))));
+        bool miss0 = 0.0 > d0 || still;
+        bool miss1 = 0.0 > d1 || still;
+        d0 = sqrt(d0);
+        d1 = sqrt(d1);
+        float in0 = miss0 ? -1.0 : (-b0 - d0) * half_;
+        float out0 = miss0 ? -1.0 : (d0 - b0) * half_;
+        float in1 = miss1 ? -1000.0 : 1000.0 * ((-b1 - d1) * half_);
+        float out1 = miss1 ? -1000.0 : 1000.0 * ((d1 - b1) * half_);
+        if (0.0 < in1 && 0.0 < out1 && farLimit < ownDepth) {
+            limit = nmin3(in1, out1, ownDepth);
+        } else {
+            float exit_ = nmax(in0, out0);
+            limit = 0.0 < exit_ ? nmin(ownDepth, exit_) : 0.0;
+        }
+    }
+
+    vec4 march = air.march;
+    float end = nmin(march.z, limit);
+    float noise = texelFetch(stacks[sampledSlot(scene, 0x960u, 32767u)], ivec3(full & 63, 0), 0).x;
+    uint turn = (0xd8u >> ((uint(int(air.frame)) << 1) & 31u)) & 3u;
+    float jitter = fract(fma(float(int(turn)), 0.25, noise));
+
+    ivec2 cell = ivec2(uvec2(cells.size * uv));
+    float hidden = texelFetch(planes[sampledSlot(pass, 0xc0u)], cell, 0).x;
+
+    vec4 noiseScale = air.noiseScale;
+    float split = uintBitsToFloat(0xffffffffu);
+    bool splitting = false;
+    if ((floatBitsToUint(noiseScale.w) & 0x200u) != 0u) {
+        split = texelFetch(planes[sampledSlot(pass, 0x100u)], pixel, 0).x;
+        splitting = floatBitsToUint(split) != 0xffffffffu;
+    }
+
+    vec3 dir = ray * inversesqrt(rayLength);
+    vec3 sunward = air.sunward.xyz;
+    float cosSun = nclamp(fma(sunward.x, dir.x, fma(sunward.y, dir.y, sunward.z * dir.z)), -1.0, 1.0);
+    float twoCos = 2.0 * cosSun;
+    float cosSq = cosSun * cosSun;
+    uint haloSlot = sampledSlot(scene, 0x440u);
+    vec3 halo;
+    float rainbowAt;
+    {
+        float a = abs(cosSun);
+        float poly = fma(a, fma(a, fma(uintBitsToFloat(0xbc996e30u), a, uintBitsToFloat(0x3d981627u)), uintBitsToFloat(0xbe593484u)), uintBitsToFloat(0x3fc90da4u));
+        float arc = fma(-sqrt(1.0 - a), poly, uintBitsToFloat(0x3fc90fdbu));
+        float acos_ = fma(-(a > 0.0 ? 1.0 : 0.0), arc, uintBitsToFloat(0x3fc90fdbu));
+        vec2 at = vec2(0.0 < cosSun ? 0.4375 : 0.5625, sat(uintBitsToFloat(0x403758b4u) * acos_));
+        halo = (0.0 < cosSun ? air.haloTint.x : air.haloTint.y) * PLANE(haloSlot, LINEAR_CLAMP, at).xyz;
+        rainbowAt = sat(uintBitsToFloat(0x3ff47645u) * fma(cosSun > 0.0 ? 1.0 : cosSun < 0.0 ? -1.0 : 0.0, arc, uintBitsToFloat(0x3f860a92u)));
+    }
+
+    float sliceNear = cells.range.x;
+    float sliceRate = 1.0 / (median(texelFetch(planes[sampledSlot(scene, 0x6c0u)], cell, 0).y, nearLimit, cells.range.y) - sliceNear);
+
+    float cloudPhase = 0.0;
+    if (CLOUDS) {
+        float drop = air.warpShift.w;
+        float wide = exp2(uintBitsToFloat(0xbe1256a2u) * (1.0 / (drop + uintBitsToFloat(0xbfd5f506u))));
+        float peak = exp2(fma(uintBitsToFloat(0xc04bc226u), 1.0 / (drop + uintBitsToFloat(0x407a4231u)), uintBitsToFloat(0xbf1e6b0du)));
+        float alpha = exp2(fma(uintBitsToFloat(0xc13f6cf1u), 1.0 / (drop + uintBitsToFloat(0x40b0e76du)), uintBitsToFloat(0x40a758f9u)));
+        float share = exp2(fma(uintBitsToFloat(0xbf5d4290u), 1.0 / (drop + uintBitsToFloat(0xbf243ec9u)), uintBitsToFloat(0xbf75eeb0u)));
+        float hg = INV4PI * fma(-wide, wide, 1.0) * lobe(wide, twoCos);
+        float draine = INV4PI * fma(-peak, peak, 1.0) * lobe(peak, twoCos) * fma(cosSq, alpha, 1.0);
+        float norm = 1.0 / fma(uintBitsToFloat(0x3eaaaaabu) * alpha, 1.0 + 2.0 * (peak * peak), 1.0);
+        cloudPhase = fma(fma(draine, norm, -hg), share, hg);
+    }
+    vec4 glow = air.glow;
+    float glowPhase = glow.y * (INV4PI * fma(-glow.x, glow.x, 1.0) * lobe(glow.x, twoCos));
+    float mie = planet.mie;
+    float rayleighPhase = uintBitsToFloat(0x3d747645u) * fma(cosSun, cosSun, 1.0);
+    float miePhase = uintBitsToFloat(0x3df47645u) * fma(-mie, mie, 1.0) * (1.0 / fma(mie, mie, 2.0)) * fma(cosSun, cosSun, 1.0) * lobe(mie, twoCos);
+
+    float opaque = air.opaque;
+    float reach = air.reach;
+    bool deepestHere = ownDepth == deepest;
+
+    float densest = 1.0;
+    float cover = air.start.y;
+    float pace = uintBitsToFloat(0x3dcccccdu);
+    float before = 0.0;
+    float strongest = 0.0;
+    float t = start;
+    vec3 through = vec3(1.0);
+    vec3 light_ = vec3(0.0);
+    vec3 splitThrough = vec3(1.0);
+    vec3 splitLight = vec3(0.0);
+    vec3 drift = vec3(0.0);
+    float steps = 0.0;
+    float weight = 0.0;
+    float weightAt = 0.0;
+    float mean = start;
+    bool sunk = false;
+    bool splitPassed = false;
+
+    uint skyA = sampledSlot(scene, 0xa00u, 32767u);
+    uint skyB = sampledSlot(scene, 0xb80u, 32767u);
+    uint skyC = sampledSlot(scene, 0xae0u, 32767u);
+    uint skyD = sampledSlot(scene, 0x500u, 32767u);
+    uint skyE = sampledSlot(scene, 0xa60u, 32767u);
+    uint waveMap = sampledSlot(scene, 0x300u, 32767u);
+    uint wispMap = sampledSlot(scene, 0x560u, 32767u);
+    uint shadowMap = sampledSlot(scene, 0x280u);
+    uint glassDepth = sampledSlot(scene, 0x640u);
+    uint glassTint = sampledSlot(scene, 0x540u);
+    uint coverMap = sampledSlot(scene, 0x800u);
+    uint skyLine = sampledSlot(scene, 0xb20u, 16383u);
+    uint ambientLow = sampledSlot(scene, 0x480u, 32767u);
+    uint ambientHigh = sampledSlot(scene, 0x3e0u, 32767u);
+    uint skyColumn = sampledSlot(scene, 0x9e0u, 32767u);
+    uint bounceMap_ = sampledSlot(scene, 0x840u);
+    uint gridFree = sampledSlot(scene, 0x6a0u, 32767u);
+    uint gridSeen = sampledSlot(scene, 0x460u, 32767u);
+    uint cellMasks = VOLUMES ? sampledSlot(scene, 0x740u, 16383u) : 0u;
+    uint cloudGlow = CLOUDS ? sampledSlot(scene, 0xc20u, 32767u) : 0u;
+    uint shadowRange = sampledSlot(scene, 0x860u);
+    uint cloudVolume = CLOUDS ? sampledSlot(scene, 0x340u, 32767u) : 0u;
+    uvec2 columnLight = storedView(pass, 0x180u);
+    uvec2 columnThrough = storedView(pass, 0x160u);
+    float columnRate = 1.0 / view.columnReach;
+    vec2 columnCurve = view.columnCurve;
+    float columnScale = columnCurve.x * float(SLICES);
+
+    int count = 0;
+    while (count < MAX_STEPS && opaque < densest && end >= t && !sunk) {
+        float width = nmin(pace, nmax(0.01, end - t));
+        float probe = fma(width, jitter, t);
+        float s = nmin(probe, end);
+        vec3 rel = s * ray;
+        vec3 p = rel - eyeAt;
+        float height;
+        float round_;
+        {
+            round_ = sqrt(squareZ(vec3(p.xy - center, p.z + groundRadius)));
+            height = round_ - groundRadius;
+        }
+        float cloudHeight = sat(shell.z * (height - shell.x));
+
+        vec3 fogScatter = vec3(0.0);
+        vec3 extinct;
+        vec3 airScatter;
+        vec3 airLight;
+        float total;
+        float forward;
+        {
+            vec3 up = vec3(0.001 * p.xy, fma(0.001, p.z, body.x));
+            float upSq = squareZ(up);
+            float upLen = sqrt(upSq);
+            if (body.x + 0.05 >= upLen)
+                up = (body.x + median(upLen - body.x, 0.05, planet.ceiling - body.x)) * (up * inversesqrt(upSq));
+            vec3 at = vec3(uv, sqrt(march.w * s));
+            vec3 a = VOLUME(skyA, TRILINEAR_CLAMP, at).xyz;
+            vec3 b = VOLUME(skyB, TRILINEAR_CLAMP, at).xyz;
+            vec3 c = VOLUME(skyC, TRILINEAR_CLAMP, at).xyz;
+            vec3 d = VOLUME(skyD, TRILINEAR_CLAMP, at).xyz;
+            vec3 e = VOLUME(skyE, TRILINEAR_CLAMP, at).xyz;
+            float rise = fma(sunward.x, up.x, fma(sunward.y, up.y, sunward.z * up.z));
+            vec3 side = fma(-sunward, vec3(rise), up);
+            float day = nmax(0.0 < rise ? 1.0 : 0.0, sat(1.0 - body.x + sqrt(squareZ(side))));
+            vec4 span = planet.distance;
+            vec4 bend = planet.bias;
+            float far = sat(span.x * s);
+            float rest = bend.z - far;
+            float shade;
+            if (bend.z > far) {
+                shade = bend.z * far * (1.0 / fma(bend.w, rest, far));
+            } else {
+                float past = uintBitsToFloat(0x3f800008u) - far;
+                shade = fma((far - 1.0) * (1.0 - bend.z), 1.0 / fma(-bend.w, rest, past), 1.0);
+            }
+            shade = sat(shade);
+            vec2 thick = planet.density;
+            float dense = uintBitsToFloat(0x38d1b717u) * fma(bend.y, shade, 1.0 - shade)
+                * fma(thick.y - thick.x, sat(fma(span.y, round_, span.z)), thick.x);
+            vec4 tint = air.skyTint;
+            airLight = tint.xyz * fma(fma(d, vec3(miePhase), c * rayleighPhase), vec3(day), e) * dense;
+            airScatter = dense * a;
+            extinct = dense * b;
+            total = nmax3(airScatter.y, airScatter.z, airScatter.x);
+            forward = air.forward.x * total;
+        }
+
+        float cloud = 0.0;
+        vec3 cloudColor = vec3(0.0);
+        vec3 blown = vec3(0.0);
+        float blownBy = 0.0;
+        vec3 halfTint = vec3(0.0);
+        if (CLOUDS) {
+            if (0.0 < cloudHeight && air.cloudTop.x > cloudHeight) {
+                float map = air.cloudMap;
+                vec4 have = VOLUME(cloudVolume, COLUMN_BORDER, vec3(fma(vec2(map), p.xy, vec2(0.5)), cloudHeight));
+                if (0.0 < nmax3(have.z, have.w, nmax(have.x, have.y))) {
+                    float fade = sat(32.0 * cloudHeight);
+                    vec4 left = fade * have;
+                    float away = sqrt(squareZ(rel));
+                    vec4 warp = air.warp;
+                    float bend = sat(fma(warp.x, away, warp.y));
+                    vec2 push = vec2(0.0);
+                    if (0.0 < bend) {
+                        vec2 w = VOLUME(waveMap, LINEAR_REPEAT, fma(vec3(warp.z), p, air.warpShift.xyz)).xy;
+                        vec4 layers = air.warpLayers;
+                        float by = fma(layers.x, left.x, fma(layers.y, left.y, fma(layers.z, left.z, layers.w * left.w)));
+                        by = by * (1.0 / (fade * (have.x + (have.y + (have.z + have.w))))) * bend;
+                        push = (w - 0.5) * by;
+                    }
+                    vec3 q = vec3(push + p.xy, push.x + p.z);
+                    vec2 n0 = VOLUME(waveMap, TRILINEAR_REPEAT, fma(noiseScale.xxx, q, air.coarseShift.xyz)).xy;
+                    vec2 n1 = VOLUME(waveMap, TRILINEAR_REPEAT, fma(noiseScale.yyy, q, air.middleShift.xyz)).xy;
+                    vec2 n2 = vec2(0.5);
+                    if (away < abs(march.y))
+                        n2 = VOLUME(waveMap, TRILINEAR_REPEAT, fma(noiseScale.zzz, q, air.fineShift.xyz)).xy;
+                    vec3 even = fma(vec3(2.0), vec3(n0.x, n1.x, n2.x), vec3(-1.0));
+                    vec3 odd = fma(vec3(2.0), vec3(n0.y, n1.y, n2.y), vec3(-1.0));
+                    vec4 erosion = air.erosion;
+                    cloud = nmax(0.0, cloudLayer(air.layer0, erosion, cloudHeight, even, odd, false, left.x));
+                    cloud = nmax(cloud, cloudLayer(air.layer1, erosion, cloudHeight, even, odd, false, left.y));
+                    cloud = nmax(cloud, cloudLayer(air.layer2, erosion, cloudHeight, even, odd, false, left.z));
+                    cloud = nmax(cloud, cloudLayer(air.layer3, erosion, cloudHeight, even, odd, false, left.w));
+                }
+                cloud = sat(cloud);
+                vec3 thick = air.cloudExtinct.xyz;
+                cloudColor = air.cloudScatter.xyz * cloud;
+                extinct = fma(thick, vec3(cloud), extinct);
+                float most = nmax3(cloudColor.y, cloudColor.z, cloudColor.x);
+                total += most;
+                halfTint = air.cloudTint.xyz * most;
+                blownBy = sqrt(squareZ(thick * most));
+                blown = -air.wind.xyz * blownBy;
+            }
+        }
+
+        float fog = 0.0;
+        vec2 wisp = vec2(0.0);
+        bool dry = true;
+        if (frame.sea > p.z) {
+            vec4 warp = air.warp;
+            float amount = air.coarseShift.w * sat(fma(warp.x, s, warp.y));
+            vec2 push = vec2(0.0);
+            if (0.0 < amount)
+                push = (VOLUME(waveMap, LINEAR_REPEAT, fma(vec3(air.waveScale), p, air.waveShift.xyz)).xy - 0.5) * amount;
+            vec3 q = vec3(push + p.xy, push.x + p.z);
+            vec2 scale = air.waterScale;
+            vec2 shift = air.waterShift;
+            vec3 water = PLANE(sampledSlot(scene, 0x320u), TRILINEAR_BORDER, vec2(fma(scale.x, q.x, shift.x), fma(-scale.y, q.y, 1.0 - shift.y))).xyz;
+            bool wet = 0.0 < water.y && q.z < water.y;
+            float amountIn = water.z * sat((water.x - q.z) * (1.0 / (air.waterSoft + uintBitsToFloat(0x33d6bf95u))));
+            bool under = farLimit < t ? wet : sunk;
+            if (0.0 < amountIn) {
+                fogScatter = air.waterScatter.xyz * amountIn;
+                extinct = fma(air.waterExtinct.xyz, vec3(amountIn), extinct);
+                fog = nmax3(fogScatter.y, fogScatter.z, fogScatter.x);
+                halfTint = fma(air.waterTint.xyz, vec3(fog), halfTint);
+                wisp = air.waterWisp * fog;
+            }
+            sunk = under;
+            dry = !(p.z < water.y - air.waterDepth);
+        }
+        if (HAZE) {
+            vec4 low = air.hazeLow;
+            vec4 high = air.hazeHigh;
+            float a = 1.0 - sat(low.y * (height - low.x));
+            float b = 1.0 - sat(high.y * (height - high.x));
+            float amount = fma(high.z, b * b * b, low.z * (a * a * a));
+            vec3 add = air.hazeScatter.xyz * amount;
+            extinct += air.hazeExtinct.xyz * amount;
+            fogScatter += add;
+            float most = nmax3(add.y, add.z, add.x);
+            halfTint += air.hazeTint.xyz * most;
+            wisp += air.hazeWisp * most;
+            fog += most;
+        }
+        if (MIST) {
+            float map = air.cloudMap;
+            vec2 at = fma(air.mistLean, vec2(1.0 - sat(height * (1.0 / shell.x))), p.xy);
+            float patch_ = PLANE(sampledSlot(scene, 0x400u), LINEAR_REPEAT, fma(vec2(map), at, vec2(0.5))).x;
+            float thick = 0.0;
+            float amount = 0.0;
+            if (patch_ != 0.0) {
+                vec3 drifted = air.mistDrift.xyz;
+                float grain = VOLUME(wispMap, TRILINEAR_REPEAT, vec3(uintBitsToFloat(0x3b03126fu) * (drifted.xy + at), 0.001 * (drifted.z + p.z))).x;
+                float under = cloudHeight - (air.rampBase.w + uintBitsToFloat(0xbd4ccccdu));
+                thick = air.mistAmount * ((1.0 - sat(20.0 * under)) * patch_);
+                amount = nmax(0.0, thick - sat(4.0 * (grain - 0.75)));
+            }
+            vec2 mistWisp = air.mistWisp;
+            if (0.0 < thick) {
+                vec2 edge = air.mistEdge;
+                vec4 scale = view.mapScale;
+                vec4 shift = view.mapShift;
+                vec2 place = vec2(fma(scale.y, p.x, shift.x), fma(scale.z, p.y, shift.y));
+                float inner = sat(4.0 * (0.5 - nmax(abs(place.x - 0.5), abs(place.y - 0.5))));
+                if (0.0 < inner && 0.0 < edge.x) {
+                    float above = p.z - PLANE(sampledSlot(scene, 0xb40u), POINT_CLAMP, place).x;
+                    if (0.0 < above) {
+                        float rate = 1.0 / -edge.x;
+                        rate = isinf(rate) ? abs(rate) : rate;
+                        float near = sat(rate * (above - edge.x));
+                        amount = fma(edge.y, inner * thick * near, amount);
+                        mistWisp *= fma(-(0.25 * inner), near, 1.25);
+                    }
+                }
+            }
+            vec3 add = air.mistScatter.xyz * amount;
+            extinct += air.mistExtinct.xyz * amount;
+            float fade = sat(fma(air.warp.w, s, air.mistFadeEnd));
+            fogScatter += add;
+            float most = nmax3(add.y, add.z, add.x);
+            vec3 tint = air.mistTint.xyz;
+            halfTint.yz += tint.yz * most;
+            halfTint.x += tint.x * (fade * most);
+            wisp += most * mistWisp;
+            fog += most;
+        }
+        total += fog;
+        forward = fma(air.forward.y, fog, forward);
+        fog *= air.wispDrift.w;
+
+        float tinted = 0.0;
+        float shadowed = total;
+        if (VOLUMES) {
+            float slice = sat((s - sliceNear) * sliceRate);
+            if (uintBitsToFloat(0x3f800001u) > slice) {
+                int base = int(uint(32.0 * slice) * 6u);
+                uint words = subgroupOr(texelFetch(volumesU[cellMasks], ivec3(cell, base + 5), 0).x);
+                if (words != 0u) {
+                    uvec4 colors = tableRow(scene, 0xa0u);
+                    for (int w = findLSB(words), last = findMSB(words); w <= last; ++w) {
+                        uint bits = subgroupOr(texelFetch(volumesU[cellMasks], ivec3(cell, base + w), 0).x);
+                        while (bits != 0u) {
+                            uint id = uint(findLSB(bits) + (w << 5)) & 0xffu;
+                            bits &= bits - 1u;
+                            uint first = 0x20u + id * 0x90u;
+                            uint64_t at = first + 0x90u <= cellBytes ? cellsAt + uint64_t(first) : ZEROES;
+                            Volume v = Volume(at);
+                            uvec4 look = v.look;
+                            uvec4 grain = v.noise;
+                            vec4 ax = v.axis0, ay = v.axis1, az = v.axis2, bend = v.bend;
+                            vec3 d = rel - v.center;
+                            vec3 local = fma(az.xyz, vec3(d.z), fma(ay.xyz, vec3(d.y), ax.xyz * d.x));
+                            float curve = bend.z == 0.0 ? uintBitsToFloat(0x38d1b717u) : bend.z;
+                            float lift = fma(-bend.z, local.y, fma(bend.y, local.z, 1.0));
+                            float y = (sqrt(fma(lift, lift, 4.0 * (local.y * curve))) - lift) * (1.0 / (2.0 * curve));
+                            float z = local.z * (1.0 / fma(bend.z, y, 1.0));
+                            float x = local.x * (1.0 / fma(bend.x, z, fma(bend.w, y, 1.0)));
+                            bool box = (look.w & 4u) != 0u;
+                            float ball = sqrt(fma(x, x, fma(y, y, z * z)));
+                            vec3 edge = box ? abs(vec3(x, y, z)) : vec3(ball);
+                            vec3 slope = vec3(ax.w, ay.w, az.w);
+                            vec3 inner = sat(fma(-slope, edge, slope));
+                            vec2 powers = unpackHalf2x16(v.shape).yx;
+                            inner = sat(exp2(log2(inner) * vec3(powers, unpackHalf2x16(look.w).y)));
+                            float amount = uintBitsToFloat(0x3b808081u) * inner.x * inner.y * inner.z * float(v.amount.w & 0xffu);
+                            float dense = amount;
+                            vec2 erode = unpackHalf2x16(look.y);
+                            if (10000.0 > erode.y && erode.x != 0.0) {
+                                vec2 g0 = unpackHalf2x16(grain.x), g1 = unpackHalf2x16(grain.y), g3 = unpackHalf2x16(grain.w);
+                                vec3 where_ = vec3(fma(g0.y, x, g0.x), fma(g3.y, y, g1.y), fma(g3.x, z, g1.x));
+                                float keep = sat(fma(VOLUME(wispMap, TRILINEAR_REPEAT, where_).x, erode.y, erode.x));
+                                dense = sat((amount - 1.0 + keep) * (1.0 / keep));
+                            }
+                            vec2 lookX = unpackHalf2x16(look.x), lookZ = unpackHalf2x16(look.z), drift_ = unpackHalf2x16(v.wisp.w);
+                            vec3 color = typedRgb(colors, id * 2u) * dense;
+                            vec3 absorb = typedRgb(colors, id * 2u + 1u) * dense;
+                            float most = nmax3(color.y, color.z, color.x);
+                            vec2 tints = vec2(look.z & 0xffu, (look.z >> 8) & 0xffu) * uintBitsToFloat(0x3b808081u) * most;
+                            float addShadow = most * lookX.x;
+                            float addForward = most * lookZ.y;
+                            vec2 addWisp = most * drift_.yx;
+                            float addFog = most * unpackHalf2x16(grain.z).x;
+                            if ((look.w & 3u) != 0u) {
+                                float rest = 1.0 - amount;
+                                color = (color - fogScatter) * amount;
+                                absorb = (absorb - extinct) * amount;
+                                addShadow = (addShadow - shadowed) * amount;
+                                addForward = (addForward - forward) * amount;
+                                tints = (tints - halfTint.xy) * amount;
+                                addWisp = (addWisp - wisp) * amount;
+                                addFog = (addFog - fog) * amount;
+                                most = (most - total) * amount;
+                                cloudColor *= rest;
+                                airScatter *= rest;
+                                halfTint.z *= rest;
+                            }
+                            fogScatter += color;
+                            extinct += absorb;
+                            shadowed += addShadow;
+                            forward += addForward;
+                            halfTint.xy += tints;
+                            wisp += addWisp;
+                            fog += addFog;
+                            total += most;
+                            float a = float((look.w >> 3) & 31u), b = float((look.w >> 8) & 31u);
+                            const float unit = uintBitsToFloat(0x3d042108u);
+                            tinted = fma(fma(b * unit, fma(a, -unit, tinted), fma(unit, a, -tinted)), amount, tinted);
+                        }
+                    }
+                }
+            }
+        }
+        if (0.0 < total) {
+            float inv = 1.0 / total;
+            forward *= inv;
+            shadowed = VOLUMES ? shadowed * inv : 1.0;
+            fog *= inv;
+            wisp *= inv;
+            halfTint *= inv;
+        } else {
+            shadowed = 1.0;
+        }
+
+        float least = nmin(abs(wisp.x), abs(wisp.y));
+        {
+            vec2 slope = air.wispRise;
+            float rise = fma(slope.x, t, slope.y);
+            if (least != 0.0 && 1.0 > nmax(0.0, rise)) {
+                vec2 scale = air.wispScale;
+                vec3 push = air.wispDrift.xyz * fog;
+                float mixing = air.wispPhase;
+                uint axes = air.wispAxes * 3u;
+                uvec3 low = (uvec3(0xfab888u) >> ((axes + uvec3(0, 1, 2)) & 31u)) & 1u;
+                uvec3 high = (uvec3(0xfab888u) >> ((axes + uvec3(3, 4, 5)) & 31u)) & 1u;
+                vec3 q = 4.0 * (scale.xxy * p);
+                vec3 lean0 = 0.5 * vec3(low);
+                vec3 lean1 = 0.5 * vec3(high);
+                float n1 = VOLUME(wispMap, TRILINEAR_REPEAT, fma(lean1, vec3(fog), fma(-push, vec3(mixing - 1.0), q))).x;
+                float n0 = VOLUME(wispMap, TRILINEAR_REPEAT, fma(lean0, vec3(fog), fma(vec3(-mixing), push, q))).x;
+                float k = sat(fma(mixing, n1 - n0, n0 - wisp.x) * (1.0 / wisp.y));
+                k = k * k * fma(-2.0, k, 3.0);
+                k = fma(1.0 - k, sat(rise), k);
+                fogScatter *= k;
+                extinct *= k;
+            }
+        }
+
+        float edgeFade = 1.0;
+        float raw;
+        float base = sat(fma(air.shadowFade.x, t, air.shadowFade.y)) * shadowed;
+        {
+            vec4 r0 = sun.cover0, r1 = sun.cover1, r2 = sun.cover2;
+            vec3 at = vec3(fma(r0.z, rel.z, fma(r0.y, rel.y, fma(r0.x, rel.x, r0.w))),
+                fma(r1.z, rel.z, fma(r1.y, rel.y, fma(r1.x, rel.x, r1.w))),
+                fma(r2.z, rel.z, fma(r2.y, rel.y, fma(r2.x, rel.x, r2.w))));
+            float side = nmax(abs(fma(2.0, at.x, -1.0)), abs(fma(2.0, at.y, -1.0)));
+            vec3 c = vec3(0.0);
+            if (!(1.0 < side)) {
+                c = textureLod(sampler2D(planes[coverMap], samplers[LINEAR_CLAMP]), at.xy, 1.0).xyz;
+                edgeFade = sat(10.0 * (side + uintBitsToFloat(0xbf666666u)));
+            }
+            raw = sat(air.shadowNear + exp2(NATS * nmin(c.z, nmax(0.0, fma(c.y, at.z, -c.x)))));
+        }
+        float cast_ = fma(air.shadowFar - raw, edgeFade, raw);
+
+        vec3 sunlit = vec3(base);
+        vec3 through_ = vec3(1.0);
+        bool cascades = sun.shadowed != 0u;
+        if (cascades) {
+            if (glow.z > probe) {
+                float taps;
+                {
+                    float extra = air.cloudTop.y + -2.0;
+                    float later = sat(uintBitsToFloat(0x3d924925u) * (t + -16.0));
+                    vec3 toSun = shared_.sunward.xyz;
+                    float c = fma(-toSun.x, dir.x, fma(-toSun.y, dir.y, -(toSun.z * dir.z)));
+                    float angle = 1.0 - sat(uintBitsToFloat(0x3ea2f983u) * fma(fma(-(uintBitsToFloat(0x3f32b8b7u) * c), c, uintBitsToFloat(0xbf5f66e8u)), c, uintBitsToFloat(0x3fc90fdbu)));
+                    taps = roundEven(fma(fma(-angle, extra, -1.0), later, fma(angle, extra, 2.0)));
+                }
+                bool capped = sun.capped != 0u;
+                bool nearest = frame.nearCascade == 0x3f800000u;
+                float inside = fma(sun.margin, -2.0, 0.5);
+                vec3 m0 = sun.axis0.xyz, m1 = sun.axis1.xyz, m2 = sun.axis2.xyz;
+                float edge;
+                vec4 mid = cascadeOf(fma(m2, vec3(rel.z), fma(m1, vec3(rel.y), m0 * rel.x)), sun, capped, nearest, inside, edge);
+                if (1.0 < taps) {
+                    vec3 here = t * ray;
+                    vec3 there = (width + t) * ray;
+                    vec3 a = fma(m2, vec3(here.z), fma(m1, vec3(here.y), m0 * here.x));
+                    vec3 step_ = fma(m2, vec3(there.z), fma(m1, vec3(there.y), fma(m0, vec3(there.x), -a)));
+                    taps = nmax(1.0, taps);
+                    float inv = 1.0 / taps;
+                    vec3 first = fma(vec3(jitter * inv), step_, a);
+                    vec3 final = fma(vec3((jitter - 1.0 + taps) * inv), step_, a);
+                    float ignored;
+                    vec4 from = cascadeOf(first, sun, capped, nearest, inside, edge);
+                    vec4 to = cascadeOf(final, sun, capped, nearest, inside, ignored);
+                    if (!outside(from, edge)) {
+                        vec3 tint = PLANE(glassDepth, POINT_CLAMP, mid.xy).x < mid.z ? PLANE(glassTint, LINEAR_CLAMP, mid.xy).xyz : vec3(1.0);
+                        float sum = LIT(from.xyz);
+                        float last = taps + -1.0;
+                        if (1.0 < last) {
+                            float rate = 1.0 / last;
+                            if (from.w == to.w) {
+                                vec3 d = to.xyz - from.xyz;
+                                float i = 1.0;
+                                do {
+                                    sum += LIT(fma(vec3(i * rate), d, from.xyz));
+                                    i += 1.0;
+                                } while (i < last);
+                            } else {
+                                vec3 d = step_ * ((jitter - 1.0 + taps - jitter) * inv);
+                                float i = 1.0;
+                                do {
+                                    sum += LIT(cascadeOf(fma(vec3(i * rate), d, first), sun, capped, nearest, inside, ignored).xyz);
+                                    i += 1.0;
+                                } while (i < last);
+                            }
+                        }
+                        sum += LIT(to.xyz);
+                        through_ = sum * inv * tint;
+                    } else {
+                        through_ = vec3(shadowed);
+                    }
+                } else if (!outside(mid, edge)) {
+                    vec2 range = PLANE(shadowRange, POINT_CLAMP, mid.xy).xy;
+                    if (!(range.y < mid.z)) {
+                        through_ = PLANE(glassDepth, POINT_CLAMP, mid.xy).x < mid.z ? PLANE(glassTint, LINEAR_CLAMP, mid.xy).xyz : vec3(1.0);
+                        if (!(mid.z < range.x)) through_ *= LIT(mid.xyz);
+                    } else {
+                        through_ = vec3(0.0);
+                    }
+                } else {
+                    through_ = vec3(shadowed);
+                }
+                sunlit = through_;
+            } else {
+                sunlit = vec3(shadowed);
+            }
+        }
+        sunlit = fma(vec3(glow.w), sunlit - base, vec3(base));
+
+        vec3 warm;
+        vec3 sunColor;
+        vec3 sky_;
+        {
+            vec3 sky = textureLod(sampler1D(lines[skyLine], samplers[LINEAR_CLAMP]), exp2(0.25 * log2(uintBitsToFloat(0x3903126fu) * p.z)), 0.0).xyz;
+            vec4 tintA = shared_.tintA;
+            warm = fma(vec3(tintA.zw, shared_.tintB), vec3(tinted), vec3(1.0 - tinted));
+            sunColor = air.sunTint.xyz * warm * sky;
+            sky_ = sky;
+        }
+
+        vec3 ambient;
+        float ambientMost;
+        {
+            vec4 a = view.ambientA, b = view.ambientB;
+            vec3 at = vec3(fma(b.y, rel.x, a.w), fma(b.y, rel.y, b.x), 0.0);
+            vec3 low = textureLod(sampler2DArray(stacks[ambientLow], samplers[LINEAR_CLAMP]), at, 0.0).xyz;
+            vec3 high = textureLod(sampler2DArray(stacks[ambientHigh], samplers[LINEAR_CLAMP]), at, 0.0).xyz;
+            ambient = fma(exposure.z * (ORDER0 * (high - low)), vec3(sat(air.ambientRise * p.z)), exposure.z * (ORDER0 * low));
+            vec3 seen = ambient * shadowed;
+            ambientMost = sqrt(fma(seen.z, seen.z, fma(seen.x, seen.x, seen.y * seen.y)));
+            vec2 curve = view.skyCurve;
+            float at_ = curve.x * log2(fma(curve.y, probe, 1.0));
+            if (1.0 > at_) {
+                vec3 g = VOLUME(skyColumn, LINEAR_CLAMP, vec3(uv, nmax(0.0, at_ - 1.0 / float(view.skySlices)))).xyz;
+                g = exposure.x * nmax(vec3(0.0), ORDER0 * g);
+                ambient = fma(ambient - g, vec3(sat(uintBitsToFloat(0x419ffffeu) * (at_ + uintBitsToFloat(0xbf733333u)))), g);
+                seen = ambient * shadowed;
+            }
+            ambient = seen;
+        }
+        float open = dry ? 1.0 : 0.0;
+        ambient *= air.shelter * open;
+        vec3 aerial = air.skyTint.w * ambient;
+
+        vec3 cloudAmbient = vec3(0.0);
+        bool clouded = CLOUDS && 0.0 < cloud;
+        if (clouded)
+            cloudAmbient = exposure.z * VOLUME(cloudGlow, COLUMN_BORDER, vec3(fma(vec2(air.cloudMap), p.xy, vec2(0.5)), cloudHeight)).xyz;
+
+        float fogPhase;
+        {
+            float g = forward * sat(2.0 * fma(-air.spread.x, nmax3(fogScatter.y, fogScatter.z, fogScatter.x), 1.0));
+            fogPhase = INV4PI * fma(-g, g, 1.0) * lobe(g, twoCos);
+        }
+        vec3 rainbow = vec3(0.0);
+        if (0.0 < halfTint.x)
+            rainbow = halfTint.x * PLANE(haloSlot, LINEAR_CLAMP, vec2(0.3125 * halfTint.y, rainbowAt)).xyz;
+        if (0.0 < halfTint.z)
+            rainbow = fma(halo * halfTint.z, vec3(sat(1.25 * cloudHeight)), rainbow);
+        float strong = sat(2.0 * (cast_ - 0.5));
+        vec4 lamp = light.glow;
+        vec3 phases = fma(vec3(strong), rainbow, vec3(fogPhase));
+        vec3 direct;
+        if (CLOUDS) direct = light.direct * (sunlit * cast_ * sunColor);
+        else direct = light.direct * (air.sunTint.xyz * cast_ * sky_) * phases;
+        vec3 shine = lamp.xyz * (open * glowPhase * sunlit * warm * ambientMost);
+
+        vec3 cloudLight = vec3(0.0);
+        if (clouded) {
+            float seen = nmax3(through.y, through.z, through.x);
+            float want = nmax(4.0, 8.0 * (1.0 - sat(uintBitsToFloat(0x3951b717u) * probe)) * sqrt(seen));
+            int marches = toInt(want);
+            float inv = 1.0 / trunc(want);
+            vec3 path = vec3(1.0);
+            float prior = 0.0;
+            float map = air.cloudMap;
+            vec3 lightward = air.lightward.xyz;
+            vec4 erosion = air.erosion;
+            for (int i = 0; i < marches;) {
+                float f = (float(i) + 0.5) * inv;
+                float at = 500.0 * f * f;
+                vec3 q = fma(lightward, vec3(at), p);
+                float h = shell.z * (sqrt(squareZ(vec3(q.xy - center, groundRadius + q.z))) - groundRadius - shell.x);
+                float hs = sat(h);
+                float dense = 0.0;
+                if (0.0 < hs && 1.0 > nmax(0.0, h)) {
+                    vec4 left = VOLUME(cloudVolume, COLUMN_BORDER, vec3(fma(vec2(map), q.xy, vec2(0.5)), hs));
+                    if (0.0 < nmax3(left.z, left.w, nmax(left.x, left.y))) {
+                        vec2 n0 = VOLUME_AT(waveMap, TRILINEAR_REPEAT, fma(noiseScale.xxx, q, air.coarseShift.xyz), 2.0).xy;
+                        vec2 n1 = VOLUME_AT(waveMap, TRILINEAR_REPEAT, fma(noiseScale.yyy, q, air.middleShift.xyz), 2.0).xy;
+                        vec3 even = vec3(fma(2.0, n0.x, -1.0), fma(2.0, n1.x, -1.0), 0.0);
+                        vec3 odd = vec3(fma(2.0, n0.y, -1.0), fma(2.0, n1.y, -1.0), 0.0);
+                        left *= sat(32.0 * hs);
+                        dense = nmax(0.0, cloudLayer(air.layer0, erosion, hs, even, odd, true, left.x));
+                        dense = nmax(dense, cloudLayer(air.layer1, erosion, hs, even, odd, true, left.y));
+                        dense = nmax(dense, cloudLayer(air.layer2, erosion, hs, even, odd, true, left.z));
+                        dense = sat(nmax(dense, cloudLayer(air.layer3, erosion, hs, even, odd, true, left.w)));
+                    }
+                }
+                path *= exp2(NATS * (at - prior) * (air.cloudExtinct.xyz * dense));
+                prior = at;
+                ++i;
+                if (!(nmin3(abs(path.x), abs(path.y), abs(path.z)) != 0.0)) break;
+            }
+            path = sat(uintBitsToFloat(0x3f814afdu) * (path + uintBitsToFloat(0xbc23d70au)));
+            vec3 softPath = fma(vec3(0.5), 1.0 - path, path);
+            float ground = sat(uintBitsToFloat(0x3f8e38e4u) * fma(1.0 - raw, edgeFade, raw + uintBitsToFloat(0xbdcccccdu)));
+            vec3 veil = ground * through_;
+            float most = nmax3(cloudColor.y, cloudColor.z, cloudColor.x);
+            vec3 ramp = sat(fma(air.rampScale.xyz, vec3(most), air.rampBase.xyz));
+            float phase = fma(ramp.y, uintBitsToFloat(0x3ea2f983u), ramp.x * cloudPhase);
+            float silver = abs(air.sunTint.w);
+            cloudLight = lamp.w * sunColor * path * fma(vec3(strong), rainbow, vec3(phase)) * veil;
+            veil = fma(veil, vec3(silver), vec3(1.0 - silver)) * path;
+            cloudLight = fma(softPath, shine, cloudLight);
+            cloudLight = fma(ramp.z * cloudAmbient, fma(1.0 - veil, vec3(0.75), veil), cloudLight);
+        }
+
+        vec3 bounce;
+        {
+            vec4 map = air.bounceMap;
+            vec4 scale = air.bounceScale;
+            vec4 rise = air.bounceRise;
+            vec4 fade = air.bounceFade;
+            vec4 hole = air.bounceHole;
+            vec4 add = air.bounceAdd;
+            float lod = nmax(0.0, air.spread.y + (1.0 + log2(p.z * (1.0 / air.bounceUnit))));
+            bounce = textureLod(sampler2D(planes[bounceMap_], samplers[TRILINEAR_BORDER]), fma(map.zw, p.xy, map.xy), lod).xyz;
+            float fall = exp2(rise.w * log2(1.0 - sat(fma(rise.z, p.z, rise.y))));
+            float away = fma(fade.w - fade.z, sat(fma(fade.x, sqrt(squareZ(rel)), fade.y)), fade.z);
+            bounce = fall * fma(scale.xyz, bounce, add.yzw) * away;
+            float keep = 1.0;
+            if (hole.z != -1.0) {
+                vec2 d = p.xy - hole.xy;
+                float k = sat(fma(hole.z, sqrt(fma(d.x, d.x, d.y * d.y)), -hole.w) * (1.0 / (1.0 - hole.w)));
+                keep = fma(k * k, fma(-2.0, k, 3.0), uintBitsToFloat(0x38d1b717u));
+            }
+            bounce *= keep;
+        }
+
+        float around = cascades ? 1.0 : shadowed;
+        float soft = fma(0.5, 1.0 - cast_, cast_);
+        airLight *= sunlit;
+        if (CLOUDS) {
+            ambient = fma(shine, vec3(soft), ambient);
+            if (VOLUMES) direct = fma(vec3(around), bounce, direct * phases);
+            else direct = fma(direct, phases, bounce);
+        } else {
+            direct = fma(lamp.xyz, vec3(soft * glowPhase * ambientMost), direct);
+            if (VOLUMES) direct = fma(sunlit * direct, warm, around * bounce);
+            else direct = fma(direct, sunlit, bounce);
+        }
+        bounce *= open;
+        ambient = fma(direct, vec3(open), ambient);
+        aerial = fma(bounce, vec3(around), aerial);
+        cloudLight *= cloudColor;
+        airLight *= sat(uintBitsToFloat(0x3faaaaabu) * (cast_ - 0.25));
+        float brightest = frame.brightest;
+        airLight = vec3(median(airLight.x, 0.0, brightest), median(airLight.y, 0.0, brightest), median(airLight.z, 0.0, brightest)) * open;
+        vec3 source;
+        if (CLOUDS) source = fma(airLight, vec3(around), fma(ambient, fogScatter, fma(aerial, airScatter, cloudLight)));
+        else if (VOLUMES) source = fma(airLight, vec3(around), fma(aerial, airScatter, ambient * fogScatter));
+        else source = fma(aerial, airScatter, fma(airLight, vec3(around), ambient * fogScatter));
+        vec3 scattered = cloudColor + airScatter + fogScatter;
+        float scatteredMost = nmax3(scattered.y, scattered.z, scattered.x);
+
+        vec3 safe = nmax(vec3(uintBitsToFloat(0x358637bdu)), extinct);
+        float next = width + t;
+        if (t < split && split < next) {
+            vec3 pass_ = exp2(NATS * (split - t) * extinct);
+            splitPassed = true;
+            splitLight = fma((1.0 - pass_) * source * (1.0 / safe), through, light_);
+            splitThrough = pass_ * through;
+        }
+        vec3 pass_ = exp2(NATS * width * extinct);
+        vec3 gained = (1.0 - pass_) * source * (1.0 / safe);
+        light_ = fma(gained, through, light_);
+        through *= pass_;
+        float kept = through.x * through.x;
+        kept *= kept;
+        mean = fma(kept, t - mean, mean);
+        float gain = nmax(uintBitsToFloat(0x2b8cbcccu), nmax3(gained.y, gained.z, gained.x));
+        weight += gain;
+        weightAt = fma(gain, t, weightAt);
+        if (CLOUDS && 0.0 < blownBy) drift = fma(blown * (1.0 / blownBy), vec3(gain), drift);
+
+        pace = width;
+        float far = next * (1.0 / reach);
+        if (1.0 > nmax(0.0, far)) {
+            vec4 slices = air.slices;
+            uvec4 grid = air.grid;
+            float w = slices.w * log2(fma(slices.z, next, 1.0));
+            vec3 size = vec3(grid.xyz);
+            vec3 at = vec3(uv, w);
+            vec3 whole = floor(size * at);
+            whole = vec3(nmin(whole.x, size.x - 1.0), nmin(whole.y, size.y - 1.0), nmin(whole.z, size.z - 1.0));
+            float free = texelFetch(volumes[gridFree], ivec3(whole), 0).x;
+            float seen = VOLUME(gridSeen, LINEAR_CLAMP, at).x;
+            vec4 stride = air.stride;
+            float farther = sat(far);
+            float room = fma(uintBitsToFloat(0x3dcccccdu), 1.0 - nmax3(through.y, through.z, through.x), 1.0);
+            float ease = fma(stride.x, fma(stride.y, farther, 1.0 - farther), uintBitsToFloat(0xbdcccccdu));
+            float grow = fma(sat(slices.y * (exp2(slices.x * next) - 1.0)), ease, uintBitsToFloat(0x3dcccccdu));
+            float from = nmax(0.0, fma(-air.gridSlack, exp2(uintBitsToFloat(grid.w) * (air.gridBias * whole.z)) - 1.0, next));
+            float now = sat(fma(-sat(1.0 - cover), farther, seen));
+            cover = nmax(0.0, cover - now);
+            pace = nmin(fma(stride.z, now, 1.0 - now) * grow, room * (free - from));
+        }
+
+        if (deepestHere) {
+            int z = toInt(columnScale * log2(fma(columnCurve.y, sat(before * columnRate), 1.0)));
+            int stop = toInt(columnScale * log2(fma(columnCurve.y, sat(next * columnRate), 1.0)));
+            uvec4 lightTexel = toTexel(columnLight.y, vec4(light_, 0.0));
+            uvec4 throughTexel = toTexel(columnThrough.y, vec4(through, 1.0));
+            [[dont_unroll]] for (; z < stop; ++z) {
+                putColumn(columnLight, ivec3(column, z), lightTexel);
+                putColumn(columnThrough, ivec3(column, z), throughTexel);
+            }
+        }
+
+        ++count;
+        strongest = hidden >= next ? nmax(strongest, scatteredMost) : strongest;
+        densest = nmax3(through.x, through.z, through.y);
+        steps += 1.0;
+        pace = nmax(uintBitsToFloat(0x3dcccccdu), pace);
+        before = next;
+        t = next;
+    }
+
+    if (deepestHere) {
+        int last = toInt(columnScale * log2(fma(columnCurve.y, sat(end * columnRate), 1.0)));
+        int z = toInt(columnScale * log2(fma(columnCurve.y, sat(before * columnRate), 1.0)));
+        uvec4 lightTexel = toTexel(columnLight.y, vec4(light_, 0.0));
+        uvec4 throughTexel = toTexel(columnThrough.y, vec4(through, 1.0));
+        uvec4 pastTexel = toTexel(columnThrough.y, vec4(through, 0.0));
+        [[dont_unroll]] for (; z < SLICES; ++z) {
+            putColumn(columnLight, ivec3(column, z), lightTexel);
+            putColumn(columnThrough, ivec3(column, z), last >= z ? throughTexel : pastTexel);
+        }
+    }
+
+    float clear = 1.0 / (1.0 - opaque);
+    clear = isinf(clear) ? abs(clear) : clear;
+    through = sat(clear * (through - opaque));
+    splitThrough = sat(clear * (splitThrough - opaque));
+    vec2 skyFade = air.skyFade;
+    float weightSum = weight;
+    if (sunk && farLimit < t) {
+        vec2 at = fma(vec2(t), ray.xy, -eyeAt.xy);
+        vec4 map = frame.skyMap;
+        vec3 sky = exposure.z * PLANE(sampledSlot(scene, 0x260u), LINEAR_CLAMP, vec2(fma(map.x, at.x, map.w), fma(map.y, at.y, frame.skyShift))).xyz;
+        light_ = fma(sky * through, vec3(sat(nmax(0.05, fma(skyFade.x, t, skyFade.y)))), light_);
+        float most = nmax3(sky.y, sky.z, sky.x);
+        through = vec3(0.0);
+        weightSum = most + weight;
+        weightAt = fma(most, t, weightAt);
+        mean = t;
+    }
+
+    if (!splitting || splitPassed) {
+    } else {
+        splitThrough = through;
+        splitLight = light_;
+    }
+    float gainScale = exposure.y;
+    float cut = 2.0 * air.start.w;
+    float shown = start < mean ? nmin(mean, ownDepth) : ownDepth;
+    if (weightSum != 0.0) shown = 0.0 < weightSum ? weightAt * (1.0 / weightSum) : weightAt;
+    vec3 place = shown * ray;
+    if (CLOUDS) {
+        vec3 moved = 0.0 < weight ? drift * (1.0 / weight) : vec3(0.0);
+        place = eyeAt + (fma(vec3(shown), ray, -eyeAt) + moved);
+    }
+    light_ *= gainScale;
+    splitLight *= gainScale;
+    float ownFade = sat(nmax(0.05, fma(skyFade.x, ownDepth, skyFade.y)));
+    float splitFade = sat(nmax(0.05, fma(skyFade.x, split, skyFade.y)));
+    if (ownDepth < cut) through *= ownFade;
+    splitThrough *= splitFade;
+
+    put(storedView(pass, 0x200u), pixel, vec4(light_, 0.0));
+    put(storedView(pass, 0x1c0u), pixel, vec4(splitLight, 0.0));
+    put(storedView(pass, 0x140u), pixel, vec4(through, 0.0));
+    put(storedView(pass, 0x120u), pixel, vec4(splitThrough, 0.0));
+
+    vec4 clip = fma(eye.row2, vec4(place.z), fma(eye.row1, vec4(place.y), fma(eye.row0, vec4(place.x), eye.row3)));
+    float invW = 1.0 / clip.w;
+    vec2 motion = vec2(fma(0.5 * clip.x, invW, 0.5 - uv.x), fma(-(0.5 * clip.y), invW, 0.5 - uv.y));
+    put(storedView(pass, 0x1e0u), pixel, vec4(motion, weightSum != 0.0 && 0.0 < weightSum ? weightAt * (1.0 / weightSum) : weightAt, weightSum * (1.0 / nmax(1.0, steps))));
+
+    uvec2 target = storedView(pass, 0x240u);
+    if (target.x != 0u) {
+        vec4 was = stored(target, pixel);
+        put(target, pixel, vec4(nmax(uintBitsToFloat(0x358637bdu), strongest), was.yzw));
+    }
+    float luma = fma(light_.x, uintBitsToFloat(0x3e59999au), fma(light_.z, uintBitsToFloat(0x3d93a92au), uintBitsToFloat(0x3f372474u) * light_.y));
+    target = storedView(pass, 0x1a0u);
+    if (target.x != 0u) {
+        vec4 was = stored(target, pixel);
+        put(target, pixel, vec4(fma(was.x, nmax3(through.y, through.z, through.x), luma), was.yzw));
+    }
+    put(storedView(pass, 0x220u), pixel, vec4(0.0));
+}

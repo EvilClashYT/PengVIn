@@ -4,6 +4,7 @@ use crate::vk::host::{CompilePolicy, HeadroomRule};
 
 pub(super) const RULES: DriverRules = DriverRules {
     lists_swapchain_images_by_use: true,
+    orders_presents_with_overlay: true,
     headroom: HeadroomRule {
         share: 32,
         clamp: None,
@@ -27,6 +28,7 @@ pub(super) const RULES: DriverRules = DriverRules {
     compute_queues: [MAX_FAMILY_QUEUES; 2],
     probes_f32_flush: false,
     neural_reconstruction: true,
+    copies_into_ram: false,
     shader: ShaderRules {
         pack_half_not_rtz: false,
         uniform_mesh_outputs: false,

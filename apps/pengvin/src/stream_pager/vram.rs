@@ -344,7 +344,7 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
          bvh_asked={} bvh_in_ram={} bvh_in_ram_tiny={} bvh_in_ram_mib={} bvh_dropped={} \
          bvh2_asked={} bvh2_in_ram={} bvh2_in_ram_tiny={} bvh2_in_ram_mib={} bvh2_dropped={} \
          staged={} staged_kib={} staged_now={} \
-         cancelled={} uploads={} upload_mib={} upload_failed={} reuse_waits={} fenced={} \
+         cancelled={} uploads={} upload_mib={} upload_failed={} staging_buffers={} staging_buffers_kib={} reuse_waits={} fenced={} \
          unretired={} stale_vram={} maps_unread={} \
          drift_compared={} drift_chunks={} drift_kib={} drift_pending={} \
          hash_compared={} hash_drift_chunks={} hash_drift_kib={} \
@@ -443,6 +443,8 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         c.uploads,
         mib(c.uploaded_bytes),
         c.upload_failed,
+        c.staging_buffers,
+        kib(c.staging_bytes),
         s.blocks.reuse_waits,
         s.blocks.fenced,
         t.unretired,
@@ -463,6 +465,9 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
 }
 
 pub(super) fn report(stats: &super::stats::Sample, window_ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    pengvin_gpu::pager_vram::CPU_BLOCKS.store(stats.backing.kinds[0], Relaxed);
+    pengvin_gpu::pager_vram::PLAIN_RAM.store(stats.backing.backed_ram_bytes, Relaxed);
     if !ledger::on() {
         return;
     }

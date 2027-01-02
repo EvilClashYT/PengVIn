@@ -259,14 +259,48 @@ pub async fn publish(opts: PublishOptions) -> Result<()> {
         (base, None)
     };
     let image = launcher(opts.installer.as_deref(), &out_dir, &pubkey).await?;
-    let manifest = ReleaseManifest {
+    let mut manifest = ReleaseManifest {
         v: 1,
         m: main_oid,
         u: unstable_oid,
         b: describe(&base).await?,
         d: delta,
         i: Some(image),
+        torrent: None,
+        notes: None,
     };
+    let update = manifest.d.as_ref().unwrap_or(&manifest.b);
+    let torrent = fs::read(swarm::torrent_sidecar_path(&out_dir.join(&update.name)))?;
+    use base64::Engine as _;
+    let info = librqbit::torrent_from_bytes(&torrent)?.info.raw_bytes;
+    manifest.torrent =
+        Some(base64::engine::general_purpose::STANDARD.encode(swarm::metainfo(info.as_ref())));
+    if manifest.to_compact_bytes().is_err() {
+        manifest.torrent = None;
+    }
+    let message = |id: &str, format: &str| -> Result<String> {
+        Ok(git_output(
+            &opts.repo,
+            &["show", "-s", "--no-show-signature", format, id, "--"],
+        )?
+        .trim()
+        .to_owned())
+    };
+    for format in ["--format=%B", "--format=%s"] {
+        manifest.notes = Some([
+            message(&manifest.m, format)?,
+            manifest
+                .u
+                .as_deref()
+                .map(|id| message(id, format))
+                .transpose()?
+                .unwrap_or_default(),
+        ]);
+        if manifest.to_compact_bytes().is_ok() {
+            break;
+        }
+        manifest.notes = None;
+    }
     let record = SignedRecord::sign(&signing_key, seq, &manifest)?;
     record.verify(&pubkey)?;
     record.save(&out_dir.join("latest.bep44.json"))?;
@@ -288,6 +322,7 @@ pub async fn publish(opts: PublishOptions) -> Result<()> {
             &opts.dht_config,
             None,
             Duration::from_secs(15 * 60),
+            std::future::pending(),
         )
         .await?;
     }

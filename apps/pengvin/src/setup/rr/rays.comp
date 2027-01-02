@@ -74,6 +74,11 @@ void main() {
     Seen seen = NOTHING;
     if (closed(size, 0u)) {
         imageStore(linearDepth, p, vec4(0.0));
+        // The filter leaves these out, but the title's own light there is still averaged: that follows the motion.
+        // The sky has none, and what is further than the map can hold counts as that far.
+        vec2 invSize = 1.0 / vec2(size), moved = texelFetch(motion, p, 0).xy * invSize;
+        float d = texelFetch(depth, p, 0).x, z = d > 0.0 ? min(projection.w / (d - projection.z), FAR) : 0.0;
+        imageStore(motionVectors, p, z > 0.0 ? vec4(moved, depthChange(p, (vec2(p) + 0.5) * invSize, moved, z, invSize), z) : vec4(0.0));
         // The filter's last passes look at squares further away than those it works on.
         if (closed(size, 2u)) {
             skip(size);

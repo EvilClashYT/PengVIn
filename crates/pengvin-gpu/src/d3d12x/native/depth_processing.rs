@@ -1,0 +1,17 @@
+use pengvin_shader::ShaderOptions;
+use sha2::{Digest, Sha256};
+
+// CS_DepthProcessingHBO (1146defa).
+const DEPTH_PROCESSING: [u8; 32] = [
+    0xc0, 0x4c, 0xd0, 0x5c, 0xa6, 0xa8, 0x69, 0x85, 0x9d, 0x6d, 0x67, 0xa2, 0x03, 0x43, 0xf3, 0x22,
+    0xe1, 0x01, 0x8b, 0xc3, 0x60, 0xaf, 0xb2, 0xca, 0x3e, 0xa7, 0x8c, 0x3b, 0x39, 0x59, 0x30, 0xc4,
+];
+
+pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+    code.len() == 7680
+        && opts.wave64
+        && opts.user_sgpr_base == 0
+        && opts.scratch_bytes == 0
+        && !opts.vertex_buffer_extents.0
+        && Sha256::digest(code)[..] == DEPTH_PROCESSING
+}

@@ -7,8 +7,7 @@ use super::numbered::{self, Gives, Takes};
 use super::{Code, Inst, Module};
 
 pub const MAGIC: u32 = 0x5249_5650;
-pub const VERSION: u32 = 1;
-pub const NUMBERED_VERSION: u32 = 3;
+pub use pengvin_shader_abi::{NIR_VERSION as VERSION, NUMBERED_VERSION};
 
 const MODE: u32 = 0x8100;
 const VARIABLE: u32 = 0x8101;

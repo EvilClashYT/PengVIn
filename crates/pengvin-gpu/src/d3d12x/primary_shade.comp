@@ -1,5 +1,5 @@
 #version 460
-#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12) || defined(PENGVIN_NVK)
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12) || defined(PENGVIN_NVK) || defined(PENGVIN_ARC)
 #extension GL_GOOGLE_include_directive : require
 #endif
 #extension GL_EXT_buffer_reference2 : require
@@ -15,6 +15,7 @@
 
 
 #define CB_S5_SUN_OFF 0x01e0u
+#define OWN_SETTINGS_BYTES 0x218u
 #define TEX_S5_PROJ_OFF 0x0160u
 layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
 
@@ -28,13 +29,17 @@ layout(push_constant, std430) uniform Inputs {
 #define lane_u2 sbuf_u2
 #define lane_u4 sbuf_u4
 
+#ifndef PENGVIN_ARC
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
 spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
+#endif
 
 #ifdef PENGVIN_NVK
 #include "lighting_nvk.glsl"
+#elif defined(PENGVIN_ARC)
+#include "lighting_arc.glsl"
 #else
 // ---------------------------------------------------------------------------
 // RADV raw descriptor and ALU intrinsics (GFX10.3 / RDNA 2)
@@ -149,6 +154,7 @@ uvec4 sbuf_u4(uvec4 d, uint off) { return rawBufLoad4(F_BUF_SCALAR, d, 0u, off, 
 float sbuf_f1(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u1(d, off)); }
 vec2 sbuf_f2(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u2(d, off)); }
 vec4 sbuf_f4(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u4(d, off)); }
+#define sbuf_last3 sbuf_f4
 
 uint buf_u1(uvec4 d, uint voff) { return rawBufLoad1(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
 uvec2 buf_u2(uvec4 d, uint voff) { return rawBufLoad2(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
@@ -779,7 +785,6 @@ void eval_probe_indirect_and_vis(
     out float out_vis
 ) {
     vec3 eval_n = neg_n ? -surf_n : surf_n;
-    vec2 oct_refl = want_spec ? oct_encode_equal_area(refl_dir) : vec2(0.0);
 
     uint c;
     vec3 ndc;
@@ -803,10 +808,7 @@ void eval_probe_indirect_and_vis(
 
     vec3 sh_acc = vec3(0.0);
     vec3 sp_acc = vec3(0.0);
-    bool ok_v68 = false;
     bool ok_w = false;
-    bool s52_final = false;
-    bool s55_final = false;
 
     if (edge_max < 1.0) {
         ivec3 base_i = ivec3(int(gc.x), int(gc.y), int(gc.z));
@@ -826,8 +828,8 @@ void eval_probe_indirect_and_vis(
         float z_ext = uintBitsToFloat(buf_u1(raw_280, casc_off + 1520u));
         float max_d = (uintBitsToFloat(0x405db3d7u) * cbounds.w) * inv_gx;
 
-        float w_last = 0.0;
-        float v68_last = 0.0;
+        uint chosen_slot = 0u;
+        uint chosen_idx = 0u;
         COMPACT for (uint step = 0u; step < 9u; step++) {
             ivec3 ofs;
             if (step == 0u) {
@@ -840,32 +842,13 @@ void eval_probe_indirect_and_vis(
             ivec3 ci = clamp(base_i + ofs, ivec3(0), ivec3(max_xy, max_xy, max_z));
             uint idx = casc_stride + (uint(ci.x) * gy * gx) + (uint(ci.y) * gy) + uint(ci.z);
             uint pid = fmt_u1(srv_2c0, idx);
-            float vis_raw = fmt_f1(srv_420, idx);
 
-            bool bit29 = (pid & 0x20000000u) != 0u;
-            float v68 = (!bit29 && vis_raw < 1.0) ? 1.0 : 0.0;
-            bool gt0 = vis_raw > 0.0;
-            vec3 c_sh = vec3(0.0);
-            vec3 c_sp = vec3(0.0);
             float w = 0.0;
-            bool s52_cur = false;
-
-            if (pid != 0xffffffffu && !bit29) {
+            if (pid != 0xffffffffu && (pid & 0x20000000u) == 0u) {
                 uint p_slot = pid & 0x0001ffffu;
-                uint sh_off = p_slot * 56u;
-                uvec4 q0 = pair_u4(raw_100, sh_off, 0u);
-                uvec4 q1 = pair_u4(raw_100, sh_off, 16u);
-                uvec4 q2 = pair_u4(raw_100, sh_off, 32u);
-                uvec2 q3 = pair_u2(raw_100, sh_off, 48u);
-
                 uint p_int = (int(pid) < 0) ? 0x1ffdu : bitfieldExtract(pid, 17, 12);
                 float px0 = float(((pid & 0x7fu) * 10u) | 1u);
                 float py0 = float(((p_slot >> 7) * 10u) | 1u);
-
-                if (want_spec) {
-                    vec2 uv_r = vec2(fma(4.0, oct_refl.x, 4.0) + px0, fma(4.0, oct_refl.y, 4.0) + py0) * inv_atlas;
-                    c_sp = sample2D_lz(tex_8a0, S_CLAMP_LIN_18, uv_r).rgb * exposure;
-                }
 
                 vec3 ppos = vec3(
                     fma(cbounds.w, fma((0.5 + float(ci.x)) * 2.0, inv_gx, -1.0), cbounds.x),
@@ -878,8 +861,6 @@ void eval_probe_indirect_and_vis(
                 vec2 oct_d = oct_encode_equal_area(-dir_p);
                 vec2 uv_d = vec2(fma(4.0, oct_d.x, 4.0 + px0), fma(4.0, oct_d.y, 4.0 + py0)) * inv_atlas;
                 vec4 gd = gather4_2D_lz(tex_820, S_CLAMP_LIN_18, uv_d);
-
-                c_sh = sqrt(eval_sh9_fp16(q0, q1, q2, q3, surf_n, neg_n) * exposure);
 
                 float dist = sqrt(dist2);
                 vec2 fr = fract(fma(vec2(4.0), oct_d, vec2(3.5)));
@@ -914,33 +895,42 @@ void eval_probe_indirect_and_vis(
                 if (w < uintBitsToFloat(0x3e4ccccdu)) {
                     w = (uintBitsToFloat(0x41c7ffffu) * w) * w * w;
                 }
-                v68 = w * v68;
-                s52_cur = gt0;
             }
-
-            sh_acc = c_sh;
-            sp_acc = c_sp;
-            w_last = w;
-            v68_last = v68;
-            s52_final = s52_cur;
-            s55_final = gt0;
-            if (!(w_last < uintBitsToFloat(0x3c23d70au))) {
+            // Stop even on equality or NaN, but accept only strictly larger weights.
+            if (!(w < uintBitsToFloat(0x3c23d70au))) {
+                ok_w = uintBitsToFloat(0x3c23d70au) < w;
+                chosen_slot = pid & 0x0001ffffu;
+                chosen_idx = idx;
                 break;
             }
         }
-        ok_w = uintBitsToFloat(0x3c23d70au) < w_last;
-        ok_v68 = uintBitsToFloat(0x3c23d70au) < v68_last;
-        if (!ok_w) {
-            sh_acc = vec3(0.0);
-            sp_acc = vec3(0.0);
+
+        // Only the accepted probe contributes colour or visibility.
+        if (ok_w) {
+            float vis_raw = fmt_f1(srv_420, chosen_idx);
+            // The weight already passed, and the edge fallback is zero inside this cascade.
+            out_vis = (vis_raw < 1.0 && vis_raw > 0.0) ? 1.0 : 0.0;
+            uint sh_off = chosen_slot * 56u;
+            uvec4 q0 = pair_u4(raw_100, sh_off, 0u);
+            uvec4 q1 = pair_u4(raw_100, sh_off, 16u);
+            uvec4 q2 = pair_u4(raw_100, sh_off, 32u);
+            uvec2 q3 = pair_u2(raw_100, sh_off, 48u);
+            if (want_spec) {
+                vec2 oct_refl = oct_encode_equal_area(refl_dir);
+                float px0 = float(((chosen_slot & 0x7fu) * 10u) | 1u);
+                float py0 = float(((chosen_slot >> 7) * 10u) | 1u);
+                vec2 uv_r = vec2(fma(4.0, oct_refl.x, 4.0) + px0, fma(4.0, oct_refl.y, 4.0) + py0) * inv_atlas;
+                sp_acc = sample2D_lz(tex_8a0, S_CLAMP_LIN_18, uv_r).rgb * exposure;
+            }
+            sh_acc = sqrt(eval_sh9_fp16(q0, q1, q2, q3, surf_n, neg_n) * exposure);
         }
     }
 
     sh_acc *= sh_acc;
     float sky_fade = clamp(uintBitsToFloat(0x419ffffeu) * (edge_max + uintBitsToFloat(0xbf733333u)), 0.0, 1.0);
-    float vis_inner = ok_w ? ((ok_v68 && s52_final) ? 1.0 : 0.0) : (s55_final ? 1.0 : 0.0);
-    float vis_fb = (1.0 < edge_max) ? (((fallback_ok ? 1.0 : 0.0) * hit_vis_atten) * sky_fade) : 0.0;
-    out_vis = ok_v68 ? vis_inner : vis_fb;
+    if (!ok_w) {
+        out_vis = (1.0 < edge_max) ? (((fallback_ok ? 1.0 : 0.0) * hit_vis_atten) * sky_fade) : 0.0;
+    }
 
     if (allow_sky_fb && sky_fade > 0.0) {
         vec3 sky_sh = eval_sh9_sky_tex(sky_world_xy, surf_n, neg_n, buf_280);
@@ -2052,7 +2042,7 @@ void eval_atmo_segment(
 
         vec2 sh_p = sbuf_f2(cb_bc0, 0x0444u);
         uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-        vec3 tint_148 = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+        vec3 tint_148 = sbuf_last3(buf_s5_020, 0x0148u).rgb;
         TSharp tex_a60 = table_tsharp(4u, 0x0a60u);
         float lut_u = exp2(0.25 * LOG2(uintBitsToFloat(0x3903126fu) * mid_pos.z));
         vec3 sun_t = sample1D_lz(tex_a60, S_CLAMP_LIN_14, lut_u).rgb;
@@ -2923,7 +2913,11 @@ vec3 eval_sky_ray(
 // one ray of a probe again and queues the probe when its stored light is stale
 // ---------------------------------------------------------------------------
 
+#ifdef PENGVIN_ARC
+void shade() {
+#else
 void main() {
+#endif
     Cell srv_s5_0 = table_cell(5u, 0x0000u);
     Cb cb_s5_220 = table_cb(5u, 0x0220u);
     Cb cb_s5_200 = table_cb(5u, 0x0200u);
@@ -3302,13 +3296,13 @@ void main() {
         if (shading_kind == 1u) {
             if (tint_flag) {
                 uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-                vec3 tint_v = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+                vec3 tint_v = sbuf_last3(buf_s5_020, 0x0148u).rgb;
                 float tf = is_interior ? 0.0 : 1.0;
                 out_rgb *= fma(tint_v, vec3(tf), vec3(1.0 - tf));
             }
         } else if (shading_kind == 2u) {
             uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-            vec4 tint_v = sbuf_f4(buf_s5_020, 0x0148u);
+            vec4 tint_v = sbuf_last3(buf_s5_020, 0x0148u);
             float tf = tint_flag ? 1.0 : 0.0;
             float tf_inv = 1.0 - tf;
             vec3 tinted = vec3(
@@ -3383,3 +3377,16 @@ void main() {
         }
     }
 }
+
+#ifdef PENGVIN_ARC
+void main() {
+    whole = settingsAreWhole();
+    if (whole) {
+        whole = true;
+        shade();
+    } else {
+        whole = false;
+        shade();
+    }
+}
+#endif

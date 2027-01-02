@@ -85,7 +85,12 @@ const RETIRING_BYTES: usize = 17;
 const STAGED_LIVE_BYTES: usize = 18;
 const REFUSED: usize = 19;
 
+// Include old versions and heap moves until their last submission retires.
+static PICTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+const PICTURE_LIMIT: u64 = 128 << 20;
+
 struct Placed {
+    picture: bool,
     image: NativeImage,
     heap_image: HeapImage,
 }
@@ -209,8 +214,16 @@ impl HostTextures {
         }))
     }
 
+    pub(super) fn picture(self: &Arc<Self>, desc: &NativeImageDesc) -> Result<Arc<HostTexture>, VkError> {
+        let texture = self.create(desc, 0)?;
+        let placed = self.place(texture.desc, None, true)?;
+        // A fresh texture is private until it has its allocation.
+        texture.placed.get_or_init(|| Some(placed));
+        Ok(texture)
+    }
+
     pub fn moved(self: &Arc<Self>, from: &HostTexture, to: MoveTo) -> Result<Arc<HostTexture>, VkError> {
-        let placed = self.place(from.desc, Some(to))?;
+        let placed = self.place(from.desc, Some(to), from.is_picture())?;
         Ok(Arc::new(HostTexture {
             owner: self.clone(),
             desc: from.desc,
@@ -230,16 +243,23 @@ impl HostTextures {
         unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
     }
 
-    fn place(&self, desc: NativeImageDesc, to: Option<MoveTo>) -> Result<Placed, VkError> {
+    fn place(&self, desc: NativeImageDesc, to: Option<MoveTo>, picture: bool) -> Result<Placed, VkError> {
         let made = NativeImage::create_in_heap(self.ctx, desc, &self.heap, to).and_then(
             |(mut image, heap_image)| {
-                if writes_directly(&image) || writes_staged(&image.format_info) {
-                    return Ok(Placed { image, heap_image });
+                let supported = writes_directly(&image) || writes_staged(&image.format_info);
+                if supported && (!picture || PICTURE_BYTES.try_update(Relaxed, Relaxed, |used| {
+                    used.checked_add(heap_image.requirements.size).filter(|&n| n <= PICTURE_LIMIT)
+                }).is_ok()) {
+                    return Ok(Placed { image, heap_image, picture });
                 }
                 image.image = VK_NULL_HANDLE;
                 drop(image);
                 self.heap.destroy(heap_image);
-                Err(neither(&desc))
+                if supported {
+                    Err(VkError::InvalidArgument("mod picture budget exhausted".into()))
+                } else {
+                    Err(neither(&desc))
+                }
             },
         );
         match made {
@@ -374,9 +394,13 @@ fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
 impl HostTexture {
     pub fn image(&self) -> Option<&NativeImage> {
         self.placed
-            .get_or_init(|| self.owner.place(self.desc, None).ok())
+            .get_or_init(|| self.owner.place(self.desc, None, false).ok())
             .as_ref()
             .map(|placed| &placed.image)
+    }
+
+    pub(super) fn is_picture(&self) -> bool {
+        self.placed.get().and_then(Option::as_ref).is_some_and(|p| p.picture)
     }
 
     pub fn placed(&self) -> bool {
@@ -556,6 +580,7 @@ impl Drop for Retiring {
         let Some(Placed {
             mut image,
             heap_image,
+            picture,
         }) = self.placed.take()
         else {
             return;
@@ -564,6 +589,9 @@ impl Drop for Retiring {
         drop(image);
         let bytes = heap_image.requirements.size;
         self.owner.heap.destroy(heap_image);
+        if picture {
+            PICTURE_BYTES.fetch_sub(bytes, Relaxed);
+        }
         self.owner.count(DESTROYED, 1);
         self.owner.uncount(RETIRING_BYTES, bytes);
     }

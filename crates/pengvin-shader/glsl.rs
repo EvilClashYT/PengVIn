@@ -5,24 +5,26 @@ use std::sync::Mutex;
 pub type Job<'a> = Box<dyn FnOnce() + Send + 'a>;
 
 pub fn run(jobs: Vec<Job<'_>>) {
-    let server = unsafe { jobserver::Client::from_env() };
+    if jobs.is_empty() {
+        return;
+    }
+    // Bound worker threads to Cargo's NUM_JOBS (which respects `--jobs` from
+    // `install.sh`). Acquiring jobserver tokens here starves glslangValidator
+    // behind long-running rustc invocations (~99s vs ~24s) even though each
+    // glslangValidator process uses <20 MiB RSS.
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(1))
+        .clamp(1, jobs.len());
     let jobs = Mutex::new(jobs.into_iter());
     let next = || jobs.lock().unwrap().next();
     std::thread::scope(|scope| {
-        while let Some(job) = next() {
-            let token = server
-                .as_ref()
-                .and_then(|server| server.try_acquire().ok().flatten());
-            let Some(token) = token else {
-                job();
-                continue;
-            };
-            scope.spawn(move || {
-                job();
+        for _ in 0..workers {
+            scope.spawn(|| {
                 while let Some(job) = next() {
                     job();
                 }
-                drop(token);
             });
         }
     });

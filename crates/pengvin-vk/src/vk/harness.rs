@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use pengvin_shader::harness::PUSH_DWORDS;
+use pengvin_shader_abi::PUSH_DWORDS;
 
 use super::compute::Compute;
 use super::graphics::{self, Pass};
@@ -67,7 +67,7 @@ impl Runner {
         &self,
         spirv: &[u32],
         wave64: bool,
-        target: &pengvin_shader::Target,
+        target: &pengvin_shader_abi::Target,
     ) -> Result<VkPipeline, VkError> {
         self.pipeline_with(spirv, wave64, target, 0)
     }
@@ -76,7 +76,7 @@ impl Runner {
         &self,
         spirv: &[u32],
         wave64: bool,
-        target: &pengvin_shader::Target,
+        target: &pengvin_shader_abi::Target,
         flags: VkFlags,
     ) -> Result<VkPipeline, VkError> {
         self.build(spirv, super::host::wave_lanes(wave64, target.wave64), self.layout.raw, flags)

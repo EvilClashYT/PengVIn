@@ -5,13 +5,13 @@ mod item;
 mod mods;
 mod rows;
 mod tabs;
-pub(super) use tabs::reconstructs_rays;
+pub(super) use tabs::{reconstructs_rays, regeneration_offered};
 
 use super::config::{self, draft};
 use super::gameplay_fov;
 use super::gpu_caps;
 use super::graphics::{self, FIRST_SID, MenuRow};
-use super::hook::{hook_inline_n, hook_vtable_slot, read32};
+use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::menu::restart;
 use super::save_names;
 use pengvin_probe::Mutex;
@@ -36,11 +36,27 @@ const SETTINGS_APP_STATE: usize = 0x22;
 const SETTINGS_APP_ACTIVE: u8 = 2;
 const SETTINGS_VM: usize = 0x80;
 const SETTINGS_VM_FOCUSED_ROW: usize = 0x1b70;
+const SETTINGS_VM_ROWS: usize = 0x1008;
+/// In the list of rows: its place that has the focus, and its groups.
+const ROWS_SELECTED: usize = 0x124;
+const ROWS_GROUPS: usize = 0x21c;
+const GROUP: usize = 0x20;
+const GROUP_ROWS: usize = 0x4;
+const SLOT_ROWS_CHANGED: usize = 5; // +0x28
 
 /// Set in a row's second description hash, which names the same text.
 const OTHER_HASH: u32 = 0x4000;
 
 const FN_CTEXT_GET_RVA: usize = 0x375d280;
+/// Readies a made text, one put together from others, to be read: `(text)`.
+const FN_MADE_TEXT_READY_RVA: usize = 0xc3f380;
+/// Finds its words: `(text, words of its own)`.
+const FN_MADE_TEXT_FIND_RVA: usize = 0xc3f3e0;
+/// In it: its words, the hash they are found by, and whether they are its own copy.
+const MADE_TEXT_WORDS: usize = 0x10;
+const MADE_TEXT_HASH: usize = 0x28;
+const MADE_TEXT_STATE: usize = 0x2f;
+const MADE_TEXT_OWNS: u8 = 1;
 const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
 const FN_POPULATE_TABS_RVA: usize = 0x23a5590;
 const FN_POPULATE_FOR_TAB_RVA: usize = 0x239d470;
@@ -70,12 +86,15 @@ const TAB_RESET_PROP_HASH: u32 = 0xb565da65;
 const SETTINGS_PAGE_HEADER_HASH: u32 = 0x7021d371;
 
 const TAB_GENERAL_ID: u32 = 0x5056_1007;
-const TAB_DISPLAY_ID: u32 = 0x5056_1001;
-const TAB_GRAPHICS_ID: u32 = 0x5056_1003;
+const TAB_GRAPHICS_ID: u32 = 0x5056_1012;
+const TAB_PERFORMANCE_ID: u32 = 0x5056_1003;
 const TAB_ADVANCED_ID: u32 = 0x5056_1005;
+const TAB_CAMERA_ID: u32 = 0x5056_1011;
+const TAB_CUSTOM_GRAPHICS_ID: u32 = 0x5056_1010;
 const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
-const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
+const TAB_QUALITY_ID: u32 = 0x5056_100f;
+const TAB_PENGVIN_ID: u32 = 0x5056_1013;
 
 // Graphics strings, each base plus an index: the group of a tab and section title, the row of a title and description.
 const H_GFX_GROUP: u32 = 0x5058_0000;
@@ -106,12 +125,15 @@ macro_rules! menu_text {
 
 menu_text! {
     H_TAB_GENERAL = 0x5056_0002, c"GENERAL";
-    H_TAB_DISPLAY = 0x5056_0001, c"DISPLAY";
-    H_TAB_INPUT = 0x5056_0004, c"INPUT";
-    H_TAB_GRAPHICS = 0x5056_0003, c"GRAPHICS";
+    H_TAB_INPUT = 0x5056_0004, c"CONTROLS";
+    H_TAB_GRAPHICS = 0x5056_000c, c"GRAPHICS";
+    H_TAB_PERFORMANCE = 0x5056_0003, c"PERFORMANCE";
+    H_TAB_CAMERA = 0x5056_000b, c"CAMERA & HUD";
+    H_TAB_CUSTOM_GRAPHICS = 0x5056_0009, c"CUSTOM GRAPHICS";
     H_TAB_MODS = 0x5056_0007, c"MODS";
     H_TAB_ADVANCED = 0x5056_0005, c"DIAGNOSTICS";
-    H_TAB_OVERLAYS = 0x5056_0006, c"OVERLAYS";
+    H_TAB_QUALITY = 0x5056_000d, c"QUALITY OF LIFE";
+    H_TAB_PENGVIN = 0x5056_0006, c"PENGVIN";
     pub(super) H_EXIT_TITLE = 0x5056_0801, c"EXIT GAME";
     pub(super) H_EXIT_BODY = 0x5056_0802, c"Are you sure you want to exit the game?";
     pub(super) H_EXIT_CONFIRM = 0x5056_0803, c"CONFIRM";
@@ -120,7 +142,7 @@ menu_text! {
     pub(super) H_RES_BODY = 0x5056_0806, c"Apply this resolution?";
     pub(super) H_RES_BODY_NEXT_LAUNCH = 0x5056_0807, c"This resolution takes effect on the next launch. Save it?";
     pub(super) H_PRESET_TITLE = 0x5056_0808, c"APPLY PRESET";
-    pub(super) H_PRESET_BODY = 0x5056_0809, c"Replace all graphics settings? Distance and motion blur change when you close this menu. The rest apply on next launch.";
+    pub(super) H_PRESET_BODY = 0x5056_0809, c"Apply this preset across every graphics page? Distance and motion blur change when you close this menu. The rest apply on next launch.";
     pub(super) H_RESTART_TITLE = 0x5056_080a, c"RESTART REQUIRED";
     pub(super) H_RESTART_SAVE = 0x5056_080b, c"Save changes that require a restart?";
     pub(super) H_RESTART_WARNING = 0x5056_080c, c"If you restart now, you will lose all progress since your last save.";
@@ -155,15 +177,19 @@ menu_text! {
     H_OPT_DIAG = 0x5056_0609, c"Save Diagnostics";
     H_DESC_DIAG = 0x5056_060a, c"Writes system and settings details to pengvin-menu.log.";
     H_DIS_NEED_DLSS_ACTIVE = 0x5056_0704, c"Requires NVIDIA DLSS.";
+    H_DIS_NEED_APEX_ACTIVE = 0x5056_0739, c"Requires Apex NR.";
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
     H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
-    H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
+    H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 7000 or RX 9000 card on RADV.";
     H_DIS_NR_ORIGINAL = 0x5056_0722, c"Requires an optimized model.";
     H_DIS_NR_UPDATE = 0x5056_0723, c"Update DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
-    H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"DLSS Ray Reconstruction already does this.";
+    H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"Ray Reconstruction already does this.";
+    H_DIS_RECONSTRUCTION = 0x5056_0733, c"Not used with Ray Reconstruction.";
+    H_DIS_REGENERATION = 0x5056_0734, c"Not used with AMD Ray Regeneration.";
+    H_DIS_HAIR = 0x5056_073a, c"Choose an external upscaler for improved hair definition.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
@@ -197,6 +223,13 @@ required_settings! {
     H_DIS_NEED_REFLECTIONS = 0x5056_0727, "display.ray_traced_reflections", "";
     H_DIS_NEED_GLASS = 0x5056_0728, "display.window_glass", "";
     H_DIS_NEED_PAINT = 0x5056_0730, "display.car_paint", "";
+    H_DIS_NEED_WATER_FILTER = 0x5056_0731, "display.water_filter", "";
+    H_DIS_NEED_HEAT_HAZE = 0x5056_073b, "display.heat_haze", "";
+    H_DIS_WATER_NEEDS_REGENERATION = 0x5056_0732, "display.ray_regeneration", " with full-resolution reflections";
+    H_DIS_NEED_LIGHTING = 0x5056_0735, "display.ray_traced_lighting", "";
+    H_DIS_NEED_SHADOWS = 0x5056_0736, "display.ray_traced_shadows", "";
+    H_DIS_NEED_RECONSTRUCTION = 0x5056_0737, "display.ray_reconstruction", "";
+    H_DIS_LOW_SUN_SHADOWS = 0x5056_0738, "graphics.rt_directional_shadows", " above Low";
     H_DIS_NEED_RT_CUSTOM = 0x5056_0711, "display.ray_tracing", " set to Custom";
 }
 
@@ -339,6 +372,7 @@ pub(super) fn on_saves_tab() -> bool {
 static ORIG_ON_EXIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CTEXT_GET: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MADE_TEXT_READY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UIFLOW_TRIGGER: AtomicUsize = AtomicUsize::new(0);
 /// The pause menu's flow, as it last opened Settings (which the PengVIn entry opens too).
 static PAUSE_FLOW: AtomicUsize = AtomicUsize::new(0);
@@ -421,6 +455,7 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
         pengvin_hle::capture_settings_back(None);
         config::finish_output(false);
         accept::forget();
+        super::preview::show(None);
         ACTIVE_TAB_ID.store(0, Ordering::Release);
         PENDING_UI_REFRESH.store(false, Ordering::Release);
         PENDING_INFO_REFRESH.store(false, Ordering::Release);
@@ -618,6 +653,55 @@ unsafe extern "win64" fn hk_restore_single(vm: usize) {
     orig(vm);
 }
 
+fn focused_setting(app: usize) -> Option<u32> {
+    let focus = usize::try_from(read32(app + SETTINGS_VM + SETTINGS_VM_FOCUSED_ROW)? as i32).ok()?;
+    ACTIVE_TAB_ITEMS.lock().ok()?.get(focus).map(|item| item.0)
+}
+
+/// The place of a row in the list, which counts a heading before and a gap after each group too.
+fn place(rows: usize, row: usize) -> Option<u32> {
+    let groups = read64(rows + ROWS_GROUPS + 4)?;
+    let mut before = 0;
+    for group in 0..read32(rows + ROWS_GROUPS)? as usize {
+        before += read32(groups + GROUP * group + GROUP_ROWS)? as usize;
+        if row < before {
+            return u32::try_from(1 + row + 2 * group).ok();
+        }
+    }
+    None
+}
+
+/// Puts the focus on the row of `sid`, as the title does where it opens a page at one of its settings.
+fn focus_setting(app: usize, sid: u32) -> Option<()> {
+    let row = ACTIVE_TAB_ITEMS.lock().ok()?.iter().position(|item| item.0 == sid)?;
+    let rows = app + SETTINGS_VM + SETTINGS_VM_ROWS;
+    let place = place(rows, row)?;
+    let changed = read64(read64(rows)? + 8 * SLOT_ROWS_CHANGED)?;
+    // SAFETY: the open page's own list, which `read64` found mapped, and its own function.
+    unsafe {
+        ((rows + ROWS_SELECTED) as *mut u32).write(place);
+        let changed: extern "win64" fn(usize) = std::mem::transmute(changed);
+        changed(rows);
+    }
+    Some(())
+}
+
+/// The setting of the focused row, if it has pictures, its value as the row shows it, and its help.
+fn focused_picture(app: usize) -> Option<(&'static str, String, String)> {
+    let sid = focused_setting(app)?;
+    let setting = tabs::find(sid)?;
+    let key = *setting.keys().first().filter(|key| crate::graphics_ui::pictures::has(key))?;
+    let value = if let Some(on) = setting.on() {
+        if on { "On" } else { "Off" }.to_owned()
+    } else if let Some(row) = setting.row() {
+        let label = setting.label(usize::try_from(row).ok()?)?;
+        String::from_utf8_lossy(label.strip_suffix(b"\0").unwrap_or(label)).into_owned()
+    } else {
+        setting.amount()?.to_string()
+    };
+    Some((key, value, zh::translate(&help(setting).unwrap_or_default())))
+}
+
 /// Focus has no callback we hook, so this samples it four times a second while the page is open and logs only moves.
 fn probe_focused_row(app: usize) {
     static LAST: Mutex<(u32, i32, Option<std::time::Instant>)> = Mutex::new((0, -1, None));
@@ -653,8 +737,8 @@ fn probe_focused_row(app: usize) {
 static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 static LIVE_TEXT: AtomicU32 = AtomicU32::new(0);
 
-/// What the rows of the open tab are built from: a change rebuilds the tab, which puts the focus back on its first
-/// row, so only what adds, removes or retitles a row is here. Run Benchmark checks again when pressed.
+/// What the rows of the open tab are built from: a change rebuilds the tab, so only what adds, removes or retitles a row
+/// is here. Run Benchmark checks again when pressed.
 fn live_state() -> u32 {
     1 | ((draft::window_mode() as u32) << 1)
         | (u32::from(pengvin_gpu::light::capturing()) << 5)
@@ -700,6 +784,8 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
             probe_focused_row(app);
         }
+        let picture = if super::menu::confirming() { None } else { focused_picture(app) };
+        super::preview::show(picture.as_ref().map(|(key, value, help)| (*key, value.as_str(), help.as_str())));
         let live = live_state();
         let previous = LIVE_STATE.swap(live, Ordering::Relaxed);
         if previous != 0 && previous != live {
@@ -711,7 +797,8 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
         }
         if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
-            && pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+            && (pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+                || mods::pad_labels_changed())
         {
             mods::sync_or_refresh_mods_tab();
         }
@@ -723,7 +810,11 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let select_tab: extern "win64" fn(usize) =
                 unsafe { std::mem::transmute(base + FN_SELECT_TAB_RVA) };
+            let focused = focused_setting(app).filter(|&sid| sid != 0);
             select_tab(app + 0x80);
+            if let Some(sid) = focused {
+                focus_setting(app, sid);
+            }
             super::log("[PengVIn] Refreshed active PengVIn tab");
         } else if let Ok(left) = REPOLL_IN.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             && (left - 1).is_multiple_of(REPOLL_PASS_UPDATES)
@@ -755,9 +846,13 @@ fn swap_noted_hashes() {
 
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
+    help(setting).map(|text| intern(&zh::translate(&text)).as_ptr())
+}
+
+fn help(setting: &tabs::Setting) -> Option<String> {
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key));
-    focused_help(setting, note, pinned).map(|text| intern(&zh::translate(&text)).as_ptr())
+    focused_help(setting, note, pinned)
 }
 
 fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
@@ -767,7 +862,13 @@ fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> 
     let native = own_text(setting.desc.hash())
         .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
         .unwrap_or("");
-    let impact = graphics::impact_help(key, native);
+    let mut impact = graphics::impact_help(key, native);
+    if let Some(help) = &mut impact
+        && graphics_ui::pictures::has(key)
+        && setting.blocked().is_none()
+    {
+        help.push_str("\nChange the setting to see the difference here.");
+    }
     let mut notes = Vec::new();
     if graphics_ui::next_launch(key) {
         notes.push(graphics_ui::NEXT_LAUNCH.to_owned());
@@ -816,6 +917,30 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
     let orig: extern "win64" fn(usize, u32, u32) -> *const u8 =
         unsafe { std::mem::transmute(ORIG_CTEXT_GET.load(Ordering::Acquire)) };
     orig(ctx, hash, flag)
+}
+
+/// The names of mods' own in texts that the title puts together, its TV's channel for one. The title
+/// has no such text, so it takes a copy of the name as if a script had given the words.
+unsafe extern "win64" fn hk_made_text_ready(text: usize) {
+    // SAFETY: the title hands in a text of its own to be readied.
+    let (words, hash) = unsafe { (*((text + MADE_TEXT_WORDS) as *const usize), *((text + MADE_TEXT_HASH) as *const u32)) };
+    if words == 0
+        && let Some(name) = pengvin_runtime::phone::label(hash)
+    {
+        let find: extern "win64" fn(usize, *const u8) -> usize =
+            unsafe { std::mem::transmute(GAME_BASE.load(Ordering::Relaxed) + FN_MADE_TEXT_FIND_RVA) };
+        let state = (text + MADE_TEXT_STATE) as *mut u8;
+        // SAFETY: as above; the name lives on, and the text keeps a copy of it. A copy of the text
+        // is found by its hash again, so the mark goes.
+        unsafe {
+            *state |= MADE_TEXT_OWNS;
+            find(text, name.as_ptr());
+            *state &= !MADE_TEXT_OWNS;
+        }
+        return;
+    }
+    let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(ORIG_MADE_TEXT_READY.load(Ordering::Acquire)) };
+    orig(text)
 }
 
 unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -> u8 {
@@ -953,6 +1078,14 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
             false
         }
     };
+    if let Err(why) = pengvin_runtime::mods::start::chain_known_detour(
+        base + FN_MADE_TEXT_READY_RVA,
+        pengvin_runtime::mods::start::Start::new(9, 0x9709_8F39_DAEB_9724),
+        hk_made_text_ready as *const () as usize,
+        &ORIG_MADE_TEXT_READY,
+    ) {
+        super::log(&format!("hook made texts: not chained at {:#x}: {why}", base + FN_MADE_TEXT_READY_RVA));
+    }
     hook_inline_n("UIFlow::TriggerEvent", base + FN_UIFLOW_TRIGGER_EVENT_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28], hk_uiflow_trigger_event as *const () as usize, &ORIG_UIFLOW_TRIGGER, cave_cursor);
     hook_inline_n("SettingsVM::PopulateTabs", base + FN_POPULATE_TABS_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x58], hk_populate_tabs as *const () as usize, &ORIG_POPULATE_TABS, cave_cursor);
     hook_inline_n("SettingsItems::PopulateForTab", base + FN_POPULATE_FOR_TAB_RVA, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], hk_populate_for_tab as *const () as usize, &ORIG_POPULATE_FOR_TAB, cave_cursor);
@@ -964,5 +1097,6 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     hook_inline_n("SettingsVM::RestoreAllConfirm", base + FN_RESTORE_ALL_CONFIRM_RVA, &[0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce], hk_restore_all_confirm as *const () as usize, &ORIG_RESTORE_ALL_CONFIRM, cave_cursor);
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
+    mods::install_hooks(base, cave_cursor);
     exit && update && text
 }

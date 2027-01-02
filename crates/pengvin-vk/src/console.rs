@@ -10,9 +10,10 @@ pub enum Console {
     SeriesS,
 }
 
+// Smallest first, as in every other console choice of the launcher.
 pengvin_core::choices!(Console {
-    Console::SeriesX => "Series X",
     Console::SeriesS => "Series S",
+    Console::SeriesX => "Series X",
 });
 
 impl Console {

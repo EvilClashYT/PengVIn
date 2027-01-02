@@ -1,29 +1,43 @@
 #version 450
-// The FP16 output of FSR 3.1 or XeSS: pack D3D RGB9E5 (9-bit mantissas, 5-bit shared exponent).
+#extension GL_GOOGLE_include_directive : require
+// The FP16 output of FSR 3.1, XeSS or DLSS: pack D3D RGB9E5 (9-bit mantissas, 5-bit shared exponent).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, rgba16f) readonly uniform image2D src;
+#ifdef PLAIN
+layout(binding = 1) writeonly uniform image2D dst;
+#else
 layout(binding = 1, r32ui) writeonly uniform uimage2D dst;
+#endif
 
-uint pack_rgb9e5(vec3 c) {
-    const float max_value = 65408.0;
-    // clamp of a NaN is undefined, and may give the brightest value.
-    c = mix(c, vec3(0.0), isnan(c));
-    c = clamp(c, vec3(0.0), vec3(max_value));
-    float most = max(c.r, max(c.g, c.b));
-    if (most == 0.0) {
-        return 0u;
-    }
-    int e = clamp(int(floor(log2(most))) + 16, 0, 31);
-    float scale = exp2(float(e) - 24.0);
-    if (floor(most / scale + 0.5) >= 512.0) {
-        e = min(e + 1, 31);
-        scale = exp2(float(e) - 24.0);
-    }
-    uint r = uint(clamp(floor(c.r / scale + 0.5), 0.0, 511.0));
-    uint g = uint(clamp(floor(c.g / scale + 0.5), 0.0, 511.0));
-    uint b = uint(clamp(floor(c.b / scale + 0.5), 0.0, 511.0));
-    return r | (g << 9) | (b << 18) | (uint(e) << 27);
+#ifdef SHARPEN
+layout(push_constant) uniform Push { float strength; };
+
+const float LARGEST_HALF = 65504.0;
+// B10G11R11 ends lower than FP16. Both kinds of picture are written without packing.
+const vec3 LARGEST_WRITTEN = vec3(65024.0, 65024.0, 64512.0);
+
+vec3 at(ivec2 p) {
+    vec3 c = imageLoad(src, clamp(p, ivec2(0), imageSize(src) - 1)).rgb;
+    return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(LARGEST_HALF));
 }
+
+// After AMD's contrast adaptive sharpening, for scene light, which has no white to keep below. The more a texel's
+// surroundings differ, the less it is sharpened: hard edges would get a dark rim.
+vec3 sharpened(ivec2 p) {
+    vec3 up = at(p + ivec2(0, -1)), left = at(p + ivec2(-1, 0)), here = at(p);
+    vec3 right = at(p + ivec2(1, 0)), down = at(p + ivec2(0, 1));
+    vec3 least = min(min(min(up, down), min(left, right)), here);
+    vec3 most = max(max(max(up, down), max(left, right)), here);
+    vec3 a = at(p + ivec2(-1, -1)), b = at(p + ivec2(1, -1)), c = at(p + ivec2(-1, 1)), d = at(p + ivec2(1, 1));
+    vec3 least_around = min(least, min(min(a, b), min(c, d)));
+    vec3 most_around = max(most, max(max(a, b), max(c, d)));
+    vec3 even = (least + least_around) / max(most + most_around, vec3(1e-6));
+    vec3 weight = -even * strength / (1.0 + 4.0 * strength);
+    return max((here + (up + left + right + down) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
+}
+#endif
+
+#include "rgb9e5.glsl"
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -31,5 +45,15 @@ void main() {
     if (p.x >= size.x || p.y >= size.y) {
         return;
     }
-    imageStore(dst, p, uvec4(pack_rgb9e5(imageLoad(src, p).rgb)));
+#ifdef SHARPEN
+    vec3 c = sharpened(p);
+#else
+    vec3 c = imageLoad(src, p).rgb;
+#endif
+#ifdef PLAIN
+    // Sharpening can lift a bright texel beyond what the picture holds.
+    imageStore(dst, p, vec4(min(c, LARGEST_WRITTEN), imageLoad(src, p).a));
+#else
+    imageStore(dst, p, uvec4(pack_rgb9e5(c)));
+#endif
 }

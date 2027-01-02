@@ -110,8 +110,9 @@ impl CommandList {
     }
 
     /// The card's coarse depth still holds what was drawn before, and would hide what compute uncovered.
-    fn shaders_wrote_depth(&mut self, depth: backend::VkImage) {
+    pub(super) fn shaders_wrote_depth(&mut self, depth: backend::VkImage) {
         let Some(told) = backend::get().filter(|_| self.cmd != 0).and_then(|vk| vk.fns.cmd_shaders_wrote_depth) else { return };
+        self.worked = true;
         self.pause_rendering();
         self.stray();
         // SAFETY: `self.cmd` is recording outside a pass, and the store keeps the image alive as long as the list.
@@ -186,6 +187,8 @@ impl CommandList {
                 return;
             }
         }
+        // A list of barriers alone has this in it too, and the card needs it.
+        self.worked = true;
         self.pause_rendering();
         // The title's predicate would skip the draws, and its statistics would count them.
         self.quiesce();

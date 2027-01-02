@@ -5,6 +5,7 @@ use super::ir::*;
 use super::{CONSTANT_STEPS, RECORD_STEPS, Refused, TABLE_STEPS, refuse};
 use crate::gfx10::{Fields, Instruction, NULL, Operand};
 use crate::native::{ResourceType, UsedResource, VERTEX_TABLE_ENTRIES};
+use crate::spirv::gfx10_format_entry;
 use crate::spirv::indexed_abi::{HEADER_SIGNED, HEADER_UNSIGNED, NUM_I32, NUM_U32};
 use crate::spirv::roots::{Root, Source};
 use crate::spirv::{MESH_ROW_WORDS, ShaderStage};
@@ -1381,6 +1382,25 @@ impl Lane<'_> {
             return refuse("a typed buffer read at bytes");
         }
         let index = index.unwrap_or_else(|| self.f.word(0));
+        if self.opts.target.picks_lanes() {
+            let whole = half.then(|| self.whole_cells(view));
+            if store {
+                let given: Vec<(V, Option<V>)> = (0..chans)
+                    .map(|k| {
+                        let Some(whole) = whole else { return (self.read(Reg::Word(reg.wrapping_add(k))), None) };
+                        let r = reg.wrapping_add(k / 2);
+                        let h = self.read(if k % 2 == 1 { Reg::High(r) } else { Reg::Low(r) });
+                        let wide = self.widen_half(h, whole);
+                        (self.f.cast(wide, Ty::U32), Some(self.f.cast(h, Ty::U32)))
+                    })
+                    .collect();
+                self.encoded(view, index, &given);
+                return Ok(());
+            }
+            let words = self.decoded(view, index, chans)?;
+            self.write_texel(reg, &words, whole);
+            return Ok(());
+        }
         let [place, at, inside] = self.texel(view, index)?;
         let whole = half.then(|| self.whole_cells(view));
         if store {
@@ -1417,6 +1437,304 @@ impl Lane<'_> {
             }
         }
         Ok(())
+    }
+
+    fn write_texel(&mut self, reg: u8, words: &[V], whole: Option<Whole>) {
+        for (k, &w) in (0u8..).zip(words) {
+            if let Some(whole) = whole {
+                let h = self.narrow_half(w, whole);
+                self.write_half(reg.wrapping_add(k / 2), k % 2 == 1, h);
+            } else {
+                self.write(reg.wrapping_add(k), w);
+            }
+        }
+    }
+
+    /// [`gfx10_format_entry`] of a format known only at run time.
+    fn format_entry(&mut self, format: V) -> V {
+        const STEP: u32 = 24;
+        let mut bias = self.f.word(0);
+        let mut start = 1;
+        while start < 78 {
+            let delta = |format: u32| gfx10_format_entry(format).wrapping_sub(format << STEP);
+            let mut end = start + 1;
+            while end < 78 && delta(end) == delta(start) {
+                end += 1;
+            }
+            let (first, count, value) = (self.f.word(start), self.f.word(end - start), self.f.word(delta(start)));
+            let from = self.f.u(Op::ISub, &[format, first]);
+            let here = self.f.b(Op::UCmp(Cmp::Lt), &[from, count]);
+            bias = self.f.select(here, value, bias);
+            start = end;
+        }
+        let (step, zero, known) = (self.f.word(STEP), self.f.word(0), self.f.word(77));
+        let up = self.f.u(Op::Shl, &[format, step]);
+        let entry = self.f.u(Op::IAdd, &[bias, up]);
+        let none = self.f.b(Op::UCmp(Cmp::Eq), &[format, zero]);
+        let past = self.f.b(Op::UCmp(Cmp::Gt), &[format, known]);
+        let none = self.f.or(none, past);
+        self.f.select(none, zero, entry)
+    }
+
+    fn cut_out(&mut self, word: V, at: u32, count: u32) -> V {
+        let (at, count) = (self.f.word(at), self.f.word(count));
+        self.f.u(Op::UBits, &[word, at, count])
+    }
+
+    fn equals(&mut self, v: V, k: u32) -> V {
+        let k = self.f.word(k);
+        self.f.b(Op::UCmp(Cmp::Eq), &[v, k])
+    }
+
+    /// The first `chans` channels of a record in its view's format, read as words and converted here.
+    fn decoded(&mut self, view: &View, index: V, chans: u8) -> Result<Vec<V>, Refused> {
+        if self.code_view(view)?.is_some() {
+            return refuse("a typed read of the program's own words");
+        }
+        let [low, w1, records, w3] = view.words;
+        let format = self.cut_out(w3, 12, 7);
+        let entry = self.format_entry(format);
+        let number = self.cut_out(entry, 24, 3);
+        let widths: Vec<V> = (0..4).map(|k| self.cut_out(entry, 6 * k, 6)).collect();
+        let mut starts = vec![self.f.word(0)];
+        for k in 0..3 {
+            starts.push(self.f.u(Op::IAdd, &[starts[k], widths[k]]));
+        }
+        let [zero, one, two, three, four, five] = [0, 1, 2, 3, 4, 5].map(|k| self.f.word(k));
+        let kind = self.f.u(Op::Shr, &[number, one]);
+        let whole = self.equals(kind, 2);
+        let float = self.equals(number, 6);
+        let sign = self.f.u(Op::And, &[number, one]);
+        let signed = self.equals(sign, 1);
+        let scaled = self.equals(kind, 1);
+        let snorm = self.equals(number, 1);
+        let unit = self.f.float(1.0);
+        let unit = self.f.cast(unit, Ty::U32);
+        let unit = self.f.select(whole, one, unit);
+
+        let stride = self.cut_out(w1, 16, 14);
+        let at = self.f.u(Op::IMul, &[index, stride]);
+        let within = self.f.u(Op::And, &[low, three]);
+        let at = self.f.u(Op::IAdd, &[at, within]);
+        let byte = self.f.u(Op::And, &[at, three]);
+        let byte = self.f.u(Op::Shl, &[byte, three]);
+        let mask = self.f.word(!3);
+        let at = self.f.u(Op::And, &[at, mask]);
+        let low = self.f.u(Op::And, &[low, mask]);
+        let base = self.base_from(low, view);
+        let start = self.address(base, at);
+        let inside = self.f.b(Op::UCmp(Cmp::Lt), &[index, records]);
+
+        let mut out = Vec::with_capacity(usize::from(chans));
+        for c in 0..u32::from(chans) {
+            let select = self.cut_out(w3, 3 * c, 3);
+            let shown = self.f.b(Op::UCmp(Cmp::Ge), &[select, four]);
+            let from = self.f.u(Op::And, &[select, three]);
+            let (mut width, mut place) = (widths[0], starts[0]);
+            for k in 1..4 {
+                let here = self.equals(from, k as u32);
+                width = self.f.select(here, widths[k], width);
+                place = self.f.select(here, starts[k], place);
+            }
+            let held = self.f.b(Op::UCmp(Cmp::Ne), &[width, zero]);
+            let read = self.f.and(shown, held);
+            let read = self.f.and(read, inside);
+            let step = self.f.u(Op::Shr, &[place, five]);
+            let step = self.f.u(Op::Shl, &[step, two]);
+            let from_start = self.address(start, step);
+            let op = Op::Memory { dwords: 1, align: 4, coherent: self.coherent, fixed: false };
+            let word = self.look(op, Ty::Words(1), &[from_start, read]);
+            let word = self.f.part(word, 0);
+
+            let last = self.f.word(31);
+            let bit = self.f.u(Op::And, &[place, last]);
+            let bit = self.f.u(Op::IAdd, &[bit, byte]);
+            let u = self.f.u(Op::UBits, &[word, bit, width]);
+            let s = self.f.u(Op::SBits, &[word, bit, width]);
+            let raw = self.f.select(signed, s, u);
+            let all = self.equals(width, 32);
+
+            let (of11, of10) = (self.equals(width, 11), self.equals(width, 10));
+            let up = self.f.select(of10, five, zero);
+            let up = self.f.select(of11, four, up);
+            let small = self.f.u(Op::Shl, &[u, up]);
+            let small = self.f.pure(Op::HalfOf(0), Ty::Half, &[small]);
+            let small = self.f.cast(small, Ty::F32);
+            let small = self.f.cast(small, Ty::U32);
+
+            let was = std::mem::replace(&mut self.f.exact, true);
+            let (x, y) = (self.f.f(Op::SToF, &[s]), self.f.f(Op::UToF, &[u]));
+            let x = self.f.select(signed, x, y);
+            let n = self.f.u(Op::ISub, &[width, sign]);
+            let n = self.f.u(Op::And, &[n, last]);
+            let most = self.f.u(Op::Shl, &[one, n]);
+            let most = self.f.u(Op::ISub, &[most, one]);
+            let most = self.f.u(Op::UMax, &[most, one]);
+            let most = self.f.select(scaled, one, most);
+            let most = self.f.f(Op::UToF, &[most]);
+            let part = self.f.f(Op::Rcp, &[most]);
+            let near = self.f.f(Op::FMul, &[x, part]);
+            let back = self.f.f(Op::FNeg, &[near]);
+            let rest = self.f.f(Op::Fma, &[back, most, x]);
+            let near = self.f.f(Op::Fma, &[rest, part, near]);
+            let least = self.f.float(-1.0);
+            let clamped = self.f.f(Op::FMax, &[near, least]);
+            let near = self.f.select(snorm, clamped, near);
+            self.f.exact = was;
+            let near = self.f.cast(near, Ty::U32);
+
+            let value = self.f.select(float, small, near);
+            let value = self.f.select(whole, raw, value);
+            let value = self.f.select(all, word, value);
+            let alpha = self.equals(from, 3);
+            let missing = self.f.select(alpha, unit, zero);
+            let value = self.f.select(held, value, missing);
+            let value = self.f.select(inside, value, zero);
+            let fixed = self.equals(select, 1);
+            let fixed = self.f.select(fixed, unit, zero);
+            out.push(self.f.select(shown, value, fixed));
+        }
+        Ok(out)
+    }
+
+    /// The bits of `x`, a float's, as a half cut toward zero, and as its 11 and 10 bit floats without a sign.
+    fn cut_floats(&mut self, x: V) -> [V; 3] {
+        let [zero, one, thirteen, infinite] = [0, 1, 13, 0x7f80_0000].map(|k| self.f.word(k));
+        let magnitude = self.cut_out(x, 0, 31);
+        let fraction = self.cut_out(x, 0, 23);
+        let exponent = self.cut_out(x, 23, 8);
+        let (high, rebias) = (self.f.u(Op::Shr, &[magnitude, thirteen]), self.f.word(112 << 10));
+        let normal = self.f.u(Op::ISub, &[high, rebias]);
+        let (hidden, first, places, last) = (self.f.word(1 << 23), self.f.word(113), self.f.word(126), self.f.word(31));
+        let significand = self.f.u(Op::Or, &[fraction, hidden]);
+        let low = self.f.u(Op::UMin, &[exponent, first]);
+        let by = self.f.u(Op::ISub, &[places, low]);
+        let by = self.f.u(Op::UMin, &[by, last]);
+        let small = self.f.u(Op::Shr, &[significand, by]);
+        let tiny = self.f.b(Op::UCmp(Cmp::Lt), &[exponent, first]);
+        let half = self.f.select(tiny, small, normal);
+        let (most, past) = (self.f.word(0x7bff), self.f.word(143));
+        let large = self.f.b(Op::UCmp(Cmp::Ge), &[exponent, past]);
+        let half = self.f.select(large, most, half);
+        let endless = self.f.b(Op::UCmp(Cmp::Eq), &[magnitude, infinite]);
+        let none = self.f.word(0x7c00);
+        let half = self.f.select(endless, none, half);
+        let nan = self.f.b(Op::UCmp(Cmp::Gt), &[magnitude, infinite]);
+        let sign = self.cut_out(x, 31, 1);
+        let negative = self.equals(sign, 1);
+        [(10u32, 0x7c00), (6, 0x7c0), (5, 0x3e0)].map(|(keep, top)| {
+            let (drop, down, top) = (self.f.word(23 - keep), self.f.word(10 - keep), self.f.word(top));
+            let payload = self.f.u(Op::Shr, &[fraction, drop]);
+            let payload = self.f.u(Op::UMax, &[payload, one]);
+            let own = self.f.u(Op::Or, &[top, payload]);
+            let cut = self.f.u(Op::Shr, &[half, down]);
+            if keep != 10 {
+                let cut = self.f.select(negative, zero, cut);
+                return self.f.select(nan, own, cut);
+            }
+            let at = self.f.word(15);
+            let sign = self.f.u(Op::Shl, &[sign, at]);
+            let cut = self.f.select(nan, own, cut);
+            self.f.u(Op::Or, &[cut, sign])
+        })
+    }
+
+    /// Stores a record in its view's format: `given` holds each channel's word, and for a half its own bits.
+    fn encoded(&mut self, view: &View, index: V, given: &[(V, Option<V>)]) {
+        let [low, w1, records, w3] = view.words;
+        let format = self.cut_out(w3, 12, 7);
+        let entry = self.format_entry(format);
+        let number = self.cut_out(entry, 24, 3);
+        let [zero, one, last] = [0, 1, 31].map(|k| self.f.word(k));
+        let kind = self.f.u(Op::Shr, &[number, one]);
+        let whole = self.equals(kind, 2);
+        let float = self.equals(number, 6);
+        let sign = self.f.u(Op::And, &[number, one]);
+        let signed = self.equals(sign, 1);
+
+        let mut words = [zero; 4];
+        let mut start = zero;
+        for c in 0..4u32 {
+            let width = self.cut_out(entry, 6 * c, 6);
+            let Some(&(x, own)) = given.get(c as usize) else {
+                start = self.f.u(Op::IAdd, &[start, width]);
+                continue;
+            };
+            let all = self.equals(width, 32);
+            let n = self.f.u(Op::And, &[width, last]);
+            let top = self.f.u(Op::Shl, &[one, n]);
+            let mask = self.f.u(Op::ISub, &[top, one]);
+
+            let [half, eleven, ten] = self.cut_floats(x);
+            let half = own.unwrap_or(half);
+            let (of11, of10) = (self.equals(width, 11), self.equals(width, 10));
+            let small = self.f.select(of10, ten, half);
+            let small = self.f.select(of11, eleven, small);
+
+            let most = self.f.u(Op::Shr, &[mask, one]);
+            let least = self.f.u(Op::Not, &[most]);
+            let up = self.f.u(Op::SMax, &[x, least]);
+            let up = self.f.u(Op::SMin, &[up, most]);
+            let plain = self.f.u(Op::UMin, &[x, mask]);
+            let integer = self.f.select(signed, up, plain);
+
+            let was = std::mem::replace(&mut self.f.exact, true);
+            let scale = self.f.select(signed, most, mask);
+            let scale = self.f.f(Op::UToF, &[scale]);
+            let (nought, unit, under, middle) = (self.f.float(0.0), self.f.float(1.0), self.f.float(-1.0), self.f.float(0.5));
+            let (rest, infinite) = (self.cut_out(x, 0, 31), self.f.word(0x7f80_0000));
+            let nan = self.f.b(Op::UCmp(Cmp::Gt), &[rest, infinite]);
+            let v = self.f.cast(x, Ty::F32);
+            let v = self.f.select(nan, nought, v);
+            let bound = self.f.select(signed, under, nought);
+            let v = self.f.f(Op::FMax, &[v, bound]);
+            let v = self.f.f(Op::FMin, &[v, unit]);
+            let size = self.f.f(Op::FAbs, &[v]);
+            let near = self.f.f(Op::FMul, &[size, scale]);
+            let near = self.f.f(Op::Floor, &[near]);
+            let half_way = self.f.f(Op::FAdd, &[near, middle]);
+            let half_way = self.f.f(Op::FNeg, &[half_way]);
+            let side = self.f.f(Op::Fma, &[size, scale, half_way]);
+            self.f.exact = was;
+            let more = self.f.b(Op::FCmp(Cmp::Ge, true), &[side, nought]);
+            let more = self.f.select(more, one, zero);
+            let near = self.f.u(Op::FToU, &[near]);
+            let near = self.f.u(Op::IAdd, &[near, more]);
+            let back = self.f.u(Op::ISub, &[zero, near]);
+            let below = self.f.b(Op::FCmp(Cmp::Lt, true), &[v, nought]);
+            let norm = self.f.select(below, back, near);
+
+            let raw = self.f.select(float, small, norm);
+            let raw = self.f.select(whole, integer, raw);
+            let raw = self.f.u(Op::And, &[raw, mask]);
+            let raw = self.f.select(all, x, raw);
+            let bit = self.f.u(Op::And, &[start, last]);
+            let raw = self.f.u(Op::Shl, &[raw, bit]);
+            let place = {
+                let five = self.f.word(5);
+                self.f.u(Op::Shr, &[start, five])
+            };
+            for d in 0..=c {
+                let here = self.equals(place, d);
+                let part = self.f.select(here, raw, zero);
+                words[d as usize] = self.f.u(Op::Or, &[words[d as usize], part]);
+            }
+            start = self.f.u(Op::IAdd, &[start, width]);
+        }
+
+        let stride = self.cut_out(w1, 16, 14);
+        let at = self.f.u(Op::IMul, &[index, stride]);
+        let base = self.base_from(low, view);
+        let at = self.address(base, at);
+        let inside = self.f.b(Op::UCmp(Cmp::Lt), &[index, records]);
+        let yes = self.f.yes(true);
+        for (bits, unit, count) in [(8, 1, 1), (16, 2, 1), (32, 4, 1), (64, 4, 2), (96, 4, 3), (128, 4, 4)] {
+            let here = self.equals(start, bits);
+            let here = self.f.and(here, inside);
+            let mut args = vec![at, yes];
+            args.extend(&words[..count]);
+            self.effect_where(here, Op::StoreMemory { unit, coherent: self.coherent }, Ty::None, &args);
+        }
     }
 
     fn normalized(&mut self, x: V, bits: u32) -> V {

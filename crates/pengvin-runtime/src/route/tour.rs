@@ -27,7 +27,7 @@ pub(crate) struct Stop {
 }
 
 impl Stop {
-    fn at(&self) -> [f32; 3] {
+    pub(super) fn at(&self) -> [f32; 3] {
         let z = match self.z {
             Height::Feet(z) => z,
             Height::Air(h) => h.unwrap_or(AIR_M),
@@ -37,6 +37,10 @@ impl Stop {
 
     fn radians(&self) -> f32 {
         self.heading.unwrap_or(0.0).to_radians()
+    }
+
+    pub(super) fn away(&self, p: [f32; 3]) -> f32 {
+        (p[0] - self.x).hypot(p[1] - self.y)
     }
 }
 
@@ -311,12 +315,12 @@ const FIRE_MS: u128 = 120;
 pub(super) const AFTER_TICKS: u32 = 500;
 const AIR_M: f32 = 200.0;
 const STILL_TICKS: u32 = 60;
-const ARRIVE_M: f32 = 5.0;
+pub(super) const ARRIVE_M: f32 = 5.0;
 /// A scene's `go` that ends farther than this from its stop was pulled back by the title, as a save's late
 /// spawn does after the teleport.
 const PULLED_M: f32 = 50.0;
 /// Placings after a pull-back before the route is lost.
-const PULLED_TRIES: u8 = 3;
+pub(super) const PULLED_TRIES: u8 = 3;
 const TELEPORT_WAIT_MS: u128 = 60_000;
 const FRAME_COUNTS_MOST_MS: u128 = 100;
 const WALL_WAIT_MOST_MS: u128 = 30 * 60_000;
@@ -835,7 +839,7 @@ enum Ended {
 
 /// Judges a finished `go` at `p` against its stop; `pulled` counts the placings already made after pull-backs.
 fn ended_at(stop: &Stop, p: [f32; 3], pulled: &mut u8) -> Ended {
-    if (p[0] - stop.x).hypot(p[1] - stop.y) <= PULLED_M {
+    if stop.away(p) <= PULLED_M {
         Ended::There
     } else if *pulled < PULLED_TRIES {
         *pulled += 1;
@@ -1026,7 +1030,14 @@ impl Machine {
             }
         }
         self.ticks += 1;
+        let touring = self.sw.what == "tour" && !matches!(self.phase, Phase::Wait | Phase::Done);
+        if touring {
+            super::keep_police_away(self.ticks, world);
+        }
         self.step(frame, world);
+        if touring && self.phase == Phase::Done {
+            world.everyone_ignores(world.player(), false);
+        }
     }
 
     fn step(&mut self, frame: u32, world: &dyn World) {

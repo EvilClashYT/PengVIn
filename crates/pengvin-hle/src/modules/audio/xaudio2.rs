@@ -1714,6 +1714,11 @@ extern "win64" fn Release(this: *mut XAudio2) -> u32 {
             g = engine.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
+    for (at, _) in g.objects.drain() {
+        VOICES.release(at as *const VoiceObject);
+    }
+    g.voices.clear();
+    g.master = None;
     g.sink = None;
     0
 }
@@ -1778,6 +1783,9 @@ fn add_voice(
         .then(|| engine.open_sink(voice.channels, voice.rate))
         .transpose()?;
     let mut g = engine.lock();
+    if g.quit {
+        return Err(XAUDIO2_E_INVALID_CALL);
+    }
     let sends = read_sends(&g, sends)?;
     if g.master.is_none() && matches!(voice.kind, Kind::Submix { .. }) {
         return Err(XAUDIO2_E_INVALID_CALL);

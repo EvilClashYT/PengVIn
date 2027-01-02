@@ -235,6 +235,7 @@ pub(super) fn title() -> (Memory, At) {
         layer: &Fake,
         tls_block,
         launch_lod: || None,
+        object_detail: 1.0,
         world_mip_bias: || 0.0,
         render_room: |_| None,
         state: State::default(),

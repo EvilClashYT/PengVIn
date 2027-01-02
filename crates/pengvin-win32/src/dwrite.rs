@@ -197,6 +197,11 @@ pub(crate) fn rasterize(text: &str, size_px: f32, brush_bgra: [u8; 4]) -> Raster
     rasterize_with_font(text, size_px, brush_bgra, FontChoice::Inter)
 }
 
+/// The proportional UI font (Inter), for PengVIn's own lines of text ([`crate::lines`]).
+pub(crate) fn ui_font() -> FontRef<'static> {
+    font_for(FontChoice::Inter)
+}
+
 /// Advance width of one line at `size_px` using the selected font.
 fn measure_with_font(text: &str, size_px: f32, choice: FontChoice) -> f32 {
     let scale = PxScale::from(size_px.max(1.0));

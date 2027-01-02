@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 use super::{Encoding, Instruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,7 +800,7 @@ fn salu_dwords(name: &str) -> (u8, u8, u8) {
 }
 
 fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
-    let parts: Vec<&str> = name.split('_').collect();
+    let parts: SmallVec<[&str; 8]> = name.split('_').collect();
     match name {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
         "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {

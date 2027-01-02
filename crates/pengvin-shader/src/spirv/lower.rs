@@ -305,6 +305,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) fused_group: Vec<super::valu::PendingFused>,
     pub(super) fused_any: Option<u32>,
     pub(super) fused_grouping: bool,
+    /// Loads, or stores, in a descriptor's format that share one selection on it when they close.
+    pub(super) waiting_formats: Vec<super::mem::format_arms::WaitingAccess>,
     pub(crate) nvidia_shapes: bool,
     pub(super) compact_lanes: bool,
     written_track: Vec<WrittenRegs>,
@@ -355,6 +357,8 @@ pub(crate) struct LoweringCtx<'a> {
     vs_cull_out: Option<u32>,
     vs_param_outputs: BTreeMap<u8, u32>,
     mesh_stream: Option<(super::MeshStream, super::mesh_stream::Place)>,
+    /// The read of the group's number out of the first lane, and the number (`Target::known_mesh_group`).
+    pub(super) group_read: Option<(usize, u32)>,
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
@@ -369,6 +373,10 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) ray_nodes_fn: Option<u32>,
     pub(crate) formatted_load_x_fn: [Option<u32>; 3],
     pub(crate) turns_fn: Option<u32>,
+    pub(crate) short_turns_fn: Option<u32>,
+    pub(super) turns_pair_fn: Option<u32>,
+    /// By block and angle, as `flushed_f32`.
+    pub(super) turns_pairs: HashMap<(u32, u32), u32>,
     num_workgroups_var: Option<u32>,
 
     pub uses_raw_desc: bool,
@@ -380,6 +388,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) exit_var: Option<u32>,
     pub(super) loop_spending: super::loop_cap::LoopSpending,
     pub(crate) lane_gate: Option<u32>,
+    /// The image atomic being written may be left out where it changes nothing ([`super::Target::reads_before_minmax`]).
+    pub(super) skips_settled: bool,
     pub(crate) lane_regs: HashMap<u8, super::execflow::LaneReg>,
     pub(super) saved_lane_reads: HashSet<usize>,
     lane_slots: HashMap<(u8, u8), u32>,
@@ -407,12 +417,12 @@ pub(crate) struct LoweringCtx<'a> {
     mask_vars: [Option<u32>; 128],
     mask_slots: HashMap<(u8, u8), u32>,
     region_masks: Vec<(u8, bool)>,
-    cursor: Option<usize>,
+    pub(super) cursor: Option<usize>,
     sgpr_live_out: Vec<super::cfg::LiveScalars>,
     pub(super) scalar_triples: HashSet<(usize, usize)>,
     pub(super) checked_images: HashSet<usize>,
 
-    unmasked_vgprs: Option<[u64; 4]>,
+    pub(super) unmasked_vgprs: Option<[u64; 4]>,
     pub(crate) exec_all: bool,
     /// EXEC is the one the pixels started with: only helpers are off.
     pub(super) exec_live: bool,
@@ -434,11 +444,14 @@ pub(crate) struct LoweringCtx<'a> {
     region_unmapped: Option<u8>,
     pub(super) literal_samplers: HashMap<usize, super::execflow::Sampler>,
     pub(crate) indexed_literal_samplers: Vec<([u32; 4], bool, u32)>,
-    pub(super) indexed_img_load_fns: HashMap<(u8, bool, bool, Option<bool>, bool), u32>,
-    pub(crate) indexed_img_store_fns: HashMap<(u32, bool, bool, bool), u32>,
+    pub(super) indexed_img_load_fns: HashMap<(u8, bool, bool, Option<bool>, bool, bool, bool), u32>,
+    pub(crate) indexed_img_store_fns: HashMap<(u32, bool, bool, bool, bool, bool), u32>,
     pub(super) indexed_img_resinfo_fns: HashMap<(u8, bool, Option<bool>, bool), u32>,
     pub(crate) fused_tiny_fn: Option<u32>,
     pub(crate) fma_odd_fn: Option<u32>,
+    pub(crate) fma_for_half_fn: Option<u32>,
+    /// The module declares halves rounded toward zero.
+    pub(crate) host_halves_rtz: bool,
     pub(crate) log2_fn: Option<u32>,
     pub(crate) quads: bool,
 
@@ -838,6 +851,7 @@ pub(crate) fn lower_program<'a>(
     if opts.target.addresses == super::Addresses::Direct && opts.harness.is_none() {
         b.address_bits = Some(Vec::new());
     }
+    b.flatten_lanes = opts.target.flatten_lanes && opts.stage == ShaderStage::Compute;
     if opts.target.wave64 == super::Wave64::Paired {
         b.enable_vulkan_memory_model();
     }
@@ -850,6 +864,14 @@ pub(crate) fn lower_program<'a>(
     if opts.target.declares_f32_flush() {
         b.add_capability(CAP_DENORM_FLUSH_TO_ZERO);
         b.add_execution_mode(EXEC_MODE_DENORM_FLUSH_TO_ZERO, &[32]);
+    }
+    if opts.target.card_halves
+        && cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            i.name().is_some_and(|n| n.contains("f16") || n.starts_with("v_fma_mix") || n.starts_with("v_mad_mix"))
+        })
+    {
+        b.add_capability(CAP_DENORM_PRESERVE);
+        b.add_execution_mode(EXEC_MODE_DENORM_PRESERVE, &[16]);
     }
     let (by_host, half_rounds) =
         super::rounding::execution(cfg, opts.float_mode, opts.target.rounds_halves_toward_zero);
@@ -898,7 +920,7 @@ pub(crate) fn lower_program<'a>(
                 pixel_ssa || opts.nvk_ir()
                     && (!opts.wave64 || wg.into_iter().product::<u32>().is_multiple_of(32))
             };
-    } else if opts.target.nvidia_shapes || promote_registers {
+    } else if opts.target.nvidia_shapes || promote_registers || opts.target.lane_masks & super::MASKS_SHARED != 0 {
         b.enable_dominator_cse();
         b.preserve_loop_vars =
             !opts.target.nvidia_shapes && opts.stage == ShaderStage::Pixel && opts.wave64;
@@ -1105,8 +1127,9 @@ pub(crate) fn lower_program<'a>(
         fused_group: Vec::new(),
         fused_any: None,
         fused_grouping: false,
+        waiting_formats: Vec::new(),
         nvidia_shapes,
-        compact_lanes: nvidia_shapes || register_ssa,
+        compact_lanes: nvidia_shapes || register_ssa || plain_build && opts.target.lane_masks & super::MASKS_IDLE != 0,
         written_track: Vec::new(),
         sbuffer_vsharp_cache: HashMap::new(),
         tsharp_cache: HashMap::new(),
@@ -1135,6 +1158,7 @@ pub(crate) fn lower_program<'a>(
             lds_dwords.max(1).next_multiple_of(4) + 4 <= max_lds_bytes / 4
         } else {
             lds_dwords.max(1) < max_lds_bytes / 4
+                && !(w64.plan.reserved_lds_bytes == 0 && opts.target.fills_lds_step(opts.lds_bytes))
         },
         lds_bounded: false,
         tree_key: None,
@@ -1159,6 +1183,7 @@ pub(crate) fn lower_program<'a>(
         vs_cull_out: None,
         vs_param_outputs: BTreeMap::new(),
         mesh_stream: None,
+        group_read: None,
         mesh_pos_out: None,
         mesh_prim_indices_out: None,
         mesh_cull_prim_out: None,
@@ -1173,6 +1198,9 @@ pub(crate) fn lower_program<'a>(
         ray_nodes_fn: None,
         formatted_load_x_fn: [None; 3],
         turns_fn: None,
+        short_turns_fn: None,
+        turns_pair_fn: None,
+        turns_pairs: HashMap::new(),
         num_workgroups_var: None,
         uses_raw_desc: false,
         uses_bvh64: false,
@@ -1182,6 +1210,7 @@ pub(crate) fn lower_program<'a>(
         exit_var: None,
         loop_spending: Default::default(),
         lane_gate: None,
+        skips_settled: false,
         saved_lane_reads: if opts.nvk_ir() && !opts.wave64 && !rq.is_active() {
             super::execflow::saved_lane_reads(cfg, &lane_regs)
         } else {
@@ -1270,6 +1299,8 @@ pub(crate) fn lower_program<'a>(
         indexed_img_resinfo_fns: HashMap::new(),
         fused_tiny_fn: None,
         fma_odd_fn: None,
+        fma_for_half_fn: None,
+        host_halves_rtz: by_host,
         log2_fn: None,
         quads: opts.stage == ShaderStage::Pixel || quad_derivatives.is_some(),
         exec_all: false,
@@ -1297,8 +1328,14 @@ pub(crate) fn lower_program<'a>(
         task: super::task::Vars::new(opts),
         table_cbv,
         roots,
-        table_views: if opts.trusts_views() { super::table_cbv::views(cfg, opts, first_user_sgpr) } else { Default::default() },
-        addresses: if opts.target.card_windows { super::offsets::analyze(cfg, opts.wave64) } else { HashMap::new() },
+        table_views: if opts.trusts_views() {
+            super::table_cbv::views(cfg, opts, first_user_sgpr)
+        } else if opts.lean_views() {
+            super::table_cbv::Views { buffers: super::table_cbv::views(cfg, opts, first_user_sgpr).buffers, ..Default::default() }
+        } else {
+            Default::default()
+        },
+        addresses: if opts.target.card_windows || opts.target.lean_checks & super::LEAN_ROWS != 0 { super::offsets::analyze(cfg, opts.wave64) } else { HashMap::new() },
         steady_loads: origins.steady,
         sampled_loads: origins.sampled,
         even_buffers: origins.even,
@@ -1421,6 +1458,11 @@ pub(crate) fn lower_program<'a>(
         && (!ctx.w64.active() || ctx.w64.folded)
         && !ctx.rq.is_active();
     let stream_layout = stream.then(|| super::MeshStream::new(&plan.program, opts)).transpose()?;
+    let arc_returns = opts.target.early_returns
+        && plain_build
+        && !ctx.rq.is_active()
+        && (!ctx.w64.active() || opts.stage == ShaderStage::Compute);
+    let mut early_returns = s36_pixel_direct_returns;
     let plan = (!ctx.w64.plan.coop_barrier).then(|| {
         if (native_lanes && opts.stage == ShaderStage::Compute)
             || nvidia_compute_returns
@@ -1431,6 +1473,20 @@ pub(crate) fn lower_program<'a>(
         } else {
             match cfg.plan() {
                 CfgPlan::StateMachine if pixel_ssa => cfg.plan_with_returns(),
+                CfgPlan::StateMachine if arc_returns => {
+                    let plan = cfg.plan_with_returns();
+                    early_returns = matches!(plan, CfgPlan::Structured(_));
+                    plan
+                }
+                CfgPlan::Structured(tree) if arc_returns && opts.target.lane_masks & super::MASKS_RETURNS != 0 => {
+                    match cfg.plan_with_returns() {
+                        CfgPlan::Structured(short) if short.instructions(cfg) < tree.instructions(cfg) => {
+                            early_returns = true;
+                            CfgPlan::Structured(short)
+                        }
+                        _ => CfgPlan::Structured(tree),
+                    }
+                }
                 plan => plan,
             }
         }
@@ -1556,7 +1612,7 @@ pub(crate) fn lower_program<'a>(
             !ctx.ps_plan.centroid_selects.is_empty(),
         );
     }
-    if ctx.can_clobber_dead_vgprs() && !s36_pixel_direct_returns {
+    if ctx.can_clobber_dead_vgprs() && !early_returns {
         ctx.vgpr_live_in = super::execflow::vgpr_live_in(
             cfg,
             &ctx.exec_in,
@@ -1650,7 +1706,8 @@ pub(crate) fn lower_program<'a>(
         }
         if let Some(uniform_plan) = uniform_plan {
             super::wave64::uniform_w64_census(|c| c.path = "uniform_w64");
-            ctx.lower_uniform_w64_mesh(&uniform_plan, mesh)?;
+            let group = mesh.as_ref().and(paired_mesh.as_ref()).and_then(|m| m.group);
+            ctx.lower_uniform_w64_mesh(&uniform_plan, mesh, group)?;
         } else if let Some(masked_plan) = masked_plan {
             super::wave64::uniform_w64_census(|c| {
                 c.path = "masked_w64_compute";
@@ -1719,7 +1776,15 @@ fn finished(module: crate::ir::Module, opts: &ShaderOptions) -> Result<Vec<u32>,
     if opts.target.nir && !opts.strip_custom_ext_for_validation {
         crate::ir::nir::write(&module).map_err(|why| SpirvError::Lowering(format!("NIR: {why}")))
     } else {
-        Ok(crate::ir::spirv::write(module))
+        let mut words = crate::ir::spirv::write(module);
+        if opts.target.grouped_mesh_reads
+            && opts.stage == ShaderStage::Mesh
+            && opts.target.addresses == super::Addresses::Identity
+            && opts.harness.is_none()
+        {
+            crate::ir::group_reads::group_reads(&mut words);
+        }
+        Ok(words)
     }
 }
 
@@ -1849,6 +1914,10 @@ pub(crate) fn hoist_output_exports(
     moved.then_some(out)
 }
 
+/// Address 0 and what lies behind it up to here is bound to nothing: the driver keeps 2 MiB free there and title memory
+/// starts at 4 MiB.
+const UNBOUND_BYTES: u32 = 2 << 20;
+
 impl<'a> LoweringCtx<'a> {
     pub fn invalidate_cache(&mut self) {
         debug_assert!(
@@ -1865,6 +1934,7 @@ impl<'a> LoweringCtx<'a> {
         self.sbuffer_vsharp_cache.clear();
         self.block_index_windows.clear();
         self.flushed_f32.clear();
+        self.turns_pairs.clear();
     }
 
     fn enter_dom_arm(&mut self, saved: Option<&HashMap<RegKey, u32>>) {
@@ -2895,6 +2965,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn w64_upper_half(&mut self, zero: u32) -> u32 {
+        if let Some(upper) = self.w64_entry_upper() {
+            return upper;
+        }
         let bool_ty = self.b.ty_bool();
         let hi_bit = if self.opts.target.half_by_bit {
             let word = self.b.ty_u32();
@@ -3732,6 +3805,11 @@ impl<'a> LoweringCtx<'a> {
                 let desc = self.native_scalar_vsharp(vkey[0], vkey[1], vkey[2]);
                 self.b.store(desc_var, desc);
             }
+            TableCbvSlot::Software { base_var, limit_var } if self.lean(super::LEAN_VIEWS | super::LEAN_ROWS) => {
+                let (start, rows) = self.constant_rows(vkey);
+                self.b.store(base_var, start);
+                self.b.store(limit_var, rows);
+            }
             TableCbvSlot::Software { base_var, limit_var } => {
                 let vsharp = self.decode_sbuffer_vsharp(vkey);
                 let u32_ty = self.b.ty_u32();
@@ -3831,6 +3909,10 @@ impl<'a> LoweringCtx<'a> {
                     let limit = self.b.emit_res(OP_U_CONVERT, u64_ty, &[valid_bytes]);
                     return Some(self.nvk_bounded_words(base, offset, limit, usize::from(dwords)));
                 }
+                if self.lean(super::LEAN_VIEWS | super::LEAN_ROWS) {
+                    let kept = self.rows_kept(valid_bytes, imm_aligned, dwords);
+                    return Some(self.words_ahead_at(base, imm_aligned, &kept, true));
+                }
                 let tag = word_tag(read_only);
                 let first = if imm_aligned == 0 {
                     base
@@ -3872,6 +3954,16 @@ impl<'a> LoweringCtx<'a> {
                         out.push(self.b.select(u32_ty, valid, raw, zero));
                     }
                     return Some(out);
+                }
+
+                if self.reads_ahead() {
+                    let kept: Vec<u32> = (0..u32::from(dwords))
+                        .map(|k| {
+                            let end = self.b.const_u32(imm_aligned + 4 * (k + 1));
+                            self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_bytes])
+                        })
+                        .collect();
+                    return Some(self.words_ahead(first, &kept, true));
                 }
 
                 let load_word = |ctx: &mut Self, at| {
@@ -4185,6 +4277,121 @@ impl<'a> LoweringCtx<'a> {
             && self.title_space()
     }
 
+    /// Whether a guarded load may be made ahead of its guard at the title's own address ([`super::Target::reads_ahead`]).
+    pub(super) fn reads_ahead(&self) -> bool {
+        self.opts.target.reads_ahead
+            && self.opts.target.addresses == super::Addresses::Identity
+            && self.harness.is_none()
+            && self.title_space()
+    }
+
+    /// `kept.len()` words at `addr`, each kept where its `kept` holds and zero elsewhere. A word kept implies every word
+    /// before it is, so where the first is not, title address 0 is read: aligned, and never an address made of a lane
+    /// that is off or of words that are no buffer.
+    pub(super) fn words_ahead(&mut self, addr: u32, kept: &[u32], scalar: bool) -> Vec<u32> {
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let zero = self.b.const_u32(0);
+        let nowhere = self.b.const_u64(0);
+        let at = self.b.select(u64_ty, kept[0], addr, nowhere);
+        let words = self.load_words(at, kept.len(), scalar);
+        let first = self.lean(super::LEAN_ZEROS).then_some(kept[0]);
+        words.into_iter().zip(kept)
+            .map(|(word, &kept)| if first == Some(kept) { word } else { self.b.select(u32_ty, kept, word, zero) })
+            .collect()
+    }
+
+    pub(super) fn lean(&self, what: u8) -> bool {
+        self.opts.target.lean_checks & what != 0 && self.reads_ahead()
+    }
+
+    /// [`Self::words_ahead`] at `fixed` bytes behind `start`. The guard chooses the start: `fixed` then stands in the read
+    /// itself, and one that is not kept lands in the unbound 2 MiB at address 0.
+    pub(super) fn words_ahead_at(&mut self, start: u32, fixed: u32, kept: &[u32], scalar: bool) -> Vec<u32> {
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let delta = self.b.const_u64(u64::from(fixed));
+        if !self.lean(super::LEAN_ZEROS) || fixed >= UNBOUND_BYTES - 4 * kept.len() as u32 {
+            let addr = if fixed == 0 { start } else { self.b.emit_res(OP_I_ADD, u64_ty, &[start, delta]) };
+            return self.words_ahead(addr, kept, scalar);
+        }
+        let zero = self.b.const_u32(0);
+        let nowhere = self.b.const_u64(0);
+        let start = self.b.select(u64_ty, kept[0], start, nowhere);
+        let at = if fixed == 0 { start } else { self.b.emit_res(OP_I_ADD, u64_ty, &[start, delta]) };
+        let words = self.load_words(at, kept.len(), scalar);
+        words.into_iter().zip(kept)
+            .map(|(word, &one)| if one == kept[0] { word } else { self.b.select(u32_ty, one, word, zero) })
+            .collect()
+    }
+
+    /// The start of a constant buffer and its rows of 16 bytes: none where the V# has another stride, as a V# of another
+    /// kind or a slot never written has.
+    pub(super) fn constant_rows(&mut self, [w0, w1, records]: [u32; 3]) -> (u32, u32) {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let (dword, stride, past, zero) =
+            (self.b.const_u32(!3), self.b.const_u32(16 << 16), self.b.const_u32(1 << 16), self.b.const_u32(0));
+        let low = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w0, dword]);
+        let high = self.b.emit_res(OP_I_SUB, u32_ty, &[w1, stride]);
+        let of_kind = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[high, past]);
+        let rows = self.b.select(u32_ty, of_kind, records, zero);
+        (self.pack_u64(low, high), rows)
+    }
+
+    /// The guards of `dwords` words from byte `at` of a constant buffer of `rows` rows, one compare a row.
+    fn rows_kept(&mut self, rows: u32, at: u32, dwords: u8) -> Vec<u32> {
+        let bool_ty = self.b.ty_bool();
+        let mut last = None;
+        (0..u32::from(dwords)).map(|k| {
+            let row = (at + 4 * k) / 16;
+            match last {
+                Some((of, kept)) if of == row => kept,
+                _ => {
+                    let index = self.b.const_u32(row);
+                    let kept = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[index, rows]);
+                    last = Some((row, kept));
+                    kept
+                }
+            }
+        }).collect()
+    }
+
+    /// `dwords` words of a constant buffer at `soff` (`None`: 0) and `fixed` bytes, all dword steps. `soff` leaves `rem`
+    /// when divided by 16, where that is known.
+    pub(super) fn constant_words(&mut self, v: [u32; 3], soff: Option<(u32, Option<u32>)>, fixed: u32, dwords: u8) -> Vec<u32> {
+        let (start, rows) = self.constant_rows(v);
+        let Some((soff, rem)) = soff else {
+            let kept = self.rows_kept(rows, fixed, dwords);
+            return self.words_ahead_at(start, fixed, &kept, true);
+        };
+        let u32_ty = self.b.ty_u32();
+        let u64_ty = self.b.ty_u64();
+        let bool_ty = self.b.ty_bool();
+        // A row more than 4 GiB hold is no row: the shift then only makes the buffer shorter.
+        let four = self.b.const_u32(4);
+        let bytes = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[rows, four]);
+        let top = self.b.glsl(u32_ty, GLSL_U_MAX, &[bytes, soff]);
+        let left = self.b.emit_res(OP_I_SUB, u32_ty, &[top, soff]);
+        let mut last = None;
+        let kept: Vec<u32> = (0..u32::from(dwords)).map(|k| {
+            let end = fixed + 4 * k + 4;
+            let end = rem.map_or(end, |rem| (rem + end).next_multiple_of(16) - rem);
+            match last {
+                Some((of, kept)) if of == end => kept,
+                _ => {
+                    let bytes = self.b.const_u32(end);
+                    let kept = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bytes, left]);
+                    last = Some((end, kept));
+                    kept
+                }
+            }
+        }).collect();
+        let soff = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff]);
+        let start = self.b.emit_res(OP_I_ADD, u64_ty, &[start, soff]);
+        self.words_ahead_at(start, fixed, &kept, true)
+    }
+
     pub fn phys_store_u8(&mut self, addr_u64: u32, val_u8: u32) {
         let u8_ty = self.b.ty_u8();
         self.phys_store_narrow(addr_u64, u8_ty, 1, val_u8);
@@ -4292,7 +4499,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn lds_slot(&mut self, byte_addr: u32) -> (u32, u32) {
-        debug_assert!(self.lds_sink);
         let lds = self.lds_var();
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -4308,7 +4514,8 @@ impl<'a> LoweringCtx<'a> {
         }
         let total = self.b.const_u32(self.lds_dwords);
         let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[dword_idx, total]);
-        let outside_idx = self.b.const_u32(self.lds_dwords);
+        // Without the spare word only reads come here with an address past the end, and what they get is not used.
+        let outside_idx = self.b.const_u32(if self.lds_sink { self.lds_dwords } else { 0 });
         let idx = self.b.select(u32_ty, inside, dword_idx, outside_idx);
         let ptr_ty = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
         (self.b.access_chain(ptr_ty, lds, &[idx]), inside)
@@ -4316,7 +4523,7 @@ impl<'a> LoweringCtx<'a> {
 
     pub fn lds_load(&mut self, byte_addr: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
-        if !self.lds_sink {
+        if !self.lds_sink && !self.opts.target.fills_lds_step(self.opts.lds_bytes) {
             return self.lds_access(byte_addr, |ctx, ptr| ctx.b.load(u32_ty, ptr));
         }
         let (ptr, inside) = self.lds_slot(byte_addr);
@@ -4964,6 +5171,7 @@ impl<'a> LoweringCtx<'a> {
         };
         let cull = match self.mesh_cull_prim_out {
             Some(v) => v,
+            None if self.cull_by_area() => 0,
             None => {
                 let bool_ty = self.b.ty_bool();
                 let arr_ty = self.b.ty_array(bool_ty, max_p);
@@ -4974,6 +5182,11 @@ impl<'a> LoweringCtx<'a> {
             }
         };
         (indices, cull)
+    }
+
+    /// Lines and points keep the flag: a point with one index is still drawn.
+    fn cull_by_area(&self) -> bool {
+        self.opts.target.cull_by_area && self.opts.mesh_topology == MeshTopology::Triangles
     }
 
     fn mesh_prim_index_type(&mut self) -> u32 {
@@ -5035,13 +5248,18 @@ impl<'a> LoweringCtx<'a> {
         counts
     }
 
-    fn emit_ngg_triangle(&mut self, vertices: u32, lane: u32, inputs: [Operand; 3]) {
+    fn emit_ngg_triangle(&mut self, vertices: u32, lane: u32, inputs: [Operand; 3], culled: u32) {
         let ty = self.b.ty_u32();
         let one = self.b.const_u32(1);
         let last = self.b.emit_res(OP_I_SUB, ty, &[vertices, one]);
         let triangle = inputs.map(|input| {
             let index = self.read_op_u32(&input);
-            self.b.glsl(ty, GLSL_U_MIN, &[last, index])
+            let index = self.b.glsl(ty, GLSL_U_MIN, &[last, index]);
+            if !self.cull_by_area() {
+                return index;
+            }
+            let zero = self.b.const_u32(0);
+            self.b.select(ty, culled, zero, index)
         });
         let (indices, cull) = self.mesh_prim_vars();
         let elem = self.mesh_prim_index_type();
@@ -5049,11 +5267,12 @@ impl<'a> LoweringCtx<'a> {
         let elem_ptr = self.b.ty_ptr(SC_OUTPUT, elem);
         let at = self.b.access_chain(elem_ptr, indices, &[lane]);
         self.b.store(at, value);
-        let no = self.b.const_bool(false);
-        let bool_ty = self.b.ty_bool();
-        let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
-        let flag = self.b.access_chain(bool_ptr, cull, &[lane]);
-        self.b.store(flag, no);
+        if !self.cull_by_area() {
+            let bool_ty = self.b.ty_bool();
+            let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
+            let flag = self.b.access_chain(bool_ptr, cull, &[lane]);
+            self.b.store(flag, culled);
+        }
         self.store_mesh_draw(lane);
     }
 
@@ -5104,7 +5323,7 @@ impl<'a> LoweringCtx<'a> {
             }
             rest = &rest[1..];
         }
-        rest = &rest[..rest.len() - 3 - usize::from(plan.counts.is_some())];
+        rest = &rest[..rest.len() - 3 - usize::from(matches!(plan.counts, Some(Counts::Exact(_) | Counts::Shared(_))))];
         if matches!(plan.counts, Some(Counts::Exact(_))) && self.scalar_cache_only && !self.coherent {
             self.task.meshlet = self.meshlet_header(rest);
             self.task.triangle = self.triangle_load(rest);
@@ -5140,7 +5359,7 @@ impl<'a> LoweringCtx<'a> {
                 self.share_ngg_counts(regs);
                 None
             }
-            None => None,
+            Some(Counts::Sent(_)) | None => None,
         };
         self.export_ngg_mesh(plan, counts)?;
         Ok(false)
@@ -5163,7 +5382,13 @@ impl<'a> LoweringCtx<'a> {
             }
         });
         self.workgroup_barrier();
-        let counts = slots.map(|slot| self.b.load_workgroup(ty, slot));
+        let mut counts = slots.map(|slot| self.b.load_workgroup(ty, slot));
+        if matches!(plan.counts, Some(Counts::Sent(_))) {
+            let limits = [self.max_vertices(), self.max_primitives()].map(|n| self.b.const_u32(n));
+            let [v, p] = [0, 1].map(|i| self.b.glsl(ty, GLSL_U_MIN, &[counts[i], limits[i]]));
+            let none = self.b.emit_res(OP_I_EQUAL, bool_ty, &[v, zero]);
+            counts = [v, self.b.select(ty, none, zero, p)];
+        }
         self.fill_exec();
         self.b.emit(OP_SET_MESH_OUTPUTS_EXT, &counts);
         self.mesh_outputs_set = true;
@@ -5186,9 +5411,21 @@ impl<'a> LoweringCtx<'a> {
                 let exec = self.exec_active();
                 emit = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[exec, emit]);
             }
+            let mut culled = self.b.const_bool(false);
+            if let (Some(_), Some(Counts::Sent(_))) = (counts, plan.counts) {
+                // Only the exact proof says that the program's lane register is the invocation's index. The outputs go by
+                // the index, so it stays inside the counts, and a primitive the program leaves out is culled.
+                let asked = self.read_op_u32(&guard.lane);
+                let asks = self.b.emit_res(OP_S_GREATER_THAN, bool_ty, &[count, asked]);
+                if i == 0 {
+                    emit = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[emit, asks]);
+                } else {
+                    culled = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[asks]);
+                }
+            }
             self.lower_all_lanes_where(emit, |ctx| {
-                if let (1, Some([vertices, _]), Some(Counts::Exact(indices))) = (i, counts, plan.counts) {
-                    ctx.emit_ngg_triangle(vertices, lane, indices);
+                if let (1, Some([vertices, _]), Some(Counts::Exact(indices) | Counts::Sent(indices))) = (i, counts, plan.counts) {
+                    ctx.emit_ngg_triangle(vertices, lane, indices, culled);
                 } else {
                     for inst in guard.body {
                         ctx.lower_inst(inst)?;
@@ -5309,8 +5546,10 @@ impl<'a> LoweringCtx<'a> {
             };
             let index = self.b.access_chain(elem_ptr, indices, &[at]);
             self.b.store(index, zero);
-            let culled = self.b.access_chain(bool_ptr, cull, &[at]);
-            self.b.store(culled, yes);
+            if !self.cull_by_area() {
+                let culled = self.b.access_chain(bool_ptr, cull, &[at]);
+                self.b.store(culled, yes);
+            }
             base += lanes;
         }
     }
@@ -7147,6 +7386,9 @@ impl<'a> LoweringCtx<'a> {
         })?;
         let _tally = super::op_tally::op(name);
         let fields = inst.fields(self.wave64);
+        if self.waiting_formats_must_close(name, &fields) {
+            self.close_waiting_formats();
+        }
         if !self.fused_group.is_empty() && self.fused_group_must_close(name, &fields) {
             self.close_fused_group();
         }
@@ -7686,8 +7928,10 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(i_body);
         let p_idx = self.b.access_chain(elem_ptr, indices, &[cur_i]);
         self.b.store(p_idx, zero_elem);
-        let p_cull = self.b.access_chain(bool_ptr, cull, &[cur_i]);
-        self.b.store(p_cull, yes);
+        if !self.cull_by_area() {
+            let p_cull = self.b.access_chain(bool_ptr, cull, &[cur_i]);
+            self.b.store(p_cull, yes);
+        }
         self.b.branch(i_cont);
         self.b.label(i_cont);
         let next_i = self.b.emit_res(OP_I_ADD, u32_ty, &[cur_i, step_t]);
@@ -7888,6 +8132,13 @@ impl<'a> LoweringCtx<'a> {
                 };
                 raw[2 * half] = pair[0];
                 raw[2 * half + 1] = pair[1];
+            }
+        } else if nibble == 3 {
+            if let Some(op) = src[0] {
+                raw[0] = self.read_op_u32(&op);
+            }
+            if let Some(op) = src[1] {
+                raw[3] = self.read_op_u32(&op);
             }
         } else {
             for (c, s) in src.iter().enumerate() {
@@ -8208,6 +8459,19 @@ impl<'a> LoweringCtx<'a> {
                     let i1 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s1, mask9]);
                     let s2 = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[prim_word, c20]);
                     let i2 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[s2, mask9]);
+                    let dropped = |ctx: &mut Self| {
+                        let c31 = ctx.b.const_u32(31);
+                        let cull_bit = ctx.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[prim_word, c31]);
+                        let c0 = ctx.b.const_u32(0);
+                        ctx.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cull_bit, c0])
+                    };
+                    let [i0, i1, i2] = if self.cull_by_area() {
+                        let is_culled = dropped(self);
+                        let zero = self.b.const_u32(0);
+                        [i0, i1, i2].map(|index| self.b.select(u32_ty, is_culled, zero, index))
+                    } else {
+                        [i0, i1, i2]
+                    };
                     let idx = self.mesh_lane(max_p);
                     let (indices, cull) = self.mesh_prim_vars();
                     let elem = self.mesh_prim_index_type();
@@ -8218,15 +8482,16 @@ impl<'a> LoweringCtx<'a> {
                     };
                     let elem_ptr = self.b.ty_ptr(SC_OUTPUT, elem);
                     let at = self.b.access_chain(elem_ptr, indices, &[idx]);
-                    let c31 = self.b.const_u32(31);
-                    let cull_bit = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[prim_word, c31]);
-                    let c0 = self.b.const_u32(0);
-                    let is_culled = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cull_bit, c0]);
-                    let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
-                    let cull_at = self.b.access_chain(bool_ptr, cull, &[idx]);
+                    let flag = (!self.cull_by_area()).then(|| {
+                        let is_culled = dropped(self);
+                        let bool_ptr = self.b.ty_ptr(SC_OUTPUT, bool_ty);
+                        (self.b.access_chain(bool_ptr, cull, &[idx]), is_culled)
+                    });
                     self.emit_guarded(|ctx| {
                         ctx.b.store(at, value);
-                        ctx.b.store(cull_at, is_culled);
+                        if let Some((cull_at, is_culled)) = flag {
+                            ctx.b.store(cull_at, is_culled);
+                        }
                         ctx.store_mesh_draw(idx);
                     });
                 }

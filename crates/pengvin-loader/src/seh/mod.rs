@@ -69,17 +69,17 @@ pub(crate) const CONTEXT_FULL_SEGMENTS: u32 = 0x0010_000F;
 pub const RAX: usize = 0;
 pub const RCX: usize = 1;
 pub const RDX: usize = 2;
-pub(crate) const RBX: usize = 3;
+pub const RBX: usize = 3;
 pub const RSP: usize = 4;
 pub(crate) const RBP: usize = 5;
-pub(crate) const RSI: usize = 6;
+pub const RSI: usize = 6;
 pub(crate) const RDI: usize = 7;
 pub const R8: usize = 8;
 pub const R9: usize = 9;
 pub(crate) const R12: usize = 12;
-pub(crate) const R13: usize = 13;
-pub(crate) const R14: usize = 14;
-pub(crate) const R15: usize = 15;
+pub const R13: usize = 13;
+pub const R14: usize = 14;
+pub const R15: usize = 15;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

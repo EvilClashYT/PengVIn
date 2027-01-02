@@ -1,4 +1,5 @@
 pub(crate) mod cli;
+pub(crate) mod track;
 pub(crate) mod export;
 pub(crate) mod matrix;
 pub(crate) mod provenance;
@@ -6,6 +7,7 @@ pub(crate) mod round;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;
+use pengvin_core::measurement::rush_hour::Failure;
 pub(crate) mod stats;
 pub(crate) mod tuning;
 
@@ -97,7 +99,27 @@ pub enum EventKind {
         generated_count: Option<u64>,
     },
     CameraRetaken,
-    RouteAborted,
+    RouteAborted {
+        /// The step of Rush hour that went wrong by itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
+    },
+    /// A VIrage track's `scenario.jsonl` event.
+    Scenario {
+        scenario: pengvin_core::virage::ScenarioEvent,
+    },
+    /// A row of its camera telemetry.
+    CameraSample {
+        camera: pengvin_core::virage::CameraRow,
+    },
+    /// The title process, once a second of a track's run.
+    Process {
+        cpu_percent: f64,
+        handles: u64,
+        threads: u64,
+        working_set_bytes: Option<u64>,
+        private_bytes: Option<u64>,
+    },
     RunEnded {
         outcome: RunOutcome,
     },
@@ -250,6 +272,47 @@ pub struct Evidence {
     pub provenance: Provenance,
     pub launch_snapshot: Option<provenance::LaunchSnapshot>,
     pub events: Vec<Event>,
+    /// The VIrage track that was flown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackRun>,
+}
+
+/// What the host knows about a VIrage track's run besides the title's events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackRun {
+    pub passes: Vec<pengvin_core::virage::Pass>,
+    pub max_background_cpu_percent: f64,
+    pub max_background_gpu_percent: f64,
+    /// VIrage's digest of what `--title-settings` took.
+    pub title_settings_sha256: Option<String>,
+    /// Background load, before and during the run.
+    pub load: Vec<LoadSample>,
+    /// `failure.code` when the host ended the run.
+    pub host_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadSample {
+    /// The host's monotonic clock, as the events' `at_ns`.
+    pub at_ns: u64,
+    pub phase: LoadPhase,
+    pub overloaded: bool,
+    pub background_cpu_percent: f64,
+    pub background_gpu_busiest_engine_percent: f64,
+    pub invalid_gpu_counters: u32,
+    /// Process names stay in the run's `load.jsonl`: the report carries none.
+    #[serde(skip)]
+    pub top_cpu: Vec<(String, f64)>,
+    #[serde(skip)]
+    pub top_gpu: Vec<(String, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadPhase {
+    Preflight,
+    Startup,
+    Capture,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

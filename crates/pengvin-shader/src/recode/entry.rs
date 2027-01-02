@@ -170,27 +170,64 @@ fn part_groups(program: &mut Program<'_>, system: &[(Source, u16)]) -> Result<()
     Ok(())
 }
 
-fn moved(x: &Inst, mut held: Vec<Option<u16>>) -> Vec<Option<u16>> {
+#[derive(Clone, PartialEq)]
+struct MaskHeld {
+    scalars: Vec<Option<u16>>,
+    lanes: BTreeMap<(u16, u32), u16>,
+}
+
+fn moved(x: &Inst, mut held: MaskHeld) -> MaskHeld {
     let copies = x.is(Format::Sop1, 3) || x.is(Format::Sop1, 4) || x.named("s_mov_b32") || x.named("s_mov_b64");
-    let from: Vec<Option<u16>> = x.args.first().filter(|_| copies).map_or(vec![], |a| a.sgprs().map(|r| held[usize::from(r)]).collect());
+    let lane = |i: usize| x.args.get(i).and_then(Arg::constant);
+    let from: Vec<Option<u16>> = if copies {
+        x.args.first().map_or(vec![], |a| a.sgprs().map(|r| held.scalars[usize::from(r)]).collect())
+    } else if x.is(Format::Vop3, READ_LANE) {
+        let found = x.args.first().and_then(Arg::vgpr).zip(lane(1)).and_then(|k| held.lanes.get(&k).copied());
+        vec![found]
+    } else {
+        vec![]
+    };
+    let kept = if x.is(Format::Vop3, WRITE_LANE) {
+        x.args.first().and_then(Arg::sgpr).and_then(|r| held.scalars[usize::from(r)])
+    } else {
+        None
+    };
     for d in &x.defs {
+        for r in d.vgprs() {
+            if x.is(Format::Vop3, WRITE_LANE)
+                && let Some(at) = lane(1)
+            {
+                held.lanes.remove(&(r, at));
+                if let Some(orig) = kept {
+                    held.lanes.insert((r, at), orig);
+                }
+            } else {
+                held.lanes.retain(|&(v, _), _| v != r);
+            }
+        }
         for (j, r) in d.sgprs().enumerate() {
-            held[usize::from(r)] = from.get(j).copied().flatten();
+            held.scalars[usize::from(r)] = from.get(j).copied().flatten();
         }
     }
     held
 }
 
 fn primitive_mask(program: &Program<'_>) -> Result<u16, Refused> {
-    let start: Vec<Option<u16>> = (0..V0).map(|r| (r < M0).then_some(r)).collect();
-    let both = |a: Vec<Option<u16>>, b: Vec<Option<u16>>| a.into_iter().zip(b).map(|(a, b)| if a == b { a } else { None }).collect();
+    let start = MaskHeld {
+        scalars: (0..V0).map(|r| (r < M0).then_some(r)).collect(),
+        lanes: BTreeMap::new(),
+    };
+    let both = |a: MaskHeld, b: MaskHeld| MaskHeld {
+        scalars: a.scalars.into_iter().zip(b.scalars).map(|(a, b)| if a == b { a } else { None }).collect(),
+        lanes: a.lanes.into_iter().filter(|(k, v)| b.lanes.get(k) == Some(v)).collect(),
+    };
     let entries = interpolation::forward(&program.blocks, start, moved, both);
     let mut found = None;
     for (b, held) in program.blocks.iter().zip(entries) {
         let Some(mut held) = held else { continue };
         for x in &b.insts {
             if interpolation::wanted(x).is_some() {
-                let from = held[usize::from(M0)];
+                let from = held.scalars[usize::from(M0)];
                 if from.is_none() || found.is_some() && from != found {
                     return refuse(x.at, "an attribute read through an unknown place");
                 }
@@ -252,47 +289,61 @@ fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
         return Err(Refused::Stage("a mesh the console does not launch as primitives"));
     }
     program.vgprs = program.vgprs.max(GROUP_VERTEX + 4);
-    if program.card == Card::Rdna2 {
-        if options.mesh_rows {
-            return Err(Refused::Stage("several meshes in one draw on this card"));
-        }
-        program.user_words(FIRST_USER, &[]);
-        program.input(Source::MergedWave, 0, s(MESH_INFO, 1));
-        program.input(Source::VertexIndex, 0, v(GROUP_VERTEX, 1));
-        let first = group_index_everywhere(program)?;
-        program.blocks[0].insts.splice(0..0, first);
-        return Ok(());
-    }
     if options.mesh_table {
         return table::mesh(program);
     }
-    let wave = program.early(1)?;
-    let group = program.early(4)?;
-    program.input(Source::WaveId, 0, s(wave, 1));
-    let sources = [Source::GroupX, Source::GroupY, Source::GroupZ, Source::GroupsX, Source::GroupsY];
-    let [x, y, z, nx, ny] = [group, group + 1, group + 2, group + 3, program.early(1)?];
-    for (source, r) in sources.into_iter().zip([x, y, z, nx, ny]) {
-        program.input(source, 0, s(r, 1));
+    let rdna2 = program.card == Card::Rdna2;
+    if rdna2 && !options.mesh_rows {
+        program.user_words(FIRST_USER, &[]);
+        let (first, _, _) = rdna2_group_index(program, true)?;
+        program.blocks[0].insts.splice(0..0, first);
+        return Ok(());
     }
     let product = |d: u16, a: u16, b: Arg| Inst::new(Format::Sop2, Code::Console(MUL), &[s(d, 1)], &[s(a, 1), b]);
-    let mut insts = vec![
-        product(z, z, s(ny, 1)),
-        two(ADD, y, s(y, 1), s(z, 1)),
-        product(y, y, s(nx, 1)),
-        two(ADD, x, s(x, 1), s(y, 1)),
-    ];
-    let info = two(LSHL, MESH_INFO, s(wave, 1), k(24));
     if !options.mesh_rows {
+        let wave = program.early(1)?;
+        let group = program.early(4)?;
+        program.input(Source::WaveId, 0, s(wave, 1));
+        let sources = [Source::GroupX, Source::GroupY, Source::GroupZ, Source::GroupsX, Source::GroupsY];
+        let [x, y, z, nx, ny] = [group, group + 1, group + 2, group + 3, program.early(1)?];
+        for (source, r) in sources.into_iter().zip([x, y, z, nx, ny]) {
+            program.input(source, 0, s(r, 1));
+        }
         program.user_words(FIRST_USER, &[]);
-        insts.push(product(x, x, k(options.ngg_es_verts)));
-        insts.push(info);
-        insts.push(mov(v(GROUP_VERTEX, 1), s(x, 1)));
+        let insts = vec![
+            product(z, z, s(ny, 1)),
+            two(ADD, y, s(y, 1), s(z, 1)),
+            product(y, y, s(nx, 1)),
+            two(ADD, x, s(x, 1), s(y, 1)),
+            product(x, x, k(options.ngg_es_verts)),
+            two(LSHL, MESH_INFO, s(wave, 1), k(24)),
+            mov(v(GROUP_VERTEX, 1), s(x, 1)),
+        ];
         program.blocks[0].insts.splice(0..0, insts);
         return Ok(());
     }
     let live = program.starts_live();
     let rows: Vec<u16> = MESH_ROW_WORDS.map(|w| FIRST_USER + w as u16).filter(|&r| live.has(r)).collect();
     program.user_words(FIRST_USER, &rows);
+    let (mut insts, x, wave) = if rdna2 {
+        rdna2_group_index(program, false)?
+    } else {
+        let wave = program.early(1)?;
+        let group = program.early(4)?;
+        program.input(Source::WaveId, 0, s(wave, 1));
+        let sources = [Source::GroupX, Source::GroupY, Source::GroupZ, Source::GroupsX, Source::GroupsY];
+        let [x, y, z, nx, ny] = [group, group + 1, group + 2, group + 3, program.early(1)?];
+        for (source, r) in sources.into_iter().zip([x, y, z, nx, ny]) {
+            program.input(source, 0, s(r, 1));
+        }
+        let insts = vec![
+            product(z, z, s(ny, 1)),
+            two(ADD, y, s(y, 1), s(z, 1)),
+            product(y, y, s(nx, 1)),
+            two(ADD, x, s(x, 1), s(y, 1)),
+        ];
+        (insts, x, wave)
+    };
     let push = program.early(2)?;
     let list = program.early(2)?;
     let ends = program.early(8)?;
@@ -321,7 +372,9 @@ fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
         let word = r - FIRST_USER - MESH_ROW_WORDS.start as u16 + ROW_LEAD;
         choose.push(mov(s(r, 1), s(ends + word, 1)));
     }
-    choose.push(info);
+    if !rdna2 {
+        choose.push(two(LSHL, MESH_INFO, s(wave, 1), k(24)));
+    }
     choose.push(mov(v(GROUP_VERTEX, 1), s(x, 1)));
     let first = vec![
         block(insts, vec![1, 4]),
@@ -335,14 +388,17 @@ fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     Ok(())
 }
 
-fn group_index_everywhere(program: &mut Program<'_>) -> Result<Vec<Inst>, Refused> {
+pub(super) fn rdna2_group_index(program: &mut Program<'_>, scale_by_verts: bool) -> Result<(Vec<Inst>, u16, u16), Refused> {
     let options = program.options;
+    program.input(Source::MergedWave, 0, s(MESH_INFO, 1));
+    program.input(Source::VertexIndex, 0, v(GROUP_VERTEX, 1));
     let [exec, index] = [program.exec(), v(GROUP_VERTEX, 1)];
     let lanes = program.lanes();
     let constant = |value: u64| Arg::Value(value, 4 * lanes);
     let all = constant(if program.wave64() { u64::MAX } else { u32::MAX.into() });
     let saved = s(program.early(lanes.into())?, lanes);
-    let temporary = program.early(1)?;
+    let x = program.early(1)?;
+    let wave = program.early(1)?;
     let mut insts = vec![mov(saved, exec), mov(exec, all)];
     let threads = options.workgroup_size.iter().product::<u32>().max(options.mesh_max_vertices).max(options.mesh_max_primitives);
     if threads > 32 * u32::from(lanes) {
@@ -352,25 +408,31 @@ fn group_index_everywhere(program: &mut Program<'_>) -> Result<Vec<Inst>, Refuse
         let first_lane = if program.wave64() { SELECT64 } else { SELECT };
         insts.extend([
             mov(zero, k(0)),
-            two(BFE, temporary, s(MESH_INFO, 1), k(WAVE)),
+            two(BFE, wave, s(MESH_INFO, 1), k(WAVE)),
             Inst::new(Format::Sop2, Code::Console(first_lane), &[exec], &[constant(0), constant(1), SCC_BIT]),
             Inst::card(Format::Ds, "ds_write_b32", &[], &[zero, index]).with([at, 0, 0]),
             Inst::card(Format::Barrier, "barrier", &[], &[]),
             mov(exec, all),
             Inst::card(Format::Ds, "ds_read_b32", &[index], &[zero]).with([at, 0, 0]),
         ]);
+        if !scale_by_verts {
+            insts.push(Inst::vop3("v_readfirstlane_b32", &[s(x, 1)], &[index]));
+        }
     } else {
-        insts.push(Inst::vop3("v_readfirstlane_b32", &[s(temporary, 1)], &[index]));
-        insts.push(mov(index, s(temporary, 1)));
+        insts.push(two(BFE, wave, s(MESH_INFO, 1), k(WAVE)));
+        insts.push(Inst::vop3("v_readfirstlane_b32", &[s(x, 1)], &[index]));
+        if scale_by_verts {
+            insts.push(mov(index, s(x, 1)));
+        }
     }
-    if options.ngg_es_verts > 1 {
+    if scale_by_verts && options.ngg_es_verts > 1 {
         let place = [index, k(options.ngg_es_verts)];
         let scale = Inst::new(Format::Vop3, Code::Console(0x169), &place[..1], &place);
         insts.push(Inst { e64: true, ..scale });
     }
     insts.push(mov(exec, saved));
     program.note("group index given to every lane");
-    Ok(insts)
+    Ok((insts, x, wave))
 }
 
 pub(crate) fn lanes_below(program: &Program<'_>, count: u16) -> Vec<Inst> {

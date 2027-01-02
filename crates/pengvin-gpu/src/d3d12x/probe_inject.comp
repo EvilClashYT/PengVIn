@@ -1,0 +1,390 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+
+layout(push_constant, std430) uniform Root {
+    uint sgpr[64];
+} root;
+
+#include "buffer_format.glsl"
+#include "indexed_rows.glsl"
+#include "turns.glsl"
+#include "probe_buffers.glsl"
+
+layout(constant_id = 0) const uint TRILINEAR_CLAMP = 0u;
+layout(constant_id = 1) const uint LINEAR_CLAMP = 0u;
+layout(constant_id = 2) const uint SHADOW = 0u;
+
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 1) uniform samplerShadow comparers[];
+layout(set = 0, binding = 3) uniform texture2D planes[];
+layout(set = 0, binding = 30) uniform writeonly image2D targets[];
+layout(set = 0, binding = 37) uniform writeonly uimage2D targetsU[];
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Camera {
+    layout(offset = 0x10) vec4 rayA;
+    layout(offset = 0x20) vec4 rayB;
+    layout(offset = 0x30) float rayC;
+    layout(offset = 0x48) float rows;
+    layout(offset = 0x4c) float texelX;
+    layout(offset = 0x50) float texelY;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Eye {
+    layout(offset = 0x54) float moved;
+    layout(offset = 0xc0) vec4 position;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Mode {
+    layout(offset = 0x2c) uint packed_;
+    layout(offset = 0x1dc) float forward;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lights {
+    layout(offset = 0xec) float sunX;
+    layout(offset = 0xf0) vec2 sunYZ;
+    layout(offset = 0x244) float far;
+    layout(offset = 0x248) float dark;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Grid {
+    layout(offset = 0x408) uvec2 size;
+    layout(offset = 0x410) vec4 center[5];
+    layout(offset = 0x46c) float tall;
+    layout(offset = 0x4b0) vec4 fit[5];
+    layout(offset = 0x50c) float fitTall;
+    layout(offset = 0x550) vec2 texel;
+    layout(offset = 0x588) uvec2 limit;
+    layout(offset = 0x590) uint limitZ;
+    layout(offset = 0x72c) uint count;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Scalar {
+    float v;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Frame {
+    layout(offset = 0x340) vec4 map;
+    layout(offset = 0x52c) uint nearCascade;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Air {
+    layout(offset = 0x760) float cloud;
+    layout(offset = 0xacc) float reach;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Bias {
+    layout(offset = 0x110) vec4 v;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sun {
+    layout(offset = 0x00) vec4 axis0;
+    layout(offset = 0x10) vec4 axis1;
+    layout(offset = 0x20) vec4 axis2;
+    layout(offset = 0x3c) uint shadowed;
+    layout(offset = 0x48) float border;
+    layout(offset = 0x90) vec4 scale[4];
+    layout(offset = 0xd0) vec4 shift[4];
+    layout(offset = 0x110) vec4 biasLow;
+    layout(offset = 0x120) vec4 biasHigh;
+    layout(offset = 0x130) vec4 biasMost;
+    layout(offset = 0x150) float biasUnit;
+    layout(offset = 0x210) vec4 cover0;
+    layout(offset = 0x220) vec4 cover1;
+    layout(offset = 0x230) vec4 cover2;
+};
+const float NATS = uintBitsToFloat(0xbfb8aa3bu);
+const float NOWHERE = -1000.0;
+
+shared uint hits;
+shared uint count;
+shared uint sunlit;
+shared uint covered;
+shared uint deepest;
+shared vec4 rays[128];
+shared vec4 lights[128];
+
+float groundUnder(vec3 at, uint scene, uint pass, vec3 normal) {
+    Grid grid = Grid(bufferAt(tableRow(scene, 0x380u), 0x730u) & ~15ul);
+    // The buffer has room for 5 levels.
+    uint last = clamp(grid.count, 1u, 5u) - 1u;
+    uint level = 0u;
+    vec3 q;
+    float most;
+    for (;; ++level) {
+        vec4 fit = grid.fit[level];
+        q = vec3(fma(vec2(fit.w), at.xy, fit.xy), fma(Scalar(uint64_t(grid) + 0x50cul + 16ul * level).v, at.z, fit.z));
+        most = nmax3(abs(q.x), abs(q.z), abs(q.y));
+        if (!(1.0 < most) || level >= last) break;
+    }
+    if (level == last && !(1.0 > most)) return NOWHERE;
+    uvec2 size = grid.size;
+    vec3 sizes = vec3(vec2(size.xx), float(size.y));
+    vec3 cellAt = floor(fma(sizes, fma(vec3(0.5), q, vec3(0.5)), vec3(-0.5)));
+    ivec3 base = ivec3(toInt(cellAt.x), toInt(cellAt.y), toInt(cellAt.z));
+    uvec3 limit = uvec3(grid.limit, grid.limitZ);
+    vec4 center = grid.center[level];
+    float tall = Scalar(uint64_t(grid) + 0x46cul + 16ul * level).v;
+    vec3 inverse = 1.0 / sizes;
+    float side = float(limit.x);
+    uvec4 cells = tableRow(scene, 0x640u);
+    float best = 0.0;
+    uint found = 0xffffffffu;
+    [[dont_unroll]] for (int i = 0; i < 8; ++i) {
+        ivec3 cell = base + ivec3(i >> 2, (i >> 1) & 1, i & 1);
+        if ((cell.x | cell.y | cell.z) < 0) continue;
+        if (cell.z >= int(limit.z) || max(cell.x, cell.y) >= int(limit.y)) continue;
+        uint record = typed(cells, size.y * uint(cell.y) + uint(cell.z) + uint(cell.x) * size.y * size.x + size.x * level * size.x * size.y);
+        if (record == 0xffffffffu || (record & 0x20000000u) != 0u) continue;
+        vec3 place = fma(2.0 * (vec3(cell) + 0.5), inverse, vec3(-1.0));
+        vec3 d = fma(vec3(center.ww, tall), place, center.xyz) - at;
+        float far = fma(d.z, d.z, fma(d.x, d.x, d.y * d.y));
+        vec3 n = d * inversesqrt(far);
+        float small = nmin(abs(n.x), abs(n.y)) * (1.0 / (nmax(abs(n.x), abs(n.y)) + uintBitsToFloat(0x1f800000u)));
+        float a = fma(uintBitsToFloat(0xbccdf082u), small, uintBitsToFloat(0x3d2ba368u));
+        a = fma(a, small, uintBitsToFloat(0x3db4962eu));
+        a = fma(a, small, uintBitsToFloat(0xbe7d450eu));
+        a = fma(a, small, uintBitsToFloat(0x3bc9c25au));
+        a = fma(a, small, uintBitsToFloat(0x3f22dfbeu));
+        a = abs(n.x) < abs(n.y) ? fma(-a, small, uintBitsToFloat(0x3f7fffbcu)) : fma(a, small, uintBitsToFloat(0x36887c4bu));
+        float ring = sqrt(1.0 - abs(n.z));
+        a *= ring;
+        bool over = 0.0 < n.z;
+        vec2 fold = over ? vec2(1.0 - a, 1.0 - (ring - a)) : vec2(ring - a, a);
+        fold = uintBitsToFloat(floatBitsToUint(fold) ^ (~floatBitsToUint(n.xy) & 0x80000000u));
+        fold = side * fma(vec2(0.5), fold, vec2(0.5));
+        uint tile = record & 0x1ffffu;
+        vec2 corner = vec2(uvec2((limit.x + 2u) * (record & 0x7fu) + 1u, (limit.x + 2u) * (tile >> 7) + 1u));
+        vec4 four = textureGather(sampler2D(planes[sampledSlot(scene, 0x720u)], samplers[TRILINEAR_CLAMP]), grid.texel * (corner + fold));
+        vec4 clear = mix(vec4(0.0), vec4(1.0), greaterThanEqual(vec4(nmax(four.x, 0.0), nmax(four.y, 0.0), nmax(four.z, 0.0), nmax(four.w, 0.0)), vec4(sqrt(far))));
+        vec2 part = fract(fold - 0.5);
+        float low = fma(clear.z - clear.w, part.x, clear.w);
+        float share = nmax(0.0, fma(fma(part.x, clear.y - clear.x, clear.x) - low, part.y, low));
+        share *= nmax(0.0, fma(n.x, normal.x, fma(n.y, normal.y, n.z * normal.z)));
+        uint owner = int(record) < 0 ? 0x1ffdu : bitfieldExtract(record, 17, 12);
+        if (owner != 0u && owner != 0x1ffdu) share = 0.0;
+        if (uintBitsToFloat(0x3e4ccccdu) > share) share *= uintBitsToFloat(0x41c7ffffu) * share * share;
+        if (best < share) {
+            best = share;
+            found = tile;
+        }
+    }
+    return found == 0xffffffffu ? NOWHERE : unpackHalf2x16(typed(tableRow(pass, 0x40u), found)).x;
+}
+
+void main() {
+    uint scene = root.sgpr[4];
+    uint pass = root.sgpr[5];
+    uint group = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    Probe probe = probeOf(tableRow(pass, 0x120u), group);
+    float depth = probe.depth;
+    if (!(depth >= 0.0)) return;
+    uint at = probe.at;
+    uint packed_ = probe.normal;
+    Camera camera = Camera(bufferAt(tableRow(pass, 0x100u), 0x54u) & ~15ul);
+    vec2 texel = vec2(camera.texelX, camera.texelY);
+    vec2 ndc = 2.0 * (texel * (vec2(at & 0x1fffu, bitfieldExtract(at, 13, 13)) + 0.5));
+    ndc = vec2(ndc.x - 1.0, 1.0 - ndc.y);
+    vec4 ra = camera.rayA, rb = camera.rayB;
+    vec3 place = depth * fma(vec3(ra.x, ra.w, rb.z), vec3(ndc.x), fma(vec3(ra.y, rb.x, rb.w), vec3(ndc.y), vec3(ra.z, rb.y, camera.rayC)));
+    vec3 normal = fma(vec3(packed_ & 0xffu, bitfieldExtract(packed_, 8, 8), bitfieldExtract(packed_, 16, 8)), vec3(uintBitsToFloat(0x3c008081u)), vec3(-1.0));
+    normal *= inversesqrt(fma(normal.x, normal.x, fma(normal.z, normal.z, normal.y * normal.y)));
+    bool guided = (at & 0x4000000u) != 0u;
+
+    if (lane == 0u) {
+        hits = typed(tableRow(pass, 0xc0u), group);
+        count = 0u;
+        sunlit = 0u;
+        covered = 0u;
+        deepest = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uvec4 codes = tableRow(scene, 0xe0u);
+    uvec4 radiances = tableRow(pass, 0x80u);
+    uvec4 distances = tableRow(pass, 0xa0u);
+    uint held = 0u;
+    [[unroll]] for (uint i = lane; i < 128u; i += 64u) {
+        uint code = typed(codes, group * 128u + i);
+        if (int(code) < 0) continue;
+        uint id = group * 128u + i;
+        uint radiance = typed(radiances, id);
+        float far = typedFloat(distances, id);
+        vec3 ray = unfold(fma(uintBitsToFloat(0x39800400u), float(code & 0x1fffu), -1.0),
+            fma(uintBitsToFloat(0x39800400u), float(bitfieldExtract(code, 13, 13)), -1.0));
+        vec3 light = vec3(radiance & 0x1ffu, bitfieldExtract(radiance, 9, 9), bitfieldExtract(radiance, 18, 9))
+            * uintBitsToFloat(((radiance >> 27) + 103u) << 23);
+        if (guided && 0x77u < i) light *= nsat(10.0 * (far + uintBitsToFloat(0xbdcccccdu)));
+        rays[i] = vec4(ray, 0.0);
+        lights[i] = vec4(shortened(light.x), shortened(light.y), shortened(light.z), shortened(far));
+        ++held;
+        if (i >= 32u) continue;
+
+        uvec4 surfaces = tableRow(pass, 0x60u);
+        uint surface = typed(surfaces, 3u * id + 2u);
+        uint part = typed(surfaces, 3u * id + 1u);
+        float ground = NOWHERE;
+        bool own = (at & 0x8000000u) != 0u;
+        if (int(surface) < 0 && (part & 0x3ffu) != 0x3ffu) {
+            uint model = raw(tableRow(pass, (surface & 0x20000000u) != 0u ? 0x20u : 0xe0u), ((part >> 17) << 6) + 52u);
+            uint row = ((model + (part & 0x3ffu)) & 0x3fffu) * 0x74u;
+            uvec4 kinds = tableRow(scene, 0x260u);
+            uint kind = raw(kinds, row);
+            uint mark = packed_ >> 24;
+            bool foliage = (kind & 7u) == 2u;
+            if (((kind & 3u) == 1u || foliage) && !((mark & 3u) == 1u || (mark & 7u) == 2u)) {
+                uint moving = raw(kinds, row + 88u);
+                vec3 hit = fma(vec3(far), ray, place);
+                float shown = 2.0 * sqrt(square(hit));
+                float unit = uintBitsToFloat(((moving >> 27) + 103u) << 23);
+                vec3 motion = unit * vec3(moving & 0x1feu, (moving >> 9) & 0x1feu, (moving >> 18) & 0x1feu);
+                float pixels = nsat(texel.x * (camera.rows * (Eye(bufferAt(tableRow(pass, 0x220u), 0x58u) & ~15ul).moved * (32.0 * sqrt(square(motion)))) * (1.0 / shown)));
+                float near = nsat((foliage ? -1.0 : -2.0) * (far + (foliage ? -2.0 : -1.0)));
+                float share = near * pixels;
+                if (0.0 < share) atomicAdd(hits, uint(255.0 * share));
+            }
+            if (!own) {
+                uint terrain = typed(surfaces, 3u * id) >> 27;
+                if (terrain != 31u) ground = unpackHalf2x16(raw(tableRow(scene, 0x2a0u), terrain << 2)).x;
+            }
+        } else if (!own && 0.0 > ray.z) {
+            ground = groundUnder(place, scene, pass, normal);
+        }
+
+        if (!own && (ground == NOWHERE || !(0.0 > ray.z))) continue;
+        vec3 seat = Eye(bufferAt(tableRow(pass, 0x220u), 0xccu) & ~15ul).position.xyz;
+        if (own) ground = place.z - seat.z;
+        float rise = nmax(0.0, place.z - ground - seat.z);
+        float travel = nmax(uintBitsToFloat(0x38d1b717u), 1.0 / abs(ray.z) * rise);
+        if (!(travel < far)) continue;
+
+        Lights sky = Lights(bufferAt(tableRow(scene, 0x380u), 0x24cu) & ~15ul);
+        Frame frame = Frame(bufferAt(tableRow(scene, 0x3e0u), 0x530u) & ~15ul);
+        Air air = Air(bufferAt(tableRow(scene, 0xf60u), 0xad0u) & ~15ul);
+        Sun sun = Sun(bufferAt(tableRow(pass, 0x200u), 0x23cu) & ~15ul);
+        float forward = Mode(bufferAt(tableRow(pass, 0x240u), 0x1e0u) & ~15ul).forward;
+        vec3 spot = fma(vec3(travel), ray, place);
+        float along_ = 2.0 * fma(sky.sunX, ray.x, fma(sky.sunYZ.x, ray.y, -(sky.sunYZ.y * ray.z)));
+        float base = fma(-forward, along_, fma(forward, forward, 1.0));
+
+        vec4 map = frame.map;
+        vec2 over = (spot.xy - map.yz - seat.xy) * (1.0 / (map.w - map.y));
+        float cloud = 0.0;
+        if (over == nsat(vec3(over, 0.0)).xy)
+            cloud = nsat(air.cloud * textureLod(sampler2D(planes[sampledSlot(scene, 0xba0u)], samplers[LINEAR_CLAMP]), over, 0.0).z);
+
+        vec4 c0 = sun.cover0, c1 = sun.cover1, c2 = sun.cover2;
+        vec3 cover = fma(vec3(c0.z, c1.z, c2.z), vec3(spot.z), fma(vec3(c0.y, c1.y, c2.y), vec3(spot.y), fma(vec3(c0.x, c1.x, c2.x), vec3(spot.x), vec3(c0.w, c1.w, c2.w))));
+        float edge = nmax(abs(fma(2.0, cover.x, -1.0)), abs(fma(2.0, cover.y, -1.0)));
+        vec3 veil = vec3(0.0);
+        float fade = 1.0;
+        if (!(1.0 < edge)) {
+            veil = textureLod(sampler2D(planes[sampledSlot(scene, 0xb20u)], samplers[LINEAR_CLAMP]), cover.xy, 1.0).xyz;
+            fade = nsat(10.0 * (edge + uintBitsToFloat(0xbf666666u)));
+        }
+        float open = nsat(sky.dark + exp2(NATS * nmin(veil.z, nmax(0.0, fma(veil.y, cover.z, -veil.x)))));
+        open = fma(sky.far - open, fade, open);
+        if (0.0 < open) {
+            float shade = 0.0;
+            if (sun.shadowed != 0u) {
+                vec4 x = sun.axis0, y = sun.axis1, z = sun.axis2;
+                vec3 p = fma(z.xyz, vec3(spot.z), fma(y.xyz, vec3(spot.y), x.xyz * spot.x));
+                float inside_ = 0.5 - sun.border;
+                vec3 q0 = fma(sun.scale[0].xyz, p, sun.shift[0].xyz);
+                vec3 q1 = fma(sun.scale[1].xyz, p, sun.shift[1].xyz);
+                vec3 q2 = fma(sun.scale[2].xyz, p, sun.shift[2].xyz);
+                vec3 q3 = fma(sun.scale[3].xyz, p, sun.shift[3].xyz);
+                bool in0 = nmax(abs(q0.x), abs(q0.y)) < inside_ && frame.nearCascade == 0x3f800000u;
+                bool in1 = nmax(abs(q1.x), abs(q1.y)) < inside_;
+                bool in2 = nmax(abs(q2.x), abs(q2.y)) < inside_;
+                uint index = in0 ? 0u : in1 ? 1u : in2 ? 2u : 3u;
+                vec3 q = in0 ? q0 : in1 ? q1 : in2 ? q2 : q3;
+                vec4 lows = sun.biasLow, highs = sun.biasHigh, mosts = sun.biasMost;
+                float low = lows[index];
+                float slope = nsat(1.0 + Bias(bufferAt(tableRow(pass, 0x0u), 0x11cu) & ~15ul).v.z) * (1.0 / sun.biasUnit);
+                float ahead = q.z - low - 0.5 * nmin(fma(slope, highs[index], low), mosts[index]);
+                shade = textureLod(sampler2DShadow(planes[sampledSlot(scene, 0x780u)], comparers[SHADOW]), vec3(0.5 + q.x, 0.25 * (float(index) + 0.5 + q.y), ahead), 0.0);
+            }
+            open *= shade;
+        }
+        uint cube = floatBitsToUint(base * base * base);
+        float phase = fma(-forward, forward, 1.0) * uintBitsToFloat(0x5f3759dfu - uint(int(cube) >> 1)) * cloud;
+        atomicAdd(sunlit, uint(255.0 * nmax(0.0, phase * open)));
+        atomicAdd(covered, uint(255.0 * cloud));
+        atomicMax(deepest, uint(255.0 * nmax(0.0, air.reach - rise)));
+    }
+    if (held != 0u) atomicAdd(count, held);
+    memoryBarrierShared();
+    barrier();
+
+    uint total = count;
+    vec4 result = vec4(0.0);
+    vec3 guide = vec3(0.0);
+    if (total != 0u) {
+        vec2 spot = fma(vec2(0.25), vec2(gl_LocalInvocationID.xy) + 0.5, vec2(-1.0));
+        vec3 local = unfold(0.5 * (spot.y + spot.x), 0.5 * (spot.x - spot.y));
+        float side = 0.0 <= normal.z ? 1.0 : -1.0;
+        float inverse = 1.0 / (side + normal.z);
+        float a = normal.y * inverse;
+        float b = a * normal.x;
+        vec3 want = vec3(
+            fma(local.z, normal.x, fma(local.y, b, local.x * fma(inverse * normal.x, side * normal.x, -1.0))),
+            fma(local.z, normal.y, fma(local.y, fma(a, normal.y, -side), local.x * (side * b))),
+            fma(local.z, normal.z, fma(local.y, normal.y, local.x * (side * normal.x))));
+        // A guided probe has its 8 extra rays at the end of the list.
+        uint kept = guided ? total - min(total, 8u) : total;
+        float best = 0.0;
+        uint found = 128u;
+        vec4 sum = vec4(0.0);
+        float weight = 0.0;
+        [[dont_unroll]] for (uint i = 0u; i < kept; ++i) {
+            float near = nsat(along(rays[i].xyz, want));
+            if (best < near) {
+                best = near;
+                found = i;
+            }
+            if (0.984375 < near) {
+                float share = nsat(64.0 * (near - 0.984375));
+                sum = fma(vec4(share), lights[i], sum);
+                weight += share;
+            }
+        }
+        if (0.0 < weight) result = sum * (1.0 / weight);
+        else if (found < 128u) result = lights[found];
+        if (lane == 0u && guided) {
+            float dim = uintBitsToFloat(0x3c23d70au) * texelFetch(planes[sampledSlot(scene, 0xa00u)], ivec2(0), 0).x;
+            float exposure = Scalar(bufferAt(tableRow(scene, 0x2e0u), 4u) & ~3ul).v;
+            vec3 tint = exposure * vec3(uintBitsToFloat(0x3e59999au), uintBitsToFloat(0x3f372474u), uintBitsToFloat(0x3d93a92au));
+            float all_ = 0.0;
+            [[dont_unroll]] for (uint i = 120u; i < 128u; ++i) {
+                vec3 light = lights[i].xyz;
+                float share = 1.0 / fma(dim, along(tint, light), 1.0);
+                guide = fma(vec3(share), light, guide);
+                all_ += share;
+            }
+            if (0.0 < all_) guide *= 1.0 / all_;
+        }
+    }
+
+    ivec2 pixel = ivec2(((group << 3) & 0x7f8u) + gl_LocalInvocationID.x, ((group >> 8) << 3) + gl_LocalInvocationID.y);
+    uint target;
+    if (Mode(bufferAt(tableRow(pass, 0x240u), 0x30u) & ~15ul).packed_ == 0u) {
+        target = storageSlot(pass, 0x1c0u);
+        if (target != 0u) imageStore(targets[target], pixel, vec4(result.xyz, 0.0));
+    } else {
+        target = storageSlot(pass, 0x1e0u);
+        if (target != 0u) imageStore(targetsU[target], pixel, uvec4(packed9(result.xyz)));
+    }
+    target = storageSlot(pass, 0x1a0u);
+    if (target != 0u) imageStore(targets[target], pixel, vec4(result.w, 0.0, 0.0, 0.0));
+    if (lane != 0u) return;
+    typedStore(tableRow(pass, 0x160u), group, uint(0.03125 * float(hits)));
+    typedStore(tableRow(pass, 0x180u), group, packed9(guide));
+    float reach = Air(bufferAt(tableRow(scene, 0xf60u), 0xad0u) & ~15ul).reach;
+    uint low = uint(63.0 * nsat(fma(-(uintBitsToFloat(0x3b808081u) * float(deepest)), 1.0 / reach, 1.0)));
+    uvec2 high = uvec2(31.0 * nsat(vec3(uintBitsToFloat(0x39008081u) * vec2(sunlit, covered), 0.0)).xy);
+    typedStore(tableRow(pass, 0x140u), group, high.x << 6 | low | high.y << 11);
+}

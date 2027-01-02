@@ -52,13 +52,13 @@ pub(super) fn clear(cmd: VkCommandBuffer, mask: &Mask, light: VkImageView, held:
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
     static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
     let pass = PASS
-        .get_or_init(|| Storage::new(ctx, SPV, "light in thin surfaces").map_err(|why| why.to_string()))
+        .get_or_init(|| Storage::new(ctx, SPV, "rough reflections of layered surfaces").map_err(|why| why.to_string()))
         .as_ref()
         .map_err(Clone::clone)?;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let format = mask.image.desc.dxgi_format;
-        tracing::info!(format, channel = mask.channel, skips = mask.skipped.is_some(), "ray regeneration: light in thin surfaces cleared by the title's mask");
+        tracing::info!(format, channel = mask.channel, skips = mask.skipped.is_some(), "ray regeneration: rough reflections of layered surfaces cleared by the title's mask");
     });
     let groups = [held.desc.width.div_ceil(GROUP), held.desc.height.div_ceil(GROUP), 1];
     sync::memory_barrier(cmd);

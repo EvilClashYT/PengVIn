@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
@@ -22,12 +23,40 @@ CREATE TABLE IF NOT EXISTS stages(
 CREATE INDEX IF NOT EXISTS stage_content ON stages(root,content);
 ";
 
+pub(super) fn current_id() -> Key {
+    generator(UNITS)
+}
+
 fn generator(units: &[u8]) -> Key {
     *blake3::keyed_hash(COMMON, units).as_bytes()
 }
 
 fn proof(id: &Key, paths: &[u8]) -> Key {
     *blake3::keyed_hash(id, paths).as_bytes()
+}
+
+fn encode_paths(paths: &[u8]) -> Cow<'_, [u8]> {
+    match zstd::bulk::compress(paths, 1) {
+        Ok(compressed) if compressed.len() < paths.len() => Cow::Owned(compressed),
+        _ => Cow::Borrowed(paths),
+    }
+}
+
+fn decode_paths<'a>(
+    stored: &'a [u8],
+    expected_len: usize,
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
+    scratch: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    if stored.len() == expected_len {
+        return Some(stored);
+    }
+    if stored.len() > expected_len {
+        return None;
+    }
+    scratch.resize(expected_len, 0);
+    let n = decompressor.decompress_to_buffer(stored, scratch).ok()?;
+    (n == expected_len).then_some(&scratch[..n])
 }
 
 fn seal(root: &str, input: &Key, signatures: &[u8], content: &Key) -> Key {
@@ -47,6 +76,8 @@ pub(super) fn compatible(db: &Connection) -> rusqlite::Result<HashSet<Key>> {
     let mut dictionaries = db.prepare("SELECT id,units FROM translators WHERE layout=?")?;
     let mut rows = dictionaries.query([COMMON])?;
     let mut traces = db.prepare("SELECT proof,paths FROM traces WHERE translator=?")?;
+    let mut decompressor = zstd::bulk::Decompressor::new().ok();
+    let mut scratch = Vec::new();
     while let Some(row) = rows.next()? {
         let id: Key = row.get(0)?;
         let bytes = row.get_ref(1)?.as_blob()?;
@@ -63,12 +94,20 @@ pub(super) fn compatible(db: &Connection) -> rusqlite::Result<HashSet<Key>> {
         let mut records = traces.query([id])?;
         while let Some(record) = records.next()? {
             let key: Key = record.get(0)?;
-            let paths = record.get_ref(1)?.as_blob()?;
-            if paths.len() == changed.len()
-                && paths
-                    .iter()
-                    .zip(&changed)
-                    .all(|(used, delta)| used & delta == 0)
+            let stored = record.get_ref(1)?.as_blob()?;
+            let paths = if stored.len() == changed.len() {
+                stored
+            } else if let Some(dec) = decompressor.as_mut()
+                && let Some(decoded) = decode_paths(stored, changed.len(), dec, &mut scratch)
+            {
+                decoded
+            } else {
+                continue;
+            };
+            if paths
+                .iter()
+                .zip(&changed)
+                .all(|(used, delta)| used & delta == 0)
                 && proof(&id, paths) == key
             {
                 compatible.insert(key);
@@ -224,12 +263,26 @@ impl Catalog {
             return None;
         }
         let receipts = &self.receipts;
+        let expected_len = UNITS.as_chunks::<32>().0.len().div_ceil(64) * 8;
         let traced = |db: &Connection, key: &Key| -> rusqlite::Result<bool> {
-            let paths: Option<Vec<u8>> = db
+            let stored: Option<Vec<u8>> = db
                 .prepare_cached("SELECT paths FROM traces WHERE translator=? AND proof=?")?
                 .query_row([receipts.id, *key], |row| row.get(0))
                 .optional()?;
-            Ok(paths.is_some_and(|paths| proof(&receipts.id, &paths) == *key))
+            let Some(stored) = stored else {
+                return Ok(false);
+            };
+            let mut scratch = Vec::new();
+            let valid = if stored.len() == expected_len {
+                proof(&receipts.id, &stored) == *key
+            } else if let Ok(mut dec) = zstd::bulk::Decompressor::new()
+                && let Some(decoded) = decode_paths(&stored, expected_len, &mut dec, &mut scratch)
+            {
+                proof(&receipts.id, decoded) == *key
+            } else {
+                false
+            };
+            Ok(valid)
         };
         let content = self.access(|db| {
             let mut found = db.prepare_cached("SELECT proof,content,seal FROM stages WHERE root=? AND input=?")?;
@@ -259,6 +312,7 @@ impl Catalog {
 
     fn write_trace(&self, key: &Key, paths: &[u8]) -> Option<usize> {
         let receipts = &self.receipts;
+        let stored = encode_paths(paths);
         self.access(|db| {
             if receipts.registered.get().is_none() {
                 db.execute(
@@ -268,7 +322,7 @@ impl Catalog {
                 let _ = receipts.registered.set(());
             }
             db.prepare_cached("INSERT OR REPLACE INTO traces VALUES (?,?,?)")?
-                .execute(params![key, receipts.id, paths])
+                .execute(params![key, receipts.id, stored.as_ref()])
         })
     }
 

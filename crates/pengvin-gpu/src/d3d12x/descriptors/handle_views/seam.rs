@@ -391,6 +391,18 @@ impl HandleViews {
         self.locked(handle).get(&handle).is_some_and(|e| e.shown.is_some())
     }
 
+    /// The texture `handle` shows, if `words` are still one of its views and it starts at level `first`.
+    #[cfg(feature = "frame-work")]
+    pub(crate) fn viewed(&self, handle: u64, words: &[u32; 8], first: u32) -> Option<Arc<HostTexture>> {
+        let handles = self.locked(handle);
+        let entry = handles.get(&handle)?;
+        if !entry.views.iter().any(|(_, v)| v.words.as_ref() == Some(words)) {
+            return None;
+        }
+        let (_, texture) = entry.shown.as_ref()?;
+        (texture.first() == first).then(|| texture.clone())
+    }
+
     pub(crate) fn unshown_with_views(&self, handle: u64) -> bool {
         self.locked(handle)
             .get(&handle)

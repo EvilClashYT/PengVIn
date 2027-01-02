@@ -422,7 +422,10 @@ impl<'a> LoweringCtx<'a> {
                 ImageDesc::Indexed(bound) => {
                     let sample = if is_ms { self.b.bitcast(u32_ty, sample) } else { zero_u };
                     let (data0, data1) = operands(self, zero_u);
-                    (u32_ty, self.indexed_atomic(&bound, coord_arr, sample, op_kind, data0, data1))
+                    self.skips_settled = self.opts.target.reads_before_minmax && !cache.glc;
+                    let old = self.indexed_atomic(&bound, coord_arr, sample, op_kind, data0, data1);
+                    self.skips_settled = false;
+                    (u32_ty, old)
                 }
             };
             if cache.glc {
@@ -1063,6 +1066,20 @@ fn gfx10_dim_to_raw_desc(dim: u8) -> u32 {
         7 => RAW_DESC_DIM_2D_MS_ARRAY,
         _ => RAW_DESC_DIM_2D,
     }
+}
+
+/// Whether a program has an atomic on both words of an R32G32 texel.
+pub fn has_wide_image_atomics(code: &[u8]) -> bool {
+    // MIMG opcodes 0x0f to 0x1f with two or four channels. A literal may look like one, so the instructions have the last word.
+    let like_one = |word: u32| word >> 26 == 0b11_1100 && word & 1 == 0 && matches!(word >> 18 & 0x7f, 0x0f..=0x1f) && matches!(word >> 8 & 0xf, 0x3 | 0xf);
+    code.as_chunks::<4>().0.iter().any(|&word| like_one(u32::from_le_bytes(word)))
+        && crate::gfx10::decode(code).is_ok_and(|insts| {
+            insts.iter().any(|i| {
+                i.encoding == crate::gfx10::Encoding::Mimg
+                    && i.words.first().copied().is_some_and(like_one)
+                    && i.name().is_some_and(|name| wide_atomic(name, (i.words[0] >> 8 & 0xf) as u8))
+            })
+        })
 }
 
 pub(super) fn wide_atomic(name: &str, dmask: u8) -> bool {

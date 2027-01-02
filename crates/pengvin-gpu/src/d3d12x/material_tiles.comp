@@ -1,0 +1,265 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// CS_MaterialTilesInitial (ec650a83): which kinds of material a tile of 16 x 16 pixels holds, its class and its place in
+// the list of tiles, a mark for every pixel whose weather layer is asked for later, and for each 8 x 8 pixels the depth
+// slices and the span of lamps. An invocation looks at four pixels, in the order of a gather.
+// What only the two layered kinds need (their record, a layer picture, a bit of the tile) is read only for them.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float v, float low, float high);
+spirv_instruction(set = "GLSL.std.450", id = 81) vec4 nclamp(vec4 v, vec4 low, vec4 high);
+
+layout(constant_id = 0) const uint nearestClamp = 0u;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+const uint SCENE = 4u, PASS = 5u;
+
+// The translator's set 0 (pengvin-shader's indexed_abi). Slot 0 reads 0 and is never written.
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 3) uniform texture2D planesF[];
+layout(set = 0, binding = 12) uniform utexture2D planesU[];
+layout(set = 0, binding = 30) uniform writeonly image2D storedF[];
+layout(set = 0, binding = 37) uniform writeonly uimage2D storedU[];
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Descriptor { uvec4 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Word { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Word2 { uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Word4 { uvec4 v; };
+
+uvec4 descriptor(uint table, uint at) { return Descriptor(uint64_t(root.word[table] & ~15u) + at).v; }
+
+// A buffer read by bytes, in whole words.
+struct Raw {
+    uint64_t at;
+    uint size;
+};
+
+Raw raw(uint table, uint at) {
+    uvec4 d = descriptor(table, at);
+    return Raw(packUint2x32(uvec2(d.x & ~3u, d.y & 0xffffu)), d.z * max(bitfieldExtract(d.y, 16, 14), 1u));
+}
+
+bool holds(Raw b, uint at, uint bytes) { return b.size >= bytes && at <= b.size - bytes; }
+uint one(Raw b, uint at) { return holds(b, at, 4u) ? Word(b.at + uint64_t(at)).v : 0u; }
+uvec2 two(Raw b, uint at) { return holds(b, at, 8u) ? Word2(b.at + uint64_t(at)).v : uvec2(0u); }
+uvec4 four(Raw b, uint at) { return holds(b, at, 16u) ? Word4(b.at + uint64_t(at)).v : uvec4(0u); }
+
+// A buffer read by rows.
+struct Rows {
+    uint64_t at;
+    uint stride;
+    uint count;
+};
+
+Rows rows(uint table, uint at) {
+    uvec4 d = descriptor(table, at);
+    uint stride = bitfieldExtract(d.y, 16, 14), rule = bitfieldExtract(d.w, 28, 2);
+    return Rows(packUint2x32(uvec2(d.x, d.y & 0xffffu)), stride,
+        rule == 2u ? (d.z != 0u ? ~0u : 0u) : rule == 3u ? d.z / max(stride, 1u) : d.z);
+}
+
+// The lowest bit of a row of whole numbers, of any width.
+bool flagOf(Rows b, uint row) {
+    if (row >= b.count) return false;
+    uint64_t at = b.at + uint64_t(row) * uint64_t(b.stride);
+    return (Word(at & ~3ul).v >> ((uint(at) & 3u) * 8u) & 1u) != 0u;
+}
+
+uvec2 pairOf(Rows b, uint row) {
+    if (row >= b.count) return uvec2(0u);
+    uint64_t at = b.at + uint64_t(row) * uint64_t(b.stride);
+    if (b.stride == 8u) return Word2(at).v;
+    uint word = Word(at).v;
+    return uvec2(word & 0xffffu, word >> 16);
+}
+
+bool whole(uvec4 h) { return (h.x & 0x30u) != 0u; }
+
+uint sampledAt(uint table, uint at, bool words) {
+    uvec4 h = descriptor(table, at);
+    return h.x >> 16 == 0x4e56u && whole(h) == words ? min(h.y & 0x3fffffffu, words ? 32767u : 262143u) : 0u;
+}
+
+uint storedAt(uint at, bool words) {
+    uvec4 h = descriptor(PASS, at);
+    return (h.x & 0xffff0040u) == 0x4e560040u && whole(h) == words ? h.y & 0x3fffu : 0u;
+}
+
+uint wordAt(uint table, uint at, ivec2 place) { return texelFetch(planesU[sampledAt(table, at, true)], place, 0).x; }
+
+void putWord(uint at, ivec2 place, uint v) {
+    uint slot = storedAt(at, true);
+    if (slot != 0u) imageStore(storedU[slot], place, uvec4(v));
+}
+
+// The component has to be a constant, which an argument is not.
+#define quad(at, uv, channel) textureGather(sampler2D(planesF[sampledAt(SCENE, at, false)], samplers[nearestClamp]), uv, channel)
+
+// Kinds of material, a bit each.
+const uint ADDS = 0x08000020u, FADES = 0x0c020100u, ALWAYS = 0x00600000u, LAYERED = 0x0c000000u, SPECIAL = 0x181c00a0u;
+bool among(uint kinds, uint kind) { return (kinds >> kind & 1u) != 0u; }
+
+float number(uint v) { return uintBitsToFloat(v); }
+
+shared uint tileKinds, tileOpen, tileMarked, tileSpecial;
+shared uint slices[4], lowest[4], highest[4];
+
+// Whether a layered pixel of this tile may take its layer from the screen.
+bool layersWanted(Raw view, Raw frame) {
+    bool wanted = true;
+    if (number(one(view, 0x658u)) != 1.0 && int(number(one(raw(PASS, 0x160u), 0x8cu))) != 0) {
+        vec4 rain = uintBitsToFloat(four(raw(PASS, 0x0u), 0x12cu));
+        wanted = number(0x38d1b717u) > max(max(rain.x, max(rain.y, rain.z)), rain.w);
+    }
+    if (wanted || (one(raw(PASS, 0x1a0u), 0x118u) & 1u) == 0u) return wanted;
+    uvec2 tiles = (uvec2(uintBitsToFloat(two(frame, 0x44u))) + 15u) >> 4;
+    return !flagOf(rows(SCENE, 0x80u), 2u * tiles.y * tiles.x + tiles.x * gl_WorkGroupID.y + gl_WorkGroupID.x);
+}
+
+void main() {
+    uvec2 at = gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy;
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 4u) {
+        slices[lane] = highest[lane] = 0u;
+        lowest[lane] = 0xffffu;
+    }
+    if (lane == 0u) tileKinds = tileOpen = tileMarked = tileSpecial = 0u;
+
+    Raw frame = raw(PASS, 0x20u), view = raw(SCENE, 0x300u);
+    vec2 planes = uintBitsToFloat(two(frame, 0x34u));
+    vec4 screen = uintBitsToFloat(four(frame, 0x44u));
+    vec2 uv = (vec2(at) + 0.5) * 2.0 * screen.zw;
+    vec4 depth = abs(quad(0xf80u, uv, 0));
+    vec4 shade = quad(0x920u, uv, 3);
+    vec4 cover = quad(0xda0u, uv, 3);
+
+    precise float product = planes.y * planes.x, span = planes.y - planes.x;
+    precise vec4 inner = fma(vec4(span), depth, planes.xxxx);
+    bool skipped = one(raw(SCENE, 0x1620u), 0x9d8u) != 0u && wordAt(SCENE, 0x680u, ivec2(gl_WorkGroupID.xy)) != 0u;
+    bvec4 seen = bvec4(uvec4(greaterThan(depth, vec4(0.0))) & uint(!skipped));
+
+    vec2 change = uintBitsToFloat(two(view, 0x648u));
+    bool all_ = change.x < number(0x3f7fbe77u) || number(0x3a83126fu) < change.y;
+    uint kinds = 0u, open = 0u, marked = 0u, special = 0u;
+    uint cell = one(view, 0x518u);
+    if (any(seen)) {
+        uvec4 kind = uvec4(255.0 * shade) & 31u;
+        precise float base = number(0x3f010101u) - unpackHalf2x16(one(raw(SCENE, 0x2c0u), 0x1f8u)).y, scale = 1.0 / base;
+        scale = isinf(scale) ? abs(scale) : scale;
+        vec4 wet = nclamp(scale * (1.0 - cover), vec4(0.0), vec4(1.0));
+
+        uvec2 last = two(view, 0x384u) - 1u;
+        uint marks = sampledAt(SCENE, 0x7a0u, true), line = min(at.y >> 3, last.y);
+        uvec2 words = uvec2(texelFetch(planesU[marks], ivec2(min(at.x * 2u, last.x), line), 0).x,
+            texelFetch(planesU[marks], ivec2(min(at.x * 2u + 1u, last.x), line), 0).x);
+        uint upper = (at.y * 2u) & 15u;
+        bvec4 mark = bvec4(uvec4(words.x >> (upper + 1u), words.y >> (upper + 1u), words.y >> upper, words.x >> upper) & 1u);
+
+        precise vec4 away = screen.y * inner;
+        away *= number(one(raw(PASS, 0x180u), 0x54u));
+        vec2 fade = vec2(number(one(view, 0x668u)), number(one(view, 0x670u)));
+        precise vec4 far = product * (1.0 / away);
+
+        // Only the layered kinds need more than this.
+        uint sure = 0u, layered = 0u;
+        for (int i = 0; i < 4; i++) {
+            bool sets = all_ || among(FADES, kind[i]) && (fade.x > far[i] || fade.y < far[i]);
+            bool layer = among(LAYERED, kind[i]);
+            sure |= uint(seen[i] && (sets || layer && mark[i])) << i;
+            layered |= uint(seen[i] && !sets && layer && !mark[i]) << i;
+        }
+        if (layered != 0u) {
+            if (wordAt(PASS, 0x40u, ivec2(at * 2u / cell)) == 0u && layersWanted(view, frame)) {
+                sure |= layered;
+            } else {
+                vec4 owner = quad(0xbc0u, uv, 3);
+                Raw records = raw(SCENE, 0x16a0u);
+                for (int i = 0; i < 4; i++) {
+                    if ((layered >> i & 1u) == 0u || !(number(0x3e99999au) < wet[i])) continue;
+                    uint record = uint(255.0 * owner[i]) & (among(ADDS, kind[i]) ? 15u : ~0u);
+                    if (one(records, record * 48u + 36u) == 1u) sure |= 1u << i;
+                }
+            }
+        }
+
+        uint marksOut = storedAt(0xa0u, false);
+        for (int i = 0; i < 4; i++) {
+            if (!seen[i]) continue;
+            uint k = kind[i];
+            bool touched = mark[i] || 0.0 < wet[i] || among(ALWAYS, k);
+            uint value = touched ? (mark[i] ? 60u : 30u) : all_ ? 90u : 0u;
+            marked += uint(mark[i]);
+            open += uint(touched && !mark[i]);
+            bool keeps = among(SPECIAL, k);
+            if ((sure >> i & 1u) != 0u) {
+                uint more = among(ADDS, k) ? 5u : 0u;
+                // The title's own: a marked pixel counts as kind 5 or 0 from here on.
+                k = more;
+                ivec2 pixel = ivec2(at * 2u) + ivec2(i == 1 || i == 2, i < 2);
+                if (marksOut != 0u) imageStore(storedF[marksOut], pixel, vec4(float(value + more) * number(0x37800080u)));
+            }
+            kinds |= 1u << k;
+            special |= uint(keeps && k != 0u);
+        }
+    }
+
+    // The slices of depth and the lamps of four pixels.
+    Rows lamps = rows(SCENE, 0x180u);
+    float reach = unpackHalf2x16(pairOf(lamps, 0x400u).x).x;
+    float nearby = texelFetch(planesF[sampledAt(SCENE, 0xc00u, false)], ivec2(at * 2u / cell), 0).y;
+    nearby = max(min(planes.x, reach), min(max(planes.x, reach), nearby));
+    precise vec4 z = product * (1.0 / inner);
+    vec4 share = nclamp(z * (1.0 / nearby), vec4(0.0), vec4(1.0)), part = nclamp(z * (1.0 / reach), vec4(0.0), vec4(1.0));
+    uvec4 row = min(uvec4(1024.0 * part), uvec4(1023u));
+    uvec2 a = pairOf(lamps, row.x), b = pairOf(lamps, row.y), c = pairOf(lamps, row.z), d = pairOf(lamps, row.w);
+    uint count = one(view, 0x514u);
+    uvec4 slice = min(uvec4(float(count) * share), uvec4(count - 1u));
+    uvec4 bits = uvec4(greaterThanEqual(vec4(reach), z)) << (slice & 31u);
+
+    barrier();
+    uint part4 = (gl_LocalInvocationID.x >> 2) * 2u + (gl_LocalInvocationID.y >> 2);
+    atomicOr(slices[part4], bits.x | bits.y | bits.z | bits.w);
+    atomicMin(lowest[part4], min(min(a.x, b.x), min(c.x, d.x)));
+    atomicMax(highest[part4], max(max(a.y, b.y), max(c.y, d.y)));
+    kinds = subgroupOr(kinds);
+    special = subgroupOr(special);
+    uint counts = subgroupAdd(open | marked << 16);
+    if (subgroupElect()) {
+        atomicOr(tileKinds, kinds);
+        atomicAdd(tileOpen, counts & 0xffffu);
+        atomicAdd(tileMarked, counts >> 16);
+        atomicOr(tileSpecial, special);
+    }
+    barrier();
+
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    if ((gl_LocalInvocationID.x | gl_LocalInvocationID.y) % 4u == 0u) {
+        ivec2 place = ivec2(at >> 2);
+        putWord(0xc0u, place, slices[part4]);
+        putWord(0x100u, place, lowest[part4]);
+        putWord(0x120u, place, highest[part4]);
+    }
+    if (lane == 0u) {
+        uint type = 256u - tileMarked != tileOpen ? (all_ ? 8u : 1u) : 0u;
+        type |= (tileOpen != 0u ? 2u : 0u) | (tileMarked != 0u ? 4u : 0u);
+        putWord(0xe0u, tile, tileKinds);
+        putWord(0x140u, tile, type);
+
+        bool close = one(raw(SCENE, 0x1640u), 0xdcu) != 0u;
+        Raw counters = raw(PASS, 0x60u);
+        uint at32 = tileSpecial * 32u, old = 0u;
+        if (holds(counters, at32, 4u)) old = atomicAdd(Word(counters.at + uint64_t(at32)).v, close ? 4u : 8u);
+        uvec2 tiles = (uvec2(screen.xy) + 15u) >> 4;
+        uint index = (old >> (close ? 2u : 3u)) + tiles.x * tileSpecial * tiles.y;
+        Rows list = rows(PASS, 0x80u);
+        if (index < list.count) Word(list.at + uint64_t(index) * uint64_t(list.stride)).v = at.y << 17 | at.x << 1;
+    }
+}

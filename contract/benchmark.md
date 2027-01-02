@@ -5,6 +5,47 @@ JSON report. The CLI, launcher and in-game menu use the same embedded
 `config/flight-stress.txt` route. An explicit `--route FILE` flies an
 authored route instead. The report states what was measured and passes no
 judgement on the run.
+
+A `--route` ending in `.toml` is a VIrage
+track, read unchanged. VIrage v0.7.3's own tracks (GPL-3.0, `config/routes/virage/`)
+are also given by its names, such as `--route virage-reference` or
+`--route zones/jason-house`, unless a file of that name exists. The title starts
+a new game in an empty data folder, without a save, and flies every pass in one
+run. The route identity is the track's `sha256` as VIrage computes it. A setting
+PengVIn cannot reproduce refuses the run, and so does an `[environment]` table: a
+track cannot set environment variables of the title. `camera_nudge_s` is recorded
+only, as in VIrage's own direct start. An `[[include]]` names a track in the same
+folder or below it. The performance display is at its `mini` level.
+
+`evidence.track` holds the passes, the load limits and samples, the
+`--title-settings` digest and `host_failure`. A `scenario` event carries VIrage's
+`scenario.jsonl` entry: `kind`, `pass` (from 1), `position`, the clock and weather
+read back, and `error`. A `camera_sample` event is a row of VIrage's camera
+telemetry, and a `process` event its process metrics of one second. The measured
+segment spans from the first flight to the last finish. Only intervals between two
+presents of one finished pass count in `statistics`, and the measured segment's
+attempts, work, timing and memory peaks leave out the loading between passes.
+
+`diagnosis.track` states `status` (`complete`, `contaminated`, `failed`,
+`cancelled`), `failure` with VIrage's codes, and two frame series per pass, per
+quarter and overall with `fps_mean_of_passes`. `virage` is measured between
+entries of `vkQueuePresentKHR` (`timing.host_present_call_ns`), every call
+counted. VIrage stamps the entry of DXGI `Present`, which does not exist here:
+PengVIn presents through Vulkan, and this is the host present call that takes its
+place. `pengvin_host_accept` is measured between accepted presents, when the call
+returned. The process exits with VIrage's code for the outcome. The run's
+`scenario.jsonl`, `presents.csv`, `frames.csv`, `p<pass>-flight-camera.csv`,
+`load.jsonl` and `metrics/virage.jsonl` are written to a folder named after the
+run, beside the report. Their times are nanoseconds on the run's clock.
+
+As VIrage does, the run waits up to `--idle-timeout` (30 s) for two quiet samples
+and marks a pass `contaminated` when other programs pass `--max-background-cpu`
+(15) or `--max-background-gpu` (20) during it. CPU load comes from `/proc`, GPU
+engine load from the DRM `fdinfo` of processes this user may read; other users'
+GPU work is not seen. `--profiling` is refused with a track, because it slows parts
+of the run. `--results`, `--allow-fg` and `--capture-fg` are refused too, because
+their figures would count the loading between passes.
+
 Benchmark frame rates measure the host's acceptance of the title's base frames.
 No flight generates frames. `pengvin benchmark` launches with
 `display.frame_generation` off, whatever the config and `--set` say. In a

@@ -4,7 +4,9 @@ use std::env;
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
-    env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn data_home() -> PathBuf {
@@ -43,16 +45,16 @@ pub fn store_dir() -> PathBuf {
     data_home().join("mirrors/dist")
 }
 
-pub fn legacy_https_store() -> PathBuf {
+pub fn radicle_mirror() -> PathBuf {
     data_home().join("mirrors/radicle")
 }
 
-pub fn legacy_radicle_store() -> PathBuf {
+pub fn radicle_store() -> PathBuf {
     let rad_home = env::var_os("RAD_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".radicle"));
-    rad_home.join("storage/z2K8fticzSEZb5PF9YDFk2GHY3V3b")
+    rad_home.join("storage").join(crate::radicle::RID)
 }
 
 pub fn src_dir() -> PathBuf {
@@ -69,4 +71,8 @@ pub fn rqbit_dht_cache_path() -> PathBuf {
 
 pub fn store_lock_path() -> PathBuf {
     dist_dir().join("store.lock")
+}
+
+pub fn discovered_record_path() -> PathBuf {
+    dist_dir().join("discovered.bep44.json")
 }

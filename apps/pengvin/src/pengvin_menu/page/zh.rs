@@ -2,16 +2,22 @@ fn line(s: &str) -> String {
     match s {
         "Water Filter" => "水面滤波".into(),
         "Fog Smoothing" => "雾效平滑".into(),
-        "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card." => {
-            "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡。".into()
+        "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card, or an RTX 20 to 40 with NVK." => {
+            "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡，或使用 NVK 的 RTX 20 至 40 系列显卡。".into()
         }
         "Requires Built-in TAAU." => "需要开启内置 TAAU。".into(),
-        "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
+        "Change the setting to see the difference here." => "更改此设置即可在此查看差异。".into(),
         "Third-Person FOV on Foot" => "步行第三人称视野".into(),
         "Third-Person FOV in Vehicles" => "载具第三人称视野".into(),
         "First-Person FOV on Foot" => "步行第一人称视野".into(),
         "First-Person FOV in Vehicles" => "载具第一人称视野".into(),
-        "Steam Controller HD Haptics" => "Steam 手柄高清触觉反馈".into(),
+        "HD Haptics" => "高清触觉反馈".into(),
+        "Turn off for rumble only on DualSense and Steam Controller." => "关闭后，DualSense 和 Steam 手柄仅使用普通振动。".into(),
+        "Quiet Haptics" => "低噪触觉反馈".into(),
+        "Reduce audible vibration at the cost of some fine detail." => "减轻振动发出的声音，但会损失一些细微的触感。".into(),
+        "Mix in Rumble" => "混合普通振动".into(),
+        "Add the title’s rumble while HD haptics play." => "在高清触觉反馈中加入游戏的普通振动。".into(),
+        "DualSense Bluetooth Haptics Gain (dB)" => "DualSense 蓝牙触觉反馈增益 (dB)".into(),
         "Camera turn speed." => "镜头转动速度。".into(),
         "Turn speed while aiming." => "瞄准时的转向速度。".into(),
         "Requires an optimized model." => "需要使用优化版模型。".into(),
@@ -26,7 +32,9 @@ fn line(s: &str) -> String {
         "Advanced" => "高级".into(),
         "APPLY PRESET" => "应用预设".into(),
         "Accelerated Grading" => "加速调色".into(),
+        "Accelerator Resistance Point" => "油门阻力点".into(),
         "Adaptive Triggers" => "自适应扳机".into(),
+        "Adds a resistance point partway through R2 while driving." => "驾驶时在 R2 行程中段增加一个阻力点。".into(),
         "Adds a generated frame between rendered frames. Disabled during benchmarks." => {
             "在渲染帧之间插入生成帧。基准测试期间禁用。".into()
         }
@@ -56,7 +64,12 @@ fn line(s: &str) -> String {
         "Bottom Left" => "左下".into(),
         "Bottom Right" => "右下".into(),
         "Build" => "构建版本".into(),
-        "Camera and HUD" => "镜头与 HUD".into(),
+        "ALL RAY TRACING" => "全部光线追踪".into(),
+        "REFLECTIONS" => "反射".into(),
+        "LIGHTING" => "光照".into(),
+        "SHADOWS" => "阴影".into(),
+        "CAMERA" => "镜头".into(),
+        "FRAME RATE AND LATENCY" => "帧率与延迟".into(),
         "CANCEL" => "取消".into(),
         "Captures" => "性能捕获".into(),
         "CONFIRM" => "确认".into(),
@@ -105,8 +118,8 @@ fn line(s: &str) -> String {
         "Exit Game" => "退出游戏".into(),
         "FRAME GENERATION" => "帧生成".into(),
         "FSR 4 Model" => "FSR 4 模型".into(),
-        "FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components." => {
-            "FSR 4 需要 RDNA 2 或更新架构。可在图形组件中安装 DLSS 或 XeSS。".into()
+        "FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components. Apex NR may pause for a few seconds at first use." => {
+            "FSR 4 需要 RDNA 2 或更新架构。可在图形组件中安装 DLSS 或 XeSS。Apex NR 首次使用时可能会暂停几秒。".into()
         }
         "FSR Sharpness" => "FSR 锐化".into(),
         "FSR files missing. Install them in Graphics Components." => {
@@ -131,10 +144,15 @@ fn line(s: &str) -> String {
         "Fullscreen or windowed." => "选择全屏或窗口模式。".into(),
         "GAME" => "游戏".into(),
         "GENERAL" => "常规".into(),
-        "GPU Wait can reduce input lag at the cost of frame rate." => {
-            "GPU 等待可降低输入延迟，但可能略微影响帧率。".into()
+        "Reduces input lag. Try which option feels best on your PC." => {
+            "降低输入延迟。试试哪个选项最适合你的电脑。".into()
         }
         "GRAPHICS" => "画质".into(),
+        "QUALITY OF LIFE" => "体验优化".into(),
+        "PERFORMANCE" => "性能".into(),
+        "DETAIL & EFFECTS" => "细节与效果".into(),
+        "CAMERA & HUD" => "镜头与 HUD".into(),
+        "CUSTOM GRAPHICS" => "自定义画质".into(),
         "Gamma" => "伽马值".into(),
         "Graphics Device" => "显卡".into(),
         "Grass Detail Distance" => "草地细节距离".into(),
@@ -157,10 +175,8 @@ fn line(s: &str) -> String {
             "设置建筑和物体保留精细模型的距离。降低此值能提高帧率并节省显存。".into()
         }
         "How much fast movement blurs." => "调整快速移动时的模糊程度。".into(),
-        "How strongly a wired DualSense's haptics play." => {
-            "有线连接 DualSense 时的触觉反馈强度。".into()
-        }
-        "INPUT" => "输入".into(),
+        "Set to 0 for rumble only." => "设为 0 仅使用普通振动。".into(),
+        "CONTROLS" => "控制".into(),
         "If you restart now, you will lose all progress since your last save." => {
             "立即重启会丢失上次保存后的所有进度。".into()
         }
@@ -216,6 +232,8 @@ fn line(s: &str) -> String {
             "“最低”会关闭大部分光线追踪效果，可能使室内非常暗。".into()
         }
         "Minimap Zoom" => "小地图缩放".into(),
+        "Navigation During Calls" => "通话时显示导航".into(),
+        "Keep the compass and GPS turn directions visible during phone calls." => "通话时保持罗盘和 GPS 转向提示可见。".into(),
         "Model" => "模型".into(),
         "Mods can register settings and hotkeys when the title starts." => {
             "模组可以在游戏启动时注册设置和快捷键。".into()
@@ -238,7 +256,6 @@ fn line(s: &str) -> String {
         "No saves yet" => "暂无存档".into(),
         "No mod settings or hotkeys registered." => "暂无模组设置或快捷键。".into(),
         "Not applied with frame generation." => "开启帧生成时不生效。".into(),
-        "OVERLAYS" => "叠加层".into(),
         "Off" => "关".into(),
         "Off uses WASD and the left stick in mods' apps." => {
             "关闭时，在模组的应用中使用 WASD 和左摇杆。".into()
@@ -291,10 +308,11 @@ fn line(s: &str) -> String {
         "Removes the warm yellow-green tint." => "移除画面偏黄绿的暖色调滤镜。".into(),
         "Rename Playthrough" => "重命名周目".into(),
         "Renames this playthrough." => "修改当前周目的名称。".into(),
-        "Replace all graphics settings? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
-            "要替换所有画质设置吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
+        "Apply this preset across every graphics page? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
+            "要将此预设应用于所有画质页面吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
                 .into()
         }
+        "Not used with AMD Ray Regeneration." => "开启 AMD 光线再生时不生效。".into(),
         "Requires AMD FSR 4." => "需要开启 AMD FSR 4。".into(),
         "Requires AMD FSR." => "需要开启 AMD FSR。".into(),
         "Requires Frame Generation." => "需要开启帧生成。".into(),
@@ -302,8 +320,8 @@ fn line(s: &str) -> String {
         "Requires Motion Blur." => "需要开启动态模糊。".into(),
         "Requires NVIDIA DLSS." => "需要开启 NVIDIA DLSS。".into(),
         "Requires Ray Tracing set to Custom." => "请将光线追踪设为“自定义”。".into(),
-        "Requires an AMD Radeon RX 9000 card on RADV." => {
-            "需要 AMD Radeon RX 9000 系列显卡与 RADV 驱动。".into()
+        "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV." => {
+            "需要 AMD Radeon RX 7000 或 RX 9000 系列显卡与 RADV 驱动。".into()
         }
         "Requires the performance overlay." => "需要开启性能监控。".into(),
         "Requires upscaling." => "需要先开启超分辨率。".into(),
@@ -330,12 +348,8 @@ fn line(s: &str) -> String {
             "设为 0 释放 DualSense 自适应扳机阻力。".into()
         }
         "Set to 0 to turn off rumble." => "设为 0 关闭震动。".into(),
-        "Show Advanced" => "显示高级选项".into(),
         "Shown frames per rendered frame. FSR: 2x only." => {
             "每个渲染帧对应的显示帧数。FSR 仅支持 2 倍。".into()
-        }
-        "Shows all graphics settings, grouped by category." => {
-            "按分类显示全部高级画质设置。".into()
         }
         "Shows late generated frames sooner, which can make motion less even." => {
             "更早显示迟到的生成帧，可能让画面运动不够平滑。".into()
@@ -360,6 +374,11 @@ fn line(s: &str) -> String {
         "Style" => "风格".into(),
         "Style Grading" => "风格调色".into(),
         "Title" => "游戏本体".into(),
+        "Experimental. This setting may cause visual glitches." => "实验性设置，可能导致画面异常。".into(),
+        "Crashed the title in a 4K test on its own." => "在 4K 测试中，单独启用此设置就导致游戏崩溃。".into(),
+        "Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra." => {
+            "在 4K 测试中，使用 PS5 Pro 预设且其他设置为极高时导致游戏崩溃。".into()
+        }
         "Texture Detail" => "纹理细节".into(),
         "The panel behind the figures. Not applied with frame generation." => {
             "性能数据背板的不透明度。开启帧生成后无效。".into()
@@ -378,7 +397,7 @@ fn line(s: &str) -> String {
             "瞄准时的转向速度。下次启动时生效。".into()
         }
         "UPSCALING" => "超分辨率".into(),
-        "USB Haptics Strength" => "USB 触觉反馈强度".into(),
+        "HD Haptics Strength" => "高清触觉反馈强度".into(),
         "Ultra" => "极高".into(),
         "Ultra Performance" => "极致性能".into(),
         "Upscaler" => "超分辨率技术".into(),
@@ -430,9 +449,15 @@ fn line(s: &str) -> String {
                     return format!("{zh}{}。", fallback(value));
                 }
             }
+            if let Some(value) = s.strip_suffix(" (experimental)") {
+                return format!("{}（实验性）", line(value));
+            }
             if let Some(name) = s.strip_prefix("Requires ").and_then(|v| v.strip_suffix('.')) {
                 if let Some(name) = name.strip_suffix(" set to Custom") {
                     return format!("请将{}设为“自定义”。", line(name));
+                }
+                if let Some(name) = name.strip_suffix(" above Low") {
+                    return format!("请将{}设为高于“低”。", line(name));
                 }
                 let zh = line(name);
                 if zh != name {

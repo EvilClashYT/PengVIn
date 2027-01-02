@@ -19,6 +19,8 @@ use pengvin_mod::input::{
 };
 use serde::{Deserialize, Serialize};
 
+use pengvin_linux::input::icons::Family as PadFamily;
+use super::HotkeyDevice;
 use super::packages::write_file_atomic;
 
 const MOD_MASK: u8 = MOD_CTRL | MOD_SHIFT | MOD_ALT;
@@ -44,7 +46,8 @@ pub(crate) struct RegisteredAction {
 pub(super) enum Rebind {
     Key(KeyChord),
     Pad(PadChord),
-    Clear,
+    ClearKey,
+    ClearPad,
 }
 
 #[derive(Clone)]
@@ -53,7 +56,11 @@ struct ActionEntry {
     callback: Option<ActionFn>,
     user: usize,
     pad_gate: PadGate,
+    taken: Taken,
 }
+
+/// Whether what an action would be bound to already does something else where it works.
+pub(super) type Taken = fn(KeyChord, PadChord) -> bool;
 
 impl ActionEntry {
     fn trigger(&self, pending: &mut Vec<PendingAction>) -> bool {
@@ -98,6 +105,8 @@ struct SavedChord {
 
 struct ActionState {
     hotkeys_path: PathBuf,
+    /// `hotkeys.toml` is there but did not read: it is moved aside just before the first write.
+    unread: bool,
     sealed: bool,
     next_id: ActionId,
     saved_actions: BTreeMap<String, SavedChord>,
@@ -118,11 +127,12 @@ impl ActionRegistry {
     /// Creates a registry backed by `<root>/.pengvin/hotkeys.toml`.
     pub(crate) fn new(root: &Path) -> Self {
         let hotkeys_path = root.join(".pengvin").join("hotkeys.toml");
-        let loaded = load_hotkeys_file(&hotkeys_path);
+        let (loaded, unread) = load_hotkeys_file(&hotkeys_path);
 
         Self {
             state: Mutex::new(ActionState {
                 hotkeys_path,
+                unread,
                 sealed: false,
                 next_id: 1,
                 saved_actions: loaded.actions,
@@ -147,6 +157,21 @@ impl ActionRegistry {
     /// # Safety
     /// All [`pengvin_mod::Utf8`] pointers inside `desc` must be readable for the duration of this call.
     pub(crate) unsafe fn register(&self, mod_id: &str, desc: &ActionDesc) -> ActionId {
+        // SAFETY: as the caller promises.
+        unsafe { self.enlist(mod_id, desc, None) }
+    }
+
+    /// As [`Self::register`], for PengVIn's own actions: also once registration is sealed, and never
+    /// bound to what is `taken`.
+    ///
+    /// # Safety
+    /// As [`Self::register`].
+    pub(super) unsafe fn register_builtin(&self, section: &str, desc: &ActionDesc, taken: Taken) -> ActionId {
+        // SAFETY: as the caller promises.
+        unsafe { self.enlist(section, desc, Some(taken)) }
+    }
+
+    unsafe fn enlist(&self, mod_id: &str, desc: &ActionDesc, builtin: Option<Taken>) -> ActionId {
         if mod_id.is_empty() || (desc.size as usize) < size_of::<ActionDesc>() {
             return 0;
         }
@@ -175,7 +200,7 @@ impl ActionRegistry {
         let default_pad = normalize_pad_chord(desc.default_pad);
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sealed {
+        if state.sealed && builtin.is_none() {
             return 0;
         }
         if state
@@ -193,13 +218,14 @@ impl ActionRegistry {
         };
         state.next_id = next;
 
+        let taken = builtin.unwrap_or(|_, _| false);
         let storage_key = action_storage_key(mod_id, action_id);
         let saved = state.saved_actions.get(&storage_key).cloned();
 
         let key = saved
             .as_ref()
             .and_then(|s| s.key.as_deref())
-            .and_then(|text| match Self::parse_key(text) {
+            .and_then(|text| match Self::parse_key(text).filter(|&key| !taken(key, PadChord::UNBOUND)) {
                 Some(chord) => Some(chord),
                 None => {
                     tracing::warn!(
@@ -215,7 +241,7 @@ impl ActionRegistry {
         let pad = saved
             .as_ref()
             .and_then(|s| s.pad.as_deref())
-            .and_then(|text| match Self::parse_pad(text) {
+            .and_then(|text| match Self::parse_pad(text).filter(|&pad| !taken(KeyChord::UNBOUND, pad)) {
                 Some(chord) => Some(chord),
                 None => {
                     tracing::warn!(
@@ -244,6 +270,7 @@ impl ActionRegistry {
             callback: desc.callback,
             user: desc.user,
             pad_gate: PadGate::Idle,
+            taken,
         });
 
         id
@@ -272,11 +299,20 @@ impl ActionRegistry {
         state.entries.iter().any(|e| e.info.id == action_id)
     }
 
+    /// False when the action is not there, or what it would be bound to is taken.
     pub(super) fn rebind(&self, action_id: ActionId, change: Rebind) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.entries.iter_mut().find(|e| e.info.id == action_id) else {
             return false;
         };
+        let taken = match change {
+            Rebind::Key(key) => (entry.taken)(key, PadChord::UNBOUND),
+            Rebind::Pad(pad) => (entry.taken)(KeyChord::UNBOUND, pad),
+            Rebind::ClearKey | Rebind::ClearPad => false,
+        };
+        if taken {
+            return false;
+        }
         let info = &mut entry.info;
         match change {
             Rebind::Key(key) => info.key = normalize_key_chord(key),
@@ -284,52 +320,77 @@ impl ActionRegistry {
                 info.pad = normalize_pad_chord(pad);
                 entry.pad_gate = PadGate::Idle;
             }
-            Rebind::Clear => {
+            Rebind::ClearKey => {
                 info.key = KeyChord::UNBOUND;
+            }
+            Rebind::ClearPad => {
                 info.pad = PadChord::UNBOUND;
                 entry.pad_gate = PadGate::Idle;
             }
         }
         let key = action_storage_key(&info.mod_id, &info.action_id);
         let saved = SavedChord {
-            key: Some(Self::format_key(info.key)),
-            pad: Some(Self::format_pad(info.pad)),
+            key: (info.key != info.default_key).then(|| Self::format_key(info.key)),
+            pad: (info.pad != info.default_pad).then(|| Self::format_pad(info.pad)),
         };
-        state.saved_actions.insert(key, saved);
-        persist_hotkeys(&state);
+        if saved.key.is_none() && saved.pad.is_none() {
+            state.saved_actions.remove(&key);
+        } else {
+            state.saved_actions.insert(key, saved);
+        }
+        persist_hotkeys(&mut state);
         true
     }
 
-    /// Restores a single registered action to its default chords and persists atomically.
-    pub(crate) fn reset_action(&self, action_id: ActionId) -> bool {
+    /// Restores one device's binding on a registered action to its default chord and persists atomically.
+    pub(crate) fn reset_action_device(&self, action_id: ActionId, device: HotkeyDevice) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.entries.iter_mut().find(|e| e.info.id == action_id) else {
             return false;
         };
-        entry.info.key = entry.info.default_key;
-        entry.info.pad = entry.info.default_pad;
-        entry.pad_gate = PadGate::Idle;
+        match device {
+            HotkeyDevice::Keyboard => entry.info.key = entry.info.default_key,
+            HotkeyDevice::Controller => {
+                entry.info.pad = entry.info.default_pad;
+                entry.pad_gate = PadGate::Idle;
+            }
+        }
         let storage_key = action_storage_key(&entry.info.mod_id, &entry.info.action_id);
-        state.saved_actions.remove(&storage_key);
-        persist_hotkeys(&state);
+        let saved = SavedChord {
+            key: (entry.info.key != entry.info.default_key)
+                .then(|| Self::format_key(entry.info.key)),
+            pad: (entry.info.pad != entry.info.default_pad)
+                .then(|| Self::format_pad(entry.info.pad)),
+        };
+        if saved.key.is_none() && saved.pad.is_none() {
+            state.saved_actions.remove(&storage_key);
+        } else {
+            state.saved_actions.insert(storage_key, saved);
+        }
+        persist_hotkeys(&mut state);
         true
     }
 
-    /// Restores every registered action to its default chords and persists atomically.
+    /// Restores every registered action to its default chords and persists atomically. The saved
+    /// chords of a mod that is not loaded now stay: its actions are not registered.
     pub(crate) fn reset_defaults(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *state;
         for entry in &mut state.entries {
             entry.info.key = entry.info.default_key;
             entry.info.pad = entry.info.default_pad;
             entry.pad_gate = PadGate::Idle;
+            let storage_key = action_storage_key(&entry.info.mod_id, &entry.info.action_id);
+            state.saved_actions.remove(&storage_key);
         }
-        state.saved_actions.clear();
-        persist_hotkeys(&state);
+        persist_hotkeys(state);
     }
 
     pub(super) fn rows(
         entries: &[RegisteredAction],
-        capturing: Option<ActionId>,
+        capturing: Option<(ActionId, HotkeyDevice)>,
+        pad_family: PadFamily,
+        switch_labels: bool,
     ) -> HashMap<String, Vec<super::ModHotkeyRow>> {
         let mut keys = HashMap::<_, Vec<_>>::new();
         let mut pads = HashMap::<_, Vec<_>>::new();
@@ -346,13 +407,21 @@ impl ActionRegistry {
             let clashes = |other: &&RegisteredAction| {
                 (a.id != other.id).then(|| display_action_name(other))
             };
-            let mut conflicts: Vec<_> = keys.get(&a.key).into_iter().flatten().filter_map(clashes).collect();
-            for clash in pads.get(&a.pad).into_iter().flatten().filter_map(clashes) {
-                if !conflicts.contains(&clash) {
-                    conflicts.push(clash);
-                }
-            }
-            let (key_display, pad_display, combined_display) = Self::labels(a.key, a.pad);
+            let key_conflicts: Vec<_> = keys
+                .get(&a.key)
+                .into_iter()
+                .flatten()
+                .filter_map(clashes)
+                .collect();
+            let pad_conflicts: Vec<_> = pads
+                .get(&a.pad)
+                .into_iter()
+                .flatten()
+                .filter_map(clashes)
+                .collect();
+            let key_display = Self::format_key(a.key);
+            let pad_display = Self::format_pad_for_family(a.pad, pad_family, switch_labels);
+            let pad_icons = pad_chord_icons(a.pad, switch_labels);
             rows.entry(a.mod_id.clone()).or_default().push(super::ModHotkeyRow {
                 id: a.id,
                 action_id: a.action_id.clone(),
@@ -360,9 +429,10 @@ impl ActionRegistry {
                 description: a.description.clone(),
                 key_display,
                 pad_display,
-                combined_display,
-                conflicts,
-                capturing: capturing == Some(a.id),
+                pad_icons,
+                key_conflicts,
+                pad_conflicts,
+                capturing: capturing.and_then(|(id, device)| (id == a.id).then_some(device)),
             });
         }
         rows
@@ -401,20 +471,20 @@ impl ActionRegistry {
             .map(|e| (e.info.key, e.info.pad))
     }
 
-    /// Formats the combined human-readable binding for `id` (e.g. `"F5 / RB+DPadLeft"` or `"Unbound"`).
+    /// Formats the combined human-readable binding for `id` using the active controller family
+    /// (e.g. `"F5 / RB+D-Pad Left"`, `"F5 / R1+D-Pad Left"`, or `"Unbound"`).
     pub(crate) fn format_binding(&self, id: ActionId) -> Option<String> {
-        self.get_binding(id).map(|(key, pad)| Self::labels(key, pad).2)
-    }
-
-    fn labels(key: KeyChord, pad: PadChord) -> (String, String, String) {
-        let k = Self::format_key(key);
-        let p = Self::format_pad(pad);
-        let combined = match (key.is_bound(), pad.is_bound()) {
-            (true, true) => format!("{k} / {p}"),
-            (false, true) => p.clone(),
-            _ => k.clone(),
-        };
-        (k, p, combined)
+        let family = super::active_pad_family();
+        let switch_labels = rico::keyboard_events::switch_labels();
+        self.get_binding(id).map(|(key, pad)| {
+            let k = Self::format_key(key);
+            let p = Self::format_pad_for_family(pad, family, switch_labels);
+            match (key.is_bound(), pad.is_bound()) {
+                (true, true) => format!("{k} / {p}"),
+                (false, true) => p,
+                _ => k,
+            }
+        })
     }
 
     pub(super) fn press(&self, chord: KeyChord, owner: Option<&str>) -> bool {
@@ -567,8 +637,8 @@ impl ActionRegistry {
         Some(KeyChord::new(vk, modifiers))
     }
 
-    /// Formats a [`PadChord`] into a stable human-readable string (e.g. `View+LB+RB`, `Unbound`),
-    /// listing the button that must be held first first.
+    /// Formats a [`PadChord`] into a stable canonical string for `.pengvin/hotkeys.toml`
+    /// (e.g. `View+LB+RB`, `Unbound`), listing the button that must be held first first.
     pub(crate) fn format_pad(chord: PadChord) -> String {
         let buttons = chord.buttons & PAD_ALL_BUTTONS;
         if buttons == 0 {
@@ -578,6 +648,26 @@ impl ActionRegistry {
         for &(bit, name) in PAD_BUTTON_NAMES {
             if (buttons & bit) != 0 {
                 parts.push(name);
+            }
+        }
+        parts.join("+")
+    }
+
+    /// Formats a [`PadChord`] for UI display using the active controller button family,
+    /// preserving the canonical held-first chord order.
+    pub(crate) fn format_pad_for_family(
+        chord: PadChord,
+        family: PadFamily,
+        switch_labels: bool,
+    ) -> String {
+        let buttons = chord.buttons & PAD_ALL_BUTTONS;
+        if buttons == 0 {
+            return "Unbound".to_owned();
+        }
+        let mut parts = Vec::new();
+        for &(bit, _) in PAD_BUTTON_NAMES {
+            if (buttons & bit) != 0 {
+                parts.push(pad_button_display_name(bit, family, switch_labels));
             }
         }
         parts.join("+")
@@ -625,6 +715,100 @@ const PAD_BUTTON_NAMES: &[(u32, &str)] = &[
     (PAD_DPAD_LEFT, "DPadLeft"),
     (PAD_DPAD_RIGHT, "DPadRight"),
 ];
+
+fn pad_button_physical(bit: u32, switch_labels: bool) -> u32 {
+    if switch_labels {
+        match bit {
+            PAD_A => PAD_B,
+            PAD_B => PAD_A,
+            PAD_X => PAD_Y,
+            PAD_Y => PAD_X,
+            other => other,
+        }
+    } else {
+        bit
+    }
+}
+
+fn pad_button_icon_number(bit: u32, switch_labels: bool) -> Option<u32> {
+    match pad_button_physical(bit, switch_labels) {
+        PAD_DPAD_UP => Some(4),
+        PAD_DPAD_DOWN => Some(5),
+        PAD_DPAD_LEFT => Some(6),
+        PAD_DPAD_RIGHT => Some(7),
+        PAD_LEFT_THUMB => Some(16),
+        PAD_RIGHT_THUMB => Some(25),
+        PAD_A => Some(30),
+        PAD_B => Some(31),
+        PAD_X => Some(32),
+        PAD_Y => Some(33),
+        PAD_LEFT_SHOULDER => Some(34),
+        PAD_RIGHT_SHOULDER => Some(36),
+        PAD_MENU => Some(38),
+        PAD_VIEW => Some(39),
+        _ => None,
+    }
+}
+
+fn pad_chord_icons(chord: PadChord, switch_labels: bool) -> Vec<u32> {
+    let buttons = chord.buttons & PAD_ALL_BUTTONS;
+    if buttons == 0 {
+        return Vec::new();
+    }
+    PAD_BUTTON_NAMES
+        .iter()
+        .filter(|&&(bit, _)| (buttons & bit) != 0)
+        .filter_map(|&(bit, _)| pad_button_icon_number(bit, switch_labels))
+        .collect()
+}
+
+fn pad_button_display_name(bit: u32, family: PadFamily, switch_labels: bool) -> &'static str {
+    let physical = pad_button_physical(bit, switch_labels);
+    match (family, physical) {
+        (PadFamily::PlayStation, PAD_MENU) => "Options",
+        (PadFamily::PlayStation, PAD_VIEW) => "Touchpad",
+        (PadFamily::PlayStation, PAD_LEFT_THUMB) => "L3",
+        (PadFamily::PlayStation, PAD_RIGHT_THUMB) => "R3",
+        (PadFamily::PlayStation, PAD_LEFT_SHOULDER) => "L1",
+        (PadFamily::PlayStation, PAD_RIGHT_SHOULDER) => "R1",
+        (PadFamily::PlayStation, PAD_A) => "Cross",
+        (PadFamily::PlayStation, PAD_B) => "Circle",
+        (PadFamily::PlayStation, PAD_X) => "Square",
+        (PadFamily::PlayStation, PAD_Y) => "Triangle",
+
+        (PadFamily::Nintendo, PAD_MENU) => "Plus",
+        (PadFamily::Nintendo, PAD_VIEW) => "Minus",
+        (PadFamily::Nintendo, PAD_LEFT_THUMB) => "LS",
+        (PadFamily::Nintendo, PAD_RIGHT_THUMB) => "RS",
+        (PadFamily::Nintendo, PAD_LEFT_SHOULDER) => "L",
+        (PadFamily::Nintendo, PAD_RIGHT_SHOULDER) => "R",
+        (PadFamily::Nintendo, PAD_A) => "B",
+        (PadFamily::Nintendo, PAD_B) => "A",
+        (PadFamily::Nintendo, PAD_X) => "Y",
+        (PadFamily::Nintendo, PAD_Y) => "X",
+
+        (PadFamily::Steam, PAD_LEFT_THUMB) => "L3",
+        (PadFamily::Steam, PAD_RIGHT_THUMB) => "R3",
+        (PadFamily::Steam, PAD_LEFT_SHOULDER) => "L1",
+        (PadFamily::Steam, PAD_RIGHT_SHOULDER) => "R1",
+
+        (_, PAD_MENU) => "Menu",
+        (_, PAD_VIEW) => "View",
+        (_, PAD_LEFT_THUMB) => "LS",
+        (_, PAD_RIGHT_THUMB) => "RS",
+        (_, PAD_LEFT_SHOULDER) => "LB",
+        (_, PAD_RIGHT_SHOULDER) => "RB",
+        (_, PAD_A) => "A",
+        (_, PAD_B) => "B",
+        (_, PAD_X) => "X",
+        (_, PAD_Y) => "Y",
+        (_, PAD_DPAD_UP) => "D-Pad Up",
+        (_, PAD_DPAD_DOWN) => "D-Pad Down",
+        (_, PAD_DPAD_LEFT) => "D-Pad Left",
+        (_, PAD_DPAD_RIGHT) => "D-Pad Right",
+        _ => "?",
+    }
+}
 
 fn normalize_key_chord(chord: KeyChord) -> KeyChord {
     if is_modifier_vk(chord.vk) {
@@ -696,25 +880,48 @@ fn display_action_name(action: &RegisteredAction) -> String {
     format!("{} — {}", action.mod_id, action.label)
 }
 
-fn load_hotkeys_file(path: &Path) -> HotkeysFile {
+/// Moves a hotkeys file that did not read beside its name, so that writing the file anew does
+/// not overwrite it: to `hotkeys.toml.damaged`, or with the first number after it that is free,
+/// so that nothing there is replaced. `None` if it could not be moved.
+fn set_aside(path: &Path) -> Option<PathBuf> {
+    let named = std::iter::once(path.with_extension("toml.damaged"));
+    let numbered = (1u32..).map(|n| path.with_extension(format!("toml.damaged.{n}")));
+    let aside = named
+        .chain(numbered)
+        .find(|name| name.symlink_metadata().is_err())?;
+    fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// The saved chords, and whether a file is there that did not read.
+fn load_hotkeys_file(path: &Path) -> (HotkeysFile, bool) {
     let raw = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HotkeysFile::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (HotkeysFile::default(), false);
+        }
         Err(why) => {
             tracing::warn!(path = %path.display(), %why, "mods: could not read hotkeys.toml; using defaults");
-            return HotkeysFile::default();
+            return (HotkeysFile::default(), true);
         }
     };
     match toml::from_str::<HotkeysFile>(&raw) {
-        Ok(file) => file,
+        Ok(file) => (file, false),
         Err(why) => {
             tracing::warn!(path = %path.display(), %why, "mods: malformed hotkeys.toml; using defaults");
-            HotkeysFile::default()
+            (HotkeysFile::default(), true)
         }
     }
 }
 
-fn persist_hotkeys(state: &ActionState) {
+fn persist_hotkeys(state: &mut ActionState) {
+    if std::mem::take(&mut state.unread) {
+        let aside = set_aside(&state.hotkeys_path);
+        tracing::warn!(
+            path = %state.hotkeys_path.display(),
+            ?aside,
+            "mods: hotkeys.toml did not read and is written anew; aside is where the old file went"
+        );
+    }
     let file = HotkeysFile {
         actions: state.saved_actions.clone(),
     };

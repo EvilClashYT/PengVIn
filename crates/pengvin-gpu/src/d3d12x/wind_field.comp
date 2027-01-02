@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "raw_images.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+// One voxel of padding on every face covers all 27 neighbours per output.
+shared uint field[6 * 6 * 6];
+
+void main() {
+    Table constants = Table(uint64_t(root.p[4] & ~3u));
+    uvec4 desc = constants.data[0];
+    uvec3 size = uvec3(pair(0x80009u, desc, 0u, 0x140u, 0u, 0u), word(0x80009u, desc, 0u, 0x148u, 0u, 0u));
+    View source = tableImage(root.p[5], 0x20u);
+    ivec3 corner = ivec3(gl_WorkGroupID) * 4 - 1;
+    [[unroll]] for (uint i = gl_LocalInvocationIndex; i < 216u; i += 64u) {
+        ivec3 p = corner + ivec3(i % 6u, i / 6u % 6u, i / 36u);
+        uint value = 0u;
+        if (all(lessThan(uvec3(p), size)))
+            value = bitfieldExtract(fetchUint(2u, source, ivec4(p, 0), 0).x, 8, 4);
+        field[i] = value;
+    }
+    barrier();
+    uint first = gl_LocalInvocationID.x + 6u * gl_LocalInvocationID.y + 36u * gl_LocalInvocationID.z;
+    // The packed four-bit values preserve order. Scale only the maximum.
+    uint peak = 0u;
+    [[unroll]] for (uint z = 0u; z < 3u; ++z)
+        [[unroll]] for (uint y = 0u; y < 3u; ++y)
+            [[unroll]] for (uint x = 0u; x < 3u; ++x)
+                peak = max(peak, field[first + x + 6u * y + 36u * z]);
+    store(2u, tableImage(root.p[5], 0xa0u), ivec4(gl_GlobalInvocationID, 0), 0, vec4(float(peak) * (1.0 / 15.0)));
+}

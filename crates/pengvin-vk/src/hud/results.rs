@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use pengvin_core::bench_stats::{
     FrameSample, Hitch, Segment, SegmentStats, SegmentWindow, Summary, segment_stats,
 };
 use pengvin_core::measurement::benchmark::BenchmarkOrigin;
+use pengvin_core::measurement::rush_hour::Failure;
 pub use pengvin_core::measurement::benchmark::{BenchmarkResultsAction as ResultsAction, ResultsExport};
 
 use super::font::{Font, atlas_for_rows};
@@ -53,6 +55,10 @@ pub struct Results {
     pub system: SystemInfo,
     pub settings: ResultsSettings,
     pub timestamp: Option<String>,
+    /// The route stopped before its end, so its figures cover only the part measured until then.
+    pub stopped: bool,
+    /// It stopped because this step of Rush hour went wrong.
+    pub failure: Option<Failure>,
 }
 
 pub struct Report {
@@ -76,6 +82,16 @@ impl Report {
             measured,
             detail,
         }
+    }
+
+    /// The choice at a point of the page, given as fractions of its width and height.
+    pub fn choice_at(&self, [x, y]: [f32; 2]) -> Option<usize> {
+        let output = (PAINTED[0].load(Relaxed), PAINTED[1].load(Relaxed));
+        let (x, y) = ((x * output.0 as f32) as i32, (y * output.1 as f32) as i32);
+        (0..self.data.origin.actions().len()).find(|&index| {
+            let [left, top, width, height] = choice(index, output);
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        })
     }
 }
 
@@ -230,17 +246,40 @@ fn segment_fps(samples: &[FrameSample], segment: Segment) -> Option<f64> {
     (count > 0).then(|| count as f64 * 1e9 / total as f64)
 }
 
-pub(super) fn curtain(output: (u32, u32)) -> Canvas {
+/// What the screen that hides the world says while the title moves the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curtain {
+    /// To the start of a benchmark.
+    Loading,
+    /// Back to where they were before it.
+    GoingBack,
+}
+
+pub(super) fn curtain(output: (u32, u32), curtain: Curtain) -> Canvas {
     let (width, height) = (output.0 as usize, output.1 as usize);
     let mut canvas = Canvas::new(width, height, PAGE, atlas_for_rows(output.1));
+    let text = match curtain {
+        Curtain::Loading => "Loading benchmark...",
+        Curtain::GoingBack => "Going back...",
+    };
     canvas.heading(
         width as i32 / 2,
         height as i32 / 2,
-        "Loading benchmark...",
+        text,
         TEXT,
         Align::Center,
     );
     canvas
+}
+
+/// The size the page was last painted at.
+static PAINTED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Where a choice is drawn: x, y, width and height.
+fn choice(index: usize, (_, height): (u32, u32)) -> [i32; 4] {
+    let scale = f64::from(atlas_for_rows(height).scale_milli) / 1000.0;
+    let px = |value: i32| (f64::from(value) * scale).round() as i32;
+    [px(32) + index as i32 * px(136), height as i32 - px(64) + px(16), px(128), px(32)]
 }
 
 pub(super) fn paint(
@@ -250,6 +289,8 @@ pub(super) fn paint(
     labels: super::Labels,
     output: (u32, u32),
 ) -> Canvas {
+    PAINTED[0].store(output.0, Relaxed);
+    PAINTED[1].store(output.1, Relaxed);
     let atlas = atlas_for_rows(output.1);
     let scale = f64::from(atlas.scale_milli) / 1000.0;
     let px = |value: i32| (f64::from(value) * scale).round() as i32;
@@ -262,10 +303,11 @@ pub(super) fn paint(
     let body_bottom = footer - px(16);
     let data = &report.data;
     c.rect(0, 0, w, px(3), ACCENT);
-    let title = if data.rush_hour.is_some() {
-        "Rush hour"
-    } else {
-        "Benchmark results"
+    let title = match (data.rush_hour.is_some(), data.stopped) {
+        (true, false) => "Rush hour",
+        (true, true) => "Rush hour, stopped early",
+        (false, false) => "Benchmark results",
+        (false, true) => "Benchmark results, stopped early",
     };
     let title_width = c.heading(left, px(48), title, TEXT, Align::Left);
     let status = match export {
@@ -274,7 +316,13 @@ pub(super) fn paint(
         ResultsExport::Failed => "Save failed".to_owned(),
         ResultsExport::Unconfirmed => "Save not confirmed".to_owned(),
     };
-    let status_width = right - left - title_width - px(32);
+    let mut status_width = right - left - title_width - px(32);
+    if let Some(failure) = data.failure {
+        let frames = data.samples.iter().rev().filter(|sample| sample.segment == Segment::Measured);
+        let why = failure.text(frames.map(|sample| sample.frame_ns));
+        let why = c.fit_text(Font::Label, why, status_width - px(16));
+        status_width -= px(16) + c.text(left + title_width + px(16), px(48), Font::Label, &why, MUTED, Align::Left, 0);
+    }
     if let Some(timestamp) = &data.timestamp {
         let timestamp = c.fit_text(Font::Label, timestamp, status_width);
         c.text(
@@ -526,9 +574,11 @@ pub(super) fn paint(
         .map_or([None; 3], |detail| detail.segment_fps);
     if let Some(rush) = &data.rush_hour {
         let x = left + px(48);
-        for (i, scene) in rush.scenes.iter().enumerate() {
-            let start = x + (graph_right - x) * scene.start_s as i32 / rush.total.end_s as i32;
-            let end = x + (graph_right - x) * scene.end_s as i32 / rush.total.end_s as i32;
+        // The same time range as the graph above it: a route that stopped early ends the strip where it stopped.
+        let span = rush.total.end_s.max(1) as i32;
+        for (i, scene) in rush.scenes.iter().enumerate().filter(|(_, scene)| scene.end_s > scene.start_s) {
+            let start = x + (graph_right - x) * scene.start_s as i32 / span;
+            let end = x + (graph_right - x) * scene.end_s as i32 / span;
             let ink = if i % 2 == 0 { ACCENT } else { TEXT };
             c.rect(start, route_y + px(4), end - start - px(2), px(3), ink);
             let text = c.fit_text(Font::Label, &scene.name, end - start - px(4));
@@ -612,13 +662,13 @@ pub(super) fn paint(
 
     c.rect(left, footer, right - left, 1, LINE);
     for (index, &action) in data.origin.actions().iter().enumerate() {
-        let x = left + index as i32 * px(136);
+        let [x, y, width, height] = choice(index, output);
         let (surface, ink) = if index == focus {
             (ACCENT, ON_ACCENT)
         } else {
             (LINE, TEXT)
         };
-        c.rect(x, footer + px(16), px(128), px(32), surface);
+        c.rect(x, y, width, height, surface);
         c.text(
             x + px(64),
             footer + px(38),
@@ -945,7 +995,7 @@ fn draw_timelines(
             [top, top + plot_height],
         );
         if let Some(rush) = &data.rush_hour {
-            for scene in &rush.scenes[1..] {
+            for scene in rush.scenes[1..].iter().filter(|scene| scene.end_s > scene.start_s) {
                 let x = timeline.at_x(timeline.start_ns + scene.start_s as u64 * 1_000_000_000);
                 c.rect(x, top, px(1).max(1), plot_height, TEXT.alpha(92));
             }

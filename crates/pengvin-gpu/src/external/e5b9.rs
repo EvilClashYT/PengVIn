@@ -14,6 +14,8 @@ use crate::vk::ffi::*;
 
 const GROUP: u32 = 8;
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/e5b9.raw.spv"));
+const SHARPENED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/e5b9_sharpened.raw.spv"));
+const SHARPENED_AS_IS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sharpened.raw.spv"));
 
 /// Where the packed words go.
 pub(crate) struct Packed {
@@ -43,16 +45,30 @@ fn words(image: &NativeImage) -> Option<VkImageView> {
         .flatten()
 }
 
-pub(crate) fn record(cmd: VkCommandBuffer, source: &Arc<NativeImage>, packed: &Packed) -> Result<(), String> {
+/// Writes `source`, sharpened, to a picture that needs no packing.
+pub(crate) fn sharpen(cmd: VkCommandBuffer, source: &Arc<NativeImage>, target: &Arc<NativeImage>, strength: f32) -> Result<(), String> {
+    let source_view = source.typed_storage_view().map_err(|e| format!("source view: {e}"))?;
+    let target_view = target.typed_storage_view().map_err(|e| format!("output view: {e}"))?;
+    let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
+    static PASS: OnceLock<Result<Storage<2, 0, 1>, String>> = OnceLock::new();
+    let pass = PASS.get_or_init(|| {
+        Storage::new(ctx, SHARPENED_AS_IS, "upscaler output sharpened").map_err(|e| e.to_string())
+    }).as_ref().map_err(Clone::clone)?;
+    let groups = [target.desc.width.div_ceil(GROUP), target.desc.height.div_ceil(GROUP), 1];
+    sync::memory_barrier(cmd);
+    unsafe { pass.dispatch(cmd, [source_view, target_view], [], [strength.to_bits()], groups) };
+    sync::memory_barrier(cmd);
+    sync::hold(cmd, (source.clone(), target.clone()));
+    Ok(())
+}
+
+/// Packs `source`, sharpened by a strength from above 0 to 1 if one is given.
+pub(crate) fn record(cmd: VkCommandBuffer, source: &Arc<NativeImage>, packed: &Packed, sharpness: Option<f32>) -> Result<(), String> {
     let source_view = source
         .typed_storage_view()
         .map_err(|e| format!("source view: {e}"))?;
     let Packed { target, view, own } = packed;
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
-    static PASS: OnceLock<Result<Storage<2, 0, 0>, String>> = OnceLock::new();
-    let pass = PASS.get_or_init(|| {
-        Storage::new(ctx, SPV, "upscaler output packed as RGB9E5").map_err(|e| e.to_string())
-    }).as_ref().map_err(Clone::clone)?;
     static ONCE: OnceLock<()> = OnceLock::new();
     if ONCE.set(()).is_ok() {
         tracing::info!(
@@ -62,7 +78,20 @@ pub(crate) fn record(cmd: VkCommandBuffer, source: &Arc<NativeImage>, packed: &P
     }
     sync::memory_barrier(cmd);
     let (w, h) = (target.desc.width, target.desc.height);
-    unsafe { pass.dispatch(cmd, [source_view, *view], [], [], [w.div_ceil(GROUP), h.div_ceil(GROUP), 1]) };
+    let (views, groups) = ([source_view, *view], [w.div_ceil(GROUP), h.div_ceil(GROUP), 1]);
+    if let Some(strength) = sharpness {
+        static PASS: OnceLock<Result<Storage<2, 0, 1>, String>> = OnceLock::new();
+        let pass = PASS.get_or_init(|| {
+            Storage::new(ctx, SHARPENED, "upscaler output sharpened and packed as RGB9E5").map_err(|e| e.to_string())
+        }).as_ref().map_err(Clone::clone)?;
+        unsafe { pass.dispatch(cmd, views, [], [strength.to_bits()], groups) };
+    } else {
+        static PASS: OnceLock<Result<Storage<2, 0, 0>, String>> = OnceLock::new();
+        let pass = PASS.get_or_init(|| {
+            Storage::new(ctx, SPV, "upscaler output packed as RGB9E5").map_err(|e| e.to_string())
+        }).as_ref().map_err(Clone::clone)?;
+        unsafe { pass.dispatch(cmd, views, [], [], groups) };
+    }
     if let Some(own) = own {
         sync::memory_barrier(cmd);
         let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);

@@ -1,4 +1,5 @@
-use crate::lane::maps::HashMap;
+use crate::lane::maps::{HashMap, HashSet};
+use std::sync::Arc;
 
 use smallvec::{SmallVec, smallvec};
 
@@ -557,6 +558,8 @@ impl Block {
     }
 }
 
+type Values = HashMap<(Op, Ty, Args, bool), V>;
+
 #[derive(Clone, Default)]
 pub(super) struct Func {
     pub insts: Vec<Inst>,
@@ -569,7 +572,10 @@ pub(super) struct Func {
     pub size: Option<[u32; 3]>,
     pub shared: Option<u32>,
     pub joined: u8,
-    known: HashMap<(Op, Ty, Args, bool), V>,
+    /// The phis of vector registers: each lane has a word of its own there, whatever its bits look like.
+    pub vectors: HashSet<V>,
+    known: Values,
+    shared_values: Option<Arc<Values>>,
 }
 
 pub(super) fn successors(end: End) -> SmallVec<[At; 2]> {
@@ -582,6 +588,9 @@ pub(super) fn successors(end: End) -> SmallVec<[At; 2]> {
 }
 
 pub(super) const HALF_MOST: f32 = 65504.0;
+/// The most a half added to a target may be on a card that rounds the sum to nearest: 65504 and 16 would be infinite.
+/// The console's card cuts the sum off at 65504.
+pub(super) const ADDED_MOST: f32 = HALF_MOST - 4096.0;
 
 fn f(bits: u32) -> f32 {
     f32::from_bits(bits)
@@ -660,6 +669,48 @@ impl Span {
 }
 
 impl Func {
+    pub fn share_values(&mut self) {
+        if self.shared_values.is_none() && !self.known.is_empty() {
+            self.shared_values = Some(Arc::new(std::mem::take(&mut self.known)));
+        }
+    }
+
+    pub fn candidate(&self) -> Result<Self, usize> {
+        fn room<T>(len: usize) -> Result<Vec<T>, usize> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| len * size_of::<T>())?;
+            Ok(v)
+        }
+        fn copy<T: Copy>(src: &[T]) -> Result<Vec<T>, usize> {
+            let mut v = room(src.len())?;
+            v.extend_from_slice(src);
+            Ok(v)
+        }
+        fn operands(src: &[V]) -> Result<Args, usize> {
+            let mut args = Args::new();
+            args.try_reserve_exact(src.len()).map_err(|_| std::mem::size_of_val(src))?;
+            args.extend_from_slice(src);
+            Ok(args)
+        }
+        let mut insts = room(self.insts.len())?;
+        for inst in &self.insts {
+            insts.push(Inst { args: operands(&inst.args)?, ..*inst });
+        }
+        let mut blocks = room(self.blocks.len())?;
+        for b in &self.blocks {
+            blocks.push(Block { phis: copy(&b.phis)?, body: copy(&b.body)?, preds: copy(&b.preds)?, ..*b });
+        }
+        let mut vectors = HashSet::default();
+        vectors.try_reserve(self.vectors.len()).map_err(|_| self.vectors.len() * size_of::<V>())?;
+        vectors.extend(self.vectors.iter().copied());
+        let mut known = Values::default();
+        known.try_reserve(self.known.len()).map_err(|_| self.known.len() * size_of::<((Op, Ty, Args, bool), V)>())?;
+        for ((op, ty, args, exact), &v) in &self.known {
+            known.insert((*op, *ty, operands(args)?, *exact), v);
+        }
+        Ok(Self { insts, blocks, vectors, known, shared_values: self.shared_values.clone(), ..*self })
+    }
+
     pub fn block(&mut self) -> At {
         self.blocks.push(Block::new());
         self.blocks.len() as At - 1
@@ -753,7 +804,7 @@ impl Func {
             _ => return None,
         };
         let args = Args::from_slice(self.args(v));
-        [false, true].into_iter().find_map(|exact| self.known.get(&(op, Ty::Bool, args.clone(), exact)).copied())
+        [false, true].into_iter().find_map(|exact| self.lookup(&(op, Ty::Bool, args.clone(), exact)))
     }
 
     pub fn undefined(&self, v: V) -> bool {
@@ -794,9 +845,13 @@ impl Func {
         v
     }
 
+    fn lookup(&self, key: &(Op, Ty, Args, bool)) -> Option<V> {
+        self.known.get(key).or_else(|| self.shared_values.as_ref()?.get(key)).copied()
+    }
+
     fn known(&mut self, op: Op, ty: Ty, args: Args) -> V {
         let key = (op, ty, args, self.exact);
-        if let Some(&v) = self.known.get(&key) {
+        if let Some(v) = self.lookup(&key) {
             return v;
         }
         let v = self.raw(op, ty, key.2.clone(), NOWHERE);

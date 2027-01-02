@@ -9,11 +9,12 @@ publish.workspace = true
 [dependencies]
 pengvin-core.workspace = true
 pengvin-link = { workspace = true, features = ["ring"] }
+pengvin-mesh.workspace = true
 sha1.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
-iroh = "1.7"
+iroh = { version = "1.7", default-features = false, features = ["portmapper", "tls-ring-ml-kem"] }
 libc.workspace = true
 linux-raw-sys = { version = "0.12", features = ["landlock"] }
 serde.workspace = true

@@ -121,7 +121,7 @@ pub(super) fn earliest(f: &Func, g: &Graph) -> Vec<At> {
     early
 }
 
-fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
+fn equal_phis(f: &Func, g: &Graph, live: &[bool]) -> Vec<V> {
     let order = &g.order;
     let early = earliest(f, g);
     let mut stands: Vec<V> = (0..f.insts.len() as u32).map(V).collect();
@@ -215,7 +215,8 @@ fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
         count = split.len();
     }
     let mut first: HashMap<u32, V> = HashMap::default();
-    for &p in &kept {
+    // a dead phi is not rebuilt, so it cannot stand for one that is needed
+    for &p in kept.iter().filter(|p| live[p.0 as usize]) {
         let lead = *first.entry(class[&p]).or_insert(p);
         stands[p.0 as usize] = lead;
     }
@@ -223,7 +224,8 @@ fn equal_phis(f: &Func, g: &Graph) -> Vec<V> {
 }
 
 pub(super) fn settled(f: &Func) -> Vec<Option<u32>> {
-    equal_phis(f, &Graph::of(f)).into_iter().map(|v| if v == NOTHING { None } else { f.constant(v) }).collect()
+    let g = Graph::of(f);
+    equal_phis(f, &g, &needed(f, &g.order)).into_iter().map(|v| if v == NOTHING { None } else { f.constant(v) }).collect()
 }
 
 fn holds_mask(f: &Func, words: [V; 2]) -> bool {
@@ -367,6 +369,9 @@ pub(super) fn lift_masks(f: &mut Func) -> usize {
         .flat_map(|&b| f.blocks[b as usize].phis.iter().copied())
         .filter(|&p| f.ty(p) == Ty::U32 && live[p.0 as usize])
         .collect();
+    // Lanes that come to a vector register's phi by different ways hold different words, which are no wave's mask.
+    let even = if phis.iter().any(|p| f.vectors.contains(p)) { spread(f, Among::Wave) } else { Vec::new() };
+    let phis: Vec<V> = phis.into_iter().filter(|p| !f.vectors.contains(p) || even[p.0 as usize]).collect();
     let mut half: HashMap<V, Option<u8>> = phis.iter().map(|&p| (p, None)).collect();
     let mut again = true;
     while again {
@@ -826,8 +831,8 @@ impl Rebuild<'_> {
 pub(super) fn rebuild(old: &Func) -> Func {
     super::stop_if_closing();
     let g = Graph::of(old);
-    let stands = equal_phis(old, &g);
     let live = needed(old, &g.order);
+    let stands = equal_phis(old, &g, &live);
     let even = spread(old, Among::Wave);
     let mut r = Rebuild { old, new: Func::default(), memo: vec![NOTHING; old.insts.len()], stands };
     r.new.paired = old.paired;
@@ -846,7 +851,11 @@ pub(super) fn rebuild(old: &Func) -> Func {
     for &b in &g.order {
         for &p in &old.blocks[b as usize].phis {
             if live[p.0 as usize] && r.stands[p.0 as usize] == p {
-                r.memo[p.0 as usize] = r.new.phi(place[b as usize], old.ty(p));
+                let phi = r.new.phi(place[b as usize], old.ty(p));
+                if old.vectors.contains(&p) {
+                    r.new.vectors.insert(phi);
+                }
+                r.memo[p.0 as usize] = phi;
             }
         }
     }

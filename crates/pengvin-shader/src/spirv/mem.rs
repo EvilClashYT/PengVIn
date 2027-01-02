@@ -1,4 +1,6 @@
+pub(super) mod format_arms;
 mod guarded;
+mod short_formats;
 mod texels;
 mod windows;
 
@@ -19,7 +21,7 @@ use crate::gfx10::{Encoding, Instruction, NULL, Operand};
 use super::{HostGfx, ShaderStage, SpirvError};
 use super::buffer_modes::KnownModes;
 use super::lower::LoweringCtx;
-use super::table_cbv::View;
+use super::table_cbv::{Binding, View};
 use super::ops::*;
 use super::salu::atomic_op_from_name;
 
@@ -298,6 +300,26 @@ impl<'a> LoweringCtx<'a> {
         }
 
 
+        let mut checked_records = num_records;
+        if self.lean(super::LEAN_VIEWS)
+            && !self.vertex_extents()
+            && self.opts.card_check.is_none()
+            && format.is_none()
+            && known.oob_select.is_none()
+            && let Some(Binding { view, .. }) = self.table_views.buffers.get(&inst.offset)
+            && let Some(mode) = match view {
+                View::Raw => Some(3),
+                View::Structured(_) | View::Typed => Some(1),
+                View::Constant => None,
+            }
+        {
+            let (at, bits, mode_is) = (self.b.const_u32(28), self.b.const_u32(2), self.b.const_u32(mode));
+            let has = self.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[w3, at, bits]);
+            let of_kind = self.b.emit_res(OP_I_EQUAL, bool_ty, &[has, mode_is]);
+            checked_records = self.b.select(u32_ty, of_kind, num_records, zero32);
+            known.oob_select = Some(mode);
+        }
+
         let mask16 = self.b.const_u32(0xFFFF);
         let hi16 = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, mask16]);
         let base_va = self.pack_u64(w0, hi16);
@@ -384,7 +406,21 @@ impl<'a> LoweringCtx<'a> {
                 windows::Done::Arms(open) => arms = open,
             }
         }
-        let (elem_va, bounds) = self.buffer_bounds(name, [num_records, w3], base_va, stride, [vindex, voffset, soff], offset, idxen, lds, rsrc_code, known);
+        // The words of one channel are read from that channel's own word on.
+        let one_word = self.short_formats()
+            && name.contains("_load_format_")
+            && format_comp_count(name) == 1
+            && format.is_none()
+            && known.format.is_none();
+        let base_va = if one_word {
+            let u64_ty = self.b.ty_u64();
+            let first = self.first_word_named(w3);
+            let first = self.b.emit_res(OP_U_CONVERT, u64_ty, &[first]);
+            self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, first])
+        } else {
+            base_va
+        };
+        let (elem_va, bounds) = self.buffer_bounds(name, [checked_records, w3], base_va, stride, [vindex, voffset, soff], offset, idxen, lds, rsrc_code, known);
         let in_range_dyn = |ctx: &mut Self, e: u32| -> u32 { ctx.within(bounds, e) };
         let in_range = |ctx: &mut Self, end: u64| -> u32 {
             let e = ctx.b.const_u32(end as u32);
@@ -433,14 +469,21 @@ impl<'a> LoweringCtx<'a> {
                 && bounds.vertex.is_none())
             .then(|| self.nvk_indexed_uint(v, vindex, elem_va, active, data_reg));
             let asked_format = format;
-            let format = format.or(known.format.filter(|_| self.opts.target.nvidia_shapes));
-            let bytes = self.formatted_byte_count(w3, format);
-            let whole = in_range_dyn(self, bytes);
-            let eff_cond = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[active, whole]);
+            let by_arms = self.format_arms();
+            let format = format.or(known.format.filter(|_| self.opts.target.nvidia_shapes || by_arms));
+            let by_format = by_arms && format.is_none();
+            let eff_cond = if by_format {
+                active
+            } else {
+                let bytes = self.formatted_byte_count(w3, format);
+                let whole = in_range_dyn(self, bytes);
+                self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[active, whole])
+            };
             let is_store = name.contains("_store_");
             let is_d16 = name.contains("_d16_");
             let d16_hi = name.contains("_d16_hi");
             let comps = format_comp_count(name);
+            let site = format_arms::FormatSite { w3, elem_va, active, bounds, comps };
             let asked = self.opts.card_range.is_none_or(|(from, to)| (from..to).contains(&(inst.offset as u32)));
             let by_index = idxen && !offen && offset == 0 && matches!(soffset, Operand::Const(128)) && !is_d16 && asked;
             let on_card = self.card_formatted([w0, w1, num_records, w3], base_va, stride, asked_format, by_index, is_store);
@@ -470,6 +513,14 @@ impl<'a> LoweringCtx<'a> {
                         self.read_vgpr(data_reg.saturating_add(c as u8))
                     };
                 }
+                if by_format {
+                    if is_d16 {
+                        self.store_by_format(&[site], &[vals], Some(raw_halves));
+                    } else {
+                        self.store_or_wait(site, vals, data_reg);
+                    }
+                    return Ok(());
+                }
                 let format_channels = on_card.map_or(zero32, |card| card.3);
                 let card_merge = card_arm(self, &mut |ctx, desc| ctx.card_store(desc, vindex, &vals, comps, format_channels));
                 let merge_lbl = self.open_if(eff_cond);
@@ -486,11 +537,20 @@ impl<'a> LoweringCtx<'a> {
                 }
             } else {
                 // RDNA2 buffer loads return zero out of range, except for explicit SEL_1.
-                let straight = if let Some(cell) = cell {
+                if by_format && !is_d16 {
+                    self.load_or_wait(site, data_reg);
+                    return Ok(());
+                }
+                let mut number_format = None;
+                let straight = if by_format {
+                    let (loaded, nfmt) = self.load_by_format(&[site], true);
+                    number_format = nfmt;
+                    Some(loaded[0])
+                } else if let Some(cell) = cell {
                     Some(self.cell_load(cell, comps, self.sampled_loads.contains(&inst.offset)))
                 } else if windows {
                     Some(self.texel_load(elem_va, w3, eff_cond, comps))
-                } else if on_card.is_none() && self.reads_cannot_fault() {
+                } else if on_card.is_none() && (self.reads_cannot_fault() || (self.reads_ahead() && format.is_some())) {
                     // an element not kept is read at title address 0, the arena's start, aligned for
                     // every size: never at an address the title did not give in range
                     let u64_ty = self.b.ty_u64();
@@ -584,9 +644,11 @@ impl<'a> LoweringCtx<'a> {
                 if is_d16 {
                     // Each channel narrowed to a half in integer arithmetic, the same on every
                     // driver, by the interpreter's rules (`d16_load_half`, measured on RDNA2).
-                    let fmt = self.buffer_format(w3, format);
-                    let entry = self.format_entry(fmt);
-                    let nfmt = self.entry_field(entry, 24, 3);
+                    let nfmt = number_format.unwrap_or_else(|| {
+                        let fmt = self.buffer_format(w3, format);
+                        let entry = self.format_entry(fmt);
+                        self.entry_field(entry, 24, 3)
+                    });
                     let regs = comps.div_ceil(2);
                     // `d16_hi_x` puts its half in the high half and keeps the low half: RDNA2
                     // (GFX1036).
@@ -1180,10 +1242,17 @@ impl<'a> LoweringCtx<'a> {
                 }
                 None => end,
             };
-            let room = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[bounds.limit, adj]);
-            let last = self.b.emit_res(OP_I_SUB, u32_ty, &[bounds.limit, adj]);
-            let fits = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bounds.byte_off, last]);
-            let off_ok = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[room, fits]);
+            let off_ok = if self.opts.target.bytes_left && self.b.const_u32_val(adj).is_some_and(|end| end != 0) {
+                // None left where `byte_off` is at or past `limit`, which is less than any `end` here.
+                let top = self.b.glsl(u32_ty, GLSL_U_MAX, &[bounds.limit, bounds.byte_off]);
+                let left = self.b.emit_res(OP_I_SUB, u32_ty, &[top, bounds.byte_off]);
+                self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[adj, left])
+            } else {
+                let room = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[bounds.limit, adj]);
+                let last = self.b.emit_res(OP_I_SUB, u32_ty, &[bounds.limit, adj]);
+                let fits = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bounds.byte_off, last]);
+                self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[room, fits])
+            };
             match bounds.gate {
                 Some(gate) => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[gate, off_ok]),
                 None => off_ok,
@@ -1239,9 +1308,15 @@ impl<'a> LoweringCtx<'a> {
         let old_avail = if bounds.checks_offset.is_none() && !bounds.check_offset_const {
             None
         } else {
-            let in_old = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bounds.byte_off, bounds.limit]);
-            let room_old = self.b.emit_res(OP_I_SUB, u32_ty, &[bounds.limit, bounds.byte_off]);
-            let base_old = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[gated_cond, in_old]);
+            let (base_old, room_old) = if self.opts.target.bytes_left {
+                // No room past `limit`, and every end is more than none.
+                let top = self.b.glsl(u32_ty, GLSL_U_MAX, &[bounds.limit, bounds.byte_off]);
+                (gated_cond, self.b.emit_res(OP_I_SUB, u32_ty, &[top, bounds.byte_off]))
+            } else {
+                let in_old = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bounds.byte_off, bounds.limit]);
+                let room = self.b.emit_res(OP_I_SUB, u32_ty, &[bounds.limit, bounds.byte_off]);
+                (self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[gated_cond, in_old]), room)
+            };
             let avail_old = match bounds.checks_offset {
                 Some(checks) => {
                     let max = self.b.const_u32(u32::MAX);
@@ -2016,8 +2091,8 @@ impl<'a> LoweringCtx<'a> {
         }
         let host_w1 = match known.stride {
             Some(s) => {
-                let mask16 = self.b.const_u32(0xFFFF);
-                let high = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, mask16]);
+                let keep = self.b.const_u32(self.buffer_high_word(false) & 0xFFFF);
+                let high = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep]);
                 let s = self.b.const_u32(s << 16);
                 self.b.emit_res(OP_BITWISE_OR, u32_ty, &[high, s])
             }
@@ -2361,10 +2436,11 @@ impl<'a> LoweringCtx<'a> {
 
     pub(super) fn native_raw_vsharp(&mut self, [w0, w1, num_records, w3]: [u32; 4], card_tid: bool, known: KnownModes, writes: bool) -> u32 {
         let u32_ty = self.b.ty_u32();
-        let host_w1 = if known.swizzle_zero {
+        let keep = self.buffer_high_word(writes);
+        let host_w1 = if known.swizzle_zero && keep == 0x3FFF_FFFF {
             w1
         } else {
-            let keep1 = self.b.const_u32(self.buffer_high_word(writes));
+            let keep1 = self.b.const_u32(keep);
             self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep1])
         };
         // RESOURCE_LEVEL (bit 24) on GFX10.3, as the driver sets it in every buffer V# of its own.
@@ -4667,6 +4743,25 @@ impl<'a> LoweringCtx<'a> {
         let count = mem_dword_count(name, dwords) as usize;
         let loaded_vals: Vec<u32> = if self.reads_cannot_fault() && !self.byte_addressed_data() {
             self.phys_load_selected(name, cond, elem_va, count, ranges)
+        } else if self.reads_ahead() {
+            if let Some((bounds, ends)) = ranges
+                && ends.len() > 1
+            {
+                let kept = self.guards(cond, bounds, ends);
+                self.words_ahead(elem_va, &kept, false)
+            } else {
+                let kept = self.guard(cond, ranges, 0);
+                let nowhere = self.b.const_u64(0);
+                let at = self.b.select(u64_ty, kept, elem_va, nowhere);
+                let words = self.load_sized(name, at, count);
+                let mut loaded: Vec<u32> = if self.lean(super::LEAN_ZEROS) {
+                    words
+                } else {
+                    words.into_iter().map(|word| self.b.select(u32_ty, kept, word, zero)).collect()
+                };
+                loaded.resize(count, zero);
+                loaded
+            }
         } else {
             let merge_lbl = self.b.alloc_id();
             if ranges.is_some_and(|(_, ends)| ends.len() > 1) {
@@ -5844,6 +5939,8 @@ pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
         && !opts.strip_custom_ext_for_validation
         // The title's addresses are the card's.
         && opts.target.addresses == super::Addresses::Identity
+        // Indexed descriptors keep the raw buffer words only on RADV.
+        && (opts.target.descriptors == super::Descriptors::Raw || opts.target.turns)
 }
 
 fn buffer_atomic_op_kind(name: &str) -> Option<u32> {

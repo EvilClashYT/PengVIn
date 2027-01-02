@@ -538,10 +538,15 @@ const BUILTIN: usize = 1;
 /// Watches the title's native `hash` for PengVIn itself, for the rest of the process; 0 when it
 /// cannot.
 pub(crate) fn watch_builtin(hash: u64, pre: Option<NativePreFn>, post: Option<NativePostFn>) -> u64 {
+    watch_builtin_for(hash, pre, post, 0)
+}
+
+/// As [`watch_builtin`], with the callbacks' `user`.
+pub(super) fn watch_builtin_for(hash: u64, pre: Option<NativePreFn>, post: Option<NativePostFn>, user: usize) -> u64 {
     let Some(handler) = super::natives::handler_for_hash(hash) else {
         return 0;
     };
-    title_watches().map_or(0, |w| w.watch(BUILTIN, hash, handler, pre, post, 0))
+    title_watches().map_or(0, |w| w.watch(BUILTIN, hash, handler, pre, post, user))
 }
 
 pub(super) unsafe extern "C" fn unwatch_ffi(ctx: usize, handle: u64) -> bool {

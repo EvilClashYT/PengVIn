@@ -1,6 +1,15 @@
 use pengvin_core::bench_stats;
 use pengvin_core::mesa::{Driver, part_for};
+mod analysis;
+pub use analysis::paired_summary;
+mod bridge;
 mod cache;
+mod client;
+mod investigation;
+mod lab;
+mod limits;
+pub use limits::Limits;
+mod mesh;
 mod compiler;
 mod confinement;
 mod display;
@@ -11,6 +20,7 @@ mod hardware;
 mod host;
 mod mesa;
 mod model;
+mod preflight;
 mod quality;
 mod sandbox;
 mod save;
@@ -38,8 +48,8 @@ use std::{
 pub use cache::{cache_size, clear_cache};
 pub use evidence::{Diagnosis, ReportIssue};
 pub use executor::Report;
-pub use model::{Config, Effective};
-pub use sandbox::Profile;
+pub use model::{Config, Effective, ShaderLists, crashed};
+pub use sandbox::{Profile, nvk_llvm};
 pub use study::{Precompile, Scalar};
 type ProfileLoader = dyn Fn(Option<&str>) -> Result<Profile> + Send + Sync;
 
@@ -49,11 +59,15 @@ pub struct Services {
     pub validate: fn(&Config) -> Result<()>,
     pub controls: fn() -> serde_json::Value,
     pub report: fn(std::fs::File, &str) -> Result<Report, ReportIssue>,
-    /// Called after each run that ends: when runs take turns on several graphics cards, the next one starts on the next card.
+    /// How many graphics cards runs take turns on.
+    pub cards: usize,
+    /// Moves to the next of those cards: after each run that ends, and when an automatic one has nothing to run.
     pub next_card: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 #[derive(Args)]
 pub struct Cli {
+    #[arg(long, global = true, conflicts_with = "state_dir")]
+    mesh: bool,
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -89,10 +103,34 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+    PairNvk {
+        id: i64,
+        #[arg(long)]
+        max_ram_gb: Option<u32>,
+    },
     Repeat {
         id: i64,
         #[arg(long)]
         abba: bool,
+    },
+    Investigate(investigation::Request),
+    Advance {
+        investigation: String,
+        #[arg(long)]
+        accept_images: Option<i64>,
+        #[arg(long)]
+        follow: bool,
+    },
+    Alerts {
+        baseline: String,
+        candidate: String,
+    },
+    Analyze {
+        id: i64,
+        #[arg(long,value_enum,default_value_t=analysis::Metric::Fps)]
+        metric: analysis::Metric,
+        #[arg(long, default_value_t = 1.)]
+        margin_pct: f64,
     },
     Protocol,
     Controls,
@@ -112,6 +150,8 @@ enum Command {
         detailed: bool,
         #[arg(long, value_name = "DIRECTORY")]
         images: Option<PathBuf>,
+        #[arg(long, value_name = "DIRECTORY", help = "Write the shader lists of each run into a folder of its own, for first_use_merge")]
+        shaders: Option<PathBuf>,
     },
     Priority {
         id: i64,
@@ -147,6 +187,10 @@ enum Gpu {
 }
 #[derive(Args, Default)]
 struct Options {
+    #[arg(long, requires = "mesh", conflicts_with = "local")]
+    share_builds: bool,
+    #[arg(long)]
+    elevated_risk: bool,
     #[arg(
         long,
         help = "Build RADV from each setup's Mesa patch even when the patches match"
@@ -222,6 +266,8 @@ struct Options {
     min_vram_gb: Option<u64>,
     #[arg(long)]
     min_ram_gb: Option<u64>,
+    #[arg(long, help = "Leave out PCs with more RAM than this many GiB, such as 16 for those sold with 16 GB or less")]
+    max_ram_gib: Option<u64>,
     #[arg(long)]
     preview: bool,
     #[arg(long, value_name = "DIRECTORY", requires = "local")]
@@ -272,6 +318,21 @@ fn metric(raw: &str) -> Result<study::Metric> {
         serde_json::json!({"name":name,"unit":unit,"phase":phase,"reduce":reduce,"window":window}),
     )?)
 }
+
+fn canonical_setting<'a>(key: &str, value: &'a str) -> &'a str {
+    match (key, value) {
+        ("display.ray_tracing", "minimal") => "off",
+        _ => value,
+    }
+}
+
+fn canonicalize_rt(config: &mut Config) {
+    let key = "display.ray_tracing";
+    if let Some(Scalar::Text(value)) = config.set.get_mut(key) {
+        *value = canonical_setting(key, value).to_owned();
+    }
+}
+
 fn assign(config: &mut Config, parameter: bool, key: &str, value: &str) -> Result<()> {
     if parameter {
         config.parameters.insert(key.to_owned(), value.parse()?);
@@ -316,6 +377,8 @@ struct Spec {
     build_radv: bool,
     min_protocol: Option<u16>,
     title: String,
+    #[serde(default)]
+    elevated_risk: bool,
     #[serde(default)]
     target: Target,
     #[serde(default)]
@@ -415,8 +478,14 @@ impl Differing {
     /// The driver to build for every setup, if they need one each. `radv` and `named` are the author's: build RADV even
     /// from equal patches, and take a setup's patch from a revision.
     fn driver(&self, target: &Target, radv: bool, named: bool) -> Result<Option<Driver>> {
+        ensure!(
+            !(target.proprietary() && (named || radv)),
+            "NVIDIA's own driver doesn't use patches/mesa.patch. Remove `mesa` from every setup."
+        );
         let vendor = target.only();
-        let runs = |driver| vendor.is_none_or(|only| only == Vendor::of(driver));
+        let runs = |driver| {
+            vendor.is_none_or(|only| only == Vendor::of(driver)) && !(driver == Driver::Nvk && target.proprietary())
+        };
         Ok(match (self.radv && runs(Driver::Radv), self.nvk && runs(Driver::Nvk)) {
             _ if radv => Some(Driver::Radv),
             (true, true) => bail!(
@@ -441,6 +510,7 @@ impl Differing {
 fn distinct(sources: &source::Composer, target: &Target, plan: &Plan, trees: &[String], patches: &[Vec<u8>]) -> Result<()> {
     let driver = match target.only() {
         Some(Vendor::Amd) => Some(Driver::Radv),
+        Some(Vendor::Nvidia) if target.proprietary() => None,
         Some(Vendor::Nvidia) => Some(Driver::Nvk),
         Some(Vendor::Intel | Vendor::Other) => None,
         None => return Ok(()),
@@ -488,8 +558,13 @@ impl Spec {
             let mut expanded = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for value in values {
+                let effective = if parameter {
+                    value
+                } else {
+                    canonical_setting(key, value)
+                };
                 ensure!(
-                    !value.is_empty() && seen.insert(value),
+                    !value.is_empty() && seen.insert(effective),
                     "empty or duplicated value for {key}"
                 );
                 for mut setup in self.variants.iter().cloned() {
@@ -539,6 +614,7 @@ impl Spec {
             .collect();
         Self {
             pr: None,
+            elevated_risk: o.elevated_risk,
             instrument: None,
             build_radv: false,
             min_protocol: None,
@@ -665,6 +741,7 @@ impl Spec {
         };
         let request = self.settings;
         let mut settings = Settings {
+            elevated_risk: self.elevated_risk,
             configuration: every(&inputs, "instruments"),
             metrics: request.metrics,
             shots: request.shots,
@@ -708,6 +785,7 @@ impl Spec {
                 match driver {
                     Driver::Radv => "AMD GPUs",
                     Driver::Nvk => "NVIDIA GPUs",
+                    Driver::Anv => "Intel GPUs",
                 }
             );
             target.vendor = Some(vendor);
@@ -722,9 +800,17 @@ impl Spec {
         let gameplay = settings.launches_title();
         ensure!(!settings.native() || every(&inputs, "view_checks") && every(&inputs, "instruments"),
             "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
-        let minimum = model::UDEV_SOURCES.max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol));
+        let minimum = model::UDEV_SOURCES
+            .max(if settings.elevated_risk {
+                model::RISK
+            } else {
+                1
+            })
+            .max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol))
+            .max(plan.protocol())
+            .max(target.max_ram_gib.map_or(1, |_| model::MAX_RAM));
         let min_protocol = self.min_protocol.unwrap_or(minimum);
-        ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");
+        ensure!(min_protocol >= minimum, "This experiment requires protocol {minimum}");
         let exp = Experiment {
             seal: None,
             min_protocol,
@@ -807,12 +893,14 @@ fn require_runtime(inputs: &[serde_json::Value]) -> Result<()> {
     Ok(())
 }
 async fn create(
+    research: bool,
     path: &Path,
     repo: &Path,
     services: Services,
     mut spec: Spec,
     op: Options,
 ) -> Result<()> {
+    spec.elevated_risk |= op.elevated_risk;
     if let Some(title) = op.title {
         spec.title = title;
     }
@@ -855,6 +943,7 @@ async fn create(
     if let Some(n) = op.min_ram_gb {
         target.min_ram_gb = n;
     }
+    target.max_ram_gib = op.max_ram_gib.or(target.max_ram_gib);
     spec.instrument = op.instrument.or(spec.instrument);
     spec.build_radv |= op.build_radv;
     spec.settings.metrics.extend(op.metric);
@@ -899,6 +988,7 @@ async fn create(
     spec.settings.timeout = op.timeout.or(spec.settings.timeout);
     for variant in &mut spec.variants {
         variant.config.normalize()?;
+        canonicalize_rt(&mut variant.config);
     }
     spec.min_protocol = op.min_protocol.or(spec.min_protocol);
     if let Some(v) = op.scenario {
@@ -965,8 +1055,7 @@ async fn create(
         let tmp = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, tmp.path())?;
         let available = every(&inputs, "measurement_runtime");
-        let matches = host::Host::open(path)?
-            .machines()?
+        let matches = machines(research, path)?
             .into_iter()
             .filter(|m| {
                 available
@@ -1046,15 +1135,29 @@ async fn create(
             result.outcome == model::Outcome::Completed,
             "{}", result.failure_message().unwrap_or("benchmark did not complete")
         );
+    } else if research {
+        let blobs = tempfile::tempdir()?;
+        let (exp, inputs) = spec.prepare(repo, &bases, blobs.path())?;
+        require_runtime(&inputs)?;
+        let checked = preflight::verify(&exp, &bases, blobs.path(), &services).await?;
+        let id = mesh::publish(exp, blobs.path(), inputs)?;
+        println!("{}", mesh::number(&id));
+        if op.share_builds
+            && let Err(e) = checked.share(&id)
+        {
+            eprintln!("Published without the shared build: {e}");
+        }
     } else {
         let host = host::Host::open(path)?;
         let (exp, inputs) = spec.prepare(repo, &bases, &host.blobs)?;
         require_runtime(&inputs)?;
+        preflight::verify(&exp, &bases, &host.blobs, &services).await?;
         println!("{}", host.create(&exp, &inputs)?);
     }
     Ok(())
 }
 pub fn run(cli: Cli, services: Services) -> Result<()> {
+    let research = cli.mesh;
     let path = cli
         .state_dir
         .unwrap_or_else(|| storage::root().join("host"));
@@ -1070,6 +1173,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
         port,
     } = cli.command
     {
+        ensure!(!research, "Use mesh serve for the research network");
         pengvin_link::Access::check()?;
         storage::folder(&path)?;
         let key: iroh::SecretKey = match key_file {
@@ -1092,23 +1196,31 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
         return runtime()?.block_on(host::serve(path, key, diagnostics, port));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
-    runtime()?.block_on(dispatch(cli.command, path, repo, services))
+    runtime()?.block_on(dispatch(cli.command, path, repo, services, research))
 }
 async fn dispatch(
     command: Command,
     path: PathBuf,
     repo: PathBuf,
     services: Services,
+    research: bool,
 ) -> Result<()> {
     match command {
         Command::Host { .. } => unreachable!(),
+        Command::Investigate(req)=>investigation::start(&path,&repo,research,&services,req).await,
+        Command::Advance{investigation,accept_images,follow}=>investigation::advance(&path,&repo,research,&services,&investigation,accept_images,follow).await,
+        Command::Alerts{baseline,candidate}=>export(&investigation::alerts(&baseline,&candidate)?),
+        Command::Analyze{id,metric,margin_pct}=>{
+            let (exp,rows)=if research {lab::Lab::open()?.observations(id)?}else{host::Host::open(&path)?.observations(id)?};
+            export(&analysis::analyze(&exp,&rows,metric,margin_pct)?)
+        },
         Command::Run { source, options } => {
             let spec = if source.ends_with(".toml") {
                 toml::from_str(&std::fs::read_to_string(source)?)?
             } else {
                 Spec::options(source, None, &options)
             };
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
         }
         Command::Ab {
             baseline,
@@ -1116,7 +1228,7 @@ async fn dispatch(
             options,
         } => {
             let spec = Spec::options(baseline, Some(candidate), &options);
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
         }
         Command::Pr {
             number,
@@ -1126,15 +1238,59 @@ async fn dispatch(
             let mut spec = Spec::options(baseline.clone(), Some(baseline), &options);
             spec.pr = Some(number);
             spec.variants[1].merge = Some(format!("refs/pull/{number}/head"));
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
+        }
+        Command::PairNvk { id, max_ram_gb } if research => {
+            println!(
+                "{}",
+                mesh::number(&lab::Lab::open()?.pair_nvk(id, max_ram_gb)?)
+            );
+            Ok(())
+        }
+        Command::Repeat { id, abba } if research => {
+            println!("{}", mesh::number(&lab::Lab::open()?.repeat(id, abba)?));
+            Ok(())
+        }
+        Command::Plan { id } if research => export(&lab::Lab::open()?.plan(id)?),
+        Command::Queue if research => export(&lab::Lab::open()?.queue()?),
+        Command::Results {
+            id,
+            participant,
+            detailed,
+            images,
+            shaders,
+        } if research => lab::Lab::open()?.export_results(
+            id,
+            participant.as_deref(),
+            detailed,
+            images.as_deref(),
+            shaders.as_deref(),
+        ),
+        Command::Move { id, before } if research => lab::Lab::open()?.move_before(id, before),
+        Command::Close { id } if research => lab::Lab::open()?.close(id),
+        Command::Priority { id, priority } if research => lab::Lab::open()?.priority(
+            id,
+            match priority {
+                Priority::Low => -1,
+                Priority::Normal => 0,
+                Priority::High => 1,
+            },
+        ),
+        Command::PairNvk { id, max_ram_gb } => {
+            println!("{}", host::Host::open(&path)?.pair_nvk(id, max_ram_gb)?);
+            Ok(())
         }
         Command::Repeat { id, abba } => {
             let host = host::Host::open(&path)?;
             let mut spec = host.experiment(id)?;
             spec.authenticate(id, false)?;
+            for variant in &mut spec.plan.variants {
+                canonicalize_rt(&mut variant.config);
+            }
             if spec.settings.scenario == model::Scenario::RushHour {
                 spec.min_protocol = spec.min_protocol.max(model::FULL_RUSH_HOUR);
             }
+            spec.min_protocol = spec.min_protocol.max(spec.plan.protocol());
             if abba {
                 ensure!(spec.plan.variants.len() == 2, "ABBA requires two variants");
                 spec.plan.order = vec![0, 1, 1, 0];
@@ -1152,7 +1308,7 @@ async fn dispatch(
         Command::Protocol => export(&model::PROTOCOL),
         Command::Queue => export(&host::Host::open(&path)?.queue()?),
         Command::Machines { full } => {
-            let machines = host::Host::open(&path)?.machines()?;
+            let machines = machines(research, &path)?;
             if full {
                 return export(&machines);
             }
@@ -1176,11 +1332,13 @@ async fn dispatch(
             participant,
             detailed,
             images,
+            shaders,
         } => host::Host::open(&path)?.export_results(
             id,
             participant.as_deref(),
             detailed,
             images.as_deref(),
+            shaders.as_deref(),
         ),
         Command::Priority { id, priority } => host::Host::open(&path)?.priority(
             id,
@@ -1193,4 +1351,24 @@ async fn dispatch(
         Command::Move { id, before } => host::Host::open(&path)?.move_before(id, before),
         Command::Close { id } => host::Host::open(&path)?.close(id),
     }
+}
+
+fn machines(research: bool, path: &Path) -> Result<Vec<host::Machine>> {
+    if !research {
+        return host::Host::open(path)?.machines();
+    }
+    Ok(lab::Lab::open()?
+        .machines()?
+        .into_iter()
+        .filter(|m| m.online)
+        .map(|m| host::Machine {
+            id: m.id,
+            capabilities: m.capabilities,
+            experiment: m.experiment,
+            progress: m.progress,
+            compatible: m.compatible,
+            seen: m.seen as i64,
+            online: m.online,
+        })
+        .collect())
 }

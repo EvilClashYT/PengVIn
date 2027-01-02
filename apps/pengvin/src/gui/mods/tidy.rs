@@ -8,6 +8,7 @@ use pengvin_gui::slint::{Model, ModelRc, VecModel};
 use pengvin_gui::{ModEntry, RemovalChoice};
 use pengvin_runtime::mods::discover_packages;
 
+use super::super::preferences::CatalogOrder;
 use super::super::{App, s, worded};
 use super::count;
 use crate::mod_browser;
@@ -90,7 +91,7 @@ impl App {
         let ui = self.mods_ui();
         let state = self.state.borrow();
         ui.set_enabled_first(state.preferences.enabled_mods_first());
-        ui.set_newest_first(state.preferences.newest_mods_first());
+        ui.set_browser_order(state.preferences.catalog_order() as i32);
     }
 
     /// Asks before removing the row `file`, or with none, every mod from Browse that is off.
@@ -181,8 +182,13 @@ impl App {
             me.mods_kept(saved);
         });
         let me = self.clone();
-        ui.on_sort_newest_first(move |on| {
-            let saved = me.state.borrow_mut().preferences.set_newest_mods_first(on);
+        ui.on_order_browser(move |index| {
+            let order = match index {
+                1 => CatalogOrder::Updated,
+                2 => CatalogOrder::Name,
+                _ => CatalogOrder::Added,
+            };
+            let saved = me.state.borrow_mut().preferences.set_catalog_order(order);
             me.mods_kept(saved);
         });
         let me = self.clone();

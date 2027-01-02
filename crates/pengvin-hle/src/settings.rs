@@ -71,18 +71,28 @@ pengvin_core::bounded!(
 );
 
 pengvin_core::bounded!(
+    /// How much DLSS's picture is sharpened: 0 not at all, 1 the most.
+    pub struct DlssSharpness(f32) = 0.5,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
+pengvin_core::bounded!(
+    /// How much Apex NR's picture is sharpened: 0 not at all, 1 the most.
+    pub struct ApexSharpness(f32) = 0.0,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
+pengvin_core::bounded!(
     pub struct Sensitivity(f32) = 1.0,
     scale if scale.is_finite() && scale >= 0.05,
     "a scale from 0.05 up"
 );
 
-pengvin_core::bounded!(
-    /// Controller rumble motor strength: 0.0 turns rumble off, 1.0 leaves it at the title's level.
-    pub struct RumbleStrength(f32) = 1.0,
-    level if (0.0..=1.0).contains(&level),
-    "a strength from 0.0 to 1.0",
-    slider 0.0 ..= 1.0 by 0.05
-);
+pub use pengvin_game::pad_effects::RumbleStrength;
 
 static SETTINGS: Installed<Settings> = Installed::new();
 

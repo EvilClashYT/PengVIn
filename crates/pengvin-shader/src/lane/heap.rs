@@ -4,7 +4,7 @@ use super::flow::{Swap, swap_values};
 use super::graph::Graph;
 use super::ir::*;
 use super::pass::{comes_from_a_table, interned, needed, sibling, told};
-use super::{Literals, Refused};
+use super::{Literals, Names, Refused};
 use crate::spirv::indexed_abi::{HEADER_MARK, HEADER_STAMP, HEAP_SAMPLER_BASE, HEAP_SAMPLERS};
 
 const IMAGE_SLOT: u32 = 5;
@@ -252,7 +252,7 @@ fn title_word(f: &mut Func, row: V, k: i32) -> V {
     f.u(Op::Or, &[a, b])
 }
 
-pub(super) fn settle(f: &mut Func, literals: &mut Literals, short: bool, sure: bool) -> Result<usize, Refused> {
+pub(super) fn settle(f: &mut Func, literals: &mut Literals, names: Names, sure: bool) -> Result<usize, Refused> {
     let g = Graph::of(f);
     let live = needed(f, &g.order);
     let every: Vec<V> = (0..live.len() as u32).map(V).filter(|v| live[v.0 as usize]).collect();
@@ -277,10 +277,15 @@ pub(super) fn settle(f: &mut Func, literals: &mut Literals, short: bool, sure: b
                 title_word(f, row, k)
             }
             Op::Image if in_heap(f, of[0], IMAGE_SLOT, &mut HashSet::default()) => {
-                let near = f.uniform(v) || picked_by_index(f, of[0], &tables);
+                // rays that share a wave after a join can each have a table of their own, and a slot
+                // that differs per ray only reaches the first 16 MiB of the title's heap
+                let near = names != Names::Joined && (f.uniform(v) || picked_by_index(f, of[0], &tables));
                 let own = if near { None } else { own_number(f, &mut swap, of[0], sure) };
                 match own {
                     Some(number) => number,
+                    None if names == Names::Joined => {
+                        return Err(Refused(format!("a texture of a joined ray hit without a number of its own: {}", told(f, of[0], 4))));
+                    }
                     None => {
                         let at = numbered(f, of[0], IMAGE_SLOT, sure, &mut memos[0]);
                         swap.map(f, at)
@@ -317,7 +322,7 @@ pub(super) fn settle(f: &mut Func, literals: &mut Literals, short: bool, sure: b
                 } else {
                     let image = swap.map(f, of[4]);
                     let mut at = None;
-                    if !short && f.uniform(image) && in_heap(f, of[0], SAMPLER_SLOT, &mut HashSet::default()) {
+                    if names == Names::Slots && f.uniform(image) && in_heap(f, of[0], SAMPLER_SLOT, &mut HashSet::default()) {
                         let found = numbered(f, of[0], SAMPLER_SLOT, true, &mut memos[1]);
                         at = Some(swap.map(f, found)).filter(|&at| f.uniform(at));
                     }

@@ -357,6 +357,13 @@ pub(super) fn torn(f: &Func, g: &Graph, even: &[bool]) -> Vec<bool> {
     dark
 }
 
+/// Whether a value still goes from lane to lane where only some lanes of the wave are.
+pub(super) fn reaches_out(f: &Func) -> bool {
+    let dark = torn(f, &Graph::of(f), &spread(f, Among::Wave));
+    let goes = |v: V| matches!(f.op(v), Op::Shuffle | Op::LaneXor(_) | Op::QuadLane(_));
+    f.blocks.iter().zip(dark).any(|(block, dark)| dark && block.body.iter().any(|&v| goes(v)))
+}
+
 pub(super) fn partial(f: &Func, g: &Graph, even: &[bool]) -> Vec<bool> {
     let mut dark = torn(f, g, even);
     for &b in g.order.iter().filter(|&&b| dismisses(f, even, b)) {

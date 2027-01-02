@@ -20,6 +20,9 @@ switch!(CONSTANT_STEPS = "dev.gpu.constant_steps", NvidiaAndNvk, Launch, "Starts
 switch!(RECORD_STEPS = "dev.gpu.record_steps", NvidiaAndNvk, Launch, "Starts structured buffers on the step of their records, so a record is read in wide pieces.");
 switch!(TABLE_STEPS = "dev.gpu.table_steps", Nvk, Launch, "Reads each descriptor of a table in one piece instead of word by word.");
 
+/// What the lanes of an Arc card use of the paths below: bound checks, resource facts, dword views, constant and record steps.
+pub(super) const ON_ARC: u32 = 1 << 9 | 1 << 18 | 1 << 21 | 1 << 25 | 1 << 26;
+
 pub(super) fn specialize(target: &mut Target) {
     target.nvidia_tuning = u32::from(DWORD_VIEWS.on()) << 21 | u32::from(SLOT_CHECKS.on()) << 24;
     let Some(card) = plan() else { return };

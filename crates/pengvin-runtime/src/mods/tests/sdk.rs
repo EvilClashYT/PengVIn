@@ -98,7 +98,7 @@ fn declare_mod_catches_panics_without_unwinding() {
     assert!(unsafe { run_entry::<CallbackPanicMod>(&host, &mut cb) });
     assert_ne!(cb.user, 0);
     unsafe { (cb.tick.unwrap())(cb.user, 1, 0.016, true) };
-    pengvin_gpu::hud::ModCanvas::default().render((1920, 1080), |surface| {
+    pengvin_vk::hud::ModCanvas::default().render((1920, 1080), |surface| {
         let small = Overlay { size: size_of::<Overlay>() as u32 - 1, ..*surface };
         unsafe { (cb.overlay.unwrap())(cb.user, &small) };
         unsafe { (cb.overlay.unwrap())(cb.user, surface) };

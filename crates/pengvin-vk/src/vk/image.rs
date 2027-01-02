@@ -113,7 +113,7 @@ impl Drop for DedicatedImage {
 pub(super) enum RenderUse {
     Capture,
     Composite,
-    Sampled { usage: VkFlags, aspect: VkFlags, layers: u32 },
+    Sampled { usage: VkFlags, aspect: VkFlags, layers: u32, recast: bool },
 }
 
 pub struct RenderImage {
@@ -144,12 +144,16 @@ impl RenderImage {
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT, 1, Site::ComposeGrid,
             ),
-            RenderUse::Sampled { usage, aspect, layers } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
+            RenderUse::Sampled { usage, aspect, layers, .. } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
         };
         let families: &[u32] = if matches!(target, RenderUse::Sampled { .. } | RenderUse::Composite) { &ctx.shared_families } else { &[] };
         let owned = SingleLevel {
             size, format, usage, layers,
-            flags: if format == VK_FORMAT_R8G8_SINT { VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT } else { 0 },
+            flags: if format == VK_FORMAT_R8G8_SINT || matches!(target, RenderUse::Sampled { recast: true, .. }) {
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+            } else {
+                0
+            },
             kind: VK_IMAGE_TYPE_2D,
             samples: VK_SAMPLE_COUNT_1_BIT,
         }.allocate(ctx, families, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, site)?;
@@ -274,6 +278,19 @@ impl FormatSupport {
         let drawn = || renders_and_blends(optimal(VK_FORMAT_A4R4G4B4_UNORM_PACK16), 0, false);
         Self { b4g4r4a4_color: !WIDE_4BIT_TARGETS.on() || drawn(), ..support }
     }
+}
+
+/// A number of our own for the R64_UINT view of an R32G32 image.
+pub const WORD_PAIR: u32 = 256;
+static WORD_PAIRS: AtomicBool = AtomicBool::new(false);
+
+/// Whether R32G32 storage images have an R64_UINT view for atomics on both words.
+pub fn word_pairs() -> bool {
+    WORD_PAIRS.load(Ordering::Relaxed)
+}
+
+pub fn set_word_pairs(on: bool) {
+    WORD_PAIRS.store(on, Ordering::Relaxed);
 }
 
 static D16_S8_SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -440,6 +457,7 @@ pub fn dxgi_format_info_for(dxgi: u32, support: FormatSupport) -> Option<FormatI
         189 => color(dxgi, VK_FORMAT_A2B10G10R10_SNORM_PACK32, 4, false),
         190 => color(dxgi, VK_FORMAT_R4G4_UNORM_PACK8, 1, false),
         191 => color(dxgi, VK_FORMAT_R8G8B8A8_UINT, 4, false),
+        WORD_PAIR => color(dxgi, VK_FORMAT_R64_UINT, 8, false),
 
         _ => return None,
     };
@@ -797,7 +815,7 @@ pub struct NativeImage {
     pub format_info: FormatInfo,
     pub effective_usage: VkFlags,
     pub effective_flags: VkFlags,
-    pub view_formats: [VkFormat; 2],
+    pub view_formats: [VkFormat; 3],
     pub view_format_count: u32,
     pub linear: bool,
 
@@ -1169,13 +1187,17 @@ fn prefer_4k_alignment(desc: &NativeImageDesc, info: FormatInfo, usage: VkFlags)
 }
 
 /// Where [`super::memory::targets_on_card`] holds: an image of ours (held, not aliased) used as a render target or
-/// depth goes to card-only memory. Images used only as storage or sampled (the depth twins, FSR 4's own output, textures) stay in title
-/// memory: those are the ones copies, retiles and the title's descriptors reach by their bytes.
+/// depth goes to card-only memory. Depth also does where [`super::memory::keeps_depth_on_card`] holds. Images used
+/// only as storage or sampled (the depth twins, FSR 4's own output, textures) stay in title memory: those are the ones
+/// copies, retiles and the title's descriptors reach by their bytes.
 fn targets_on_card(ctx: &'static super::VkContext, desc: &NativeImageDesc, params: &CreateParams) -> bool {
     use super::memory::ImageUse;
-    super::memory::targets_on_card(ctx)
-        && params.flags & VK_IMAGE_CREATE_ALIAS_BIT == 0
-        && matches!(spill_use(desc, params), ImageUse::Target | ImageUse::Depth)
+    params.flags & VK_IMAGE_CREATE_ALIAS_BIT == 0
+        && match spill_use(desc, params) {
+            ImageUse::Target => super::memory::targets_on_card(ctx),
+            ImageUse::Depth => super::memory::targets_on_card(ctx) || super::memory::keeps_depth_on_card(ctx),
+            _ => false,
+        }
 }
 
 fn spill_use(desc: &NativeImageDesc, params: &CreateParams) -> super::memory::ImageUse {
@@ -1408,7 +1430,7 @@ pub fn entry_alias_incompatibility(entry_desc: &NativeImageDesc, want_desc: &Nat
 struct CreateParams {
     flags: VkFlags,
     usage: VkFlags,
-    view_formats: [VkFormat; 2],
+    view_formats: [VkFormat; 3],
     view_format_count: u32,
     tiling: u32,
 }
@@ -1552,7 +1574,7 @@ impl NativeImage {
             | VK_IMAGE_USAGE_SAMPLED_BIT
             | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
             | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        let mut view_formats = [VK_FORMAT_UNDEFINED; 2];
+        let mut view_formats = [VK_FORMAT_UNDEFINED; 3];
         let mut view_format_count = 0;
 
         if aliased {
@@ -1588,10 +1610,16 @@ impl NativeImage {
             if desc.dxgi_format == 41 && allow_storage {
                 // indexed image atomics need an unsigned view of R32_FLOAT.
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-                view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
+                view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED];
                 view_format_count = 2;
+            } else if matches!(desc.dxgi_format, 16..=18) && allow_storage && word_pairs() {
+                // R32G32_UINT stays for the images that had it without the wide view.
+                let words = desc.dxgi_format == 16 && flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0;
+                flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                view_formats = [info.vk_format, VK_FORMAT_R64_UINT, VK_FORMAT_R32G32_UINT];
+                view_format_count = if words { 3 } else { 2 };
             } else if desc.dxgi_format == 16 && allow_storage && flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0 {
-                view_formats = [VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT];
+                view_formats = [VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_UNDEFINED];
                 view_format_count = 2;
             } else if needs_unrestricted_mutability(desc.dxgi_format)
                 || (desc.dxgi_format == 86 && allow_storage)
@@ -1602,7 +1630,7 @@ impl NativeImage {
                 if info.is_srgb && allow_storage {
                     flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
                 }
-                view_formats = pair;
+                view_formats[..2].copy_from_slice(&pair);
                 view_format_count = 2;
             }
         } else {
@@ -2067,6 +2095,14 @@ impl NativeImage {
         self.allocation.as_ref().filter(|a| a.address != 0).map(|a| (a.address, a.size))
     }
 
+    /// Counts memory of the image's own as in use. What the title binds is counted from its tables, but an image of ours
+    /// is in none of them: on a full card it looks idle and is sent to RAM, however often the card reads it.
+    pub fn note_use(&self) {
+        if let Some((at, bytes)) = self.address() {
+            crate::um::used("an image of ours", at, bytes);
+        }
+    }
+
     pub fn paged(&self) -> bool {
         self.paged.is_some()
     }
@@ -2162,11 +2198,13 @@ impl NativeImage {
         let base = paged.space.address;
         let mut at = paged.offset(held.bytes, want);
         if let [run] = runs.as_slice() {
-            if !crate::um::show_image_pages(
+            if let Err(must_keep) = crate::um::show_image_pages(
                 run.memory as u32, run.offset, run.size as usize, (base + at) as usize, run.window == 0,
             ) {
                 noted(&PAGED[3], 1);
-                kept_after_failed_mapping(base + at, runs);
+                if must_keep {
+                    kept_after_failed_mapping(base + at, runs);
+                }
                 return None;
             }
         } else {
@@ -2379,14 +2417,16 @@ impl NativeImage {
             for mut run in iter {
                 let run_sz = run.size;
                 run.mark_dirty();
-                if !crate::um::show_image_pages(
+                if let Err(must_keep) = crate::um::show_image_pages(
                     run.memory as u32,
                     run.offset,
                     run_sz as usize,
                     (dst_base + sub_off) as usize,
                     false,
                 ) {
-                    kept_after_failed_mapping(dst_base + sub_off, std::iter::once(run));
+                    if must_keep {
+                        kept_after_failed_mapping(dst_base + sub_off, std::iter::once(run));
+                    }
                     let mapped_so_far = scratch_off + sub_off;
                     if mapped_so_far > 0 {
                         let hidden = crate::um::hide_image_pages(scratch.address as usize, mapped_so_far as usize);
@@ -2446,21 +2486,19 @@ impl NativeImage {
             let (_, old_run) = held.runs.swap_remove(idx);
             let mut sub_off = 0u64;
             let mut failed = false;
-            let mut iter = new_runs.into_iter();
-            while let Some(mut run) = iter.next() {
+            for mut run in new_runs {
                 let run_sz = run.size;
                 run.mark_dirty();
-                if !crate::um::show_image_pages(
+                if let Err(must_keep) = crate::um::show_image_pages(
                     run.memory as u32,
                     run.offset,
                     run_sz as usize,
                     (plan.base + from + sub_off) as usize,
                     run.window == 0,
                 ) {
-                    kept_after_failed_mapping(
-                        plan.base + from + sub_off,
-                        std::iter::once(run).chain(iter),
-                    );
+                    if must_keep {
+                        kept_after_failed_mapping(plan.base + from + sub_off, std::iter::once(run));
+                    }
                     failed = true;
                     break;
                 }

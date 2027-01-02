@@ -28,7 +28,30 @@ fn sets() -> impl Iterator<Item = PathBuf> {
         })
 }
 
-fn directory(path: &Path) -> bool {
+/// The builds kept in `folder`, the last one used first.
+pub(crate) fn by_use(folder: &Path) -> Vec<PathBuf> {
+    let mut entries = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|name| model::hex(name, 64)))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    entries.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Removes all but the builds used last and those named in `protected`.
+pub(crate) fn keep_latest(folder: &Path, protected: &[String]) {
+    let others = by_use(folder)
+        .into_iter()
+        .filter(|path| !protected.iter().any(|name| path.ends_with(name)));
+    for path in others.skip(12usize.saturating_sub(protected.len())) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+pub(crate) fn directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
@@ -48,19 +71,96 @@ fn bytes(path: &Path) -> u64 {
     size
 }
 
+/// Whether something is mounted at or below `path`, which then holds more than this cache's own files.
+fn mounted(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else { return true };
+    let Some(path) = path.to_str() else { return true };
+    let path = path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    fs::read("/proc/self/mountinfo").map_or(true, |mounts| {
+        String::from_utf8_lossy(&mounts)
+            .lines()
+            .filter_map(|line| line.split(' ').nth(4))
+            .any(|point| point.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    })
+}
+
+/// A name that `tempfile` gives.
+fn temporary(name: &str) -> bool {
+    name.strip_prefix(".tmp")
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Whether `path` holds nothing but what a run keeps in its folder: its passes and the cache they start from.
+fn run_folder(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut items| {
+        items.all(|item| {
+            item.is_ok_and(|item| {
+                item.file_type().is_ok_and(|kind| kind.is_dir())
+                    && item.file_name().to_str().is_some_and(|name| name == "seed" || temporary(name))
+            })
+        })
+    })
+}
+
+/// Overlayfs leaves its work folder without any permissions, which stops a recursive delete.
+fn unlock_overlays(run: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for pass in fs::read_dir(run).into_iter().flatten().flatten() {
+        let pass = pass.path();
+        let scratch = pass.join("scratch");
+        let work = scratch.join("work");
+        if directory(&pass) && directory(&scratch) && directory(&work) {
+            let _ = fs::set_permissions(work, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// The checkpoints without a finished pass. A run starts those over, so nothing in them is read again.
+fn unstarted_checkpoints(root: &Path) -> Vec<PathBuf> {
+    let root = root.join("checkpoints");
+    if !directory(&root) {
+        return Vec::new();
+    }
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|item| {
+            let path = item.path();
+            item.file_type().is_ok_and(|kind| kind.is_dir())
+                && item.file_name().to_str().is_some_and(|name| model::hex(name, 64))
+                && path.join("completed").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && fs::read_dir(&path).is_ok_and(|mut items| {
+                    items.all(|item| {
+                        item.is_ok_and(|item| {
+                            item.file_name().to_str().is_some_and(|name| {
+                                item.file_type().is_ok_and(|kind| {
+                                    kind.is_dir() && name == "seed" || kind.is_file() && temporary(name)
+                                })
+                            })
+                        })
+                    })
+                })
+                && !mounted(&path)
+        })
+        .map(|item| item.path())
+        .collect()
+}
+
 fn disposable() -> Result<Vec<PathBuf>> {
     let root = storage::cache();
     if !root.try_exists()? { return Ok(Vec::new()); }
-    let mut dirs = Vec::new();
+    let mut dirs = unstarted_checkpoints(&root);
     for item in fs::read_dir(root)? {
         let item = item?;
         if !item.file_type()?.is_dir() { continue; }
         let name = item.file_name();
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
-        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk")
-            || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-                && path.join("base.tar").is_file() && path.join("source.diff").is_file())
+        if matches!(name, "builds" | "checked" | "shader-sets" | "radv" | "nvk" | "bridges")
+            || (temporary(name)
+                && (path.join("base.tar").is_file() && path.join("source.diff").is_file()
+                    || run_folder(&path) && !mounted(&path)))
         {
             dirs.push(path);
         }
@@ -76,10 +176,15 @@ pub fn clear_cache() -> Result<()> {
     let root = storage::cache();
     if !root.try_exists()? { return Ok(()); }
     let _lock = storage::lock(&root.join("execute.lock"))?.context("An experiment is using the cache.")?;
+    let _publication=storage::lock(&root.join("preflight.lock"))?.context("An experiment is using the cache.")?;
+    let mut result = Ok(());
     for dir in disposable()? {
-        fs::remove_dir_all(dir).context("Could not clear the experiment cache.")?;
+        unlock_overlays(&dir);
+        if let Err(error) = fs::remove_dir_all(dir) {
+            result = Err(error).context("Could not clear the experiment cache.");
+        }
     }
-    Ok(())
+    result
 }
 
 pub fn driver_bytes(path: &Path) -> Option<u64> {
@@ -123,145 +228,170 @@ fn evict() {
     }
 }
 
-fn stamps(source: &Path) -> Vec<(&'static str, [u8; 33])> {
-    use std::io::Read;
-    let dir = source.join("shader-objects");
-    if !directory(&dir) {
-        return Vec::new();
-    }
-    ["first-uses.stamp", "precompile-complete.stamp"]
-        .into_iter()
-        .filter_map(|name| {
-            let mut file = crate::executor::regular(&dir.join(name), 33).ok()?;
-            let mut bytes = [0; 33];
-            file.read_exact(&mut bytes).ok()?;
-            (bytes[32] <= 1).then_some((name, bytes))
-        })
-        .collect()
+const CATALOG: &str = "catalog-v1.sqlite3";
+
+/// What a preparation keeps beside the shaders themselves: which shaders it plans, and which of them are done.
+const JOURNALS: [&str; 11] = [
+    "first-use.bin",
+    "first-use-masked.bin",
+    "first-uses-precompiled.bin",
+    "native-roots.bin",
+    "native-stages.bin",
+    "nvk-programs.idx",
+    "origins.bin",
+    "literal-samplers.bin",
+    "literal-samplers.backup",
+    "precompile.state",
+    "precompile-jobs.tsv",
+];
+
+/// Copies the catalog in one piece, also while something else has it open.
+fn copy_catalog(source: &Path, destination: &Path) -> Result<()> {
+    let destination = destination.to_str().context("the cache's path is not UTF-8")?;
+    let db = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    db.execute("VACUUM INTO ?", [destination])?;
+    Ok(())
 }
 
+/// Whether an experiment takes `name` from the folder `relative` of the player's cache. `compiled` includes what only
+/// the driver that made it can use.
+fn wanted(relative: &Path, name: &str, folder: bool, compiled: bool) -> bool {
+    let mut parts = relative.iter().filter_map(|part| part.to_str());
+    let depth = relative.iter().count();
+    match (parts.next(), parts.next()) {
+        (Some("shader-objects"), None) if folder => {
+            name == "translations-v1"
+                || compiled && name
+                    .strip_prefix("v2-")
+                    .or_else(|| name.strip_prefix("spirv-v1-"))
+                    .is_some_and(|id| model::hex(id.trim_end_matches("-merged"), 16))
+        }
+        (Some("shader-objects"), None) => compiled && name == "literal-generation",
+        (Some("shader-objects"), Some(_)) if folder => depth == 2 && model::hex(name, 2),
+        (Some("shader-objects"), Some("translations-v1")) => {
+            name.strip_suffix(".zst").is_some_and(|id| model::hex(id, 64))
+        }
+        (Some("shader-objects"), Some(_)) => {
+            matches!(name, "stage-masks.bin" | "stage-recodes.bin")
+                || name.strip_suffix(".sobj").is_some_and(|id| model::hex(id, 64))
+        }
+        (Some("shaders"), _) => !folder && JOURNALS.contains(&name),
+        (Some("mesa"), None) => folder && name.starts_with("mesa_shader_cache"),
+        (Some("mesa"), Some(_)) => !folder || depth == 2,
+        (Some("nvidia"), _) if folder => depth < 5,
+        (Some("nvidia"), _) => {
+            name.ends_with(".bin") || name.ends_with(".toc") || model::hex(name, 32) || model::hex(name, 40)
+        }
+        _ => false,
+    }
+}
+
+/// Copies the shaders the player has prepared, so that an experiment only prepares what differs. The catalog says which
+/// ones are done: it is left out when a file is missing. `driver` is the folder of the driver's own cache, or `None` for
+/// a setup that runs another driver than the player.
 fn import(
     source: &Path,
     destination: &Path,
-    nvidia: bool,
+    driver: Option<&str>,
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let title = destination.join("PengVIn");
-    let markers = stamps(source);
-    let mut complete = !markers.is_empty();
-    let mut binaries = false;
-    let mut pending = vec![PathBuf::from("shader-objects"), PathBuf::from("shaders")];
-    if nvidia {
-        pending.push(PathBuf::from("nvidia"));
+    // The cache itself may be a link to another drive, what is inside it may not.
+    if !source.is_dir() {
+        return Ok(());
     }
+    let title = destination.join("PengVIn");
+    let objects = title.join("shader-objects");
+    storage::folder(&objects)?;
+    let from = source.join("shader-objects");
+    let catalog = from.join(CATALOG);
+    let mut complete = directory(&from)
+        && catalog.symlink_metadata().is_ok_and(|m| m.is_file())
+        && copy_catalog(&catalog, &objects.join(CATALOG))
+            .inspect_err(|error| eprintln!("Could not reuse the shader catalog: {error:#}"))
+            .is_ok();
+    // The driver's own cache comes last: nothing in the catalog depends on it.
+    // Only translations are independent of both the driver and the workload.
+    let mut pending = Vec::new();
+    if let Some(driver) = driver {
+        pending.push(PathBuf::from(driver));
+        pending.push(PathBuf::from("shaders"));
+    }
+    pending.push(PathBuf::from("shader-objects"));
     let mut budget = QUOTA / 2;
     let mut remaining = 500_000usize;
+    let mut names = std::collections::HashMap::new();
     while let Some(relative) = pending.pop() {
         let dir = source.join(&relative);
         if !directory(&dir) {
-            complete = false;
             continue;
         }
-        let driver = relative.starts_with("nvidia");
-        let objects = relative.starts_with("shader-objects");
-        let depth = relative.components().count();
+        let needed = driver.is_none_or(|driver| !relative.starts_with(driver));
         let out = title.join(&relative);
-        let mut created = false;
+        storage::folder(&out)?;
         for entry in fs::read_dir(dir)? {
             if *cancel.borrow() {
                 anyhow::bail!("shader import stopped");
             }
-            if remaining == 0 || budget == 0 {
-                return Ok(());
-            }
-            remaining -= 1;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                if (driver && depth < 5)
-                    || (objects
-                        && match depth {
-                            1 => name
-                                .strip_prefix("v2-")
-                                .or_else(|| name.strip_prefix("spirv-v1-"))
-                                .is_some_and(|id| model::hex(id.trim_end_matches("-merged"), 16)),
-                            2 => model::hex(name, 2),
-                            _ => false,
-                        })
-                {
-                    pending.push(relative.join(name));
-                }
+            let folder = entry.file_type()?.is_dir();
+            if !wanted(&relative, name, folder, driver.is_some()) {
                 continue;
             }
-            if !kind.is_file() {
-                complete = false;
+            if folder {
+                pending.push(relative.join(name));
                 continue;
             }
-            let wanted = if driver {
-                name.ends_with(".bin")
-                    || name.ends_with(".toc")
-                    || model::hex(name, 32)
-                    || model::hex(name, 40)
-            } else if objects {
-                (depth == 1 && name == "literal-generation")
-                    || name.strip_suffix(".sobj").is_some_and(|id| model::hex(id, 64))
-            } else {
-                matches!(name, "literal-samplers.bin" | "literal-samplers.backup")
-                    || (!markers.is_empty()
-                        && matches!(
-                            name,
-                            "first-use.bin"
-                                | "first-use-masked.bin"
-                                | "native-roots.bin"
-                                | "origins.bin"
-                        ))
-            };
-            if !wanted {
-                continue;
+            let target = out.join(name);
+            let bytes = if remaining == 0 { None } else { copy(&entry.path(), &target, budget, &mut names)? };
+            remaining = remaining.saturating_sub(1);
+            match bytes {
+                Some(bytes) => budget -= bytes,
+                None => complete &= !needed,
             }
-            let Ok(file) = File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(entry.path())
-            else {
-                complete = false;
-                continue;
-            };
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > budget {
-                complete = false;
-                continue;
-            }
-            if !created {
-                storage::folder(&out)?;
-                created = true;
-            }
-            let mut target = File::create_new(out.join(name))?;
-            let copied = std::io::copy(&mut file.take(metadata.len()), &mut target)?;
-            anyhow::ensure!(
-                copied == metadata.len(),
-                "shader cache changed during import"
-            );
-            budget -= copied;
-            binaries |= copied > 0 && (objects || (driver && !name.ends_with(".toc")));
         }
     }
-    if complete
-        && binaries
-        && title.join("shaders/first-use.bin").is_file()
-        && markers == stamps(source)
-    {
-        let dir = title.join("shader-objects");
-        storage::folder(&dir)?;
-        for (name, bytes) in markers {
-            fs::write(dir.join(name), bytes)?;
-        }
+    if !complete {
+        let _ = fs::remove_file(objects.join(CATALOG));
     }
     Ok(())
+}
+
+/// The bytes that `source` took at `target`, or `None` where it is no file or bigger than `budget`. `names` holds the
+/// copies of files that have several names: the store keeps a shader under two.
+fn copy(
+    source: &Path,
+    target: &Path,
+    budget: u64,
+    names: &mut std::collections::HashMap<(u64, u64), PathBuf>,
+) -> Result<Option<u64>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let opened = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source);
+    let Ok(file) = opened else { return Ok(None) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let id = (metadata.dev(), metadata.ino());
+    if names.get(&id).is_some_and(|copy| fs::hard_link(copy, target).is_ok()) {
+        return Ok(Some(0));
+    }
+    let bytes = metadata.len();
+    if bytes > budget {
+        return Ok(None);
+    }
+    let copied = std::io::copy(&mut file.take(bytes), &mut File::create_new(target)?)?;
+    anyhow::ensure!(copied == bytes, "shader cache changed during import");
+    if metadata.nlink() > 1 {
+        names.insert(id, target.to_owned());
+    }
+    Ok(Some(bytes))
 }
 
 pub struct Store;
@@ -274,8 +404,8 @@ impl Store {
         &self,
         key: &str,
         revision: &str,
-        source: Option<PathBuf>,
-        nvidia: bool,
+        source: PathBuf,
+        driver: Option<&'static str>,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<PathBuf> {
         let dir = root().join(model::digest(key.as_bytes()));
@@ -288,12 +418,12 @@ impl Store {
             }
         }
         storage::folder(&dir)?;
-        if !cache.exists() && let Some(source) = source {
+        if !cache.exists() {
             let stop = cancel.clone();
             let dest = cache.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let staged = tempfile::tempdir_in(dest.parent().unwrap())?;
-                if import(&source, staged.path(), nvidia, &stop).is_ok() {
+                if import(&source, staged.path(), driver, &stop).is_ok() {
                     fs::rename(staged.path(), dest)?;
                 }
                 Ok(())
@@ -326,16 +456,26 @@ impl Drop for Store {
     }
 }
 
+/// "nouveau" of "nouveau adc35ee3550a5 Mesa 26.3.3".
+pub fn driver_name(driver: &str) -> &str {
+    driver.split_whitespace().next().unwrap_or_default()
+}
 pub struct Times {
     path: PathBuf,
     samples: std::collections::BTreeMap<String, Vec<u64>>,
 }
 impl Times {
     pub fn read(hw: &model::Hardware) -> Self {
+        // The driver by its name alone: its version and build change with each driver build, and samples kept for
+        // one version only would leave the estimates on their fallbacks most of the time.
         let id = model::digest(
             format!(
                 "{:?}:{}:{}:{}:{}",
-                hw.vendor, hw.device, hw.driver, hw.cpu, hw.threads
+                hw.vendor,
+                hw.device,
+                driver_name(&hw.driver),
+                hw.cpu,
+                hw.threads
             )
             .as_bytes(),
         );

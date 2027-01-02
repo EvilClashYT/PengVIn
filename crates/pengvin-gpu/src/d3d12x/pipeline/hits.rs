@@ -1,9 +1,12 @@
+mod deaths;
+
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
+use pengvin_linux::thread::{self, Class, Registration};
 use pengvin_probe::{Mutex, MutexGuard};
 use pengvin_shader::lane::merge::{self, Gathered, Leaf, MOST_HELD, MOST_VARIANTS};
 use pengvin_shader::lane::{Lists, lists};
@@ -25,6 +28,8 @@ const AT_ONCE: usize = 3;
 const KEPT_LEAVES: usize = 3_000_000;
 const FAMILY_WORDS: usize = 500_000;
 const FAMILIES: &str = "ray-families.txt";
+/// How many of the remembered families are joined before play, at a few seconds each. The others are joined while playing.
+const REMEMBERED: usize = 32;
 
 pub(in crate::d3d12x) struct Family {
     pub shader: VkShaderEXT,
@@ -79,6 +84,7 @@ struct Book {
 static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| {
     Mutex::new(Book { members: HashMap::new(), families: HashMap::new(), waiting: Vec::new(), most: MOST_VARIANTS })
 });
+/// Programs that wait to be joined and that no running join has taken.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static GATHERING: AtomicUsize = AtomicUsize::new(0);
@@ -86,6 +92,10 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 
 fn book() -> MutexGuard<'static, Book> {
     BOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn recount(book: &Book) {
+    WAITING.store(book.waiting.iter().filter(|member| !member.gathering.load(Relaxed)).count(), Relaxed);
 }
 
 fn told(program: &CompactCompute) -> Recipe<'_> {
@@ -98,6 +108,19 @@ fn input(vk: &backend::VkBackend, translation: Key) -> StageInput {
         stage: VK_SHADER_STAGE_COMPUTE_BIT,
         link: objects::Link::default(),
         subgroups: vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false),
+    }
+}
+
+/// Registers the thread a join runs on, and puts it behind the title when the worker that asks is:
+/// the CPU scheduler counts a title thread without that hint as part of the frame.
+fn as_this_worker() -> impl FnOnce() -> Option<Registration> + Send {
+    let behind = thread::is_behind();
+    move || {
+        let registered = thread::register_current(Class::Compile, "ray hit family").ok()?;
+        if behind {
+            let _ = thread::fall_behind();
+        }
+        Some(registered)
     }
 }
 
@@ -157,7 +180,7 @@ impl Member {
             return Ok(Arc::clone(leaf));
         }
         let recipe = told(&self.program);
-        let leaf = merge::leaf(&merge::Member { code: recipe.source(), options: &recipe.options }).map_err(|why| why.0)?;
+        let leaf = merge::leaf(&merge::Member { code: recipe.source(), options: &recipe.options }, as_this_worker()).map_err(|why| why.0)?;
         let (leaf, size) = (Arc::new(leaf), self.size.load(Relaxed));
         if size == 0 {
             self.size.store(leaf.size(), Relaxed);
@@ -224,17 +247,37 @@ fn find(program: &Arc<CompactCompute>) -> Option<Arc<Member>> {
         member
     };
     if !restored(vk, &member) {
-        match member.read() {
-            Ok(_) => {
-                let mut book = book();
-                book.waiting.push(Arc::clone(&member));
-                WAITING.store(book.waiting.len(), Relaxed);
-                LAST.store(crate::frame::current(), Relaxed);
-            }
-            Err(why) => tracing::debug!(program = format_args!("{:08x}", recipe.id), %why, "shades its ray hits alone"),
-        }
+        let member = Arc::clone(&member);
+        compiler::join_hits(move || wait(&member));
     }
     Some(member)
+}
+
+/// Lets a program wait to be joined, if no family that was restored since has it already.
+fn wait(member: &Arc<Member>) {
+    if member.seat().is_some() {
+        return;
+    }
+    if deaths::twice(&member.key) {
+        tracing::warn!(program = format_args!("{:08x}", member.id), "the title died twice while it read or joined this program, so it shades its ray hits alone");
+        return;
+    }
+    if deaths::once(&member.key) {
+        tracing::warn!(program = format_args!("{:08x}", member.id), "an earlier session ended while it read or joined this program");
+    }
+    let read = {
+        let _open = deaths::open(std::slice::from_ref(member));
+        member.read()
+    };
+    match read {
+        Ok(_) => {
+            let mut book = book();
+            book.waiting.push(Arc::clone(member));
+            recount(&book);
+            LAST.store(crate::frame::current(), Relaxed);
+        }
+        Err(why) => tracing::debug!(program = format_args!("{:08x}", member.id), %why, "shades its ray hits alone"),
+    }
 }
 
 fn restored(vk: &'static backend::VkBackend, member: &Arc<Member>) -> bool {
@@ -311,7 +354,7 @@ pub(in crate::d3d12x) fn tick() {
         }
     }
     let done = Done;
-    compiler::specialize_soon(move || {
+    compiler::join_hits(move || {
         let _done = done;
         group();
     });
@@ -355,45 +398,64 @@ fn picked() -> Option<Cluster> {
         members.push(member);
     }
     members[old..].iter().for_each(|member| member.gathering.store(true, Relaxed));
+    recount(&book);
     drop(book);
     Some(Cluster { members, old, sketch })
+}
+
+pub(in crate::d3d12x) fn closed() {
+    deaths::closed();
+}
+
+fn ids(members: &[Arc<Member>]) -> String {
+    members.iter().map(|member| format!("{:08x}", member.id)).collect::<Vec<_>>().join("+")
 }
 
 fn group() {
     let (Some(vk), Some(cluster)) = (backend::get(), picked()) else { return };
     let started = Instant::now();
-    let made = gather(vk, &cluster);
+    let made = {
+        let _open = deaths::open(&cluster.members[cluster.old..]);
+        gather(vk, &cluster)
+    };
     let Cluster { members, old, .. } = cluster;
-    let ids = || members.iter().map(|member| format!("{:08x}", member.id)).collect::<Vec<_>>().join("+");
     let mut book = book();
     match made {
         Ok(Some((key, family))) => {
             book.waiting.retain(|member| !family.members.contains(&member.key));
             let cell = OnceLock::from(Some(Arc::clone(&family)));
             book.families.insert(key, Arc::new(cell));
-            WAITING.store(book.waiting.len(), Relaxed);
             drop(book);
+            compiler::joined_hits();
             seat(&family);
             members.iter().filter(|member| family.members.contains(&member.key)).for_each(|member| member.forget());
-            remember(&members.iter().filter(|member| family.members.contains(&member.key)).map(|member| member.id).collect::<Vec<_>>());
-            tracing::info!(programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
+            // by the title's own code: `member.id` also counts our patches, and the shader preparation looks the programs up without them
+            let taken = members.iter().filter(|member| family.members.contains(&member.key));
+            remember(&taken.map(|member| member.program.code.program_id()).collect::<Vec<_>>());
+            tracing::info!(ids = ids(&members), programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
         }
-        Ok(None) => members[old..].iter().for_each(|member| member.passed.store(true, Relaxed)),
+        Ok(None) => {
+            drop(book);
+            tracing::info!(ids = ids(&members), took = ?started.elapsed(), "no more ray hits fit this shader");
+            members[old..].iter().for_each(|member| member.passed.store(true, Relaxed));
+        }
         Err(why) if members.len() > 1 => {
-            tracing::warn!(programs = ids(), %why, "a family of ray hits was too much for one shader");
+            tracing::warn!(ids = ids(&members), %why, "a family of ray hits was too much for one shader");
             members[old..].iter().for_each(|member| member.passed.store(true, Relaxed));
             if old == 0 {
                 book.most = (members.len() / 2).max(1);
             }
+            drop(book);
         }
         Err(why) => {
-            tracing::warn!(programs = ids(), %why, "shades its ray hits alone");
+            tracing::warn!(ids = ids(&members), %why, "shades its ray hits alone");
             book.waiting.retain(|member| member.key != members[0].key);
-            WAITING.store(book.waiting.len(), Relaxed);
+            drop(book);
             members[0].forget();
         }
     }
     members[old..].iter().for_each(|member| member.gathering.store(false, Relaxed));
+    recount(&self::book());
 }
 
 fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(Key, Arc<Family>)>, String> {
@@ -403,7 +465,9 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
     let recipes: Vec<Recipe<'_>> = members.iter().map(|member| told(&member.program)).collect();
     let parts: Vec<_> = recipes.iter().map(|recipe| merge::Member { code: recipe.source(), options: &recipe.options }).collect();
     let leaves = members.iter().map(|member| member.read()).collect::<Result<Vec<_>, _>>()?;
-    let (made, trace) = merge::gather(&parts, &leaves, old).map_err(|why| why.0)?;
+    let operations: usize = leaves.iter().map(|leaf| leaf.size()).sum();
+    tracing::info!(ids = ids(members), old, operations, "joining ray hits");
+    let (made, trace) = merge::gather(&parts, &leaves, old, as_this_worker()).map_err(|why| why.0)?;
     drop(leaves);
     let Gathered { mut shader, whole, full, taken, width, table } = made;
     if old != 0 && (taken.len() <= old || (0..old).any(|k| !taken.contains(&k))) {
@@ -482,11 +546,20 @@ fn remember(ids: &[u32]) {
     }
 }
 
+/// The newest families, without those whose programs are all in newer ones.
+fn newest(all: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let mut known = HashSet::new();
+    let brings = |ids: &Vec<u32>| ids.iter().fold(false, |new, &id| known.insert(id) || new);
+    let mut kept: Vec<_> = all.into_iter().rev().filter(brings).take(REMEMBERED).collect();
+    kept.reverse();
+    kept
+}
+
 pub(in crate::d3d12x) fn planned() -> Vec<Vec<u32>> {
     if !backend::ray_hits() || !backend::get().is_some_and(|vk| vk.keeps_objects()) {
         return Vec::new();
     }
-    let mut own = parsed(&std::fs::read_to_string(kept_at()).unwrap_or_default());
+    let mut own = newest(parsed(&std::fs::read_to_string(kept_at()).unwrap_or_default()));
     let known: HashSet<u32> = own.iter().flatten().copied().collect();
     let more = parsed(include_str!("ray_families.txt"));
     own.extend(more.into_iter().filter(|ids| !ids.iter().all(|id| known.contains(id))));
@@ -527,8 +600,12 @@ impl Planned {
         let vk = backend::get().ok_or("no device")?;
         let _permit = compiler::acquire_heavy_permit(FAMILY_WORDS);
         let cluster = Cluster { members: self.members, old: 0, sketch: Vec::new() };
+        let started = Instant::now();
         let made = gather(vk, &cluster);
         cluster.members.iter().for_each(|member| member.forget());
-        Ok(made?.map_or(0, |(_, family)| family.members.len()))
+        let ids = ids(&cluster.members);
+        let programs = made.map_err(|why| format!("{ids}: {why}"))?.map_or(0, |(_, family)| family.members.len());
+        tracing::info!(ids, programs, of = cluster.members.len(), took = ?started.elapsed(), "ray hits joined before play");
+        Ok(programs)
     }
 }

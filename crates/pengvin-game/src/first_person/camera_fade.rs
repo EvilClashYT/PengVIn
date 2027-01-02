@@ -114,10 +114,10 @@ const START: usize = 0x70;
 /// fades no more: past the few in which the cameras of a switch come up.
 const HELD: u32 = 30;
 
-/// The two switches' calls of "play an effect" with the switch's effect (image offsets, bytes).
-pub(super) const SWITCHES: [(usize, [u8; 5]); 2] = [
-    (0x420_f421, [0xe8, 0xda, 0xd6, 0x91, 0xfc]), // into first person
-    (0x420_f4ab, [0xe8, 0x50, 0xd6, 0x91, 0xfc]), // out of it
+/// The two switches' calls of [`PLAY`] with the switch's effect (image offsets).
+pub(super) const SWITCHES: [usize; 2] = [
+    0x420_f421, // into first person
+    0x420_f4ab, // out of it
 ];
 
 /// The update counts from and to which nothing of a switch fades: `NONE` from, never; `NONE` to,
@@ -221,7 +221,9 @@ pub(super) unsafe fn apply_switches(base: usize) -> Result<Patched, DetourError>
     jump[..2].copy_from_slice(&[0x48, 0xb8]); // mov rax, the hook
     jump[2..10].copy_from_slice(&(switch_play as *const () as u64).to_le_bytes());
     jump[10..].copy_from_slice(&[0xff, 0xe0]); // jmp rax
-    for (at, call) in SWITCHES {
+    for at in SWITCHES {
+        let [a, b, c, d] = (PLAY.wrapping_sub(at + 5) as i32).to_le_bytes();
+        let call = [0xe8, a, b, c, d];
         // SAFETY: the title's call, compared before it is written; the stub goes on in a hook of the
         // called function's signature, which returns behind the call; nothing runs yet.
         if let Err(error) = unsafe { pengvin_loader::detour::call_stub(base + at, &call, &jump) } {

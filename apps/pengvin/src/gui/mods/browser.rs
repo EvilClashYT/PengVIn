@@ -9,15 +9,41 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use pengvin_gui::locale::en;
 use pengvin_gui::slint::{Image, ModelRc};
-use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry};
+use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, BrowserVersion, ModEntry};
 
 use super::icon;
+use super::super::preferences::CatalogOrder;
 use super::super::{App, post, s, view, worded};
 use super::{ago, byline, count, kept};
 use crate::mod_browser::{
     self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, InstallProgress, ModStatus, Origin,
-    SourceKind, dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
+    SourceKind, dependents_of_cached, history, resolve_install_plan_cached, scan_statuses, sources,
 };
+
+/// What a mod held at the version `from`, which the player chose, says of it while the catalog has
+/// `to`: another build of the same version, or one without a version, goes unnamed.
+pub(super) fn held_note(from: &str, to: &str) -> &'static str {
+    if to.is_empty() || to == from {
+        en("Stays on {from} until you update. A newer build is available.")
+    } else {
+        en("Stays on {from} until you update. {to} is available.")
+    }
+}
+
+/// What a mod placed in the mods folder by hand at version `from` says in Browse while the catalog
+/// has `to`. When it cannot be switched here (a symlink or refused by this PengVIn), Browse leaves
+/// it alone.
+fn manual_note(from: &str, to: &str, replaceable: bool) -> &'static str {
+    if !replaceable {
+        return en("It was put in your mods folder by hand, so Browse leaves it as it is.");
+    }
+    let same = !from.is_empty() && from.trim_start_matches(['v', 'V']) == to.trim_start_matches(['v', 'V']);
+    if !to.is_empty() && !same {
+        en("Switch to {to} to get updates here and keep your settings.")
+    } else {
+        en("Switch to the catalog copy to get updates here and keep your settings.")
+    }
+}
 
 #[derive(Default)]
 pub(super) struct BrowserState {
@@ -41,6 +67,9 @@ pub(super) struct BrowserState {
     /// When each folder of the built-in catalog last changed ([`mod_browser::changed_folders`]). They
     /// come after the catalog; until then those of the load before stand.
     pub dates: HashMap<String, u64>,
+    /// The earlier versions of the built-in catalog's mods, and the commit of it they are for. Read
+    /// when the player first asks for them.
+    pub history: Option<(String, Result<history::History, String>)>,
 }
 
 /// What the catalog's list is narrowed to.
@@ -59,11 +88,14 @@ impl Search {
 }
 
 /// What an install from the catalog does.
-#[derive(Clone, Copy)]
 enum Action {
     Install(InstallMode),
+    /// An earlier version of it.
+    Past(history::PastVersion),
     /// Over the one in the folder, which keeps its switch.
     Update,
+    /// Over a hand-placed folder, which keeps its switch and settings.
+    ReplaceManual,
     /// In place of PengVIn's old build of Kerosene ([`mod_browser::migrate_old_kerosene`]).
     MoveKerosene,
 }
@@ -80,16 +112,21 @@ pub(super) struct BrowserLoad {
 }
 
 impl BrowserState {
-    /// When `item` was last updated, in seconds since 1970: what its catalog says, or when its folder
-    /// changed, whichever is later. An added source's folders are not the built-in catalog's.
+    /// When `item` was last updated, in seconds since 1970: what its catalog says, when its folder changed
+    /// or when it was added, whichever is latest. An added source's folders are not the built-in catalog's.
     fn updated(&self, item: &CatalogMod) -> Option<u64> {
         let folder = self.dates.get(&item.path).filter(|_| item.origin_key.is_empty()).copied();
-        mod_browser::moment(&item.updated).max(folder)
+        mod_browser::moment(&item.updated).max(folder).max(mod_browser::moment(&item.added))
     }
 
     fn sources_file(&self) -> PathBuf {
         self.sources_file.clone().unwrap_or_else(sources::sources_file)
     }
+}
+
+/// How long ago `at` was, in seconds since 1970, as [`ago`] says it; empty without a date.
+fn since(at: Option<u64>) -> (&'static str, i32) {
+    at.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_secs(at))).map(ago).unwrap_or_default()
 }
 
 fn to_browser_source(origin: &Origin) -> BrowserSource {
@@ -148,11 +185,27 @@ fn to_browser_mod(
 ) -> BrowserMod {
     let key = item.key();
     let status = match statuses.get(&key) {
-        Some(ModStatus::Installed { .. } | ModStatus::OtherSource { .. }) => BrowserStatus::Installed,
+        Some(
+            ModStatus::Installed { .. }
+            | ModStatus::InvalidRecord { .. }
+            | ModStatus::Held { .. }
+            | ModStatus::OtherSource { .. },
+        ) => BrowserStatus::Installed,
+        Some(ModStatus::Manual { .. }) => BrowserStatus::Manual,
         Some(ModStatus::UpdateAvailable { .. }) => BrowserStatus::Update,
         _ => BrowserStatus::Available,
     };
     let managed = statuses.get(&key).is_some_and(ModStatus::managed);
+    let refused = item.refusal().is_some();
+    let (manual_version, replaceable) = match statuses.get(&key) {
+        Some(ModStatus::Manual { version, replaceable }) => (version.as_str(), *replaceable && !refused),
+        _ => ("", false),
+    };
+    let invalid_record = matches!(statuses.get(&key), Some(ModStatus::InvalidRecord { .. }));
+    let held = match statuses.get(&key) {
+        Some(ModStatus::Held { version, .. }) => version.as_str(),
+        _ => "",
+    };
 
     let requires_summary = item
         .requires
@@ -167,10 +220,15 @@ fn to_browser_mod(
         item.requires.len()
     });
 
-    let version_label = if item.version.is_empty() {
+    let shown_version = if status == BrowserStatus::Manual {
+        manual_version.trim_start_matches(['v', 'V'])
+    } else {
+        item.version.as_str()
+    };
+    let version_label = if shown_version.is_empty() {
         String::new()
     } else {
-        format!("v{}", item.version)
+        format!("v{shown_version}")
     };
     let byline = byline([item.author.as_str(), version_label.as_str()]);
 
@@ -205,6 +263,17 @@ fn to_browser_mod(
             .map(|origin| origin.label.as_str())
             .unwrap_or_default()),
         managed,
+        replaceable,
+        invalid_record,
+        manual_version: s(manual_version),
+        manual_note: s(if status == BrowserStatus::Manual {
+            manual_note(manual_version, &item.version, replaceable)
+        } else {
+            ""
+        }),
+        held: s(held),
+        held_note: s(held_note(held, &item.version)),
+        refused,
         other_source: matches!(statuses.get(&key), Some(ModStatus::OtherSource { .. })),
         key: s(key),
         ..tile(installed, &item.id, &item.name, icon)
@@ -309,6 +378,7 @@ impl App {
         ui.set_browser_source(s(source.label()));
         ui.set_browser_loading(true);
         ui.set_browser_error(s(""));
+        ui.set_browser_replacing(s(""));
         let (id, file, cancel) = {
             let mut shelf = self.mods.borrow_mut();
             shelf.browser.loading_id += 1;
@@ -339,7 +409,7 @@ impl App {
         ui.set_browser_sources(view::model(origins.iter().map(to_browser_source).collect()));
     }
 
-    /// Saves a GitHub, GTAHub or Radicle link as an added source, then reloads the catalog with it. Allowed
+    /// Saves a link as an added source, then reloads the catalog with it. Allowed
     /// while a load runs: the reload replaces it.
     pub(super) fn browser_add_source(&self, input: &str) {
         if self.edit_sources(|file| sources::add_to(file, input).map(drop)) {
@@ -447,24 +517,37 @@ impl App {
         };
         let has_root = shelf.root.is_some();
 
+        let order = state.preferences.catalog_order();
         let mut found: Vec<_> = snapshot
             .catalog
             .mods
             .iter()
             .filter(|item| search.finds(item))
-            .map(|item| (shelf.browser.updated(item), item))
+            .map(|item| {
+                let (added, updated) = (mod_browser::moment(&item.added), shelf.browser.updated(item));
+                // A mod its catalog gives no date added goes by its update.
+                let by = match order {
+                    CatalogOrder::Added => added.or(updated),
+                    CatalogOrder::Updated => updated,
+                    CatalogOrder::Name => None,
+                };
+                (by, added, updated, item)
+            })
             .collect();
-        if state.preferences.newest_mods_first() {
-            // The undated go last, and mods updated together keep the catalog's order.
-            found.sort_by_key(|&(updated, _)| Reverse(updated));
-        }
+        // The undated go last, and mods of the same date go by name.
+        found.sort_by_cached_key(|&(by, .., item)| (Reverse(by), item.name.to_lowercase()));
         let shown: Vec<BrowserMod> = found
             .into_iter()
-            .map(|(updated, item)| {
-                let when = updated.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_secs(at)));
-                let (updated, updated_count) = when.map(ago).unwrap_or_default();
+            .map(|(by, added, updated, item)| {
+                let ((date, date_count), added, updated) = (since(by), since(added), since(updated));
+                // Not updated since it was added: one date says it.
+                let (updated, updated_count) = if updated == added { Default::default() } else { updated };
                 BrowserMod {
                     favorite: favorites.contains(&item.id),
+                    date: s(date),
+                    date_count,
+                    added: s(added.0),
+                    added_count: added.1,
                     updated: s(updated),
                     updated_count,
                     ..to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.key()))
@@ -476,6 +559,9 @@ impl App {
         let chosen = kept(&shown, |item| item.key.as_str() == wanted);
         if chosen.key != ui.get_browser_chosen().key {
             ui.set_browser_removing(s(""));
+            ui.set_browser_replacing(s(""));
+        } else if !chosen.replaceable {
+            ui.set_browser_replacing(s(""));
         }
         ui.set_browser_items(view::model(shown));
         ui.set_browser_chosen(chosen);
@@ -525,6 +611,79 @@ impl App {
         ui.set_browser_deps(view::model(deps));
         ui.set_browser_required_by(view::model(required_by));
         ui.set_browser_has_installed_dependents(has_installed_dependents);
+        drop(shelf);
+        self.show_versions(false);
+    }
+
+    /// Lists the chosen mod's earlier versions, once the player asked for them, reading them first
+    /// when those read before are for another commit of the catalog. A read that failed is only
+    /// tried again for that commit when the player `asked`.
+    pub(super) fn show_versions(&self, asked: bool) {
+        let ui = self.mods_ui();
+        // A load that ends shows them again, for the commit it brings.
+        if !ui.get_browser_versions_open() || ui.get_browser_loading() {
+            return;
+        }
+        let (commit, cancel) = {
+            let shelf = self.mods.borrow();
+            let Some(snapshot) = &shelf.browser.snapshot else { return };
+            let chosen = ui.get_browser_chosen();
+            // Only the built-in catalog has them, and it has no commit when it did not load.
+            if snapshot.commit.is_empty() || !chosen.origin.is_empty() {
+                return;
+            }
+            match shelf.browser.history.as_ref().filter(|(commit, _)| *commit == snapshot.commit) {
+                Some((_, Ok(history))) => {
+                    let there = shelf.browser.statuses.get(chosen.key.as_str()).and_then(ModStatus::version);
+                    let past = history.get(chosen.key.as_str()).map(Vec::as_slice).unwrap_or_default();
+                    let rows = past.iter().map(|past| {
+                        let (listed, listed_count) = since(Some(past.listed));
+                        let installed = there == Some(past.version.as_str());
+                        BrowserVersion { version: s(&past.version), listed: s(listed), listed_count, installed }
+                    });
+                    return ui.set_browser_versions(view::model(rows.collect()));
+                }
+                Some((_, Err(_))) if !asked => return,
+                _ => {}
+            }
+            (snapshot.commit.clone(), shelf.browser.cancel_load.clone())
+        };
+        ui.set_browser_versions(ModelRc::default());
+        if ui.get_browser_versions_loading() || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        ui.set_browser_versions_loading(true);
+        ui.set_browser_versions_problem(s(""));
+        self.off_thread(
+            false,
+            move || {
+                let found = history::fetch(&commit, &cancel).map_err(|why| (mod_browser::is_cancelled(&why), format!("{why:#}")));
+                (commit, found)
+            },
+            |app, (commit, found)| {
+                let ui = app.mods_ui();
+                ui.set_browser_versions_loading(false);
+                match found {
+                    Ok(history) => app.mods.borrow_mut().browser.history = Some((commit, Ok(history))),
+                    Err((true, _)) => {}
+                    Err((false, why)) => {
+                        ui.set_browser_versions_problem(s(&why));
+                        app.mods.borrow_mut().browser.history = Some((commit, Err(why)));
+                    }
+                }
+                app.show_versions(false);
+            },
+        );
+    }
+
+    /// Installs the `version` of the catalog entry `key` that its earlier versions list.
+    pub(super) fn browser_install_past(&self, key: &str, version: &str) {
+        let past = self.mods.borrow().browser.history.as_ref().and_then(|(_, history)| {
+            history.as_ref().ok()?.get(key)?.iter().find(|past| past.version == version).cloned()
+        });
+        if let Some(past) = past {
+            self.browser_run(key, Action::Past(past));
+        }
     }
 
     pub(super) fn browser_select_id(&self, key: &str) {
@@ -549,6 +708,12 @@ impl App {
     /// Installs the catalog entry `key` over the one in the folder, which keeps its switch.
     pub(super) fn browser_update(&self, key: &str) {
         self.browser_run(key, Action::Update);
+    }
+
+    /// Replaces a hand-placed folder with the catalog entry `key`, keeping its switch and settings.
+    pub(super) fn browser_replace(&self, key: &str) {
+        self.mods_ui().set_browser_replacing(s(""));
+        self.browser_run(key, Action::ReplaceManual);
     }
 
     /// Installs the catalog entry `key`, Kerosene, in place of PengVIn's old build of it.
@@ -623,7 +788,8 @@ impl App {
         let target_key = key.to_owned();
         let shown = target_key.clone();
         let name = snapshot.catalog.entry(key).map_or(key, |item| item.name.as_str()).to_owned();
-        let working = if matches!(action, Action::Install(_)) { en("Installing {mod}…") } else { en("Updating {mod}…") };
+        let installing = matches!(action, Action::Install(_) | Action::Past(_) | Action::ReplaceManual);
+        let working = if installing { en("Installing {mod}…") } else { en("Updating {mod}…") };
         ui.set_working(s(working));
         ui.set_working_mod(s(&name));
         ui.set_build_busy(true);
@@ -638,7 +804,11 @@ impl App {
                 let progress = |update: InstallProgress| post(move |app| app.show_browser_progress(update));
                 match action {
                     Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, &cancel, progress),
+                    Action::Past(past) => mod_browser::install_past(&snapshot, &target_key, &past, &root, &cancel, progress),
                     Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, &cancel, progress),
+                    Action::ReplaceManual => {
+                        mod_browser::replace_manual_mod(&snapshot, &target_key, &root, InstallMode::PrebuiltPreferred, &cancel, progress)
+                    }
                     Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, &cancel, progress),
                 }
                 .map_err(|why| (mod_browser::is_cancelled(&why), format!("{why:#}")))
@@ -650,12 +820,12 @@ impl App {
                 app.clear_browser_progress();
                 match result {
                     Ok(names) => {
-                        let done = if matches!(action, Action::Install(_)) { en("Installed {mods}.") } else { en("Updated {mods}.") };
+                        let done = if installing { en("Installed {mods}.") } else { en("Updated {mods}.") };
                         app.app().set_success(s(worded(&app.ui, done, &[("mods", &names.join(", "))])));
                         app.fill_mods(None);
                     }
                     Err((true, _)) => {
-                        let cancelled = if matches!(action, Action::Install(_)) {
+                        let cancelled = if installing {
                             en("Cancelled installing {mod}.")
                         } else {
                             en("Cancelled updating {mod}.")
@@ -701,6 +871,7 @@ impl App {
         let me = self.clone();
         ui.on_browser_chose(move || {
             me.mods_ui().set_browser_removing(s(""));
+            me.mods_ui().set_browser_replacing(s(""));
             me.fill_browser_relations();
         });
         let me = self.clone();
@@ -711,6 +882,12 @@ impl App {
         ui.on_browser_install_source(move |id| me.browser_install(&id, Some(InstallMode::SourceOnly)));
         let me = self.clone();
         ui.on_browser_update(move |id| me.browser_update(&id));
+        let me = self.clone();
+        ui.on_browser_replace(move |key| me.browser_replace(&key));
+        let me = self.clone();
+        ui.on_browser_show_versions(move || me.show_versions(true));
+        let me = self.clone();
+        ui.on_browser_install_past(move |id, version| me.browser_install_past(&id, &version));
         let me = self.clone();
         ui.on_browser_cancel(move || me.browser_cancel());
         let me = self.clone();

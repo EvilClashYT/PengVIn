@@ -27,7 +27,7 @@ mod fake;
 pub(crate) struct State {
     small: Mutex<HashMap<u64, u32>>,
     cpu_read: Mutex<HashSet<u64>>,
-    view_images: Mutex<Vec<Box<[u8]>>>,
+    view_images: Mutex<Vec<(usize, Box<[u8]>)>>,
     ramp: Mutex<HashMap<u64, Arc<[u8]>>>,
     slot_drop: Box<[AtomicU8]>,
     texinfo_drop: Mutex<HashMap<usize, u8>>,
@@ -63,6 +63,7 @@ pub(crate) struct At {
     layer: &'static dyn MipStream,
     tls_block: fn() -> Option<usize>,
     launch_lod: fn() -> Option<f32>,
+    object_detail: f32,
     world_mip_bias: fn() -> f32,
     render_room: fn(Duration) -> Option<Duration>,
     state: State,
@@ -96,6 +97,96 @@ pub fn set_texture_detail(drop: u8) {
 
 pub fn texture_detail() -> u8 {
     DETAIL_DROP.load(Ordering::Relaxed)
+}
+
+/// A title texture backed by the same handle for all its pixel revisions. The title's
+/// last release goes through loaded::release_with, including after a widget retained it.
+pub struct Picture {
+    texture: u64,
+    handle: u64,
+    desc: streamed::Desc,
+}
+
+/// A queued upload owns its handle until the title accepts the placement.
+/// This keeps allocation, tiling and staging outside the title's UI lock.
+pub struct StagedPicture {
+    image: Block<16>,
+    desc: streamed::Desc,
+    allocation: Option<(u64, u64)>,
+}
+
+impl Drop for StagedPicture {
+    fn drop(&mut self) {
+        if let Some((handle, _)) = self.allocation {
+            at().layer.release(&[handle]);
+        }
+    }
+}
+
+impl StagedPicture {
+    /// # Safety
+    /// Call on the initialized title's script thread.
+    pub unsafe fn stage(width: u16, height: u16, rgba: &[u8]) -> Option<Self> {
+        let t = AT.get()?;
+        if width == 0 || height == 0 || rgba.len() != usize::from(width) * usize::from(height) * 4 {
+            return None;
+        }
+        let mut image = Block::<16>::new();
+        image.u16(0, width);
+        image.u16(2, height);
+        image.u16(4, 1);
+        // Same single-level RGBA8 descriptor as the title's static UI pictures.
+        image.0[6..11].copy_from_slice(&[1, 28, 0xff, 0, 1]);
+        let mut resource = Block::<56>::new();
+        t.d3d_desc(&mut resource, image.at(), 8);
+        let desc = resource.desc();
+        let allocation = Some(t.layer.picture(desc, rgba, None)?);
+        Some(Self { image, desc, allocation })
+    }
+
+    /// # Safety
+    /// With the UI lock held on the script thread. Keep the returned reference
+    /// until `Picture::release` on a script tick or until process exit.
+    pub unsafe fn place(&mut self, key: u64) -> Option<Picture> {
+        let (handle, size) = self.allocation?;
+        let texture = at().placed_texture(key, self.image.at(), handle, size);
+        if texture == 0 {
+            return None;
+        }
+        if memory(texture) != handle {
+            at().release_ref(texture);
+            return None;
+        }
+        self.allocation = None;
+        Some(Picture { texture, handle, desc: self.desc })
+    }
+}
+
+impl Picture {
+    pub fn update(&self, rgba: &[u8]) -> bool {
+        at().layer.picture(self.desc, rgba, Some(self.handle)).is_some()
+    }
+
+    /// The caller must keep this reference alive until the renderer has taken its own.
+    pub fn texture(&self) -> u64 {
+        self.texture
+    }
+
+    /// # Safety
+    /// On the running title's script thread, with its UI lock held and no outstanding
+    /// borrowed pointers. A fault may have consumed the reference, so never retry it.
+    pub unsafe fn release(self) -> Result<(), pengvin_loader::title_read::GuardedFault> {
+        let t = at();
+        let target = t.addr(t.m.calls.release_ref);
+        // SAFETY: tex_release_ref(texture) as in At::release_ref. Return to the caller
+        // on a title fault so it can still unlock the UI.
+        unsafe {
+            pengvin_loader::title_read::call_win64_guarded_at(
+                target,
+                &[self.texture, 0, 0, 0, 0, 0, 0, 0],
+            )
+        }.map(drop)
+    }
 }
 
 fn at() -> &'static At {
@@ -285,6 +376,9 @@ impl At {
         };
     }
     fn create_texture(&self, owner: u64, class: Class, address: u64, view_size: u64) -> u64 {
+        self.placed_texture(owner, class.desc(), address, view_size)
+    }
+    fn placed_texture(&self, owner: u64, desc: usize, address: u64, view_size: u64) -> u64 {
         let mut placement = Block::<48>::new();
         placement.u64(0x10, address);
         placement.u64(0x18, view_size);
@@ -295,7 +389,7 @@ impl At {
                 std::mem::transmute(self.addr(self.m.calls.create_texture));
             f(
                 owner,
-                class.desc() as u64,
+                desc as u64,
                 1,
                 2,
                 placement.at() as u64,
@@ -637,6 +731,7 @@ pub unsafe fn install(
     m: &'static Mips,
     start: fn() -> Result<&'static dyn MipStream, String>,
     launch_lod: fn() -> Option<f32>,
+    object_detail: f32,
     world_mip_bias: fn() -> f32,
     render_room: fn(Duration) -> Option<Duration>,
 ) -> Result<usize, NotPlaced> {
@@ -662,6 +757,7 @@ pub unsafe fn install(
                     layer,
                     tls_block: pengvin_loader::title_tls_block,
                     launch_lod,
+                    object_detail,
                     world_mip_bias,
                     render_room,
                     state: State::default(),

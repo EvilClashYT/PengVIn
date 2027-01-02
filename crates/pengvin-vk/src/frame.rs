@@ -98,7 +98,7 @@ pub fn frame_work_here() -> bool {
     FRAME_WORK.with(Cell::get) != 0
 }
 
-pub use crate::{layers::Panels, menu_overlay::Notice};
+pub use crate::{layers::Panels, menu_overlay::{Notice, Preview}};
 
 #[derive(Default)]
 pub struct FrameContext {
@@ -517,6 +517,35 @@ fn observe_present(result: Option<VkResult>) {
     });
 }
 
+static HANDED: AtomicU64 = AtomicU64::new(0);
+static BETWEEN: AtomicU64 = AtomicU64::new(0);
+
+/// A frame was handed to the screen just now.
+pub(crate) fn handed_over() {
+    let now = monotonic_ns();
+    let before = HANDED.swap(now, Ordering::Relaxed);
+    // Averaged: after a late frame the next one follows at once, and neither is how long a frame takes.
+    let (old, new) = (BETWEEN.load(Ordering::Relaxed), now.saturating_sub(before).min(100_000_000));
+    if before != 0 {
+        BETWEEN.store(if old == 0 { new } else { (7 * old + new) / 8 }, Ordering::Relaxed);
+    }
+}
+
+/// Sleeps to the middle between two frames handed over. Right after one the card has more work queued than a move
+/// waits for: 0 of 20 moves went through, against 25 of 27 from 12 ms on, at 29 ms a frame.
+pub(crate) fn wait_for_mid_frame() {
+    const FRAME_AT_MOST: u64 = 50_000_000;
+    let (handed, between) = (HANDED.load(Ordering::Relaxed), BETWEEN.load(Ordering::Relaxed));
+    let half = between.min(FRAME_AT_MOST) / 2;
+    let since = monotonic_ns().saturating_sub(handed);
+    if half == 0 || since >= 2 * FRAME_AT_MOST || (half..half + half / 2).contains(&since) {
+        return;
+    }
+    // Past the middle: the next frame is about to be handed over, so its middle is waited for.
+    let left = if since < half { half - since } else { (2 * half).saturating_sub(since) + half };
+    std::thread::sleep(std::time::Duration::from_nanos(left));
+}
+
 pub fn monotonic_ns() -> u64 {
     pengvin_linux::clock::monotonic().as_nanos() as u64
 }
@@ -618,7 +647,7 @@ impl QueuedPresent {
         sampler.queued -= 1;
         let present_id = sampler.begin();
         CURRENT_PRESENT_ATTEMPT_ID.store(present_id, Ordering::Relaxed);
-        Some(PresentAttempt { boundary, present_id, hold_ns })
+        Some(PresentAttempt { boundary, present_id, hold_ns, called_at_ns: None })
     }
 }
 
@@ -639,9 +668,15 @@ pub struct PresentAttempt {
     boundary: PresentBoundary,
     present_id: u64,
     hold_ns: u64,
+    called_at_ns: Option<u64>,
 }
 
 impl PresentAttempt {
+    /// The host's present call starts now.
+    pub(crate) fn calling(&mut self) {
+        self.called_at_ns = Some(monotonic_ns());
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.present_id
     }
@@ -655,8 +690,9 @@ impl PresentAttempt {
         result: VkResult,
         composition: CompositionTiming,
         common_clock: bool,
-        hud: PresentMetrics,
+        mut hud: PresentMetrics,
     ) {
+        hud.called_at_ns = self.called_at_ns;
         self.finish(
             Some(wsi_outcome(result)),
             composition,
@@ -767,6 +803,8 @@ pub(crate) struct PresentMetrics {
     pub sim_to_present_ns: Option<u64>,
     pub cpu_ns: Option<u64>,
     pub no_plane: bool,
+    /// `monotonic_ns` at the entry of the host's present call.
+    pub called_at_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1315,6 +1353,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
                 sim_to_present_ns: hud.sim_to_present_ns,
                 hud_cpu_present_ns: hud.cpu_ns,
                 hud_gpu_compose_ns: hud.no_plane.then_some(0),
+                host_present_call_ns: hud.called_at_ns.map(|at| at.saturating_sub(self.origin_ns)),
                 ..PresentTiming::default()
             },
         };

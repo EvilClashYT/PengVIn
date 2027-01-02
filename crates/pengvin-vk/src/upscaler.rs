@@ -15,6 +15,8 @@ static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static FP8_WANTED: AtomicBool = AtomicBool::new(false);
 static XESS_WANTED: AtomicBool = AtomicBool::new(false);
 static XESS_OPTIONAL: AtomicBool = AtomicBool::new(false);
+static APEX_WANTED: AtomicBool = AtomicBool::new(false);
+static APEX_OPTIONAL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Image {
@@ -56,6 +58,22 @@ pub(crate) fn xess_requested() -> bool {
     XESS_WANTED.load(Ordering::Acquire)
 }
 
+pub fn offer_apex() {
+    APEX_OPTIONAL.store(true, Ordering::Release);
+}
+
+pub(crate) fn apex_offered() -> bool {
+    apex_requested() || APEX_OPTIONAL.load(Ordering::Acquire)
+}
+
+pub fn request_apex() {
+    APEX_WANTED.store(true, Ordering::Release);
+}
+
+pub fn apex_requested() -> bool {
+    APEX_WANTED.load(Ordering::Acquire)
+}
+
 pub(crate) fn rendered(direct: bool) {
     if direct {
         DIRECT.fetch_add(1, Ordering::Relaxed);
@@ -65,6 +83,12 @@ pub(crate) fn rendered(direct: bool) {
 
 pub(crate) fn paced() {
     PACED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Pictures Vulkan took for the screen since launch: the title's own and generated ones, without the
+/// repeats of Frame Warp. The screen may still skip one that a newer picture replaces.
+pub fn sent() -> u64 {
+    DIRECT.load(Ordering::Relaxed) + PACED.load(Ordering::Relaxed) + pengvin_win32::vk_thunk::dll_presents()
 }
 
 pub(crate) fn generation_state() -> (crate::vk::framegen::FrameGen, u64) {
@@ -112,6 +136,26 @@ pub fn xess(version: &str, quality: &str) {
     dispatched(Provider::Xess);
 }
 
+pub fn apex_nr(path: &str, quality: &str) {
+    let mut runs = describe("", "none", Some(quality));
+    runs.name = "Apex NR 0.2.1".to_owned();
+    if !path.is_empty() {
+        runs.note = if runs.note.is_empty() { path.to_owned() } else { format!("{} · {path}", runs.note) };
+    }
+    *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
+    apex(false);
+}
+
+pub fn apex_rr(path: &str, quality: &str) {
+    let mut runs = describe("", "none", Some(quality));
+    runs.name = "Apex RR 0.2.1".to_owned();
+    if !path.is_empty() {
+        runs.note = if runs.note.is_empty() { path.to_owned() } else { format!("{} · {path}", runs.note) };
+    }
+    *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
+    apex(true);
+}
+
 pub fn destroyed() {
     dispatched(Provider::Unknown);
     *RUNS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -125,6 +169,7 @@ pub enum Provider {
     Fsr4,
     Dlss,
     Xess,
+    ApexNr,
 }
 
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -135,6 +180,10 @@ pub fn dispatched(provider: Provider) {
 
 pub fn dlss(model: presets::Active) {
     mark(Provider::Dlss as u64 | ((model as u64) << 8));
+}
+
+pub fn apex(reconstruct: bool) {
+    mark(Provider::ApexNr as u64 | (u64::from(reconstruct) << 8));
 }
 
 fn mark(tag: u64) {
@@ -156,12 +205,17 @@ impl Dispatch {
         Active::ALL.into_iter().find(|&p| p as u8 == (self.0 >> 8) as u8).unwrap_or(Active::M)
     }
 
+    pub fn apex_rr(self) -> bool {
+        self.provider() == Provider::ApexNr && ((self.0 >> 8) & 1) != 0
+    }
+
     pub fn provider(self) -> Provider {
         match self.0 as u8 {
             n if n == Provider::Fsr3 as u8 => Provider::Fsr3,
             n if n == Provider::Fsr4 as u8 => Provider::Fsr4,
             n if n == Provider::Dlss as u8 => Provider::Dlss,
             n if n == Provider::Xess as u8 => Provider::Xess,
+            n if n == Provider::ApexNr as u8 => Provider::ApexNr,
             _ => Provider::Unknown,
         }
     }

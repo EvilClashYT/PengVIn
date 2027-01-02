@@ -1,7 +1,7 @@
 //! An entry says what an address range shows the card; later entries cut earlier overlapping ones, and all reach the driver as one `bind` that applies all or none.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use pengvin_probe::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -108,7 +108,7 @@ impl BindFailed {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Order {
     Next,
     List(u64),
@@ -132,27 +132,94 @@ struct Waiting {
     order: Order,
 }
 
+struct Stripes {
+    held: [u32; 64],
+    mask: u64,
+}
+
+impl Default for Stripes {
+    fn default() -> Self {
+        Self { held: [0; 64], mask: 0 }
+    }
+}
+
+impl Stripes {
+    fn each(mut mask: u64, mut f: impl FnMut(usize)) {
+        while mask != 0 {
+            f(mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+    }
+
+    fn add(&mut self, at: u64, end: u64) {
+        let mask = stripe_mask(at, end);
+        Self::each(mask, |bit| self.held[bit] += 1);
+        self.mask |= mask;
+    }
+
+    fn sub(&mut self, at: u64, end: u64) {
+        Self::each(stripe_mask(at, end), |bit| {
+            self.held[bit] -= 1;
+            if self.held[bit] == 0 {
+                self.mask &= !(1 << bit);
+            }
+        });
+    }
+}
+
 #[derive(Default)]
-struct Entries(BTreeMap<u64, Waiting>);
+struct Entries {
+    all: BTreeMap<u64, Waiting>,
+    by: BTreeMap<Order, BTreeSet<u64>>,
+    stripes: Stripes,
+}
 
 impl Entries {
+    fn insert(&mut self, at: u64, waiting: Waiting) {
+        self.stripes.add(at, waiting.end);
+        self.by.entry(waiting.order).or_default().insert(at);
+        if let Some(was) = self.all.insert(at, waiting) {
+            self.stripes.sub(at, was.end);
+            if was.order != waiting.order {
+                self.leaves(was.order, at);
+            }
+        }
+    }
+
+    fn remove(&mut self, at: u64) -> Option<Waiting> {
+        let was = self.all.remove(&at)?;
+        self.stripes.sub(at, was.end);
+        self.leaves(was.order, at);
+        Some(was)
+    }
+
+    fn leaves(&mut self, order: Order, at: u64) {
+        if let Some(own) = self.by.get_mut(&order) {
+            own.remove(&at);
+            if own.is_empty() {
+                self.by.remove(&order);
+            }
+        }
+    }
+
+    fn turn(&mut self, at: u64, to: Order) {
+        if let Some(waiting) = self.all.get_mut(&at) {
+            let was = std::mem::replace(&mut waiting.order, to);
+            self.leaves(was, at);
+            self.by.entry(to).or_default().insert(at);
+        }
+    }
+
     fn put(&mut self, bind: Bind, order: Order) {
         self.cut(bind.at, bind.end());
-        self.0.insert(
-            bind.at,
-            Waiting {
-                end: bind.end(),
-                source: bind.source,
-                order,
-            },
-        );
+        self.insert(bind.at, Waiting { end: bind.end(), source: bind.source, order });
     }
 
     fn put_under(&mut self, bind: Bind, order: Order) {
         let mut at = bind.at;
         let mut gaps = Vec::new();
         let before = self
-            .0
+            .all
             .range(..at)
             .next_back()
             .map(|(_, w)| w.end)
@@ -160,7 +227,7 @@ impl Entries {
         if let Some(end) = before {
             at = end.min(bind.end());
         }
-        for (&start, waiting) in self.0.range(at..bind.end()) {
+        for (&start, waiting) in self.all.range(at..bind.end()) {
             if start > at {
                 gaps.push((at, start));
             }
@@ -171,58 +238,50 @@ impl Entries {
         }
         for (from, to) in gaps {
             let source = bind.source.skip(from - bind.at);
-            self.0.insert(
-                from,
-                Waiting {
-                    end: to,
-                    source,
-                    order,
-                },
-            );
+            self.insert(from, Waiting { end: to, source, order });
         }
     }
 
     fn cut(&mut self, at: u64, end: u64) {
-        if let Some((&start, waiting)) = self.0.range_mut(..at).next_back()
-            && waiting.end > at
-        {
-            let old_end = std::mem::replace(&mut waiting.end, at);
-            if old_end > end {
-                let tail = Waiting {
-                    end: old_end,
-                    source: waiting.source.skip(end - start),
-                    order: waiting.order,
-                };
-                self.0.insert(end, tail);
+        let before = self.all.range(..at).next_back().filter(|(_, w)| w.end > at).map(|(&start, &w)| (start, w));
+        if let Some((start, waiting)) = before {
+            self.insert(start, Waiting { end: at, ..waiting });
+            if waiting.end > end {
+                self.insert(end, Waiting { source: waiting.source.skip(end - start), ..waiting });
             }
         }
-        let inside: Vec<u64> = self.0.range(at..end).map(|(&start, _)| start).collect();
-        for start in inside {
-            let waiting = self.0.remove(&start).expect("an entry found a moment ago");
+        while let Some(start) = self.all.range(at..end).next().map(|(&start, _)| start)
+            && let Some(waiting) = self.remove(start)
+        {
             if waiting.end > end {
-                let tail = Waiting {
-                    end: waiting.end,
-                    source: waiting.source.skip(end - start),
-                    order: waiting.order,
-                };
-                self.0.insert(end, tail);
+                self.insert(end, Waiting { source: waiting.source.skip(end - start), ..waiting });
             }
         }
     }
 
     fn take(&mut self, at: u64, end: u64, which: impl Fn(Order) -> bool) -> Vec<(Bind, Order)> {
-        let taken: Vec<(Bind, Order)> = self.over(at, end).filter(|&(_, order)| which(order)).collect();
-        for (bind, _) in &taken {
-            self.0.remove(&bind.at);
-        }
-        taken
+        let first = self.all.range(..at).next_back().filter(|(_, w)| w.end > at).map_or(at, |(&start, _)| start);
+        let mut starts: Vec<u64> = self
+            .by
+            .iter()
+            .filter(|&(&order, _)| which(order))
+            .flat_map(|(_, own)| own.range(first..end.max(first)).copied())
+            .collect();
+        starts.sort_unstable();
+        starts
+            .into_iter()
+            .filter_map(|start| {
+                let own = self.remove(start)?;
+                Some((Bind { at: start, len: own.end - start, source: own.source }, own.order))
+            })
+            .collect()
     }
 
     fn over(&self, at: u64, end: u64) -> impl Iterator<Item = (Bind, Order)> + '_ {
-        let first = self.0.range(..at).next_back().filter(|(_, w)| w.end > at);
+        let first = self.all.range(..at).next_back().filter(|(_, w)| w.end > at);
         first
             .into_iter()
-            .chain(self.0.range(at..end))
+            .chain(self.all.range(at..end))
             .map(|(&start, w)| {
                 (
                     Bind {
@@ -236,19 +295,22 @@ impl Entries {
     }
 
     fn need(&mut self, at: u64, end: u64) -> bool {
+        if !self.has(Order::Later) {
+            return false;
+        }
         let later: Vec<u64> = self
             .over(at, end)
             .filter(|&(_, order)| order == Order::Later)
             .map(|(bind, _)| bind.at)
             .collect();
-        for start in &later {
-            self.0.get_mut(start).expect("an entry found a moment ago").order = Order::Next;
+        for &start in &later {
+            self.turn(start, Order::Next);
         }
         !later.is_empty()
     }
 
     fn has(&self, order: Order) -> bool {
-        self.0.values().any(|w| w.order == order)
+        self.by.contains_key(&order)
     }
 }
 
@@ -345,15 +407,10 @@ impl Pending {
 
     fn count(&self, queue: &Queue) {
         let in_flight: usize = queue.in_flight.iter().map(|flight| flight.taken.len()).sum();
-        let n = queue.entries.0.len() + in_flight + queue.kept.len();
+        let n = queue.entries.all.len() + in_flight + queue.kept.len();
         let mut public = queue.kept.iter().filter(|(order, _)| order.at_queue_point()).count();
-        let mut stripes = 0u64;
-        for (&at, waiting) in &queue.entries.0 {
-            if waiting.order.at_queue_point() {
-                public += 1;
-            }
-            stripes |= stripe_mask(at, waiting.end);
-        }
+        public += queue.entries.by.iter().filter(|(order, _)| order.at_queue_point()).map(|(_, own)| own.len()).sum::<usize>();
+        let mut stripes = queue.entries.stripes.mask;
         for flight in &queue.in_flight {
             for &(bind, order) in &flight.taken {
                 if order.at_queue_point() {
@@ -395,7 +452,7 @@ impl Pending {
         let mut queue = self.queue();
         let queue = queue.get_or_insert_with(Queue::default);
         let replaces = queue.entries.over(bind.at, bind.end()).next().is_some();
-        let later = queue.entries.0.values().filter(|w| w.order == Order::Later).count();
+        let later = queue.entries.by.get(&Order::Later).map_or(0, BTreeSet::len);
         let order = if replaces || later >= most { Order::Next } else { Order::Later };
         queue.entries.put(bind, order);
         self.count(queue);
@@ -414,13 +471,10 @@ impl Pending {
         if !self.busy() {
             return None;
         }
-        self.queue()
-            .as_ref()?
-            .entries
-            .0
-            .iter()
-            .find(|(_, w)| w.order == Order::Later)
-            .map(|(&at, w)| (at, w.end))
+        let queue = self.queue();
+        let entries = &queue.as_ref()?.entries;
+        let &at = entries.by.get(&Order::Later)?.first()?;
+        Some((at, entries.all.get(&at)?.end))
     }
 
     pub(crate) fn needed(&self, at: u64, end: u64) {
@@ -439,8 +493,8 @@ impl Pending {
         let Some(queue) = queue.as_mut() else {
             return;
         };
-        for waiting in queue.entries.0.values_mut().filter(|w| w.order == from) {
-            waiting.order = to;
+        for at in queue.entries.by.get(&from).into_iter().flatten().copied().collect::<Vec<_>>() {
+            queue.entries.turn(at, to);
         }
         for flight in &mut queue.in_flight {
             for (_, order) in flight.taken.iter_mut().filter(|(_, order)| *order == from) {

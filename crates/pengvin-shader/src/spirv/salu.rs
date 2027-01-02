@@ -4,6 +4,7 @@ use super::SpirvError;
 use super::buffer_modes::KnownModes;
 use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, SaluMask, classify_salu_bool};
 use super::ops::*;
+use super::table_cbv::{Binding, View};
 use super::valu::{int_compare, shift_op, unsupported};
 
 impl<'a> LoweringCtx<'a> {
@@ -1221,8 +1222,42 @@ impl<'a> LoweringCtx<'a> {
             };
 
             let zero = self.b.const_u32(0);
+            let imm_bytes = offset as u32 & !3;
+            let whole_rows = self.lean(super::LEAN_VIEWS | super::LEAN_ROWS)
+                && !self.coherent
+                && dynamic.is_none()
+                && offset >= 0
+                && self.opts.card_check.is_none()
+                && matches!(self.table_views.buffers.get(&inst.offset), Some(Binding { view: View::Constant, .. }));
+            let short = self.opts.target.bytes_left
+                && dynamic.is_none()
+                && imm_bytes.checked_add(4 * u32::from(dwords)).is_some();
             let mut full: Vec<u32> = if self.reads_cannot_fault() {
                 self.arena_scalar_words(base_va, total, limit, dwords)
+            } else if whole_rows {
+                let plain = matches!(soffset, Operand::Const(125 | 128) | Operand::Scalar { code: 125, .. });
+                let rem = self.addresses.get(&inst.offset).and_then(|facts| facts.scalar.dwords().residue(16));
+                self.constant_words([w0, w1, num_records], (!plain).then_some((soff_dwords, rem)), imm_bytes, dwords)
+            } else if self.reads_ahead() && short {
+                let at_start = matches!(soffset, Operand::Const(125 | 128) | Operand::Scalar { code: 125, .. });
+                let left = self.bytes_left(limit, (!at_start).then_some(soff64));
+                let kept: Vec<u32> = (0..u32::from(dwords))
+                    .map(|k| {
+                        let end = self.b.const_u32(imm_bytes + 4 * k + 4);
+                        self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, left])
+                    })
+                    .collect();
+                let first = offset_at(self, 0).1;
+                self.words_ahead(first, &kept, true)
+            } else if self.reads_ahead() {
+                let (first_off, first) = offset_at(self, 0);
+                let kept: Vec<u32> = (0..dwords)
+                    .map(|k| {
+                        let off = if k == 0 { first_off } else { offset_at(self, k).0 };
+                        below(self, off)
+                    })
+                    .collect();
+                self.words_ahead(first, &kept, true)
             } else if self.code_space {
                 let (first_off, first) = offset_at(self, 0);
                 let nowhere = self.b.const_u64(0);
@@ -1437,6 +1472,25 @@ impl<'a> LoweringCtx<'a> {
         for (k, value) in words.into_iter().enumerate() {
             self.write_sgpr(dst.saturating_add(k as u8), value);
         }
+    }
+
+    /// The bytes of a buffer of `limit` bytes from offset `at` on, at most `u32::MAX`: none where `at` lies past its
+    /// end. `at + n <= limit` holds for an `n` of 1 to `u32::MAX` where `n` is at most this.
+    fn bytes_left(&mut self, limit: u32, at: Option<u32>) -> u32 {
+        let (u32_ty, u64_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_bool());
+        let (zero, most, c32) = (self.b.const_u32(0), self.b.const_u32(u32::MAX), self.b.const_u32(32));
+        let left = match at {
+            Some(at) => self.b.emit_res(OP_I_SUB, u64_ty, &[limit, at]),
+            None => limit,
+        };
+        let low = self.b.emit_res(OP_U_CONVERT, u32_ty, &[left]);
+        let high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[left, c32]);
+        let high = self.b.emit_res(OP_U_CONVERT, u32_ty, &[high]);
+        let fits = self.b.emit_res(OP_I_EQUAL, bool_ty, &[high, zero]);
+        let left = self.b.select(u32_ty, fits, low, most);
+        let Some(at) = at else { return left };
+        let inside = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[at, limit]);
+        self.b.select(u32_ty, inside, left, zero)
     }
 
     pub(crate) fn decode_sbuffer_vsharp(&mut self, vkey: [u32; 3]) -> CachedSBufferVSharp {

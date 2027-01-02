@@ -401,7 +401,7 @@ pub(crate) fn run(args: &MatrixArgs) -> Result<()> {
         match (entry.name.as_str(), entry.model.as_deref()) {
             ("dlss", None | Some("e" | "f" | "j" | "k" | "l" | "m"))
             | ("fsr4", None | Some("auto" | "fp8" | "int8" | "int8_rdna2" | "lite"))
-            | ("fsr3" | "xess" | "off" | "title", None) => {}
+            | ("fsr3" | "xess" | "apex_nr" | "off" | "title", None) => {}
             _ => bail!("unknown upscaler or model: {}", entry.label()),
         }
     }

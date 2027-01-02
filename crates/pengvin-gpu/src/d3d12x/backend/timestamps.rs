@@ -40,12 +40,11 @@ impl Readback {
 
 impl Drop for Readback {
     fn drop(&mut self) {
-        if let Some(buffer) = self.staging.take() {
+        if let Some(buffer) = self.staging.take() && super::super::lost().is_none() {
             for run in &self.runs {
-                let Some((list, offset, count)) = run.ticks(buffer.size) else { continue };
-                let words = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>().add(offset), buffer.size as usize / 8 - offset) };
-                pengvin_probe::emit!(Stamps { list, first: 0 }, &words[..count]);
-                run.pixels(list, words);
+                let Some((list, offset, count)) = run.range(buffer.size) else { continue };
+                let words = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>().add(offset), count) };
+                run.emit(list, words);
             }
         }
         stock::give(self.family, std::mem::take(&mut self.tails));
@@ -65,6 +64,11 @@ pub(super) fn prepare(
         runs: Vec::new(),
         next: 0,
     };
+    // A channel loss can retire work without copying results (#337). Clear
+    // availability along with the payload so a reused buffer cannot fake a sample.
+    if copies.has_statistics() && let Some(buffer) = &pending.staging {
+        unsafe { std::ptr::write_bytes(buffer.mapped.cast::<u64>(), 0, copies.count as usize) };
+    }
     let (commands, measured) = copies.commands(cmds, |group| pending.tail(vk, group), VkCommandBufferSubmitInfo::command);
     pending.runs = copies.runs;
     if !measured {

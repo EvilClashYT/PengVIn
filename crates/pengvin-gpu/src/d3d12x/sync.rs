@@ -49,6 +49,13 @@ fn list_shard(cmd: VkCommandBuffer) -> pengvin_probe::MutexGuard<'static, Lists>
 #[derive(Default)]
 struct RecentCloses {
     recent: [VecDeque<RecentClose>; LANES],
+    /// Lists pushed out of `recent` before the card had finished them, so that a lost card's report still knows their queue.
+    forgotten: [VecDeque<RecentClose>; LANES],
+    /// Lists pushed out of `forgotten` as well, not known to be finished: a lost card's report can only count them. `completed`
+    /// can lag behind the card, so some of them may have finished. A lane's count ends once the card passes `dropped_until`,
+    /// the last point dropped on it.
+    dropped: [u64; LANES],
+    dropped_until: [u64; LANES],
 }
 
 #[derive(Clone, Copy)]
@@ -64,23 +71,44 @@ impl RecentCloses {
             return;
         }
         let recent = &mut self.recent[lane];
-        if recent.len() == 256 {
-            recent.pop_front();
+        if recent.len() == crate::vk::trail::TAKES
+            && let Some(old) = recent.pop_front()
+        {
+            let done = active_lanes().get(lane).map_or(u64::MAX, |l| l.completed.load(Ordering::Acquire));
+            if done >= self.dropped_until[lane] {
+                self.dropped[lane] = 0;
+            }
+            let forgotten = &mut self.forgotten[lane];
+            while forgotten.front().is_some_and(|close| close.value <= done) {
+                forgotten.pop_front();
+            }
+            if old.value > done {
+                if forgotten.len() == crate::vk::trail::TAKES
+                    && let Some(lost) = forgotten.pop_front()
+                {
+                    self.dropped[lane] += 1;
+                    self.dropped_until[lane] = self.dropped_until[lane].max(lost.value);
+                }
+                forgotten.push_back(old);
+            }
         }
-        recent.push_back(RecentClose { closed, value, cmd: crate::vk::tape::handle(cmd) });
+        self.recent[lane].push_back(RecentClose { closed, value, cmd: crate::vk::tape::handle(cmd) });
+    }
+
+    fn known(&self) -> impl Iterator<Item = (usize, &RecentClose)> {
+        let lanes = self.recent.iter().zip(&self.forgotten).enumerate();
+        lanes.flat_map(|(lane, (recent, forgotten))| forgotten.iter().chain(recent).map(move |close| (lane, close)))
     }
 
     fn sent(&self, completed: Points, told: [bool; LANES]) -> HashMap<u64, Sent> {
         const { assert!(LANES < u16::BITS as usize) }
         let mut found = HashMap::<u64, Sent>::new();
-        for (lane, sent) in self.recent.iter().enumerate() {
-            for &RecentClose { closed, value, .. } in sent {
-                let lanes = found.entry(closed).or_default();
-                lanes.on |= 1 << lane;
-                lanes.told |= told[lane];
-                if value > completed[lane] {
-                    lanes.unconfirmed |= 1 << lane;
-                }
+        for (lane, &RecentClose { closed, value, .. }) in self.known() {
+            let lanes = found.entry(closed).or_default();
+            lanes.on |= 1 << lane;
+            lanes.told |= told[lane];
+            if value > completed[lane] {
+                lanes.unconfirmed |= 1 << lane;
             }
         }
         found
@@ -139,6 +167,8 @@ struct Recording {
     /// `RECORDING` until `closed`.
     closed: u64,
     scratch: Option<crate::host_rt::ListScratch>,
+    /// Closed with nothing in it the card must get ([`super::empty_lists`]).
+    idle: Option<super::empty_lists::Idle>,
     dependencies: Dependencies,
     score: Option<Arc<Score>>,
     after: Vec<RetileJob>,
@@ -613,6 +643,7 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     list.turn = turn;
     list.list_start = list_start.unwrap_or(turn);
     list.closed = RECORDING;
+    list.idle = None;
     let before = (list.scratch.take(), list.score.take());
     drop(shard);
     drop(before);
@@ -648,6 +679,12 @@ pub(crate) fn closed(cmd: VkCommandBuffer) -> u64 {
     };
     drop(scratch);
     closed
+}
+
+pub(super) fn idle(cmd: VkCommandBuffer, holds: super::empty_lists::Idle) {
+    if let Some(list) = list_shard(cmd).get_mut(&cmd).filter(|l| l.turn != 0) {
+        list.idle = Some(holds);
+    }
 }
 
 pub(crate) fn take_scratch(cmd: VkCommandBuffer) -> (u64, Option<crate::host_rt::ListScratch>) {
@@ -725,13 +762,14 @@ pub(super) struct Batch {
     pub(super) structures: bool,
     cmds: Vec<VkCommandBuffer>,
     recordings: SmallVec<[(u64, u64); 2]>,
+    idle: SmallVec<[(VkCommandBuffer, super::empty_lists::Idle); 2]>,
     sent: Option<(usize, u64)>,
     through: Points,
 }
 
 impl From<Vec<VkCommandBuffer>> for Batch {
     fn from(cmds: Vec<VkCommandBuffer>) -> Self {
-        Self { structures: false, cmds, recordings: SmallVec::new(), sent: None, through: [0; LANES] }
+        Self { structures: false, cmds, recordings: SmallVec::new(), idle: SmallVec::new(), sent: None, through: [0; LANES] }
     }
 }
 
@@ -754,6 +792,7 @@ impl Batch {
         }
         self.structures |= other.structures;
         self.cmds.append(&mut other.cmds);
+        self.idle.append(&mut other.idle);
     }
 }
 
@@ -779,6 +818,13 @@ pub(super) fn defer_batches<'a>(batches: impl IntoIterator<Item = (&'a mut Batch
             let list = attached(&mut shard, cmd);
             list.pending += 1;
             batch.recordings.push((list.id, list.closed));
+            if let Some(holds) = list.idle
+                && list.after.is_empty()
+                && list.dependencies.marks.is_empty()
+                && !list.dependencies.gpu_wait
+            {
+                batch.idle.push((cmd, holds));
+            }
             dependencies.gpu_wait |= list.dependencies.gpu_wait;
             dependencies.marks.extend_from_slice(&list.dependencies.marks);
         }
@@ -803,7 +849,15 @@ pub(super) fn sent_closes() -> HashMap<u64, Sent> {
 
 pub(super) fn close_of(cmd: VkCommandBuffer) -> Option<u64> {
     let recent = RECENT.try_lock().ok()?;
-    recent.recent.iter().flatten().filter(|close| close.cmd == cmd).map(|close| close.closed).max()
+    recent.known().filter(|(_, close)| close.cmd == cmd).map(|(_, close)| close.closed).max()
+}
+
+/// How many lists the card had not finished when they had to be forgotten: a lost card's report can't name them.
+pub(super) fn dropped_lists() -> u64 {
+    let lanes = active_lanes();
+    let Ok(recent) = RECENT.try_lock() else { return 0 };
+    let ended = |lane: usize| lanes.get(lane).map_or(u64::MAX, |l| l.ended().0);
+    (0..LANES).filter(|&lane| recent.dropped_until[lane] > ended(lane)).map(|lane| recent.dropped[lane]).sum()
 }
 
 pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
@@ -873,17 +927,36 @@ pub(super) fn stopped_at() -> String {
         let (program, call) = play::named(pass).map_or((0, 0), |(program, place)| (program, place.call));
         format!("{pass} [{program:08x} call {call}]")
     };
-    let passes = stuck.iter().map(|stuck| format!("{} waits for {}, {} of {} ended", name(stuck.pass), name(stuck.awaited), stuck.ended, stuck.jobs));
+    let passes = stuck.iter().map(|stuck| {
+        let waiter = name(stuck.pass);
+        let awaited = name(stuck.awaited);
+        if stuck.state == crate::vk::stalls::NvkStuckPass::UNREAD {
+            format!("{waiter} waits for {awaited}, whose end could not be read")
+        } else {
+            format!("{waiter} waits for {awaited}, {} of {} ended", stuck.ended, stuck.jobs)
+        }
+    });
     let left = super::frame::stood::left(0, 4);
     let left = left.iter().map(|left| format!("{:?} {:08x} call {} started", left.passed.kind, left.passed.program, left.passed.place.call));
-    let programs = super::last_binds::waiting().into_iter().map(|id| format!("{id:08x}"));
+    let (what, mut programs) = match super::stood::programs() {
+        Some(stood) if stood.is_empty() => ("", vec!["in no program".to_owned()]),
+        Some(stood) => ("in ", stood),
+        None => ("recently bound: ", super::last_binds::waiting().into_iter().map(|id| format!("{id:08x}")).collect()),
+    };
+    if let Some(first) = programs.first_mut() {
+        first.insert_str(0, what);
+    }
+    let parts: Vec<String> = queues.chain(passes).chain(left).chain(programs).collect();
+    let more = |missing| if missing == 0 { String::new() } else { format!(", and {missing} more") };
     let mut told = String::from("card stopped");
-    for part in queues.chain(passes).chain(left).chain(programs) {
-        if told.len() + 2 + part.len() > STOPPED_BYTES {
+    for (k, part) in parts.iter().enumerate() {
+        let missing = parts.len() - k;
+        if told.len() + 2 + part.len() + more(missing - 1).len() > STOPPED_BYTES {
+            told.push_str(&more(missing));
             break;
         }
         told.push_str(", ");
-        told.push_str(&part);
+        told.push_str(part);
     }
     told
 }
@@ -1363,7 +1436,7 @@ fn push_retired(item: Retired) {
         RETIRED_COUNT.store(retired.len(), Ordering::SeqCst);
         was_empty
     };
-    if was_empty {
+    if was_empty || !REAPER_THREAD.running() {
         wake_reaper();
     }
 }
@@ -1522,7 +1595,7 @@ pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
         PENDING_SINCE_COUNT.store(pending.len(), Ordering::SeqCst);
         was_empty
     };
-    if was_empty {
+    if was_empty || !REAPER_THREAD.running() {
         wake_reaper();
     }
 }
@@ -1798,25 +1871,21 @@ struct Reaper {
     wake: Condvar,
 }
 
-static REAPER: OnceLock<Option<Reaper>> = OnceLock::new();
+static REAPER: OnceLock<Reaper> = OnceLock::new();
+static REAPER_THREAD: crate::host_thread::Helper = crate::host_thread::Helper::new();
 
 fn reaper() -> Option<&'static Reaper> {
     clocks()?;
-    REAPER
-        .get_or_init(|| {
-            match crate::host_thread::spawn(pengvin_linux::thread::Class::Io, "pengvin-retire", reaper_loop) {
-                Ok(_) => Some(Reaper {
-                    parked: AtomicBool::new(false),
-                    lock: Mutex::new(true),
-                    wake: Condvar::new(),
-                }),
-                Err(error) => {
-                    tracing::error!(%error, "could not start the retirement reaper");
-                    None
-                }
-            }
+    let reaper = REAPER.get_or_init(|| Reaper {
+        parked: AtomicBool::new(false),
+        lock: Mutex::new(true),
+        wake: Condvar::new(),
+    });
+    REAPER_THREAD
+        .ensure("could not start the retirement reaper", || {
+            crate::host_thread::spawn(pengvin_linux::thread::Class::Io, "pengvin-retire", reaper_loop).map(drop)
         })
-        .as_ref()
+        .then_some(reaper)
 }
 
 fn wake_reaper() {
@@ -3248,6 +3317,7 @@ fn submit_inner(
     let Some(vk) = backend::get() else {
         return Ok(None);
     };
+    crate::um::arena::settled();
     let cmds = batch.cmds.as_slice();
     let has_signals = segments.iter().any(|s| !s.signals.is_empty());
     let clocks = &vk.clocks;
@@ -3397,6 +3467,11 @@ fn submit_inner(
         submission_cmds = &fenced[..];
     }
     let mut ends: SmallVec<[usize; 4]> = segments.iter().map(|seg| (seg.cmd_end + ahead).min(submission_cmds.len())).collect();
+    let fewer = super::empty_lists::without(submission_cmds, &ends, &batch.idle, lane == GRAPHICS);
+    if let Some((kept, kept_ends)) = &fewer {
+        submission_cmds = kept;
+        ends.clone_from(kept_ends);
+    }
     let mut linking = super::sends::Clock::start();
     let linked = if vk.lane_is_dma(lane) { None } else { vk.lane_barrier_cmd(lane) }
         .and_then(|wait| {
@@ -3473,7 +3548,7 @@ fn submit_inner(
                 && !cmds.is_empty() && staged.is_none() && !super::queue::card_waits_running()
                 && all_waits.iter().any(|&(sem, at)| sem == clocks.lanes[GRAPHICS].sem && at != 0)
         });
-        crate::host_rt::submitting(lane, cmds, value);
+        let sends = crate::host_rt::submitting(lane, cmds, value);
         let scheduled = vk.queue_submit2_with_prologue(
             lane,
             std::slice::from_ref(&rec.cmd),
@@ -3496,6 +3571,7 @@ fn submit_inner(
             CLOCK_IN_FLIGHT.finish(&clock_held, lane, value, false);
             return Err(Inline { rec, p }.unsent(clocks, lane, res));
         }
+        sends.iter().for_each(|sent| sent.store(true, Ordering::Relaxed));
         *lane_last = value;
         LAST[lane].store(value, Ordering::Release);
         clock.took_job(value);
@@ -3515,12 +3591,13 @@ fn submit_inner(
         clear_urgent_init_pending(&rec.inits);
         inline_retire = Some((rec.inits, rec.used, rec.compacts, rec.commits, rec.vram));
     } else {
-        crate::host_rt::submitting(lane, cmds, value);
+        let sends = crate::host_rt::submitting(lane, cmds, value);
         sent_res = vk.queue_submit_title_batch(
             lane, &submit_segments, &all_waits, &card_waits, ordered_completion, title, mark,
             backend::Around { ahead: led, behind: usize::from(tail.is_some()), fence },
         );
         if sent_res.is_ok() {
+            sends.iter().for_each(|sent| sent.store(true, Ordering::Relaxed));
             *lane_last = value;
             LAST[lane].store(value, Ordering::Release);
             if !submission_cmds.is_empty() {

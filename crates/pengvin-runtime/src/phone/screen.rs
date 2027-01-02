@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::lock;
 use super::state::{SIDE_ID, is_window};
-use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style, Wanted};
+use pengvin_vk::screens::{self, Memory, Paint, Rect, ScreenWatch, Style, Wanted};
 
 /// The phone's screen, in pixels.
 pub const SIZE: (u32, u32) = (512, 1024);

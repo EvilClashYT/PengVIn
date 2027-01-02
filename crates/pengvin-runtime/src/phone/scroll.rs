@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use pengvin_canvas::ModCanvas;
-use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
+use pengvin_vk::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
 use pengvin_mod::overlay::Overlay;
 
 use super::desk::Rows;
@@ -77,7 +77,7 @@ struct Bar {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Marks {
     bar: Option<Bar>,
-    hints: Hints,
+    hints: Option<Hints>,
 }
 
 impl Marks {
@@ -132,8 +132,9 @@ impl ScreenWatch for Watch {
     }
 }
 
-/// The home shows `rows`, each frame, and has the `hints`. It needs no bar when those rows are all.
-pub(super) fn show(rows: Rows, hints: Hints) {
+/// The home shows `rows`, each frame, and has the `hints`, if any. It needs no bar when those rows are
+/// all.
+pub(super) fn show(rows: Rows, hints: Option<Hints>) {
     let bar = Bar {
         above: rows.above,
         below: rows.below,
@@ -142,6 +143,9 @@ pub(super) fn show(rows: Rows, hints: Hints) {
         bar: (bar != Bar::default()).then_some(bar),
         hints,
     };
+    if marks == Marks::default() {
+        return hide();
+    }
     SEEN.store(now_ms(), Ordering::Release);
     let mut state = state();
     state.marks = marks;
@@ -178,7 +182,9 @@ fn pixels(marks: Marks) -> Vec<u8> {
         if let Some(bar) = marks.bar {
             draw(o, bar);
         }
-        hint::draw(&Pen::new(&UPRIGHT, o), marks.hints, &hint::LEFT, HINTS);
+        if let Some(hints) = marks.hints {
+            hint::draw(&Pen::new(&UPRIGHT, o), hints, &hint::LEFT, HINTS);
+        }
     }) else {
         return rgba;
     };

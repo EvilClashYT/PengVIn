@@ -290,7 +290,7 @@ impl GpuRetiler {
         layout: &'a Layout,
         last: &'a mut VkPipeline,
     ) -> RetileUpload<'a> {
-        RetileUpload { retiler: self, cmd, src_va, dst, layout, last }
+        RetileUpload { retiler: self, cmd, src_va, dst, layout, last, in_ram: lies_in_ram(self.ctx, dst), skipped: 0 }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -458,9 +458,69 @@ pub struct RetileUpload<'a> {
     dst: &'a NativeImage,
     layout: &'a Layout,
     last: &'a mut VkPipeline,
+    in_ram: bool,
+    skipped: u64,
 }
 
 impl<'a> RetileUpload<'a> {
+    /// `src_va` holds the source without its first `bytes`, which none of the levels to fill lie in.
+    pub fn without(self, bytes: u64) -> Self {
+        Self { skipped: bytes, ..self }
+    }
+
+    /// Where the whole source would start. It can lie below zero, and adding a level's offset wraps back.
+    fn start(&self) -> u64 {
+        self.src_va.wrapping_sub(self.skipped)
+    }
+
+    /// The copies that fill `runs` with no shader: for a picture in RAM whose source is plain rows.
+    pub fn rows(&self, runs: &[(u32, u32, u32)], flags: u32) -> Option<Vec<VkDeviceMemoryImageCopy>> {
+        let (dst, layout) = (self.dst, self.layout);
+        let plain = self.in_ram
+            && self.src_va != 0
+            && layout.desc.swizzle == Swizzle::LINEAR
+            && dst.desc.image_type == VK_IMAGE_TYPE_2D
+            && dst.desc.samples <= 1
+            && dst.format_info.block_dim <= 1
+            && !dst.format_info.is_depth_stencil()
+            && dst.format_info.element_bytes == layout.desc.element_bytes;
+        if !plain {
+            return None;
+        }
+        let mut copies = Vec::with_capacity(runs.len());
+        for &(mip, first, count) in runs {
+            let level = layout.mips.get(mip as usize)?;
+            let (width, height, _) = dst.mip_element_extent(mip);
+            let row = u64::from(level.pitch) * u64::from(layout.desc.element_bytes);
+            if width > level.pitch || height == 0 {
+                return None;
+            }
+            for layer in first..first + count {
+                copies.push(VkDeviceMemoryImageCopy {
+                    sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+                    pNext: std::ptr::null(),
+                    range: VkDeviceAddressRange {
+                        address: self.start().wrapping_add(u64::from(layer) * layout.slice_size + level.offset),
+                        size: row * u64::from(height - 1) + u64::from(width * layout.desc.element_bytes),
+                    },
+                    flags,
+                    rowLength: level.pitch,
+                    imageHeight: 0,
+                    subresource: VkImageSubresourceLayers {
+                        aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mipLevel: mip,
+                        baseArrayLayer: layer,
+                        layerCount: 1,
+                    },
+                    layout: VK_IMAGE_LAYOUT_GENERAL,
+                    offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    extent: VkExtent3D { width, height, depth: 1 },
+                });
+            }
+        }
+        Some(copies)
+    }
+
     pub fn level(
         &mut self,
         mip: u32,
@@ -478,8 +538,9 @@ impl<'a> RetileUpload<'a> {
         let cmd = self.cmd;
         let dst = self.dst;
         let ctx = self.retiler.ctx;
-        let pc = self.retiler.layout_pc(self.src_va, self.layout, mip)?;
-        if writes_directly(dst) {
+        let pc = self.retiler.layout_pc(self.start(), self.layout, mip)?;
+        let staged = self.in_ram && writes_staged(&dst.format_info);
+        if writes_directly(dst) && !staged {
             return self.retiler.record_dispatches(cmd, dst, dst_mip, layer, layer, layer_count, pc, self.last);
         }
         let unsupported = || VkError::Unsupported(format!("no staging retile for DXGI format {}", dst.desc.dxgi_format));
@@ -487,7 +548,7 @@ impl<'a> RetileUpload<'a> {
         let three_d = dst.desc.image_type == VK_IMAGE_TYPE_3D;
         let (width, height, depth) = dst.mip_element_extent(dst_mip);
         let layers = if three_d { 1 } else { layer_count };
-        let staging = Arc::new(NativeImage::create(
+        let staging = NativeImage::create(
             ctx,
             super::image::NativeImageDesc {
                 dxgi_format: format,
@@ -503,7 +564,14 @@ impl<'a> RetileUpload<'a> {
                 is_cube: false,
                 exclusive: true,
             },
-        )?);
+        );
+        let staging = match staging {
+            Ok(image) if !writes_directly(dst) || !lies_in_ram(ctx, &image) => Arc::new(image),
+            Err(VkError::NoRoom | VkError::Vulkan(_, VK_ERROR_OUT_OF_HOST_MEMORY | VK_ERROR_OUT_OF_DEVICE_MEMORY | VK_ERROR_MEMORY_MAP_FAILED))
+                if writes_directly(dst) => return self.retiler.record_dispatches(cmd, dst, dst_mip, layer, layer, layer_count, pc, self.last),
+            Err(why) => return Err(why),
+            Ok(_) => return self.retiler.record_dispatches(cmd, dst, dst_mip, layer, layer, layer_count, pc, self.last),
+        };
         used.push(staging.clone());
         cmd_transition_image(
             ctx, cmd, staging.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -536,7 +604,8 @@ impl<'a> RetileUpload<'a> {
             len: 0,
         };
         let dst = batch.upload.dst;
-        if writes_directly(dst) && dst.desc.image_type == VK_IMAGE_TYPE_2D && dst.desc.array_layers <= 1 {
+        let direct = writes_directly(dst) && !batch.upload.in_ram;
+        if direct && dst.desc.image_type == VK_IMAGE_TYPE_2D && dst.desc.array_layers <= 1 {
             let mut end = 0;
             for pair in levels.into_iter().take(MULTI_MAX_MIPS) {
                 let Some(pair) = pair else { break };
@@ -619,7 +688,7 @@ impl MultiBatch<'_, '_> {
             *view = dst.storage_view_for_retile(mip)?;
         }
         let pc = RetileMultiPushConstants {
-            src_va: upload.src_va,
+            src_va: upload.start(),
             flips_va,
             xor_base: layout.block_xor(),
             packed_meta,
@@ -665,6 +734,13 @@ pub fn make_retile_views(
     count: u32,
 ) -> Result<(), VkError> {
     visit_views(dst, mip, layer, count, |_, _, _| Ok(()))
+}
+
+/// Whether most of a picture's memory is in RAM, on a driver where shaders write that slowly.
+fn lies_in_ram(ctx: &VkContext, image: &NativeImage) -> bool {
+    const LEAST: u64 = 256 << 10;
+    super::host::driver_copies_into_ram(ctx.driver_id)
+        && image.address().is_some_and(|(at, len)| len >= LEAST && 2 * crate::um::placed(at as usize, len as usize).card < len)
 }
 
 pub fn writes_directly(image: &NativeImage) -> bool {

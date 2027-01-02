@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 pub const MAGIC: u64 = 0x3242_4f52_5056_5050;
 pub const THREADS: usize = 512;
 pub const TALLIES: usize = 16384;
-pub const RING: usize = 1 << 20;
+// Samples::emit can burst past 1 MiB on the retirement thread (#337).
+// Region::map faults in the extra pages only as each writer reaches them.
+pub const RING: usize = 2 << 20;
 pub const SLACK: usize = 4096;
 pub const HEADER: usize = 4096;
 pub const TALLY_AT: usize = HEADER;
@@ -30,6 +32,33 @@ pub const CALL: u8 = 5;
 pub const WAIT: u8 = 6;
 pub const FRAME: u8 = 8;
 pub const FACT: u8 = 9;
+
+// Transport only. A dense frame otherwise overflows RING halfway through a
+// draw's CardCounts (#337). The recorder expands these before writing the file.
+pub const CARD_BATCH: u16 = u16::MAX;
+// A precise occlusion result has its own probe table. Keep it outside the
+// driver's Counted ordinal space, which is part of the RADV ABI (facts::digest).
+pub const PASSING: u64 = u64::MAX;
+
+pub fn card_batch(args: &[u64], mut add: impl FnMut([u64; 4])) -> bool {
+    let &[list, width, ref rest @ ..] = args else { return false };
+    let width = width as usize;
+    if width == 0 || width >= rest.len() {
+        return false;
+    }
+    let (fields, rows) = rest.split_at(width);
+    if !rows.len().is_multiple_of(width + 1) || (fields != [PASSING] && fields.iter().any(|&id| crate::facts::Counted::from_value(id).is_none())) {
+        return false;
+    }
+    for row in rows.chunks_exact(width + 1) {
+        for (&field, &count) in fields.iter().zip(&row[1..]) {
+            add([list, row[0], field, count]);
+        }
+    }
+    true
+}
+
+pub mod barrier;
 
 pub const META_BOUNDARY: u32 = 1;
 pub const META_IMAGE: u32 = 2;

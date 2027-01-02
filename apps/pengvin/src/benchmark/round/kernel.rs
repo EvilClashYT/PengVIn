@@ -40,7 +40,7 @@ impl Since {
         let Some(lines) = lines else {
             return vec![(None, "the kernel log cannot be read by this user".to_owned())];
         };
-        let secrets = crate::benchmark::provenance::identity_secrets();
+        let secrets = crate::identity::identity_secrets();
         let mut kept = Vec::new();
         for (at, line) in lines {
             let Some(line) = shared(&line, ours, &secrets) else { continue };

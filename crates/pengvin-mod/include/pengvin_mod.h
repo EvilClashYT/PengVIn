@@ -45,9 +45,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.9); a mod names the one it needs as
+/* Newest minor ABI version this header describes (1.13); a mod names the one it needs as
  * `abi = "1.8"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 9u
+#define PENGVIN_MOD_ABI_MINOR 13u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -1409,8 +1409,8 @@ typedef struct pengvin_window_api {
    before. */
 #define PENGVIN_PHONE_APP_LANDSCAPE 8u
 /* The player can turn the phone while the app is open, with the key they set for it or a pad's right
-   stick pressed, and it stays so once the app is closed. The app opens the way they hold the phone, or
-   on its side with PENGVIN_PHONE_APP_LANDSCAPE. Needs on_rotated. */
+   stick pressed, and it stays so once the app is closed, if they have Phone Extras on. The app opens
+   the way they hold the phone, or on its side with PENGVIN_PHONE_APP_LANDSCAPE. Needs on_rotated. */
 #define PENGVIN_PHONE_APP_ROTATES 16u
 
 /* An app: a tile on the home screen, which the player can put in folders. Choosing it gives it the
@@ -1599,6 +1599,160 @@ typedef struct pengvin_calls_api {
     bool (*end)(uintptr_t ctx, uint32_t id);
 } pengvin_calls_api_t;
 
+/* --- ABI v1.10: whether the player is on a call --- */
+
+/* PengVIn cannot say: the phone was not looked at yet or is not made ready. */
+#define PENGVIN_LINE_UNKNOWN 0u
+#define PENGVIN_LINE_FREE 1u /* the player is on no call */
+#define PENGVIN_LINE_RINGS 2u /* the phone rings, or dials */
+#define PENGVIN_LINE_TALKS 3u /* the call was answered */
+
+/* Any thread. */
+typedef struct pengvin_line_api {
+    uintptr_t ctx;
+    /* One PENGVIN_LINE_*: whether the player is on a call, the title's or any mod's. A call that waits
+       for the phone does not count. PengVIn looks after it from the first time a mod asks, so that one
+       gives PENGVIN_LINE_UNKNOWN. Needs the phone made ready as calls.start does. */
+    uint32_t (*state)(uintptr_t ctx);
+} pengvin_line_api_t;
+
+/* --- ABI v1.11: mod-owned native image properties --- */
+typedef struct pengvin_native_textures_api {
+    uintptr_t ctx;
+    /* Create a 2D straight RGBA8 row-major image (1..=1024 each side, exact width*height*4
+       bytes). Called from mod tick after title graphics are ready. Returns a nonzero process-local
+       property key when accepted for asynchronous upload, or 0 when refused.
+       Limits are 64 keys and 16 MiB per mod, 256 keys and 64 MiB total. Creation
+       can also fail on unsupported titles or while old GPU images retire. */
+    uint64_t (*create)(uintptr_t ctx, uint32_t width, uint32_t height, const uint8_t *rgba, size_t len);
+    /* Replace pixels of the immutable-size image. Retry a busy upload on a later tick. */
+    bool (*update)(uintptr_t ctx, uint64_t key, const uint8_t *rgba, size_t len);
+    /* Release this mod's key on a tick. If the renderer is acquiring the picture,
+       returns false and leaves the key live for a later tick.
+       After a successful release, a widget that already holds the picture
+       can keep showing it until you assign another one.
+       Keys are never reused. Unreleased pictures live until process exit.
+       Shutdown callbacks cannot release pictures. */
+    bool (*release)(uintptr_t ctx, uint64_t key);
+} pengvin_native_textures_api_t;
+
+/* --- ABI v1.12: how many pictures went to the screen --- */
+
+/* Any thread. */
+typedef struct pengvin_presents_api {
+    uintptr_t ctx;
+    /* How many pictures were sent to the screen since launch: the title's own frames and those frame
+       generation makes. Frame Warp's repeats do not count. It only grows; the difference between two
+       reads is what was sent between them. The screen may skip a picture that a newer one replaces. 0
+       before the first. */
+    uint64_t (*sent)(uintptr_t ctx);
+} pengvin_presents_api_t;
+
+/* --- ABI v1.13: games on the title's console, channels on its TVs --- */
+
+/* Where a program is. */
+#define PENGVIN_TV_OFF 0u      /* not on: a program starts here, and is here again once the player goes to
+                                  another channel or turns the TV off; it need keep nothing */
+#define PENGVIN_TV_PLAYING 1u  /* on, with the controls */
+#define PENGVIN_TV_WATCHING 2u /* a channel a TV is on, while the player has the controls */
+#define PENGVIN_TV_PAUSED 3u   /* a game the player left, to go on where it was when picked again */
+
+/* pengvin_tv_program_t.flags: a channel of the title's TVs, on for as long as a TV is on it. A
+   program without it is a game in the console's menu. */
+#define PENGVIN_TV_CHANNEL (1u << 0)
+/* A channel with something to control, which the player can use while watching it. A game always has
+   the controls. */
+#define PENGVIN_TV_CONTROLS (1u << 1)
+
+/* The largest picture, which is the TV's own. */
+#define PENGVIN_TV_WIDTH 1920u
+#define PENGVIN_TV_HEIGHT 1088u
+/* The most bytes of a program's name. */
+#define PENGVIN_TV_NAME_MOST 64u
+/* The most bytes of its about and detail. */
+#define PENGVIN_TV_ABOUT_MOST 240u
+#define PENGVIN_TV_DETAIL_MOST 40u
+/* The widest and tallest artwork. */
+#define PENGVIN_TV_ART_MOST 2048u
+/* The size of a v1.13 program: the smallest a host accepts, whatever the struct grows to. */
+#define PENGVIN_TV_PROGRAM_SIZE_V1_13 144u
+
+/* A program, lent to add for the call only; no control characters in its texts. Every callback may
+   be NULL. They are to return at once: the title waits for them. */
+typedef struct pengvin_tv_program {
+    uint32_t size; /* set by the caller: sizeof(pengvin_tv_program_t) */
+    uint32_t flags; /* PENGVIN_TV_CHANNEL, PENGVIN_TV_CONTROLS, or 0 */
+    pengvin_utf8_t name; /* as the menu or the TV shows it: 1 to PENGVIN_TV_NAME_MOST bytes */
+    /* The size of its pictures. They are scaled to fill the TV's or the display's height or
+       width, with black beside them. */
+    uint32_t width;
+    uint32_t height;
+    /* The shape the picture is shown in, such as 4 and 3 for a 320x200 game; both 0 for square
+       pixels. */
+    uint32_t shape_width;
+    uint32_t shape_height;
+    /* What the title's console shows of a game, which follows the title's own in its menu. */
+    pengvin_utf8_t about;  /* at most three lines there; empty for nothing */
+    pengvin_utf8_t detail; /* a few words under that, such as "Single Player" */
+    /* A picture behind the game's page in the menu and on its card there, cut to fill them:
+       art_height packed rows of art_width RGBA pixels, alpha ignored, copied. The page's left is
+       dark, under the logo and the words. NULL for none. */
+    const uint8_t *art;
+    uint32_t art_width;
+    uint32_t art_height;
+    /* The game's logo, over both, shown whole by its alpha; the name in its place if NULL. */
+    const uint8_t *logo;
+    uint32_t logo_width;
+    uint32_t logo_height;
+    /* PENGVIN_TV_*: where the program is now. On the script thread, where natives may be called. */
+    void (*on_state)(uintptr_t user, uint32_t state);
+    /* A key, only while PLAYING. Every press that came is followed by its release, also when the
+       player leaves with it held. F1 leaves the program and never comes. On an input thread, or the
+       script thread for what was held as the program lost the controls. */
+    void (*on_key)(uintptr_t user, uint8_t vk, bool down, uint16_t repeats, uint8_t modifiers);
+    /* The mouse, as pengvin_mod_callbacks_t.on_mouse has it, only while PLAYING. On an input
+       thread. */
+    void (*on_mouse)(uintptr_t user, uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel);
+    /* A pad's state each time the title asks for it, only while PLAYING; all zero once when the
+       player leaves. The View button leaves the program and never comes. Threads as on_key. */
+    void (*on_pad)(uintptr_t user, uint32_t slot, const pengvin_pad_t *pad);
+    uintptr_t user;
+} pengvin_tv_program_t;
+
+/* A game follows the title's own in its console's menu, with its artwork and a few words, and
+   starts there as they do. A channel is one more among those the player goes through on any TV,
+   under its own name. Either shows its pictures and can be on the TV or fill the display, as the
+   player likes. A game gets the keyboard, mouse and pads in the title's place until the player
+   leaves it; so does a channel with CONTROLS once the player uses it. Any thread. */
+typedef struct pengvin_tv_api {
+    uintptr_t ctx;
+    /* Lists a program: a nonzero handle, or 0 if refused (a size below
+       PENGVIN_TV_PROGRAM_SIZE_V1_13, an unknown flag, a text, picture or artwork out of range, 64
+       programs of every mod together, or all of the 64 screen watchers taken, of which the first
+       program takes 5). A mod's programs go when it shuts down. */
+    uint64_t (*add)(uintptr_t ctx, const pengvin_tv_program_t *program);
+    /* Takes one of this mod's programs out of the menu or the channels, and off the TV. Returns
+       once none of its callbacks runs, or at once from inside any program's; none starts from then
+       on. Not under a lock its callbacks wait for. */
+    bool (*remove)(uintptr_t ctx, uint64_t program);
+    /* Puts a picture on the TV: the program's height rows of width RGBA pixels, stride bytes apart
+       (0: packed), alpha ignored. They are copied. false when the program is not on the TV or no
+       TV is in view, so there is nobody to draw for. */
+    bool (*show)(uintptr_t ctx, uint64_t program, const uint8_t *rgba, uint32_t stride);
+    /* Ends the game that is on from its own side, as its Quit does: it is OFF at the next frame,
+       and the console's menu is back. A channel that plays gives the controls back. false when
+       there is nothing to leave. */
+    bool (*leave)(uintptr_t ctx, uint64_t program);
+    /* The gain, 0 to 1, for the samples a program plays: the volume the player has the TV at for a
+       channel, that of the console's games for a game. */
+    float (*volume)(uintptr_t ctx);
+    /* Waits until the title has drawn a frame since the program's last show, or most ms went by;
+       false if they did, and at once when the program is removed or its mod shuts down, also for
+       one that waits already. A program that waits after each picture is as smooth as the title, and
+       draws none that nobody sees. Not on the title's own threads. */
+    bool (*wait)(uintptr_t ctx, uint64_t program, uint32_t most);
+} pengvin_tv_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -1659,6 +1813,14 @@ typedef struct pengvin_host_api {
     pengvin_files_api_t files;
     /* ABI v1.9 */
     pengvin_calls_api_t calls;
+    /* ABI v1.10 */
+    pengvin_line_api_t line;
+    /* ABI v1.11 */
+    pengvin_native_textures_api_t native_textures;
+    /* ABI v1.12 */
+    pengvin_presents_api_t presents;
+    /* ABI v1.13 */
+    pengvin_tv_api_t tv;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1744,7 +1906,12 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_api_t) == 80, "pengvin_phone_api_t si
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_files_api_t) == 24, "pengvin_files_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_call_t) == 64, "pengvin_call_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_calls_api_t) == 24, "pengvin_calls_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1752, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_line_api_t) == 16, "pengvin_line_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_native_textures_api_t) == 32, "pengvin_native_textures_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_presents_api_t) == 16, "pengvin_presents_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_tv_program_t) == 144, "pengvin_tv_program_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_tv_api_t) == 56, "pengvin_tv_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1872, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

@@ -14,10 +14,21 @@ export component StatTile inherits Card {
     height: 96px;
     // Equal shares of the row whatever the label length.
     preferred-width: 0px; min-width: 0px;
+    // A value wider than its share, such as 1002.5 ms, steps down in size to show whole.
+    probe := Text { visible: false; text: root.stat.value; font-size: Ink.page-title-size; font-weight: Ink.bold; }
+    property <length> room: root.width - Ink.space-5 - Ink.space-4;
+    property <length> fitted: floor(Ink.page-title-size * root.room / max(probe.preferred-width, 1px) / 1px) * 1px;
     VerticalLayout {
         padding-left: Ink.space-5; padding-right: Ink.space-4; spacing: Ink.space-1; alignment: center;
         Caption { text: Locale.t(root.stat.label); overflow: elide; wrap: no-wrap; }
-        Text { text: root.stat.value; color: root.stat.hero ? Ink.accent : Ink.text; font-size: Ink.page-title-size; font-weight: Ink.bold; overflow: elide; }
+        // Placed rather than laid out, so its size can follow the tile's width without changing it.
+        Rectangle {
+            height: 36px;
+            Text {
+                x: 0; y: 0; width: parent.width; height: parent.height; vertical-alignment: center;
+                text: root.stat.value; color: root.stat.hero ? Ink.accent : Ink.text; font-size: max(Ink.body-size, min(Ink.page-title-size, root.fitted)); font-weight: Ink.bold; overflow: elide;
+            }
+        }
     }
 }
 

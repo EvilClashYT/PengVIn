@@ -118,6 +118,30 @@ pub fn report(recording: &Recording, ask: &picture::Ask<'_>) -> Result<String, S
         recording.fact("lost_events"),
         recording.fact("lost_switches")
     );
+    let quality = super::integrity::report(recording, &mut out);
+    let probe = recording.rows_between("probe loss", range.from, range.to.saturating_sub(1));
+    let dropped = recording.column("probe loss", &probe, "events");
+    let mut notices: Vec<_> = probe
+        .t
+        .iter()
+        .zip(&probe.stream)
+        .zip(dropped)
+        .map(|((&t, &s), &n)| (std::cmp::Reverse(n), t, s))
+        .collect();
+    notices.sort_unstable();
+    let largest: Vec<_> = notices
+        .iter()
+        .take(ask.limit)
+        .map(|&(std::cmp::Reverse(n), t, s)| {
+            let frame = recording.frame_at(t).map(|i| recording.frames[i].frame);
+            let _ = writeln!(
+                out,
+                "  {n} lost probe events on stream {s} · reported at {:.3} s",
+                t as f64 / 1e9
+            );
+            json!({"stream":s,"events":n,"reported_ns":t,"reported_frame":frame})
+        })
+        .collect();
     let mut losses = recording.rows4(
         schema::PERF_LOSS.kind,
         range.from,
@@ -143,33 +167,43 @@ pub fn report(recording: &Recording, ask: &picture::Ask<'_>) -> Result<String, S
             json!({"reported_ns":t,"reported_frame":frame,"cpu":cpu,"ring":ring,"records":count})
         })
         .collect();
-    let (lost_meta, without_room) = (recording.fact("meta_lost"), recording.fact("threads_without_room"));
+    let mut lost_threads = recording.thread_totals();
+    lost_threads.retain(|row| row[6] > 0);
+    lost_threads.sort_unstable_by_key(|row| (std::cmp::Reverse(row[6]), row[0]));
+    let event_losses: Vec<_> = lost_threads
+        .iter()
+        .take(ask.limit)
+        .map(|&[stream, _, _, _, _, events, lost, _]| {
+            let name = recording.thread(stream as u32);
+            let _ = writeln!(
+                out,
+                "  {name} (stream {stream}) · {lost} lost events across run · {events} recorded"
+            );
+            json!({"stream":stream,"thread":name,"lost":lost,"events":events})
+        })
+        .collect();
+    let (lost_meta, without_room) = (
+        recording.fact("meta_lost"),
+        recording.fact("threads_without_room"),
+    );
     if lost_meta > 0 || without_room > 0 {
         let _ = writeln!(
             out,
             "  {lost_meta} lost metadata records · {without_room} threads without a buffer"
         );
     }
-    for (i, name) in ["bare", "stamped", "isolated", "settling"].iter().enumerate() {
-        let mut times = Vec::new();
-        for frame in frames {
-            let id = frame.frame;
-            let side = if recording.is_deep(id) {
-                2
-            } else {
-                match recording.steady_stamps(id) {
-                    Some(true) => 1,
-                    Some(false) => 0,
-                    None => 3,
-                }
-            };
-            if side == i {
-                times.push(frame.took);
-            }
-        }
-        if times.is_empty() {
+    let mut by_mode = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for frame in frames {
+        by_mode
+            .entry(super::investigation::mode(recording, frame.frame))
+            .or_default()
+            .push(frame.took);
+    }
+    for mode in super::investigation::MODES {
+        let Some(mut times) = by_mode.remove(mode) else {
             continue;
-        }
+        };
+        let name = if mode == "deep" { "isolated" } else { mode };
         times.sort_unstable();
         let mean = times.iter().sum::<u64>() as f64 / times.len() as f64 / 1e6;
         let p99 = super::text::percentile(&times, 99) as f64 / 1e6;
@@ -186,9 +220,9 @@ pub fn report(recording: &Recording, ask: &picture::Ask<'_>) -> Result<String, S
     );
     let sensors = sensors(recording, range.from, range.to, &mut out);
     let cpu = cpu::report(recording, &range, ask.limit, &mut out);
-    let gpu = gpu::report(recording, &range, ask.limit, &mut out);
+    let gpu = gpu::report(recording, &range, ask.limit, &mut out)?;
     if ask.json {
-        let value = json!({"run":recording.meta.get("run"),"first":range.first,"last":range.last,"complete":recording.whole(),"loss":{"meta":lost_meta,"threads_without_room":without_room,"perf_records":recording.fact("lost_samples"),"events":recording.fact("lost_events"),"scheduling_records":recording.fact("lost_switches"),"notices_in_selection":losses.len(),"largest_notices":reports},"timing":groups,"sensors":sensors,"cpu":cpu,"gpu":gpu});
+        let value = json!({"run":recording.meta.get("run"),"first":range.first,"last":range.last,"complete":recording.whole(),"integrity":quality,"loss":{"probe_notices_in_selection":notices.len(),"largest_probe_notices":largest,"meta":lost_meta,"threads_without_room":without_room,"perf_records":recording.fact("lost_samples"),"events":recording.fact("lost_events"),"scheduling_records":recording.fact("lost_switches"),"notices_in_selection":losses.len(),"largest_notices":reports,"threads_with_event_loss":lost_threads.len(),"largest_event_losses_run":event_losses},"timing":groups,"sensors":sensors,"cpu":cpu,"gpu":gpu});
         Ok(format!("{value}\n"))
     } else {
         Ok(out)

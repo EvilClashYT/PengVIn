@@ -13,6 +13,8 @@ use pengvin_runtime::mods::{self, LastLoad, ModFile};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tempfile::NamedTempFile;
 
+use crate::run::benchmark_mod::{self, Preset};
+
 const MAX_SIZE: u64 = 256 << 20;
 
 #[derive(Default, serde::Deserialize)]
@@ -52,6 +54,10 @@ pub(super) struct Entry {
     pub data: Option<PathBuf>,
     /// Its programs may use the network.
     pub network: bool,
+    /// It can run a benchmark by itself.
+    pub benchmark: bool,
+    /// The presets of that benchmark.
+    pub presets: Vec<Preset>,
     /// Browse installed it, so it can be removed here and installed again from there.
     pub removable: bool,
     /// Its package's icon, or the one PengVIn keeps for a mod it builds.
@@ -60,6 +66,8 @@ pub(super) struct Entry {
     pub id: String,
     /// Its own settings, as it registered them at the title's last start with it.
     pub settings: Vec<mods::SavedSetting>,
+    /// The TV's hotkeys, when it has a game or channel there.
+    pub hotkeys: Vec<mods::SavedHotkey>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -193,15 +201,22 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
     let last = last_load(records, file, suffixed && !item.packaged, modified);
     let kerosene = super::kerosene::find(root, file, label, &meta);
     let data = item.packaged.then(|| mods::data_dir(root, &path)).flatten();
-    let network = item.network;
+    let (network, benchmark) = (item.network, item.benchmark);
+    let presets = path.parent().filter(|_| benchmark && item.packaged).map_or_else(Vec::new, |dir| {
+        benchmark_mod::presets(dir).unwrap_or_else(|why| {
+            tracing::warn!(path = %dir.display(), %why, "mods: no benchmark presets");
+            Vec::new()
+        })
+    });
     let own = item.packaged.then(|| path.parent().and_then(super::icon::Icon::find)).flatten();
     // A build placed before PengVIn's own mods carried their icons.
     let built_in = item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec);
     let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
     let id = item.mod_id.unwrap_or_default();
     let settings = mods::saved_settings(root, &id);
+    let hotkeys = super::hotkey::saved(root, &id);
     let removable = item.packaged && crate::mod_browser::removable(root, &id);
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, removable, icon, id, settings }
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, benchmark, presets, removable, icon, id, settings, hotkeys }
 }
 
 #[derive(Default)]

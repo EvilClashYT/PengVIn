@@ -33,6 +33,13 @@ const SHARDS: usize = 64;
 const MAX_FAST_WRITERS: usize = 256;
 const NONE_NODE: u32 = u32::MAX;
 const PEEK_SLOTS: usize = 2048;
+/// The most slots a drain reads back from the heaps. A heap can lie in card memory, where a read takes about 1 us, and
+/// the title writes on meanwhile: past this many the drain falls further behind with each read, so the scan takes them.
+const REREAD_MOST: usize = 1024;
+/// Records waiting in the title's rings, all of them together, at which a scan pauses: half of what one ring holds.
+const SCAN_YIELDS: u64 = 1 << 15;
+/// The milliseconds a scan pauses at most, all its blocks together.
+const SCAN_PAUSE_MS: u32 = 2000;
 const ZEROED_PER_SHARD_CAP: usize = (1 << 20) / SHARDS;
 const LOOKUPS: usize = 4096;
 const KEPT_GONE: Duration = Duration::from_secs(60);
@@ -1881,6 +1888,8 @@ impl Drop for FastRewriteGuard<'_> {
 #[derive(Default)]
 struct Tallies {
     table_lost: AtomicU64,
+    table_handed: AtomicU64,
+    scan_pauses: AtomicU64,
     table_copies: AtomicU64,
     table_reread: AtomicU64,
     view_refused: AtomicU64,
@@ -2418,9 +2427,11 @@ impl SlotMap {
         }
     }
 
+    /// The slots known to hold `id`, and whether they are all: not while the heaps are owed a scan, as a slot whose
+    /// table write was lost may hold it too.
     fn read_holders(&self, id: u64) -> (HeldSlots, bool) {
         let mut out = HeldSlots::new();
-        let mut complete = true;
+        let mut complete = self.owed.settled();
         self.each_holder(id, |_, shard| {
             for at in shard.holders_of(id) {
                 match peek_words(at) {
@@ -2827,9 +2838,24 @@ impl SlotMap {
                 }
                 let all = shard.covers(first, end);
                 let mut wrote_image = false;
+                let mut gained = SmallVec::<[u64; 64]>::new();
                 for (&at, &slot) in ats.iter().zip(now) {
                     let unknown = matches!(why, Why::Scan(_)) && shard.unknown.contains(&at);
-                    let next = slot.map(|slot| slot.placed(all || shard.in_heap(at)));
+                    let mut next = slot.map(|slot| slot.placed(all || shard.in_heap(at)));
+                    // The title's own writes leave `view_gen` alone, and so does a drain whose record equals the map: a
+                    // slot written and written back since the read shows only here. The drain itself has no such race.
+                    if why != Why::Drain {
+                        let held = shard.get(at);
+                        if held.is_none() && next.is_some() {
+                            gained.push(at);
+                        } else if held.map(Slot::same_fields) != next.map(Slot::same_fields) {
+                            let Some(words) = peek_words(at) else {
+                                self.unverified(&mut shard, at, why, counts);
+                                continue;
+                            };
+                            next = resolve(&words).map(|slot| slot.placed(all || shard.in_heap(at)));
+                        }
+                    }
                     wrote_image |= next.is_some();
                     let old = shard.put(at, next, None, counts);
                     fixed += u64::from(old.map(|o| o.image) != next.map(|n| n.image));
@@ -2842,13 +2868,15 @@ impl SlotMap {
                     if *ASYMMETRIC {
                         let _ = pengvin_linux::sys::process_barrier();
                     }
-                    if self.view_gen(s) != check_gen {
-                        for &at in ats {
-                            if let Some(words) = peek_words(at) {
-                                let next = resolve(&words)
-                                    .map(|slot| slot.placed(all || shard.in_heap(at)));
-                                shard.put(at, next, None, counts);
-                            }
+                    // A drain passes over plain writes to unnamed slots without the lock: look again at those named now.
+                    let again = if self.view_gen(s) != check_gen { ats } else { &gained[..] };
+                    for &at in again {
+                        if let Some(words) = peek_words(at) {
+                            let next = resolve(&words)
+                                .map(|slot| slot.placed(all || shard.in_heap(at)));
+                            shard.put(at, next, None, counts);
+                        } else {
+                            self.unverified(&mut shard, at, why, counts);
                         }
                     }
                 }
@@ -2858,6 +2886,15 @@ impl SlotMap {
             }
         }
         Some(fixed)
+    }
+
+    /// A slot whose second look failed: a scan owes it again, the others leave it unsure.
+    fn unverified(&self, shard: &mut SlotShard, at: u64, why: Why, counts: &mut Counts) {
+        if matches!(why, Why::Scan(_)) {
+            self.owed.span(at, at + SLOT);
+        } else {
+            shard.unreadable(at, counts);
+        }
     }
 
     fn title_freed_impl(&self, at: u64) {
@@ -2931,10 +2968,41 @@ impl SlotMap {
         } = scratch;
         again.sort_unstable();
         again.dedup();
+        if again.len() > REREAD_MOST {
+            let handed = self.hand_to_scan(again);
+            if self.tallies.table_handed.fetch_add(handed, Ordering::Relaxed) == 0 && handed != 0 {
+                tracing::info!(handed, left = again.len(), "slot map: a drain that is behind leaves slots to the scan");
+            }
+        }
         self.reread(again.as_slice(), Why::Drain, reader, Some(cache));
         self.tally(&mut reader.counts.decs, false);
         scratch.changes.decs.flush(self, false);
         again.len()
+    }
+
+    /// Leaves the slots in heaps to the scan, which looks at heaps only: the others stay in `again`.
+    fn hand_to_scan(&self, again: &mut Vec<u64>) -> u64 {
+        let before = again.len();
+        let mut block: Option<(u64, u64)> = None;
+        again.retain(|&at| {
+            if !self.lock_slot(self.slot_shard(at)).in_heap(at) {
+                return true;
+            }
+            match &mut block {
+                Some((from, to)) if slot_block(at) == slot_block(*from) => *to = at + SLOT,
+                _ => {
+                    if let Some((from, to)) = block.replace((at, at + SLOT)) {
+                        self.owed.span(from, to);
+                    }
+                }
+            }
+            false
+        });
+        if let Some((from, to)) = block {
+            self.owed.span(from, to);
+            wake();
+        }
+        (before - again.len()) as u64
     }
 
     fn apply_copies(
@@ -3218,8 +3286,10 @@ impl SlotMap {
         let mut cache = ResolveCache::default();
         let mut addrs = Vec::with_capacity(PEEK_SLOTS);
         let mut fixed = 0;
+        let mut pause = SCAN_PAUSE_MS;
         for &(from, end) in ranges {
             for at in (from..end).step_by(PEEK_SLOTS * SLOT as usize) {
+                self.give_way(&mut pause);
                 addrs.clear();
                 addrs.extend((at..end.min(at + PEEK_SLOTS as u64 * SLOT)).step_by(SLOT as usize));
                 let got = self.reread(&addrs, Why::Scan(topology), reader, Some(&mut cache));
@@ -3228,6 +3298,23 @@ impl SlotMap {
             }
         }
         Some(fixed)
+    }
+
+    /// Lets the drain catch up first, 100 ms at most and not past the scan's `left` ms: a scan takes the shards' locks and
+    /// the card's bus from it, and rings that overrun meanwhile owe a whole scan again.
+    fn give_way(&self, left: &mut u32) {
+        let behind = || issued().map_or(0, |issued| issued.saturating_sub(self.drained.load(Ordering::Acquire)));
+        if *left == 0 || behind() < SCAN_YIELDS {
+            return;
+        }
+        self.tallies.scan_pauses.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..100.min(*left) {
+            std::thread::sleep(Duration::from_millis(1));
+            *left -= 1;
+            if behind() < SCAN_YIELDS / 8 {
+                return;
+            }
+        }
     }
 
     fn retopologize(&self, m: &Meta, start: u64, end: u64, made: bool) {
@@ -3984,7 +4071,7 @@ fn looks() {
                 super::textures::residency_pass(&mut residency);
             }
             pass_due = Instant::now() + Duration::from_millis(250);
-            if !super::textures::UNMAPPED_NAMED.load(Ordering::Relaxed) {
+            if !super::textures::GIVEN_UP_NAMED.load(Ordering::Relaxed) {
                 hurried = 0;
             } else if hurried < HURRIED_PASSES {
                 hurried += 1;
@@ -4069,6 +4156,8 @@ fn tell_residency(begun: Instant, pools: &pengvin_vk::residency::ImageBudget) {
         rescan_ms_max = r.rescan_us_max / 1000,
         rescan_fixed = r.rescan_fixed,
         table_lost = m.tallies.table_lost.load(Ordering::Relaxed),
+        table_handed = m.tallies.table_handed.load(Ordering::Relaxed),
+        scan_pauses = m.tallies.scan_pauses.load(Ordering::Relaxed),
         view_refused = m.tallies.view_refused.load(Ordering::Relaxed),
         trim_candidates = r.trim_candidates,
         trim_scheduled = r.trim_scheduled,

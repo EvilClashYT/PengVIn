@@ -14,7 +14,7 @@ use pengvin_gpu::external::rr;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
-use pengvin_game::{haptics, pad_effects};
+use pengvin_game::{haptics, pad_effects, population};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
 
@@ -43,9 +43,10 @@ impl Write {
     }
 }
 
-fn on(value: f32, [min, max, step]: [f32; 3]) -> f32 {
+pub(super) fn on(value: f32, [min, max, step]: [f32; 3]) -> f32 {
     let ticks = step.recip();
-    ((value * ticks).round() / ticks).clamp(min, max)
+    // Normalize a signed slider’s rounded -0.0 before displaying or saving it.
+    ((value * ticks).round() / ticks).clamp(min, max) + 0.0
 }
 
 pub const LOD_STEPS: [f32; 3] = [0.25, 3.0, 0.05];
@@ -132,7 +133,6 @@ static FG_MODE: AtomicI32 = AtomicI32::new(0);
 static FG_BACKEND: AtomicI32 = AtomicI32::new(0);
 static FRAME_START: AtomicI32 = AtomicI32::new(1);
 static DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
-static ADVANCED_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// The title's anti-aliasing, 0 Off, 1 TAA, 2 TAA 2: `display.anti_aliasing`'s, or the title's own once read.
 static TAA_MODE: AtomicI32 = AtomicI32::new(2);
@@ -145,6 +145,8 @@ static RAY_TRACING: AtomicI32 = AtomicI32::new(0);
 static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
 /// The Small Objects row: an index into `SmallObjects::ALL`.
 static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
+static FINE_HAIR: AtomicBool = AtomicBool::new(false);
+static STRAND_WIDTH: AtomicU32 = AtomicU32::new(0.75f32.to_bits());
 static NEURAL_MODEL: AtomicI32 = AtomicI32::new(0);
 static NEURAL_LAYERS: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(0);
@@ -250,7 +252,7 @@ impl<T> Labelled<T> {
 }
 
 /// The output rows of each Aspect Ratio row, made the first time that aspect is picked.
-static OUTPUT_ROWS: [OnceLock<Labelled<Option<Output>>>; AspectRatio::ALL.len()] = [const { OnceLock::new() }; AspectRatio::ALL.len()];
+static OUTPUT_ROWS: Mutex<Vec<(i32, &Labelled<Option<Output>>)>> = Mutex::new(Vec::new());
 
 /// The width over height the output rows are at: the Aspect Ratio row's, and the monitor's on Auto.
 fn output_aspect(aspect_row: i32) -> f32 {
@@ -260,9 +262,19 @@ fn output_aspect(aspect_row: i32) -> f32 {
     })
 }
 
+fn output_sizes(aspect_row: i32) -> Vec<(u32, u32)> {
+    shared::sizes(AspectRatio::at(aspect_row), output_aspect(aspect_row))
+}
+
 fn output_rows_at(aspect_row: i32) -> &'static Labelled<Option<Output>> {
     let configs = [crate::settings::get().display.output, inherited_settings().display.output];
-    OUTPUT_ROWS[aspect_row.clamp(0, LAST_ASPECT) as usize].get_or_init(|| Labelled::new(shared::output_rows(output_aspect(aspect_row), &configs)))
+    let mut made = OUTPUT_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, rows)) = made.iter().find(|(row, _)| *row == aspect_row) {
+        return rows;
+    }
+    let rows = &*Box::leak(Box::new(Labelled::new(shared::output_rows(&output_sizes(aspect_row), &configs))));
+    made.push((aspect_row, rows));
+    rows
 }
 
 fn output_rows() -> &'static Labelled<Option<Output>> {
@@ -286,9 +298,11 @@ pub(super) fn seed() {
         store_frame_rate(of.frame_rate_interval());
         VSYNC_ENABLED.store(of.vsync_enabled(), Ordering::SeqCst);
         UPSCALER_BACKEND.store(display.upscaler as i32, Ordering::SeqCst);
-        UPSCALER_QUALITY.store(of.upscaler_quality(), Ordering::SeqCst);
+        store_quality(of.upscaler_quality());
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
+        FINE_HAIR.store(of.fine_hair(), Ordering::SeqCst);
+        STRAND_WIDTH.store(of.strand_width().to_bits(), Ordering::SeqCst);
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
         NEURAL_LAYERS.store(of.neural_layers(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
@@ -296,12 +310,12 @@ pub(super) fn seed() {
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
         pengvin_gpu::external::water::set(of.water_filter());
+        pengvin_gpu::external::water::set_stronger(of.stronger_water_reflections());
         FogSmoothing::at(of.fog_smoothing()).apply();
         MenuFrameRate::at(of.menu_frame_rate()).apply();
         RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
         FULL_REFLECTIONS.store(display.full_reflections, Ordering::SeqCst);
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
-        ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
             window: window_mode(),
             interval: display.frame_interval,
@@ -371,7 +385,7 @@ fn seed_picture(settings: &crate::settings::Settings) {
     }
     MINIMAP_ZOOM.store(of.minimap_zoom(), Ordering::SeqCst);
     tree_lod::set(of.tree_lod_distance());
-    ASPECT_RATIO.store(display.aspect_ratio.row(), Ordering::SeqCst);
+    store_aspect(display.aspect_ratio.row());
     VERBOSE_LOGGING.store(of.verbose_logging(), Ordering::SeqCst);
     OVERRIDES.fetch_or(fields, Ordering::Release);
 }
@@ -403,6 +417,10 @@ fn queue_change<T: serde::Serialize>(key: &'static str, value: Option<T>, hud_pr
     }
     if let Ok(mut pending) = PENDING.lock() {
         crate::run::console::changed(key, &value);
+        if key == shared::POPULATION {
+            // It sets its parts too, also one whose own save failed and still waits here.
+            pending.changes.retain(|key, _| !crate::settings::POPULATION_PARTS.contains(key));
+        }
         pending.changes.insert(key, value);
         if key == shared::PERF_HUD {
             pending.hud_press = hud_press;
@@ -434,6 +452,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
             Upscaler::Fsr3 => Shown::Fsr3,
             Upscaler::Fsr4 => Shown::Fsr4,
             Upscaler::Xess => Shown::Xess,
+            Upscaler::ApexNr => Shown::ApexNr,
             Upscaler::Title => Shown::BuiltIn,
         },
         upscaler_quality: upscaler_quality() as u8,
@@ -503,7 +522,27 @@ fn set_window_mode(v: i32, write: Write) {
     super::display::apply_live(c);
 }
 
-pub const LAST_ASPECT: i32 = AspectRatio::ALL.len() as i32 - 1;
+const LAST_ASPECT: i32 = AspectRatio::ALL.len() as i32 - 1;
+
+/// The ratio the player typed, also while a named one is picked. 0 without one.
+static OWN_ASPECT: AtomicI32 = AtomicI32::new(0);
+
+fn store_aspect(row: i32) -> i32 {
+    if row > LAST_ASPECT {
+        OWN_ASPECT.store(row, Ordering::Relaxed);
+    }
+    ASPECT_RATIO.swap(row, Ordering::SeqCst)
+}
+
+/// The pause menu's list, where the player's own ratio comes after the named ones.
+pub fn aspect_last() -> i32 {
+    LAST_ASPECT + i32::from(OWN_ASPECT.load(Ordering::Relaxed) != 0)
+}
+pub fn aspect_place() -> i32 { aspect_ratio().min(aspect_last()) }
+pub fn aspect_at(place: i32) -> i32 {
+    if place > LAST_ASPECT { OWN_ASPECT.load(Ordering::Relaxed) } else { place }
+}
+pub fn set_aspect_place(place: i32) { set_aspect_ratio(aspect_at(place)); }
 
 pub fn aspect_ratio() -> i32 { ASPECT_RATIO.load(Ordering::Relaxed) }
 pub fn set_aspect_ratio(v: i32) {
@@ -511,9 +550,9 @@ pub fn set_aspect_ratio(v: i32) {
 }
 
 fn edit_aspect_ratio(v: i32, reset: bool) {
-    let aspect = v.clamp(0, LAST_ASPECT);
+    let aspect = v.max(0);
     let mut output = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
-    let old = ASPECT_RATIO.swap(aspect, Ordering::SeqCst);
+    let old = store_aspect(aspect);
     output.reset_aspect = reset;
     if old == aspect {
         return;
@@ -522,25 +561,17 @@ fn edit_aspect_ratio(v: i32, reset: bool) {
     let target = output_aspect(aspect);
     if let Some(Output::Size(w, h)) = output.selected()
         && w as f32 / h as f32 != target
-        && let Some(moved) = shared::nearest_size(h, target)
+        && let Some(moved) = shared::nearest_size(h, &output_sizes(aspect))
         && moved != Output::Size(w, h)
     {
         output.edit = OutputEdit::Pick(Some(moved));
     }
 }
-pub fn aspect_ratio_name(v: i32) -> &'static str {
-    AspectRatio::ALL.get(v as usize).unwrap_or(&AspectRatio::Auto).label()
+pub fn aspect_ratio_name(v: i32) -> String {
+    AspectRatio::at(v).label()
 }
 pub fn aspect_ratio_value(v: i32) -> Option<f32> {
-    Some(match AspectRatio::ALL.get(v as usize)? {
-        AspectRatio::Auto => return None,
-        AspectRatio::Wide => 16.0 / 9.0,
-        AspectRatio::Sixteen => 16.0 / 10.0,
-        AspectRatio::Ultrawide => 21.0 / 9.0,
-        AspectRatio::SuperUltrawide => 32.0 / 9.0,
-        AspectRatio::Square => 4.0 / 3.0,
-        AspectRatio::Laptop => 3.0 / 2.0,
-    })
+    AspectRatio::at(v).value()
 }
 
 pub fn output_res_preset() -> i32 {
@@ -673,9 +704,6 @@ pub fn hud_scale() -> f32 { f32::from_bits(HUD_SCALE_BITS.load(Ordering::Relaxed
 fn set_hud_scale(v: f32, write: Write) {
     let snapped = write.adjust(v, |v| on(v, crate::settings::HudScale::STEPS));
     HUD_SCALE_BITS.store(snapped.to_bits(), Ordering::SeqCst);
-    if !super::boot_state().is_some_and(|st| st.use_vi_ultrawide) {
-        super::ultrawide::apply_hud_scale(snapped);
-    }
     write.save(shared::HUD_SCALE, crate::settings::HudScale::new(snapped).ok());
 }
 
@@ -709,10 +737,27 @@ fn quality_limit(backend: i32) -> i32 {
     if backend == Upscaler::Title as i32 { 4 } else { 5 }
 }
 
-pub fn upscaler_quality() -> i32 { UPSCALER_QUALITY.load(Ordering::Relaxed).clamp(0, quality_limit(upscaler_backend())) }
+/// The quality `backend` runs for `quality`: the built-in upscaler takes only the named ones, down to 50%.
+fn quality_for(backend: i32, quality: i32) -> i32 {
+    let quality = shared::quality_of(quality);
+    let on_title = backend == Upscaler::Title as i32;
+    shared::quality_index(if on_title { quality.named() } else { quality }).min(if on_title { quality_limit(backend) } else { i32::MAX })
+}
+
+/// The percentage the player typed, also while a named quality is picked. 0 without one.
+static OWN_QUALITY: AtomicI32 = AtomicI32::new(0);
+
+fn store_quality(quality: i32) {
+    if quality > quality_limit(Upscaler::Off as i32) {
+        OWN_QUALITY.store(quality, Ordering::Relaxed);
+    }
+    UPSCALER_QUALITY.store(quality, Ordering::SeqCst);
+}
+
+pub fn upscaler_quality() -> i32 { quality_for(upscaler_backend(), UPSCALER_QUALITY.load(Ordering::Relaxed)) }
 fn set_upscaler_quality(v: i32, write: Write) {
-    let c = write.adjust(v, |v| v.clamp(0, quality_limit(upscaler_backend())));
-    UPSCALER_QUALITY.store(c, Ordering::SeqCst);
+    let c = write.adjust(v, |v| quality_for(upscaler_backend(), v));
+    store_quality(c);
     write.save(shared::UPSCALER_QUALITY, Some(shared::quality_of(c)));
 }
 pub fn upscaler_quality_name(v: i32) -> &'static str {
@@ -800,6 +845,22 @@ fn set_fsr_sharpness(v: f32, write: Write) {
     let strength = pengvin_hle::settings::FsrSharpness::new(write.adjust(v, |v| on(v, pengvin_hle::settings::FsrSharpness::STEPS))).unwrap_or_default();
     pengvin_hle::modules::fidelityfx::set_sharpness(strength);
     write.save(shared::FSR_SHARPNESS, Some(to_step(strength.get())));
+}
+
+pub fn dlss_sharpness() -> f32 { pengvin_gpu::external::dlss_sharpness() }
+fn set_dlss_sharpness(v: f32, write: Write) {
+    use pengvin_hle::settings::DlssSharpness;
+    let strength = DlssSharpness::new(write.adjust(v, |v| on(v, DlssSharpness::STEPS))).unwrap_or_default();
+    pengvin_gpu::external::sharpen_dlss(strength.get());
+    write.save(shared::DLSS_SHARPNESS, Some(to_step(strength.get())));
+}
+
+pub fn apex_sharpness() -> f32 { pengvin_gpu::external::apex_sharpness() }
+fn set_apex_sharpness(v: f32, write: Write) {
+    use pengvin_hle::settings::ApexSharpness;
+    let strength = ApexSharpness::new(write.adjust(v, |v| on(v, ApexSharpness::STEPS))).unwrap_or_default();
+    pengvin_gpu::external::sharpen_apex(strength.get());
+    write.save(shared::APEX_SHARPNESS, Some(to_step(strength.get())));
 }
 
 fn generation_backend(mode: pengvin_gpu::vk::dlssg::Mode, amd: bool) -> i32 {
@@ -996,10 +1057,10 @@ fn set_perf_hud_background(v: f32, write: Write) {
 fn to_step(v: f32) -> f64 { (f64::from(v) * 100.0).round() / 100.0 }
 
 macro_rules! live {
-    ($($key:ident: $field:ident, $set:ident, $ty:ty $(as $domain:ty)?, $read:expr, $decode:expr, $apply:expr;)+) => {$(
+    ($($key:ident: $field:ident, $set:ident $(($target:ident: $context:ty))?, $ty:ty $(as $domain:ty)?, $read:expr, $decode:expr, $apply:expr;)+) => {$(
         pub fn $field() -> $ty { $read }
 
-        fn $set(value: $ty, write: Write) {
+        fn $set(value: $ty, write: Write $(, $target: &mut $context)?) {
             let value = ($decode)(write.adjust(value, |value| { $(let value = on(value, <$domain>::STEPS);)? value }));
             if let Some(effect) = value {
                 ($apply)(effect);
@@ -1011,11 +1072,41 @@ macro_rules! live {
     )+};
 }
 
+macro_rules! population_parts {
+    ($($key:ident: $field:ident, $set:ident, $part:ident;)+) => {$(
+        /// The part's own share, 0 while it follows Crowds and Traffic.
+        pub fn $field() -> f32 { population::own(population::Part::$part).map_or(0.0, population::Population::get) }
+
+        fn $set(share: f32, write: Write) {
+            let share = if share == 0.0 { share } else { write.adjust(share, |share| on(share, population::Population::STEPS)) };
+            let own = population::Population::new(share).ok();
+            population::set_own(population::Part::$part, own);
+            write.save(shared::$key, own.map(|own| to_step(own.get())));
+        }
+    )+};
+}
+
+pub fn population_custom() -> bool {
+    [population_people(), population_traffic(), population_parked()].iter().any(|own| *own != 0.0)
+}
+
+population_parts! {
+    POPULATION_PEOPLE: population_people, set_population_people, People;
+    POPULATION_TRAFFIC: population_traffic, set_population_traffic, Traffic;
+    POPULATION_PARKED: population_parked, set_population_parked, Parked;
+}
+
 live! {
     VIGNETTE: vignette, set_vignette,
         bool, crate::vignette::enabled(), Some, crate::vignette::set;
     NEURAL_RENDERING: neural_rendering, set_neural_rendering,
         bool, pengvin_gpu::vk::dlssnr::requested(), Some, pengvin_gpu::vk::dlssnr::set_enabled;
+    FINE_HAIR: fine_hair, set_fine_hair,
+        bool, FINE_HAIR.load(Ordering::Relaxed), Some,
+        |v| FINE_HAIR.store(v, Ordering::SeqCst);
+    STRAND_WIDTH: strand_width, set_strand_width,
+        f32 as crate::settings::StrandWidth, f32::from_bits(STRAND_WIDTH.load(Ordering::Relaxed)), |v| crate::settings::StrandWidth::new(v).ok(),
+        |v: crate::settings::StrandWidth| STRAND_WIDTH.store(v.get().to_bits(), Ordering::SeqCst);
     NEURAL_MODEL: neural_model, set_neural_model,
         i32, NEURAL_MODEL.load(Ordering::Relaxed), |v| NeuralModel::ALL.get(v as usize).copied(),
         |v| NEURAL_MODEL.store(v as i32, Ordering::SeqCst);
@@ -1085,6 +1176,8 @@ live! {
         |v: crate::settings::GlassDistance| rr::edit_glass(|glass| glass.meters = v.get());
     WATER_FILTER: water_filter, set_water_filter,
         bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    STRONGER_WATER_REFLECTIONS: stronger_water_reflections, set_stronger_water_reflections,
+        bool, pengvin_gpu::external::water::stronger(), Some, pengvin_gpu::external::water::set_stronger;
     CAR_PAINT: car_paint, set_car_paint,
         bool, rr::paint().on, Some, |v| rr::edit_paint(|paint| paint.on = v);
     CAR_PAINT_STRENGTH: car_paint_strength, set_car_paint_strength,
@@ -1098,12 +1191,15 @@ live! {
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
     XEFG_ASYNC: xefg_async, set_xefg_async,
         bool, pengvin_gpu::vk::dlssg::xefg_async(), Some, pengvin_gpu::vk::dlssg::set_xefg_async;
+    APEX_RR: apex_rr, set_apex_rr,
+        bool, pengvin_hle::modules::fidelityfx::apex_rr(), Some, |v| {
+            pengvin_hle::modules::fidelityfx::set_apex_rr(v);
+            apply_regeneration();
+        };
     FRAME_CATCH_UP: frame_catch_up, set_frame_catch_up,
         bool, pengvin_gpu::vk::dlssg::frame_catch_up(), Some, pengvin_gpu::vk::dlssg::set_frame_catch_up;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
-    ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,
-        bool, ADVANCED_GRAPHICS.load(Ordering::Relaxed), Some, |v| ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
     PHONE_WALK: phone_walk, set_phone_walk,
         bool, pengvin_runtime::phone::walks_in_apps(), Some, pengvin_runtime::phone::set_walks_in_apps;
     ADAPTIVE_TRIGGERS: adaptive_triggers, set_adaptive_triggers,
@@ -1111,16 +1207,19 @@ live! {
     TRIGGER_STRENGTH: trigger_strength, set_trigger_strength,
         f32 as pad_effects::TriggerStrength, pad_effects::trigger_strength().get(), |v| pad_effects::TriggerStrength::new(v).ok(),
         pad_effects::set_trigger_strength;
+    THROTTLE_NOTCH: throttle_notch, set_throttle_notch,
+        bool, pad_effects::throttle_notch(), Some, pad_effects::set_throttle_notch;
     RUMBLE_STRENGTH: rumble_strength, set_rumble_strength,
         f32 as pengvin_hle::settings::RumbleStrength, pengvin_hle::modules::rumble_strength().get(), |v| pengvin_hle::settings::RumbleStrength::new(v).ok(),
         pengvin_hle::modules::set_rumble_strength;
-    STEAM_HAPTICS: steam_haptics, set_steam_haptics,
-        bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
-    HAPTICS_STRENGTH: haptics_strength, set_haptics_strength,
-        f32 as haptics::HapticsStrength, haptics::haptics_strength().get(), |v| haptics::HapticsStrength::new(v).ok(),
-        haptics::set_haptics_strength;
+    POPULATION: population, set_population,
+        f32 as population::Population, population::population().get(), |v| population::Population::new(v).ok(),
+        population::set_population;
+    HAPTICS_STRENGTH: haptics_strength, set_haptics_strength(pad: haptics::Actuators),
+        f32 as haptics::HapticsStrength, haptics::actuators().strength.get(), |v| haptics::HapticsStrength::new(v).ok(),
+        |v| pad.strength = v;
     LIGHT_BAR_COLOR: light_bar_color, set_light_bar_color,
-        i32, pad_effects::light_bar_color() as i32, |v| pad_effects::LightBarColor::ALL.get(v as usize).copied(),
+        i32, pad_effects::light_bar_color().row(), pad_effects::LightBarColor::at,
         pad_effects::set_light_bar_color;
     LIGHT_BAR_LEVEL: light_bar_level, set_light_bar_level,
         i32, pad_effects::light_bar_level() as i32, |v| pad_effects::LightBarLevel::ALL.get(v as usize).copied(),
@@ -1129,6 +1228,22 @@ live! {
         f32 as pad_effects::LightBarBrightness, pad_effects::light_bar_brightness().get(), |v| pad_effects::LightBarBrightness::new(v).ok(), pad_effects::set_light_bar_brightness;
     CONTROLLER_SPEAKER: controller_speaker, set_controller_speaker,
         bool, haptics::controller_speaker(), Some, haptics::set_controller_speaker;
+    SPEAKER_GAIN_DB: speaker_gain_db, set_speaker_gain_db,
+        f32 as haptics::SpeakerGain, haptics::speaker_gain_db().get(), |v| haptics::SpeakerGain::new(v).ok(),
+        haptics::set_speaker_gain_db;
+    POLICE_RADIO: police_radio, set_police_radio,
+        bool, haptics::police_radio(), Some, haptics::set_police_radio;
+    POLICE_SCANNER: police_scanner, set_police_scanner,
+        bool, haptics::police_scanner(), Some, haptics::set_police_scanner;
+    CONTROLLER_HAPTICS: controller_haptics, set_controller_haptics(pad: haptics::Actuators),
+        bool, haptics::actuators().enabled, Some, |v| pad.enabled = v;
+    QUIET_HAPTICS: quiet_haptics, set_quiet_haptics,
+        bool, pengvin_linux::input::audio::feel::quiet(), Some, pengvin_linux::input::audio::feel::set_quiet;
+    MIX_RUMBLE: mix_rumble, set_mix_rumble(pad: haptics::Actuators),
+        bool, haptics::actuators().mix, Some, |v| pad.mix = v;
+    HAPTICS_GAIN_DB: haptics_gain_db, set_haptics_gain_db(pad: haptics::Actuators),
+        f32 as haptics::HapticsGain, haptics::actuators().gain.get(), |v| haptics::HapticsGain::new(v).ok(),
+        |v| pad.gain = v;
     TEXTURE_DETAIL: texture_detail, set_texture_detail,
         i32, i32::from(crate::mips::texture_detail()), |v| Some(TextureDetail::at(v)), |detail: TextureDetail| crate::mips::set_texture_detail(detail.drop());
     RAY_TRACING: ray_tracing, set_ray_tracing,
@@ -1290,8 +1405,19 @@ fn apply_ray_tracing() {
     super::ultrawide::ask_reflections();
 }
 
-/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work.
+/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work. Roads
+/// are drawn for whether that one runs.
 pub(super) fn apply_regeneration() {
+    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
+    // A pick that waits for the next launch changes nothing yet.
+    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
+    let apex_reconstructs = if pengvin_hle::modules::fidelityfx::switching() { apex_rr() } else { crate::settings::get().display.apex_ray_reconstruction };
+    let reconstructed = match super::gpu_caps::upscaler(running) {
+        Upscaler::Dlss => reconstruction.active().is_some(),
+        Upscaler::ApexNr => apex_reconstructs,
+        _ => false,
+    };
+    pengvin_gpu::d3d12x::road_detail::set(reconstructed);
     if !rr::attached() {
         return;
     }
@@ -1300,10 +1426,6 @@ pub(super) fn apply_regeneration() {
     let mode = ray_tracing_mode();
     let traced = pengvin_gpu::host_rt::ray_tracing_loaded() && mode != RayTracing::Minimal
         && crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)) != ALL;
-    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
-    // A pick that waits for the next launch changes nothing yet.
-    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
-    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
     rr::switch(ray_regeneration() && traced && !reconstructed);
 }
 

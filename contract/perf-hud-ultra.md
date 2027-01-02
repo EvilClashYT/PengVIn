@@ -1,7 +1,7 @@
 # Ultra performance HUD
 
 F3 cycles through Off, Mini, FPS, Frame, Full and Ultra. Mini is one line of
-small figures in the corner with no panel behind it: the frame rate, the frames
+small figures with no panel behind it: the frame rate, the frames
 shown with frame generation in brackets, and the frame time, drawn with a dark
 edge so they read over bright and dark scenes. Ultra retains the timing,
 display and memory information in Full and adds CPU, upscaling, frame
@@ -25,11 +25,14 @@ background. Its default is 1.
 The panel shrinks to fit the window when needed.
 `display.perf_hud_corner` puts the panel in the top left (the default), top
 right, bottom left or bottom right corner, the same margin in from both edges.
+`top_middle` and `bottom_middle` put it halfway across, that margin in from
+the top or bottom edge.
 The pause menu's PengVIn page changes all five while the title runs; the HUD
 takes a new look from its next panel.
 
 With frame generation the panel is copied onto each frame shown, not blended:
-it follows the level and the corner, but is drawn opaque at scale 1.
+it follows the level and `display.perf_hud_corner`, but is drawn opaque at
+scale 1.
 
 The HUD worker gathers statistics, paints the panel and prepares premultiplied
 RGBA pixels at up to 4 Hz. The frame graph and frame number share that cadence.

@@ -8,7 +8,7 @@ use super::graph::{Graph, Loop, NONE};
 use super::ir::*;
 use super::meet::after;
 use super::pass::{self, interned, needed};
-use super::{Literals, Raised, Refused, caught, flow, lower, mesh, raise, refuse};
+use super::{Literals, Names, Raised, Refused, caught, flow, lower, mesh, raise, refuse};
 use crate::dependencies::{self, Trace};
 use crate::spirv::{CompiledShader, ShaderOptions, ShaderStage};
 
@@ -968,7 +968,7 @@ impl<'s> Weave<'s> {
         }
     }
 
-    fn survey(&mut self) {
+    fn survey(&mut self) -> Result<(), Refused> {
         self.g = Graph::of(&self.m);
         self.fronts = vec![Vec::new(); self.m.blocks.len()];
         for &b in &self.g.order {
@@ -995,18 +995,37 @@ impl<'s> Weave<'s> {
                     loose[k] = !self.fronts[at as usize].is_empty();
                 }
             }
-            let mut again = true;
-            while again {
-                again = false;
-                for (k, inst) in side.f.insts.iter().enumerate() {
-                    if side.live[k] && !loose[k] && inst.home == NOWHERE && inst.args.iter().any(|a| loose[a.0 as usize]) {
-                        loose[k] = true;
-                        again = true;
+            let mut seen = vec![false; side.f.insts.len()];
+            let mut active = vec![false; side.f.insts.len()];
+            let mut stack = Vec::new();
+            for (k, inst) in side.f.insts.iter().enumerate() {
+                if !side.live[k] || inst.home != NOWHERE || seen[k] {
+                    continue;
+                }
+                stack.push((k, 0));
+                while let Some((v, next)) = stack.last_mut() {
+                    let args = &side.f.insts[*v].args;
+                    active[*v] = true;
+                    if let Some(a) = args.get(*next) {
+                        *next += 1;
+                        let i = a.0 as usize;
+                        if active[i] {
+                            return refuse("a ray hit value depends on itself");
+                        }
+                        if !seen[i] && side.f.insts[i].home == NOWHERE {
+                            stack.push((i, 0));
+                        }
+                    } else {
+                        loose[*v] = args.iter().any(|a| loose[a.0 as usize]);
+                        active[*v] = false;
+                        seen[*v] = true;
+                        stack.pop();
                     }
                 }
             }
             self.loose[way as usize] = loose;
         }
+        Ok(())
     }
 
     fn home(&self, way: Way, v: V) -> At {
@@ -1414,7 +1433,8 @@ impl<'s> Weave<'s> {
         let (op, first, second) = match (p, q) {
             (Op::Title { dwords, offset: s, wide }, Op::Title { offset: t, .. }) if s != t => {
                 let level = (s ^ t) & 15 == 0;
-                let low = if level { s & 15 } else { 0 };
+                // the check for empty slots knows a slot by its offset modulo 32
+                let low = if (s ^ t) & 31 == 0 { s & 31 } else if level { s & 15 } else { 0 };
                 (Op::Title { dwords, offset: low, wide: wide && level }, (s - low) as u32, (t - low) as u32)
             }
             (Op::Block { offset: s, .. }, Op::Block { offset: t, .. }) if s != t => (kind(p), s, t),
@@ -1532,7 +1552,7 @@ impl<'s> Weave<'s> {
 }
 
 pub(super) fn stitch(a: Func, b: Func, count: usize) -> Result<Func, Refused> {
-    deep(move || {
+    deep(|| (), move || {
         let numbers: Vec<u8> = (0..=u8::MAX).collect();
         let (a, b) = (Side::of(a, numbers.clone(), 0), Side::of(b, numbers, 0));
         weave(&a, &b, [&[], &[]], [count, 1], &[], true, false).map(|made| made.0)
@@ -1564,7 +1584,7 @@ fn weave(
     if !close {
         w.marry_phis(&twins);
     }
-    w.survey();
+    w.survey()?;
     if !w.g.reducible(&w.m) {
         return refuse("two programs whose loops cross");
     }
@@ -1874,13 +1894,13 @@ impl Leaf {
     }
 }
 
-pub fn leaf(member: &Member<'_>) -> Result<Leaf, Refused> {
+pub fn leaf<G>(member: &Member<'_>, enter: impl FnOnce() -> G + Send) -> Result<Leaf, Refused> {
     if !member.options.target.lane_ir || !fits(member.options, member.options) {
         return refuse("a program that shades alone");
     }
-    deep(|| {
+    deep(enter, || {
         let (made, trace) = dependencies::trace(|| {
-            let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, true))?;
+            let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, Names::Joined))?;
             let (f, whole) = caught(|| ready(f))?;
             Ok((live(&f), f, literals, quads, strides, whole))
         });
@@ -1934,6 +1954,7 @@ impl Shared {
 }
 
 fn after_first(f: &mut Func, count: u32) {
+    let mut shifted = None;
     for k in 0..f.insts.len() {
         let inst = &f.insts[k];
         let Some(n) = inst.args.iter().position(|&a| f.op(a) == Op::Push(WHICH)) else { continue };
@@ -1945,9 +1966,11 @@ fn after_first(f: &mut Func, count: u32) {
                 f.insts[k].args[1 - n] = bits;
             }
             _ => {
-                let less = f.word(count.wrapping_neg());
-                let own = f.u(Op::IAdd, &[which, less]);
-                f.insts[k].args[n] = own;
+                let own = shifted.get_or_insert_with(|| {
+                    let less = f.word(count.wrapping_neg());
+                    f.raw(Op::IAdd, Ty::U32, Args::from_slice(&[which, less]), NOWHERE)
+                });
+                f.insts[k].args[n] = *own;
             }
         }
     }
@@ -2081,19 +2104,30 @@ fn gathered(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<
     Ok(Gathered { shader, whole, full, taken, width, table })
 }
 
-fn deep<T: Send>(make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, Refused> {
+/// `make` on a thread with a deep stack. `enter` runs there first, and what it returns is held until
+/// `make` is done.
+fn deep<T: Send, G>(enter: impl FnOnce() -> G + Send, make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, Refused> {
     std::thread::scope(|scope| {
         let builder = std::thread::Builder::new().name("ray hit family".into()).stack_size(STACK);
-        let run = builder.spawn_scoped(scope, || caught(make)).map_err(|why| Refused(why.to_string()))?;
+        let run = builder.spawn_scoped(scope, || {
+            let _entered = enter();
+            caught(make)
+        });
+        let run = run.map_err(|why| Refused(why.to_string()))?;
         run.join().unwrap_or_else(|_| refuse("a family that never came back"))
     })
 }
 
-pub fn gather(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<(Gathered, Trace), Refused> {
+pub fn gather<G>(
+    members: &[Member<'_>],
+    leaves: &[Arc<Leaf>],
+    old: usize,
+    enter: impl FnOnce() -> G + Send,
+) -> Result<(Gathered, Trace), Refused> {
     if members.iter().any(|member| !member.options.target.lane_ir) {
         return refuse("a family outside the lanes");
     }
-    deep(|| {
+    deep(enter, || {
         let (made, trace) = dependencies::trace(|| gathered(members, leaves, old));
         Ok((made?, trace))
     })

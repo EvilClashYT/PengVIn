@@ -533,10 +533,6 @@ fn plain(options: &ShaderOptions) -> Result<Card, Refused> {
 }
 
 pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Program<'a>, Refused> {
-    build_with(code, options, true)
-}
-
-fn build_with<'a>(code: &'a [u8], options: &'a ShaderOptions, early: bool) -> Result<Program<'a>, Refused> {
     let card = plain(options)?;
     let decoded = gfx10::decode(code)?;
     if options.target.ray_nodes != RayNodes::Native
@@ -565,9 +561,6 @@ fn build_with<'a>(code: &'a [u8], options: &'a ShaderOptions, early: bool) -> Re
         interpolation::load(&mut program)?;
     }
     fit::fit(&mut program)?;
-    if early {
-        ahead::early(&mut program);
-    }
     let selects = |x: &Inst| x.extra.0[2] & instructions::KEPT_WORDS != 0;
     let short = |x: &&Inst| !x.e64 && !selects(x) && matches!(x.format, Format::Vop2 | Format::Vopc);
     let scalar = |x: &&Inst| x.args.get(1).is_some_and(|a| a.sgpr().is_some());
@@ -578,10 +571,11 @@ fn build_with<'a>(code: &'a [u8], options: &'a ShaderOptions, early: bool) -> Re
 }
 
 pub fn recode(code: &[u8], options: &ShaderOptions) -> Result<CompiledShader, Refused> {
-    let program = build(code, options)?;
+    let mut program = build(code, options)?;
+    let without = ahead::early_with(&mut program, module::encode);
     let mut words = module::encode(&program);
-    if program.notes.contains_key(ahead::BROUGHT) {
-        words.extend(module::encode(&build_with(code, options, false)?));
+    if let Some(without) = without {
+        words.extend(without);
     }
     Ok(CompiledShader {
         stage: options.stage,

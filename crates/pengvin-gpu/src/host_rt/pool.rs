@@ -374,6 +374,17 @@ impl AsSlabPool {
         let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (inner.slabs.len(), inner.total_slab_bytes)
     }
+
+    pub(super) fn used_bytes(&self) -> u64 {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slabs.iter().map(|slab| slab.used_bytes).sum()
+    }
+
+    /// The part of `stats` that lies in system memory because the card had no room.
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slabs.iter().filter(|slab| slab.spilled).map(|slab| slab.buf.size).sum()
+    }
 }
 
 /// `Drop` destroys `handle` BEFORE returning `_backing` to the pool (if pooled).
@@ -388,6 +399,8 @@ pub struct OwnedAs {
     pub(crate) reach: std::sync::atomic::AtomicU8,
     /// Bytes of the title's memory a pooled structure stands for, 0 where unknown.
     pub(super) title_bytes: u64,
+    /// For a rehydrated structure, the size the title was told for one like it, 0 where it never asked.
+    pub(super) told_bytes: u64,
     /// For a top tree in the pool, what it names.
     pub(super) named: Option<Arc<super::remap::Named>>,
     /// More than one title address names it, so an update must not change it.
@@ -506,6 +519,7 @@ fn create_as_on(
         _backing: backing,
         reach: std::sync::atomic::AtomicU8::new(0),
         title_bytes: 0,
+        told_bytes: 0,
         named: None,
         shared: std::sync::atomic::AtomicBool::new(false),
         living: None,

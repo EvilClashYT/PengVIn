@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::title::{TEXT_WORDS, Title, read};
 use super::{label, lock};
+use crate::mods::start::Start;
 
 /// Finds the entry of a made text's label. Only what puts the words into such a text calls it.
 const ENTRY: usize = 0xC3_F5D0;
-const ENTRY_BYTES: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+const ENTRY_START: Start = Start::new(9, 0x6DBC_0AD7_F622_A241);
 /// The title's "Unknown", in a table that is always there.
 const KNOWN: u32 = 0xC71_08C0;
 /// The class of an entry that is plain text.
@@ -31,10 +32,10 @@ pub(super) fn install(base: usize) -> Result<(), String> {
     if read::<u64>(class + 8) != Some((base + TEXT_WORDS) as u64) {
         return Err("the title's plain texts are not as known".into());
     }
-    (Title { base }).known(&[("made text", ENTRY, &ENTRY_BYTES)])?;
+    (Title { base }).known(&[("made text", ENTRY, ENTRY_START)])?;
     CLASS.store(class, Ordering::Release);
     let found = found as *const () as usize;
-    crate::mods::chain_builtin_detour(base + ENTRY, &ENTRY_BYTES, found, &ORIGINAL)
+    crate::mods::start::chain_known_detour(base + ENTRY, ENTRY_START, found, &ORIGINAL)
 }
 
 /// The entry of PengVIn's label `hash`, of the class at `class`.

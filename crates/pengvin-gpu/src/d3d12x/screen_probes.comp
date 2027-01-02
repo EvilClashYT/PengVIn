@@ -86,14 +86,9 @@ bool visibility(vec3 origin, vec3 direction, float distance, out bool inside) {
     uint64_t va = structureAt(192u);
     if (va == 0ul) return false;
     rayQueryEXT q;
-#ifdef SCREEN_PROBES_FAST
-    float maxT = min(10000.0, distance + 10.0);
-#else
-    float maxT = 10000.0;
-#endif
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 255u, origin, 0.0, direction, maxT);
-    float front = maxT;
-    float back = maxT;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 255u, origin, 0.0, direction, 10000.0);
+    float front = 10000.0;
+    float back = 10000.0;
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
         float t = rayQueryGetIntersectionTEXT(q, false);
@@ -105,7 +100,7 @@ bool visibility(vec3 origin, vec3 direction, float distance, out bool inside) {
             rayQueryConfirmIntersectionEXT(q);
         }
     }
-    if (back == maxT) return false;
+    if (back == 10000.0) return false;
     float delta = value(0x1ccu);
     inside = back >= distance - value(0x1ecu);
     return (front < distance + delta && back > distance - delta) || (back < front && inside);
@@ -204,9 +199,6 @@ uint emitRay(uint probe, uint ray) {
         vec3 origin = offset == 0.0 ? p - normalize(p) * value(0x64u) : fma(dir, vec3(offset), p);
         float tmax = reach(origin, flags);
         if (!(tmax >= 0.0)) tmax = 10000.0;
-#ifdef SCREEN_PROBES_FAST
-        tmax = min(tmax, 16.0);
-#endif
         float radius = scalarAt(grid, 0x7c8u);
         bool outside = length(origin) > abs(radius);
         bool finite = !any(isnan(origin)) && !any(isinf(origin)) && !any(isnan(dir)) && !any(isinf(dir));
@@ -219,7 +211,6 @@ uint emitRay(uint probe, uint ray) {
             float stepT = 0.0;
             if (!outside) {
                 if (side.layer < extent) layer = side.layerId;
-#ifndef SCREEN_PROBES_FAST
                 if (!hit) {
                     stepT = radius > 0.0 ? exitSphere(start, dir, radius) : 0.0;
                     if (tmax > stepT) {
@@ -227,24 +218,16 @@ uint emitRay(uint probe, uint ray) {
                         extent = hit ? h.distance : tmax - stepT;
                     }
                 }
-#endif
                 sheet = side.sheet <= extent;
                 if (hit && side.boundary <= extent) boundary = side.boundaryId;
             }
             if (hit) h.distance += stepT + bias;
         }
-#ifdef SCREEN_PROBES_FAST
-        if (finite && check && !h.distant && hit && h.distance < 12.0 && depth < 16.0) {
-            bool inside;
-            visible = visibility(origin, dir, h.distance, inside);
-        }
-#else
         if (finite && check && !h.distant) {
             bool inside;
             visible = visibility(origin, dir, hit ? h.distance : 0.001, inside);
             if (!hit) sheet = visible && inside;
         }
-#endif
         if (!hit) {
             bin = param(0x4cu);
         } else {
@@ -253,11 +236,7 @@ uint emitRay(uint probe, uint ray) {
             vec3 impact = fma(dir, vec3(h.distance), origin);
             markCells(fma(dir, vec3(-0.25), impact), dir, true);
             h.distance += offset;
-#ifdef SCREEN_PROBES_FAST
-            if (depth < 20.0 && h.distance <= min(value(0xa0u), 14.0)) markCells(impact, dir, false);
-#else
             if (depth < 32.0 && h.distance <= value(0xa0u)) markCells(impact, dir, false);
-#endif
         }
     }
     uvec2 uv = uvec2(h.uv * 2047.0);

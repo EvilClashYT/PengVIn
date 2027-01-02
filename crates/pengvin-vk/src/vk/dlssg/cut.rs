@@ -37,7 +37,7 @@ impl Cut {
         let layout = ctx.push_layout(&bindings, &[])?;
         let word = ctx.create_buffer(
             u64::from(BYTES),
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             false,
         )?;
@@ -52,6 +52,10 @@ impl Cut {
             "the rendered frame in a generated frame's place at a scene cut",
         )?;
         Ok(cut)
+    }
+
+    pub(super) fn buffer(&self) -> VkBuffer {
+        self.word.buffer
     }
 
     pub(super) fn resource(&self) -> Option<BufferResource> {

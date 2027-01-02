@@ -1,7 +1,7 @@
 use super::context::VkContext;
 use super::ffi::*;
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Queue {
     pub family: u32,

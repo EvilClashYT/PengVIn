@@ -11,55 +11,87 @@ pub struct File {
 }
 
 pub fn rust(root: &Path) -> Vec<File> {
+    let paths: Vec<PathBuf> = walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(1))
+        .clamp(1, paths.len().max(1));
+    let chunk = paths.len().div_ceil(workers).max(1);
+    let parts: Vec<Vec<(Option<File>, BTreeSet<PathBuf>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|path| process_file(path.clone()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let mut excluded = BTreeSet::new();
-    let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
-        let path = entry.unwrap().into_path();
-        if path.extension().is_none_or(|x| x != "rs") {
-            continue;
-        }
-        let mut text = std::fs::read_to_string(&path).unwrap();
-        if text.contains("test") && text.contains('#') {
-            let source =
-                syn::parse_file(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            if source.attrs.iter().any(test_only) {
-                excluded.insert(path);
-                continue;
-            }
-            let parent = path.parent().unwrap();
-            let mut dir = parent.to_owned();
-            if !matches!(
-                path.file_name().unwrap().to_str(),
-                Some("lib.rs" | "main.rs" | "mod.rs")
-            ) {
-                dir.push(path.file_stem().unwrap());
-            }
-            let mut tests = Tests {
-                dir,
-                parent,
-                excluded: &mut excluded,
-                cuts: Vec::new(),
-                first: None,
-                gated: false,
-            };
-            tests.visit_file(&source);
-            tests.cuts.sort_by_key(|r| r.start);
-            for mut range in tests.cuts.into_iter().rev() {
-                let rest = text[range.end..].trim_start();
-                if let Some(after) = rest.strip_prefix(',') {
-                    range.end = text.len() - after.len();
-                }
-                let padding = text[range.clone()]
-                    .bytes()
-                    .map(|b| if b == b'\n' { '\n' } else { ' ' })
-                    .collect::<String>();
-                text.replace_range(range, &padding);
+    let mut files = Vec::with_capacity(paths.len());
+    for part in parts {
+        for (file, excl) in part {
+            excluded.extend(excl);
+            if let Some(file) = file {
+                files.push(file);
             }
         }
-        files.push(File { path, text });
     }
     files.retain(|file| !file.path.ancestors().any(|p| excluded.contains(p)));
     files
+}
+
+fn process_file(path: PathBuf) -> (Option<File>, BTreeSet<PathBuf>) {
+    let mut excluded = BTreeSet::new();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    if text.contains("test") && text.contains('#') {
+        let source =
+            syn::parse_file(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if source.attrs.iter().any(test_only) {
+            excluded.insert(path);
+            return (None, excluded);
+        }
+        let parent = path.parent().unwrap();
+        let mut dir = parent.to_owned();
+        if !matches!(
+            path.file_name().unwrap().to_str(),
+            Some("lib.rs" | "main.rs" | "mod.rs")
+        ) {
+            dir.push(path.file_stem().unwrap());
+        }
+        let mut tests = Tests {
+            dir,
+            parent,
+            excluded: &mut excluded,
+            cuts: Vec::new(),
+            first: None,
+            gated: false,
+        };
+        tests.visit_file(&source);
+        tests.cuts.sort_by_key(|r| r.start);
+        for mut range in tests.cuts.into_iter().rev() {
+            let rest = text[range.end..].trim_start();
+            if let Some(after) = rest.strip_prefix(',') {
+                range.end = text.len() - after.len();
+            }
+            let padding = text[range.clone()]
+                .bytes()
+                .map(|b| if b == b'\n' { '\n' } else { ' ' })
+                .collect::<String>();
+            text.replace_range(range, &padding);
+        }
+    }
+    (Some(File { path, text }), excluded)
 }
 
 pub fn manifest(text: &str) -> String {

@@ -6,12 +6,15 @@ use pengvin_probe::{Mutex, MutexGuard};
 use super::dirty::{self, Faults, Method};
 
 pub mod bits;
+mod moving;
 mod pins;
 mod stores;
 
+pub use moving::{Moving, hold_writes};
+pub(super) use moving::{held_off, waited};
 pub use pins::{Claim, Pin, claim, pin};
 pub use stores::{
-    Kind, Pages, Store, close, map, map_unpublished, page_back, page_gone, publish, ram, showing,
+    Kind, Pages, Store, close, has_page, map, map_unpublished, page_back, page_gone, publish, ram, showing,
     shown_bytes, store, unmap, window,
 };
 

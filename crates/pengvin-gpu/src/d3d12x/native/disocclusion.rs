@@ -1,0 +1,17 @@
+use pengvin_shader::ShaderOptions;
+use sha2::{Digest, Sha256};
+
+// CS_Disocclusion (623c2506).
+const DISOCCLUSION: [u8; 32] = [
+    0x65, 0x1d, 0x0a, 0xe5, 0x38, 0xc4, 0x0d, 0xe5, 0x4e, 0xba, 0x5d, 0x55, 0x5b, 0xfb, 0xcf, 0x85,
+    0x97, 0xf0, 0x86, 0xae, 0x7f, 0xcb, 0x64, 0x3a, 0xa8, 0xf1, 0x43, 0x23, 0x80, 0x27, 0x5f, 0x72,
+];
+
+pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+    code.len() == 2432
+        && opts.workgroup_size == [8, 8, 1]
+        && opts.user_sgpr_base == 0
+        && opts.scratch_bytes == 0
+        && !opts.vertex_buffer_extents.0
+        && Sha256::digest(code)[..] == DISOCCLUSION
+}

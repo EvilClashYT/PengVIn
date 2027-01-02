@@ -8,7 +8,7 @@
 //! thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::Utf8;
 
@@ -97,8 +97,8 @@ impl PhoneApp {
     /// is closed it is as the player held it before.
     pub const LANDSCAPE: u32 = 8;
     /// The player can turn the phone while the app is open, with the key they set for it or a pad's
-    /// right stick pressed, and it stays so once the app is closed. The app opens the way they hold the
-    /// phone, or on its side with [`PhoneApp::LANDSCAPE`].
+    /// right stick pressed, and it stays so once the app is closed, if they have Phone Extras on. The app
+    /// opens the way they hold the phone, or on its side with [`PhoneApp::LANDSCAPE`].
     pub const ROTATES: u32 = 16;
 }
 
@@ -277,34 +277,63 @@ pub struct Phone<'a> {
     pub(crate) api: &'a PhoneApi,
 }
 
-unsafe extern "C" fn chosen<A: App>(user: usize) {
-    // SAFETY: `Phone::add` leaked an `A` there.
-    let app = unsafe { &*(user as *const A) };
+/// An app key of this mod's: the app its tile reaches now, and the tile's id once it has one.
+struct Kept {
+    /// What the tile's callbacks are given as `user`, never another key's in this run.
+    user: usize,
+    key: String,
+    id: u32,
+    app: Arc<dyn App>,
+}
+
+/// The apps of this mod's that are on the phone. A callback finds its app here, so one that comes
+/// after its app was changed, removed or let go finds the new one or none.
+struct Apps {
+    kept: Vec<Kept>,
+    last: usize,
+}
+
+static APPS: Mutex<Apps> = Mutex::new(Apps { kept: Vec::new(), last: 0 });
+
+fn apps() -> MutexGuard<'static, Apps> {
+    APPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The app that tile `user` reaches now.
+fn app(user: usize) -> Option<Arc<dyn App>> {
+    let apps = apps();
+    apps.kept.iter().find(|k| k.user == user).map(|k| Arc::clone(&k.app))
+}
+
+/// Lets go of every app: the mod shuts down, and the host calls none of them any more.
+pub(crate) fn forget_all() {
+    let kept = std::mem::take(&mut apps().kept);
+    // Outside the lock: an app's `Drop` can call the phone.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(kept)));
+}
+
+unsafe extern "C" fn chosen(user: usize) {
+    let Some(app) = app(user) else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| app.chosen()));
 }
-unsafe extern "C" fn opened<A: App>(user: usize) {
-    // SAFETY: as above.
-    let app = unsafe { &*(user as *const A) };
+unsafe extern "C" fn opened(user: usize) {
+    let Some(app) = app(user) else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| app.opened()));
 }
-unsafe extern "C" fn press<A: App>(user: usize, press: u32, again: bool) -> bool {
-    // SAFETY: as above.
-    let app = unsafe { &*(user as *const A) };
+unsafe extern "C" fn press(user: usize, press: u32, again: bool) -> bool {
+    let Some(app) = app(user) else { return false };
     catch_unwind(AssertUnwindSafe(|| app.press(press, again))).unwrap_or(false)
 }
-unsafe extern "C" fn wheel<A: App>(user: usize, notches: i32) {
-    // SAFETY: as above.
-    let app = unsafe { &*(user as *const A) };
+unsafe extern "C" fn wheel(user: usize, notches: i32) {
+    let Some(app) = app(user) else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| app.wheel(notches)));
 }
-unsafe extern "C" fn rotated<A: App>(user: usize, landscape: bool) {
-    // SAFETY: as above.
-    let app = unsafe { &*(user as *const A) };
+unsafe extern "C" fn rotated(user: usize, landscape: bool) {
+    let Some(app) = app(user) else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| app.rotated(landscape)));
 }
-unsafe extern "C" fn closed<A: App>(user: usize, why: u32) {
-    // SAFETY: as above.
-    let app = unsafe { &*(user as *const A) };
+unsafe extern "C" fn closed(user: usize, why: u32) {
+    let Some(app) = app(user) else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| app.closed(why)));
 }
 
@@ -315,14 +344,29 @@ impl Phone<'_> {
         unsafe { (self.api.prepare)(self.api.ctx) }
     }
 
-    /// Adds `app` or changes the one of the same key; its id. `app` is kept until the title closes.
-    /// See [`PhoneApi::add`].
+    /// Adds `app` or changes the one of the same key; its id. `app` is kept until it is removed,
+    /// another takes its key, or the mod shuts down. See [`PhoneApi::add`].
     pub fn add<A: App>(&self, listing: &Listing<'_>, app: Arc<A>) -> Option<u32> {
         let (icon_width, icon_height, icon) = listing.icon.unwrap_or_default();
         if icon.len() as u64 != u64::from(icon_width) * u64::from(icon_height) * 4 {
             return None;
         }
-        let user = Arc::into_raw(app);
+        let app: Arc<dyn App> = app;
+        // A new key's app is there before the host can call it. A key's app that is there stays
+        // until the host takes the change.
+        let (user, new) = {
+            let mut apps = apps();
+            match apps.kept.iter().find(|k| k.key == listing.key) {
+                Some(kept) => (kept.user, false),
+                None => {
+                    apps.last += 1;
+                    let user = apps.last;
+                    let key = listing.key.to_owned();
+                    apps.kept.push(Kept { user, key, id: 0, app: Arc::clone(&app) });
+                    (user, true)
+                }
+            }
+        };
         let desc = PhoneApp {
             size: size_of::<PhoneApp>() as u32,
             flags: listing.flags,
@@ -334,26 +378,49 @@ impl Phone<'_> {
             title_icon: listing.title_icon,
             title_app: listing.title_app,
             reserved: 0,
-            on_chosen: Some(chosen::<A>),
-            on_opened: Some(opened::<A>),
-            on_press: Some(press::<A>),
-            on_wheel: Some(wheel::<A>),
-            on_closed: Some(closed::<A>),
-            user: user as usize,
-            on_rotated: Some(rotated::<A>),
+            on_chosen: Some(chosen),
+            on_opened: Some(opened),
+            on_press: Some(press),
+            on_wheel: Some(wheel),
+            on_closed: Some(closed),
+            user,
+            on_rotated: Some(rotated),
         };
         // SAFETY: `desc` and what it lends live across the call; the host copies them.
         let id = unsafe { (self.api.add)(self.api.ctx, &desc) };
-        if id == 0 {
-            // SAFETY: from `into_raw` above, and the host kept nothing of it.
-            drop(unsafe { Arc::from_raw(user) });
-        }
+        let gone = {
+            let mut apps = apps();
+            let at = apps.kept.iter().position(|k| k.user == user);
+            match at {
+                // The host kept nothing of a new key it refused.
+                Some(at) if id == 0 && new && apps.kept[at].id == 0 => {
+                    Some(apps.kept.remove(at).app)
+                }
+                Some(at) if id != 0 => {
+                    apps.kept[at].id = id;
+                    Some(std::mem::replace(&mut apps.kept[at].app, app))
+                }
+                _ => None,
+            }
+        };
+        // Outside the lock: an app's `Drop` can call the phone.
+        drop(gone);
         (id != 0).then_some(id)
     }
 
+    /// See [`PhoneApi::remove`]. Lets go of the app.
     pub fn remove(&self, id: u32) -> bool {
         // SAFETY: plain values.
-        unsafe { (self.api.remove)(self.api.ctx, id) }
+        let removed = unsafe { (self.api.remove)(self.api.ctx, id) };
+        if removed {
+            let gone = {
+                let mut apps = apps();
+                let at = apps.kept.iter().position(|k| k.id == id);
+                at.map(|at| apps.kept.remove(at))
+            };
+            drop(gone);
+        }
+        removed
     }
 
     /// See [`PhoneApi::mark`].

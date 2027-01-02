@@ -60,10 +60,15 @@ pub(crate) fn is_open() -> bool {
 
 pub(super) fn heap_made(kind: u32, start: u64, bytes: u64) {
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if !heaps.contains(&(kind, start, bytes)) {
-        heaps.push((kind, start, bytes));
-    }
+    heaps.push((kind, start, bytes));
     bind(kind, start, bytes);
+}
+
+pub(super) fn heap_gone(kind: u32, start: u64) {
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = heaps.iter().position(|heap| (heap.0, heap.1) == (kind, start)) {
+        heaps.remove(at);
+    }
 }
 
 pub(super) fn ready() {

@@ -13,9 +13,9 @@ use crate::git::{self, StoreLock};
 use crate::manifest::{
     Channel, MAINTAINER_PUBLIC_KEY, ReleaseManifest, SignedRecord, hex_decode_exact,
 };
-use crate::paths;
 use crate::publish::{self, PublishOptions};
 use crate::swarm::{self, DEFAULT_UPLOAD_CAP_BYTES_PER_SEC, SwarmConfig};
+use crate::{download, paths};
 
 #[derive(Debug, Args)]
 pub struct Cli {
@@ -25,6 +25,28 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum DistCommand {
+    #[command(hide = true)]
+    Radicle {
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        unstable: bool,
+    },
+    #[command(about = "Check for a signed release without downloading it.")]
+    Check {
+        #[arg(long)]
+        unstable: bool,
+        #[arg(long, hide = true)]
+        history: bool,
+        #[arg(long, hide = true)]
+        pubkey: Option<String>,
+        #[arg(long, hide = true)]
+        bootstrap: Vec<String>,
+        #[arg(long, hide = true)]
+        loopback: bool,
+        #[arg(long)]
+        contact: Vec<SocketAddr>,
+    },
     #[command(about = "Download the latest release.")]
     Sync {
         #[arg(long, help = "Show installation progress.")]
@@ -45,6 +67,8 @@ pub enum DistCommand {
         /// Add initial BitTorrent peer(s) (`ip:port`, testing only).
         #[arg(long, hide = true)]
         peer: Vec<SocketAddr>,
+        #[arg(long)]
+        contact: Vec<SocketAddr>,
         /// Bind BitTorrent session to loopback only (testing only).
         #[arg(long, hide = true)]
         loopback: bool,
@@ -66,12 +90,18 @@ pub enum DistCommand {
     },
     #[command(about = "Share downloaded releases.")]
     Seed {
+        #[arg(long, hide = true, conflicts_with = "follow")]
+        progress: bool,
         #[arg(
             long,
             value_name = "DIR",
             help = "Share a complete release from this folder."
         )]
         from: Option<PathBuf>,
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["from", "watch_pid"], help = "Download and share new releases automatically.")]
+        follow: Option<PathBuf>,
+        #[arg(long)]
+        contact: Vec<SocketAddr>,
         /// Maximum upload rate in KiB/s (0 = unlimited).
         #[arg(long, default_value_t = DEFAULT_UPLOAD_CAP_BYTES_PER_SEC / 1024)]
         max_upload_kib: u32,
@@ -88,9 +118,10 @@ pub enum DistCommand {
         /// Override Mainline DHT bootstrap node(s) (`ip:port`, testing only).
         #[arg(long, hide = true)]
         bootstrap: Vec<String>,
-        /// Explicit listen port (testing only).
-        #[arg(long, hide = true)]
+        #[arg(long)]
         listen_port: Option<u16>,
+        #[arg(long)]
+        contact_port: Option<u16>,
         /// Bind loopback only (testing only).
         #[arg(long, hide = true)]
         loopback: bool,
@@ -188,16 +219,62 @@ fn format_mib(bytes: u64) -> String {
 
 /// Runs a `DistCommand` on a multi-threaded Tokio runtime.
 pub fn run(cli: Cli) -> Result<()> {
+    run_until(cli, std::future::pending())
+}
+
+pub fn run_until(cli: Cli, disabled: impl Future<Output = ()>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
         .build()
         .context("starting async runtime for pengvin-dist")?;
-    rt.block_on(run_async(cli))
+    rt.block_on(async {
+        tokio::select! {
+            biased;
+            () = disabled => bail!("PengVIn’s P2P network is off."),
+            result = run_async(cli) => result,
+        }
+    })
 }
 
 async fn run_async(cli: Cli) -> Result<()> {
     match cli.command {
+        DistCommand::Radicle { refresh, unstable } => {
+            println!("{}", crate::radicle::revision(refresh, unstable)?);
+            Ok(())
+        }
+        DistCommand::Check {
+            unstable,
+            history,
+            pubkey,
+            bootstrap,
+            loopback,
+            contact,
+        } => {
+            let key = parse_expected_key(pubkey.as_deref())?;
+            let public = !loopback && bootstrap.is_empty() && key == MAINTAINER_PUBLIC_KEY;
+            let sources = dht::Sources::new(public, loopback, contact)?;
+            let config = DhtConfig {
+                bootstrap_override: bootstrap,
+                cache_path: public.then(paths::dht_cache_path),
+                ..Default::default()
+            };
+            let cached = dht::known(&key)?;
+            let channel = if unstable {
+                Channel::Unstable
+            } else {
+                Channel::Main
+            };
+            let found =
+                dht::discover(&key, cached.as_ref(), &config, &sources, true, |_| Ok(())).await?;
+            if !found.confirmed_live {
+                bail!("Could not check for updates. Check your connection and try again.");
+            }
+            dht::remember(&found.record)?;
+            use std::io::Write;
+            std::io::stdout().write_all(&crate::check::describe(&found, channel, history)?)?;
+            Ok(())
+        }
         DistCommand::Sync {
             progress,
             installer,
@@ -206,11 +283,12 @@ async fn run_async(cli: Cli) -> Result<()> {
             pubkey,
             bootstrap,
             peer,
+            contact,
             loopback,
             stall_timeout_secs,
             all,
         } => {
-            if loopback && bootstrap.is_empty() && record.is_none() {
+            if loopback && bootstrap.is_empty() && record.is_none() && contact.is_empty() {
                 bail!("Provide a local release or DHT node.");
             }
             let expected_key = parse_expected_key(pubkey.as_deref())?;
@@ -219,44 +297,40 @@ async fn run_async(cli: Cli) -> Result<()> {
             let staging_dir = paths::staging_dir();
             let record_path = paths::latest_record_path();
             let _lock = StoreLock::acquire(&paths::store_lock_path())?;
-            swarm::clean_staging_dir(&staging_dir);
-
-            // Migrate any pre-existing local Radicle/checkout objects once before downloading.
-            git::migrate_local_objects(&store)?;
-
-            let cached = SignedRecord::load(&record_path).ok();
+            let public = !loopback && bootstrap.is_empty() && expected_key == MAINTAINER_PUBLIC_KEY;
+            let sources = dht::Sources::new(public, loopback, contact)?;
+            let cached = dht::known(&expected_key)?;
             let dht_config = DhtConfig {
-                cache_path: bootstrap.is_empty().then(paths::dht_cache_path),
+                cache_path: public.then(paths::dht_cache_path),
                 bootstrap_override: bootstrap.clone(),
                 ..Default::default()
             };
-
             emit_progress(progress, "sync");
             let resolved = if let Some(rec_file) = record {
                 let rec = SignedRecord::load(&rec_file)?;
                 let manifest = rec.verify(&expected_key)?;
                 if let Some(prev) = &cached
-                    && let Ok(_) = prev.verify(&expected_key)
+                    && rec.compare(prev)?.is_lt()
                 {
-                    if rec.seq < prev.seq {
-                        bail!(
-                            "refusing older release record seq {} < {}",
-                            rec.seq,
-                            prev.seq
-                        );
-                    }
-                    if rec.seq == prev.seq && rec.value != prev.value {
-                        bail!("conflicting release record payload for seq {}", rec.seq);
-                    }
+                    bail!("Only an older version is available.");
                 }
                 dht::ResolvedRelease {
                     record: rec,
                     manifest,
                     confirmed_live: true,
+                    peers: Vec::new(),
                     discovery: None,
                 }
             } else {
-                dht::resolve_release(&expected_key, cached.as_ref(), &dht_config).await?
+                dht::discover(
+                    &expected_key,
+                    cached.as_ref(),
+                    &dht_config,
+                    &sources,
+                    true,
+                    |_| Ok(()),
+                )
+                .await?
             };
 
             if !resolved.confirmed_live {
@@ -267,7 +341,10 @@ async fn run_async(cli: Cli) -> Result<()> {
                 bail!("Could not check for updates. Check your connection and try again.");
             }
 
+            dht::remember(&resolved.record)?;
             let manifest = &resolved.manifest;
+            git::migrate_local_objects(&store)?;
+            download::clean_staging(&staging_dir, manifest)?;
             if !all
                 && git::has_commit(&store, &manifest.m)
                 && manifest
@@ -288,6 +365,8 @@ async fn run_async(cli: Cli) -> Result<()> {
                 bootstrap_override: bootstrap,
                 initial_peers: peer,
                 discovery: resolved.discovery,
+                responders: resolved.peers,
+                sources,
                 loopback_only: loopback,
                 enable_upnp: false,
                 ..Default::default()
@@ -295,20 +374,11 @@ async fn run_async(cli: Cli) -> Result<()> {
             if let Some(secs) = stall_timeout_secs {
                 swarm_config.stall_timeout = Duration::from_secs(secs.max(1));
             }
-            let session = swarm::download_session(staging_dir.clone(), &swarm_config).await?;
-            let result = download_and_apply(
-                &session,
-                &store,
-                manifest,
-                &bundles_dir,
-                &staging_dir,
-                &swarm_config,
-                installer,
-                all,
-                progress,
-                quiet,
-            )
-            .await;
+            let session =
+                download::Downloader::new(&swarm_config, &staging_dir, &bundles_dir).await?;
+            let result =
+                download_and_apply(&session, &store, manifest, installer, all, progress, quiet)
+                    .await;
             session.stop().await;
             result?;
 
@@ -339,9 +409,13 @@ async fn run_async(cli: Cli) -> Result<()> {
             Ok(())
         }
         DistCommand::Seed {
+            progress,
             from,
+            follow,
+            contact,
             max_upload_kib,
             watch_pid,
+            contact_port,
             republish_mins,
             upnp,
             pubkey,
@@ -351,6 +425,42 @@ async fn run_async(cli: Cli) -> Result<()> {
         } => {
             swarm::die_with_parent(watch_pid);
             let expected_key = parse_expected_key(pubkey.as_deref())?;
+            let upload_bps = NonZeroU32::new(max_upload_kib.saturating_mul(1024));
+            let mut swarm_config = SwarmConfig {
+                cache_path: (!loopback && bootstrap.is_empty()).then(paths::rqbit_dht_cache_path),
+                upload_limit_bps: upload_bps,
+                seed_progress: progress.then_some(|stats| {
+                    if let Ok(line) = serde_json::to_string(stats) {
+                        println!("{line}");
+                    }
+                }),
+                bootstrap_override: bootstrap.clone(),
+                listen_port,
+                contact_port,
+                loopback_only: loopback,
+                enable_upnp: upnp && !loopback,
+                ..Default::default()
+            };
+            let dht_config = DhtConfig {
+                cache_path: (!loopback && bootstrap.is_empty()).then(paths::dht_cache_path),
+                bootstrap_override: bootstrap,
+                ..Default::default()
+            };
+            let interval = Duration::from_secs(republish_mins.clamp(5, 1440) * 60);
+            let public = !loopback
+                && dht_config.bootstrap_override.is_empty()
+                && expected_key == MAINTAINER_PUBLIC_KEY;
+            swarm_config.sources = dht::Sources::new(public, loopback, contact)?;
+            if let Some(root) = follow {
+                return crate::relay::follow(
+                    &root,
+                    &expected_key,
+                    &swarm_config,
+                    &dht_config,
+                    interval,
+                )
+                .await;
+            }
             let (record_path, bundles_dir) = match &from {
                 Some(dir) => (dir.join("latest.bep44.json"), dir.clone()),
                 None => (paths::latest_record_path(), paths::bundles_dir()),
@@ -371,32 +481,18 @@ async fn run_async(cli: Cli) -> Result<()> {
             if to_seed.is_empty() {
                 return Ok(());
             }
-            let upload_bps = NonZeroU32::new(max_upload_kib.saturating_mul(1024));
-            let swarm_config = SwarmConfig {
-                cache_path: (!loopback && bootstrap.is_empty()).then(paths::rqbit_dht_cache_path),
-                upload_limit_bps: upload_bps,
-                bootstrap_override: bootstrap.clone(),
-                listen_port,
-                loopback_only: loopback,
-                enable_upnp: upnp && !loopback,
-                ..Default::default()
-            };
-            let dht_config = DhtConfig {
-                cache_path: (!loopback && bootstrap.is_empty()).then(paths::dht_cache_path),
-                bootstrap_override: bootstrap,
-                ..Default::default()
-            };
-            let dht_record =
-                (!loopback || !dht_config.bootstrap_override.is_empty()).then_some(&record);
+            let dht_record = Some(&record);
             swarm::run_ephemeral_seeder(
                 &to_seed,
                 dht_record,
                 &swarm_config,
                 &dht_config,
                 watch_pid,
-                Duration::from_secs(republish_mins.max(5) * 60),
+                interval,
+                std::future::pending(),
             )
             .await
+            .map(|_| ())
         }
         DistCommand::Inspect {
             installer,
@@ -493,14 +589,10 @@ async fn run_async(cli: Cli) -> Result<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_and_apply(
-    session: &std::sync::Arc<librqbit::Session>,
+    session: &download::Downloader<'_>,
     store: &std::path::Path,
     manifest: &ReleaseManifest,
-    bundles_dir: &std::path::Path,
-    staging_dir: &std::path::Path,
-    swarm_config: &SwarmConfig,
     installer: bool,
     all: bool,
     progress: bool,
@@ -537,16 +629,7 @@ async fn download_and_apply(
     };
 
     let mut bundles = Vec::new();
-    let download = |file| {
-        swarm::download_bundle(
-            session,
-            file,
-            bundles_dir,
-            staging_dir,
-            swarm_config,
-            report,
-        )
-    };
+    let download = |file| session.download(manifest, file, report);
     if all && let Some(file) = &manifest.i {
         download(file).await?;
     }

@@ -14,6 +14,7 @@ enum Kind {
     Buffer,
     Cell,
     Image,
+    Shared,
 }
 
 struct Side {
@@ -25,6 +26,8 @@ struct Side {
 struct Access {
     by: V,
     does: Does,
+    /// The second step of a small store to shared memory, which clears its bits and then sets them.
+    rest: bool,
     /// Something uses the value an atomic returns.
     read: bool,
     kind: Kind,
@@ -112,18 +115,30 @@ fn side(seen: &Seen, lanes: &mut Option<Lanes>, v: V, more: u32) -> Side {
     Side { still: still.terms, fixed: still.fixed.wrapping_add(more), lanes: told }
 }
 
-/// Every buffer and image access of the program, in no order.
+/// The two steps of each small store to shared memory, and whether it is the second one.
+fn small_stores(f: &Func) -> HashMap<V, bool> {
+    let pairs = f.blocks.iter().flat_map(|block| block.body.windows(2)).filter(|pair| {
+        let [a, b] = [pair[0], pair[1]];
+        (f.op(a), f.op(b)) == (Op::SharedAtomic(Atomic::And), Op::SharedAtomic(Atomic::Or)) && f.args(a)[0] == f.args(b)[0]
+    });
+    pairs.flat_map(|pair| [(pair[0], false), (pair[1], true)]).collect()
+}
+
+/// Every access of the program that the halves of a wave may do out of turn, in no order.
 fn accesses(seen: &Seen) -> Vec<Access> {
     let f = seen.f;
     let ways = Ways::of(seen);
     let mut lanes = Lanes::of(seen, &ways);
     let loops = seen.graph.loops(f);
+    let small = small_stores(f);
     let mut out = Vec::new();
     for touch in touches(seen) {
         let on = lanes.as_mut().map_or_else(|| vec![true; WAVE], |lanes| lanes.at(touch.by));
         let mut one = |v: V, more: u32| side(seen, &mut lanes, v, more);
         let (kind, from, sides) = match &touch.place {
-            Place::Shared { .. } => continue,
+            // `meet` looks after the shared memory of a group that is one wave
+            Place::Shared { .. } if seen.threads() as usize <= WAVE => continue,
+            &Place::Shared { at } => (Kind::Shared, at, vec![one(at, 0)]),
             &Place::Buffer { index, .. } => {
                 let (mut at, mut more) = (f.args(touch.by)[0], 0u32);
                 while f.op(at) == Op::Add64
@@ -140,7 +155,8 @@ fn accesses(seen: &Seen) -> Vec<Access> {
             Place::Image { image, at } => (Kind::Image, image.to_owned(), at.iter().map(|&at| one(at, 0)).collect()),
         };
         let turns = sides.iter().flat_map(|side| &side.still).any(|&(v, _)| loops.iter().any(|l| l.has(touch.home) && l.has(seen.early(v))));
-        out.push(Access { turns, by: touch.by, does: touch.does, read: seen.used(touch.by), kind, roots: roots(f, from), sides, wide: width(f, touch.by), on });
+        let (does, rest) = small.get(&touch.by).map_or((touch.does, false), |&rest| (Does::Write, rest));
+        out.push(Access { turns, by: touch.by, does, rest, read: seen.used(touch.by), kind, roots: roots(f, from), sides, wide: width(f, touch.by), on });
     }
     out
 }
@@ -149,10 +165,18 @@ impl Access {
     /// Two known descriptors count as different memory, though the title may put both on one buffer: a read view and a write view,
     /// or two write views.
     fn meets(&self, other: &Self) -> bool {
+        if self.kind == Kind::Shared || other.kind == Kind::Shared {
+            return self.kind == other.kind;
+        }
         match (&self.roots, &other.roots) {
             (Some(a), Some(b)) => !a.is_disjoint(b),
             _ => (self.kind == Kind::Image) == (other.kind == Kind::Image),
         }
+    }
+
+    /// Whether the places of both are known for every lane, but for a part they share.
+    fn told(&self, other: &Self) -> bool {
+        self.sides.iter().zip(&other.sides).all(|(a, b)| a.still == b.still && a.lanes.is_some() && b.lanes.is_some())
     }
 
     /// Whether a lane of one half may touch what a lane of the other half does.
@@ -191,7 +215,9 @@ impl Access {
             (Does::Atomic(a), Does::Atomic(b)) => a == b && !matches!(a, Atomic::Swap | Atomic::CmpSwap) && !self.read && !next.read,
             _ => false,
         };
-        if quiet || !self.meets(next) {
+        // two writes count only where they are known to reach one place, as in `meet`
+        let apart = self.kind == Kind::Shared && self.does == Does::Write && next.does == Does::Write && (self.rest || next.rest || !self.told(next));
+        if quiet || apart || !self.meets(next) {
             return false;
         }
         again && (self.turns || next.turns) || self.crosses(next)
@@ -313,6 +339,51 @@ impl Order {
         held.iter().any(|at| *clashes.entry((at, next)).or_insert_with(|| all[at / 2].holds(&all[next], at % 2 != 0)))
     }
 
+    /// The last block every lane goes to on the only way to `b`, if nothing but reads happens in between.
+    fn before(&self, f: &Func, dark: &[bool], b: usize) -> Option<At> {
+        let mut at = b;
+        loop {
+            let &[top] = &f.blocks[at].preds[..] else { return None };
+            at = top as usize;
+            if !dark[at] {
+                return Some(top);
+            }
+            let is_read = |step: &(usize, Step)| matches!(step.1, Step::Far(k) if self.all[k].does == Does::Read);
+            if !self.steps[at].iter().all(is_read) {
+                return None;
+            }
+        }
+    }
+
+    /// Reads of shared memory that open a block only some lanes go to, and that the other half could overwrite in there,
+    /// each with the last block every lane goes to. A wait can stand between the two if the read comes there.
+    /// Every lane reads there then, so the address has to be in range without the branch.
+    fn lifts(&self, seen: &Seen, dark: &[bool]) -> Vec<(V, At)> {
+        let (f, g) = (seen.f, &seen.graph);
+        let words = f.shared.unwrap_or(seen.opts.lds_bytes / 4) + 1;
+        let mut out = Vec::new();
+        for &b in g.order.iter().filter(|&&b| dark[b as usize]) {
+            let b = b as usize;
+            let Some(top) = self.before(f, dark, b) else { continue };
+            for (_, step) in &self.steps[b] {
+                let Step::Far(k) = *step else { break };
+                let own = &self.all[k];
+                if own.does != Does::Read {
+                    break;
+                }
+                if own.kind != Kind::Shared {
+                    continue;
+                }
+                let at = f.args(own.by)[0];
+                let is_known = f.insts[own.by.0 as usize].guard.is_none() && g.dominates(seen.early(at), top) && f.most(at, 12) < words;
+                if is_known && self.ahead[top as usize].iter().any(|&next| own.holds(&self.all[next], false)) {
+                    out.push((own.by, top));
+                }
+            }
+        }
+        out
+    }
+
     /// The blocks a wait may have to stand in.
     fn near(&self, dark: &[bool]) -> Vec<At> {
         let far = |b: usize| self.steps[b].iter().any(|step| matches!(step.1, Step::Far(_))) || !self.ahead[b].is_empty();
@@ -339,7 +410,7 @@ impl Order {
                         if self.clash(&held.fresh, next) {
                             plan.stops.insert((b, at));
                             held = Held::default();
-                        } else if self.clash(&held.met, next) {
+                        } else if self.all[next].kind != Kind::Shared && self.clash(&held.met, next) {
                             plan.deep.extend(held.last.iter());
                         }
                     }
@@ -357,7 +428,7 @@ impl Order {
                     plan.stops.insert((b, end));
                     return Held::default();
                 }
-                if self.clash(&held.met, next) {
+                if self.all[next].kind != Kind::Shared && self.clash(&held.met, next) {
                     plan.deep.extend(held.last.iter());
                 }
             }
@@ -413,11 +484,21 @@ pub(super) fn near(f: &Func, opts: &ShaderOptions, dark: &[bool]) -> Vec<At> {
     Order::of(&seen, dark).map_or_else(Vec::new, |order| order.near(dark))
 }
 
-/// Makes the halves of a wave wait for each other wherever one could overtake the other on a buffer or an image.
+/// Makes the halves of a wave wait for each other wherever one could overtake the other on a buffer, an image or the shared memory of a larger group.
 /// `dark` are the blocks only some lanes go to.
 pub(super) fn stand(f: &mut Func, opts: &ShaderOptions, dark: &[bool]) -> usize {
     if !split(f, opts) {
         return 0;
+    }
+    let lifts = {
+        let seen = Seen::of(f, opts);
+        let Some(order) = Order::of(&seen, dark) else { return 0 };
+        order.lifts(&seen, dark)
+    };
+    for (v, top) in lifts {
+        let from = std::mem::replace(&mut f.insts[v.0 as usize].home, top);
+        f.blocks[from as usize].body.retain(|&own| own != v);
+        f.blocks[top as usize].body.push(v);
     }
     let (plan, deep) = {
         let seen = Seen::of(f, opts);

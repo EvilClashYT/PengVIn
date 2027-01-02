@@ -70,7 +70,10 @@ impl Listeners {
             return -libc::EIO;
         };
         let raw = fd.into_raw_fd();
-        self.open.lock().unwrap_or_else(|e| e.into_inner()).push((raw, id));
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|&(fd, id)| identity(fd) == Some(id));
+        open.push((raw, id));
+        drop(open);
         if !out_port.is_null() {
             // SAFETY: the mod lends an aligned `u16` for the call.
             unsafe { out_port.write(bound) };

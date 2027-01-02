@@ -1,0 +1,1062 @@
+drm/nouveau/dp: VRR over DisplayPort on RTX 20 to 50
+
+The monitor has to support it, and the desktop has to turn it on. RTX 20 only offers it
+with nouveau.dp_vrr=1, as none has run it yet, and nouveau.dp_vrr=0 turns it off
+everywhere. Desktops need atomic commits for it, so before Linux
+7.4, a monitor with VRR turns them on when the driver loads, like one with HDR10 does.
+With nouveau.edp=1, the same goes for the built-in screen of a laptop (eDP), which
+nobody has tried yet.
+
+The monitor detection, link setup, supervisor call and RTX 50 head registers
+are from Kix's patch for GB20x. RTX 30 and 40, the switch in a core update of
+its own, the even repeats below the monitor's lowest rate, and turning VRR off
+on every screen while the mode of any of them changes, were passed on to us as
+patches too. Register use follows NVIDIA open-gpu-kernel-modules 570.144 (MIT).
+
+Added to that:
+- RTX 20. NVIDIA's driver uses the same functions and registers there as on
+  RTX 30 and 40 (nvEvoC5 and nvEvoC6 in nvkms-evo3.c).
+- No VRR through an HDMI adapter or in doublescan modes.
+- A monitor unplugged while VRR turns on could cause a division by zero, and so
+  could a lowest rate of 667 Hz or more, which the kernel never reads from one.
+- RM's block on the end of vblank is cleared before VRR goes off, as in
+  SetStallLockOneDisp().
+- No commit can turn VRR on right before another screen's mode changes.
+- With dp_vrr=0, no commit takes any lock it didn't take before.
+- If VRR can't be turned off, the driver doesn't try again at every mode change.
+- If the firmware refuses to get ready for the switch, VRR stays off. Before, that
+  went unnoticed.
+
+Modes that need two heads on RTX 20 to 40, such as 1440p at 360 Hz and 4K at 240 Hz, can
+use it as well (nouveau.dp_vrr_heads=1 turns only that off). Both heads then wait for the
+next picture together. The second one follows the first one's raster, so it gets that
+head's scan lock as its stall lock pin, and the mode is set with a longer lockout window
+for it. VRR is switched, and the longest wait set, for both in one update. That follows
+nvEvoEnableMergeModePreModeset(), EvoSetStallLockC3(), SetStallLockOneDisp() and
+SetTimeoutPerFrame().
+
+It also makes a monitor ignore the MSA timing with DSC, whatever dp_vrr says. With DSC on
+one head, both monitors of an RTX 3090 stayed black without that. On cards before RTX 40,
+a monitor that can't ignore it gets no DSC on one head, but fewer bits per color or a
+lower refresh rate. If one says it can and then doesn't, the mode counts as failed, and
+after a few attempts it goes on without DSC. RTX 4090s don't need this.
+
+VRR ran on three RTX 4090s, also with compression, HDR and a second monitor at a
+fixed rate, on two RTX 5080s, an RTX 5070 and an RTX 5070 Ti, and on an RTX 3090, there
+also with two heads. It has never run on an RTX 20, and with two heads not on an RTX 40.
+Goes on top of
+nouveau-dp-{edid,dsc,dual,link-status,hdr}.patch, with or without
+nouveau-dp-rtx50.patch.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 21a08ee97ca8..48d3ebfac74c 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -28,6 +28,8 @@
+ #include "wndw.h"
+ #include "handles.h"
+ 
++#include <engine/disp.h>
++
+ #include <linux/backlight.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/hdmi.h>
+@@ -2590,6 +2592,227 @@ nv50_disp_finish_mode(struct drm_connector_state *conns, struct drm_crtc_state *
+ 		nouveau_dp_link_failed(outp, &asyh->dsc);
+ }
+ 
++/* Once for each head, as SetStallLockOneDisp() does, even if two drive the same output. */
++static int
++nv50_head_arm_vrr(struct nv50_head *head, bool arm, u32 timeout_us)
++{
++	struct nvkm_disp *nvkm = nvxx_device(nouveau_drm(head->base.base.dev))->disp;
++	int ret = 0;
++
++	for (int i = 0; i < (head->vrr_arm.pair ? 2 : 1); i++) {
++		int err = r535_disp_arm_lwsv(nvkm, head->vrr_arm.id, arm, timeout_us,
++					     head->vrr_arm.vactive, head->vrr_arm.vfp);
++
++		ret = ret ?: err;
++	}
++
++	return ret;
++}
++
++/* Like SetStallLockOneDisp() in NVIDIA's nvkms-vrr.c: VRR is switched in a core
++ * update of its own, because GSP's lightweight supervisor allows no other change
++ * in it. Without it, GSP would run a full modeset.
++ */
++static void
++nv50_head_switch_vrr(struct nv50_head *head, u32 timeout_us)
++{
++	struct nouveau_drm *drm = nouveau_drm(head->base.base.dev);
++	struct nvkm_disp *nvkm = nvxx_device(drm)->disp;
++	struct nv50_head *pair = head->vrr_arm.pair;
++	struct nv50_core *core = head->disp->core;
++	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
++	int ret;
++
++	lockdep_assert_held(&head->disp->mutex);
++
++	ret = nv50_head_arm_vrr(head, true, timeout_us);
++	if (ret) {
++		NV_ERROR(drm, "%s: VRR supervisor arm failed: %d\n", head->base.base.name, ret);
++		if (timeout_us) {
++			/* It may have worked for one of them. */
++			if (pair)
++				nv50_head_arm_vrr(head, false, timeout_us);
++			return;
++		}
++	}
++
++	/* RM may be holding back the end of vblank, and the update with it. */
++	if (!timeout_us) {
++		ret = r535_disp_clear_elv_block(nvkm, head->vrr_arm.id);
++		if (!ret && pair)
++			ret = r535_disp_clear_elv_block(nvkm, head->vrr_arm.id);
++		if (ret)
++			NV_ERROR(drm, "%s: VRR block not cleared: %d\n", head->base.base.name, ret);
++	}
++
++	ret = head->func->vrr(head, pair, timeout_us);
++	if (!ret) {
++		core->func->ntfy_init(head->disp->sync, NV50_DISP_CORE_NTFY);
++		core->func->update(core, interlock, true);
++		if (core->func->ntfy_wait_done(head->disp->sync, NV50_DISP_CORE_NTFY,
++					       core->chan.base.device))
++			NV_ERROR(drm, "core notifier timeout\n");
++	}
++	/* If it can't be turned off, the core channel is stuck. Don't try again each time. */
++	if (!ret || !timeout_us)
++		WRITE_ONCE(head->vrr_us, timeout_us);
++
++	NV_INFO(drm, "%s: VRR %s, timeout %uus (%d)%s\n", head->base.base.name,
++		timeout_us ? "on" : "off", timeout_us, ret, pair ? ", two heads" : "");
++
++	ret = nv50_head_arm_vrr(head, false, timeout_us);
++	if (ret)
++		NV_ERROR(drm, "%s: VRR supervisor disarm failed: %d\n", head->base.base.name, ret);
++}
++
++static void
++nv50_head_start_vrr(struct nv50_head *head, struct nv50_head_atom *asyh, u32 timeout_us)
++{
++	const struct nv50_head_mode *m = &asyh->mode;
++
++	/* Turning it off must not depend on a commit that knows this head. */
++	head->vrr_arm.id = nouveau_encoder(nv50_head_atom_get_encoder(asyh))->outp.id;
++	head->vrr_arm.vactive = m->v.blanks - m->v.blanke;
++	head->vrr_arm.vfp = m->v.active - m->v.blanks;
++	head->vrr_arm.pair = nv50_head_dual(asyh) ? nv50_head_partner(head) : NULL;
++
++	head->vrr_pace.flip = 0;
++	head->vrr_pace.avg_us = 0;
++	head->vrr_pace.min_us = div_u64(mul_u32_u32(m->h.active, m->v.active) * 1000, m->clock);
++	head->vrr_pace.now_us = timeout_us;
++
++	nv50_head_switch_vrr(head, timeout_us);
++}
++
++/* For a modeset, with the disp mutex held. nv50_disp_atomic_check_vrr() adds the heads
++ * with VRR to the commit, but another one may have turned it on since. That one then
++ * stays at a fixed rate until its next modeset.
++ */
++static void
++nv50_disp_stop_vrr(struct nv50_disp *disp, struct drm_device *dev)
++{
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, dev) {
++		if (nv50_head(crtc)->vrr_us)
++			nv50_head_switch_vrr(nv50_head(crtc), 0);
++	}
++}
++
++/* The longest frame the sink of this head accepts in us, 0 = fixed refresh only. */
++u32
++nv50_head_vrr_us(struct nv50_head_atom *asyh)
++{
++	const struct drm_display_mode *mode = &asyh->state.adjusted_mode;
++	struct drm_encoder *encoder = nv50_head_atom_get_encoder(asyh);
++	struct nouveau_encoder *outp;
++	u32 min_hz;
++
++	if (!nv50_head(asyh->state.crtc)->func->vrr ||
++	    !encoder || encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
++		return 0;
++
++	if (nv50_head_dual(asyh) && nouveau_dp_vrr_heads < 2)
++		return 0;
++
++	outp = nouveau_encoder(encoder);
++	if (outp->dcb->type != DCB_OUTPUT_DP)
++		return 0;
++
++	/* Unplugging the monitor makes it 0 at any time. */
++	min_hz = READ_ONCE(outp->dp.vrr_min_hz);
++	if (!min_hz || !outp->dp.msa_ignored ||
++	    (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)))
++		return 0;
++
++	/* Same 110% rule as nvAdjustHwModeTimingsForVrrEvo(). */
++	if (drm_mode_vrefresh(mode) * 10 < min_hz * 11)
++		return 0;
++
++	return 1000000 / min_hz;
++}
++
++/* Every head runs at a fixed refresh rate during a modeset, also of another head. */
++static void
++nv50_disp_atomic_vrr(struct drm_atomic_commit *state, bool on)
++{
++	struct nv50_disp *disp = nv50_disp(state->dev);
++	struct drm_crtc_state *old, *new;
++	struct drm_crtc *crtc;
++	bool modeset = false;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, new, i)
++		modeset |= drm_atomic_crtc_needs_modeset(new);
++
++	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
++		struct nv50_head *head = nv50_head(crtc);
++		u32 us = 0;
++
++		if (on) {
++			if (new->active && new->vrr_enabled && (modeset || !old->vrr_enabled))
++				us = nv50_head_vrr_us(nv50_head_atom(new));
++			/* Two heads only stay together if they were set up for it. */
++			if (nv50_head_dual(nv50_head_atom(new)) && !(head->merged && head->pair_vrr))
++				us = 0;
++			if (!us)
++				continue;
++		} else if (!READ_ONCE(head->vrr_us) || (new->vrr_enabled && !modeset)) {
++			continue;
++		}
++
++		mutex_lock(&disp->mutex);
++		if (on)
++			nv50_head_start_vrr(head, nv50_head_atom(new), us);
++		else if (head->vrr_us)
++			nv50_head_switch_vrr(head, 0);
++		mutex_unlock(&disp->mutex);
++	}
++}
++
++/* Below the sink's lowest refresh rate each picture is shown more than once.
++ * Repeating it only when the sink can't wait any longer leaves one long and one
++ * short refresh per picture, so repeat it after an even part of the time between
++ * the last flips.
++ */
++static void
++nv50_head_pace_vrr(struct nv50_head *head)
++{
++	/* How much later than expected the next flip may be before it has to wait
++	 * for another repeat.
++	 */
++	const u32 late_us = 1500;
++	const u32 min = head->vrr_pace.min_us, max = READ_ONCE(head->vrr_us);
++	const ktime_t now = ktime_get();
++	const ktime_t last = head->vrr_pace.flip;
++	u32 avg = head->vrr_pace.avg_us, us, next = max;
++
++	head->vrr_pace.flip = now;
++	if (!last || max <= late_us || max < 2 * min)
++		return;
++
++	us = min_t(s64, ktime_us_delta(now, last), USEC_PER_SEC);
++	if (!avg || abs_diff(us, avg) > avg / 4)
++		avg = us;
++	else
++		avg = (3 * avg + us) / 4;
++	head->vrr_pace.avg_us = avg;
++
++	if (avg >= max && avg < 4 * max) {
++		const u32 nr = DIV_ROUND_UP(avg, max - late_us);
++
++		next = clamp(min(avg / nr + late_us, (avg - min) / (nr - 1)), min, max);
++	}
++
++	if (abs_diff(next, head->vrr_pace.now_us) < 500 || !mutex_trylock(&head->disp->mutex))
++		return;
++
++	/* A modeset of another head may have turned it off. */
++	if (head->vrr_us && !head->func->vrr_pace(head, head->vrr_arm.pair, next))
++		head->vrr_pace.now_us = next;
++	mutex_unlock(&head->disp->mutex);
++}
++
+ static void
+ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+@@ -2616,6 +2839,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	drm_dp_mst_atomic_wait_for_dependencies(state);
+ 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
+ 	drm_atomic_helper_calc_timestamping_constants(state);
++	nv50_disp_atomic_vrr(state, false);
+ 
+ 	if (atom->lock_core)
+ 		mutex_lock(&disp->mutex);
+@@ -2625,6 +2849,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	/* Without the lock, there's nothing to change in the core channel. */
+ 	modeset &= atom->lock_core;
+ 	if (modeset) {
++		nv50_disp_stop_vrr(disp, dev);
+ 		nv50_disp_update_displays(disp, state);
+ 		/* With one head for each picture, RM never needed to know. */
+ 		pairs = nv50_disp_update_pairs(disp, state);
+@@ -2828,6 +3053,12 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	if (atom->lock_core)
+ 		mutex_unlock(&disp->mutex);
+ 
++	nv50_disp_atomic_vrr(state, true);
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++		if (READ_ONCE(nv50_head(crtc)->vrr_us) && drm_atomic_get_new_plane_state(state, crtc->primary))
++			nv50_head_pace_vrr(nv50_head(crtc));
++	}
++
+ 	list_for_each_entry_safe(outp, outt, &atom->outp, head) {
+ 		list_del(&outp->head);
+ 		kfree(outp);
+@@ -3046,6 +3277,40 @@ nv50_disp_outp_atomic_check_set(struct nv50_atom *atom,
+ 	return 0;
+ }
+ 
++/* VRR goes off on every head for a modeset, see nv50_disp_atomic_vrr(). */
++static int
++nv50_disp_atomic_check_vrr(struct drm_atomic_commit *state)
++{
++	struct drm_device *dev = state->dev;
++	struct drm_crtc_state *new_crtc_state;
++	bool modeset = false;
++	struct drm_crtc *crtc;
++	int ret, i;
++
++	if (!nouveau_dp_vrr(dev))
++		return 0;
++
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
++		modeset |= drm_atomic_crtc_needs_modeset(new_crtc_state);
++	if (!modeset)
++		return 0;
++
++	drm_for_each_crtc(crtc, dev) {
++		ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
++		if (ret)
++			return ret;
++
++		/* A commit that turns VRR off may still be waiting to run. */
++		if (crtc->state->vrr_enabled || READ_ONCE(nv50_head(crtc)->vrr_us)) {
++			new_crtc_state = drm_atomic_get_crtc_state(state, crtc);
++			if (IS_ERR(new_crtc_state))
++				return PTR_ERR(new_crtc_state);
++		}
++	}
++
++	return 0;
++}
++
+ static int
+ nv50_disp_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ {
+@@ -3105,6 +3370,10 @@ nv50_disp_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = nv50_disp_atomic_check_vrr(state);
++	if (ret)
++		return ret;
++
+ 	nv50_crc_atomic_check_outp(atom);
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 8c0a2aba61cc..6a7b194a4b3b 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -243,6 +243,7 @@ nv50_head_flush_clr(struct nv50_head *head,
+ 
+ 		if (drm_atomic_crtc_needs_modeset(&asyh->state)) {
+ 			head->merged = false;
++			head->pair_vrr = pair->pair_vrr = false;
+ 			head->func->lock(head, false, false);
+ 			pair->func->lock(pair, false, false);
+ 			head->func->bounds(head, asyh, 0);
+@@ -289,6 +290,8 @@ nv50_head_flush_set_dual(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 
+ 		head->func->bounds(head, asyh, pixels);
+ 		pair->func->bounds(pair, asyh, pixels);
++		/* before lock(), VRR stays off until the next mode without this */
++		head->pair_vrr = pair->pair_vrr = nv50_head_vrr_us(asyh);
+ 		head->func->lock(head, true, false);
+ 		pair->func->lock(pair, true, false);
+ 	}
+@@ -351,6 +354,7 @@ nv50_head_merge(struct nv50_head *head)
+ 	if (core->func->ntfy_wait_done(head->disp->sync, NV50_DISP_CORE_NTFY,
+ 				       core->chan.base.device)) {
+ 		NV_ERROR(drm, "%s: merge timed out\n", head->base.base.name);
++		head->pair_vrr = pair->pair_vrr = false;
+ 		return false;
+ 	}
+ 	return true;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.h b/drivers/gpu/drm/nouveau/dispnv50/head.h
+index be66a0a7347f..76f8d9d47728 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.h
+@@ -13,6 +13,7 @@
+ 
+ struct nv50_head {
+ 	bool merged; /* sends one picture together with its partner */
++	bool pair_vrr; /* set up with its partner so that both can use VRR */
+ 	const struct nv50_head_func *func;
+ 	struct nv50_disp *disp;
+ 
+@@ -20,9 +21,25 @@ struct nv50_head {
+ 	struct nv50_crc crc;
+ 	struct nv50_lut olut;
+ 	struct nv50_msto *msto;
++
++	/* Longest frame while VRR is on, 0 = off. Changes under the disp mutex. */
++	u32 vrr_us;
++	struct {
++		u32 id;
++		u32 vactive;
++		u32 vfp;
++		struct nv50_head *pair; /* the second head of the mode, if it has two */
++	} vrr_arm;
++	struct {
++		ktime_t flip;
++		u32 avg_us;
++		u32 min_us;
++		u32 now_us;
++	} vrr_pace;
+ };
+ 
+ struct nv50_head *nv50_head_partner(struct nv50_head *);
++u32 nv50_head_vrr_us(struct nv50_head_atom *);
+ bool nv50_head_merge(struct nv50_head *);
+ int nv50_head_dual_check(struct drm_atomic_commit *);
+ int nv50_head_dual_wait(struct drm_atomic_commit *);
+@@ -54,6 +71,8 @@ struct nv50_head_func {
+ 	int (*ovly)(struct nv50_head *, struct nv50_head_atom *);
+ 	int (*dither)(struct nv50_head *, struct nv50_head_atom *);
+ 	int (*procamp)(struct nv50_head *, struct nv50_head_atom *);
++	int (*vrr)(struct nv50_head *, struct nv50_head *pair, u32 timeout_us);
++	int (*vrr_pace)(struct nv50_head *, struct nv50_head *pair, u32 timeout_us);
+ 	int (*or)(struct nv50_head *, struct nv50_head_atom *);
+ 	void (*static_wndw_map)(struct nv50_head *, struct nv50_head_atom *);
+ 	int (*display_id)(struct nv50_head *, u32 display_id);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+index b41a18ce998f..213041762532 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+@@ -104,7 +104,9 @@ headc57d_lock(struct nv50_head *head, bool dual, bool merge)
+ 			control = NVDEF(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCK_MODE, RASTER_LOCK) |
+ 				  NVVAL(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCK_PIN,
+ 					NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK(i - 1)) |
+-				  NVVAL(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCKOUT_WINDOW, 2);
++				  /* as in nvEvoEnableMergeModePreModeset() */
++				  NVVAL(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCKOUT_WINDOW,
++					head->pair_vrr ? 4 : 2);
+ 		}
+ 
+ 		if (!merge)
+@@ -408,6 +410,91 @@ headc57d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+ 
++static void
++headc57d_push_rate(struct nvif_push *push, int i, u32 timeout_us)
++{
++	PUSH_MTHD(push, NVC57D, HEAD_SET_DISPLAY_RATE(i),
++		  NVDEF(NVC57D, HEAD_SET_DISPLAY_RATE, RUN_MODE, ONE_SHOT) |
++		  NVVAL(NVC57D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH_INTERVAL, timeout_us) |
++		  NVDEF(NVC57D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH, ENABLE));
++}
++
++/* EvoSetStallLockC3() + EvoSetDisplayRateC3(), see headca7d_vrr(). The second head of a
++ * pair waits for the first one's raster, see nvEvoEnableMergeModePreModeset().
++ */
++static int
++headc57d_set_vrr(struct nv50_head *head, struct nv50_head *pair, u32 timeout_us)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, pair ? 8 : 4);
++	if (ret)
++		return ret;
++
++	if (timeout_us) {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_STALL_LOCK(i),
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, ENABLE, TRUE) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, MODE, ONE_SHOT) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, LOCK_PIN, LOCK_PIN_NONE) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, LINE_LOCK));
++
++		headc57d_push_rate(push, i, timeout_us);
++	} else {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_STALL_LOCK(i),
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, ENABLE, FALSE) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, LINE_LOCK));
++
++		PUSH_MTHD(push, NVC57D, HEAD_SET_DISPLAY_RATE(i),
++			  NVDEF(NVC57D, HEAD_SET_DISPLAY_RATE, RUN_MODE, CONTINUOUS));
++	}
++
++	if (pair && timeout_us) {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_STALL_LOCK(pair->base.index),
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, ENABLE, TRUE) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, MODE, ONE_SHOT) |
++			  NVVAL(NVC57D, HEAD_SET_STALL_LOCK, LOCK_PIN,
++				NVC57D_HEAD_SET_STALL_LOCK_LOCK_PIN_INTERNAL_SCAN_LOCK(i)) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, CRASH_LOCK));
++
++		headc57d_push_rate(push, pair->base.index, timeout_us);
++	} else if (pair) {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_STALL_LOCK(pair->base.index),
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, ENABLE, FALSE) |
++			  NVDEF(NVC57D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, CRASH_LOCK));
++
++		PUSH_MTHD(push, NVC57D, HEAD_SET_DISPLAY_RATE(pair->base.index),
++			  NVDEF(NVC57D, HEAD_SET_DISPLAY_RATE, RUN_MODE, CONTINUOUS));
++	}
++
++	return 0;
++}
++
++/* See headca7d_vrr_pace(). */
++static int
++headc57d_vrr_pace(struct nv50_head *head, struct nv50_head *pair, u32 timeout_us)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	int ret;
++
++	ret = PUSH_WAIT(push, pair ? 9 : 7);
++	if (ret)
++		return ret;
++
++	headc57d_push_rate(push, head->base.index, timeout_us);
++	if (pair)
++		headc57d_push_rate(push, pair->base.index, timeout_us);
++
++	PUSH_MTHD(push, NVC57D, SET_INTERLOCK_FLAGS, 0,
++				SET_WINDOW_INTERLOCK_FLAGS, 0);
++	PUSH_MTHD(push, NVC57D, UPDATE,
++		  NVDEF(NVC57D, UPDATE, SPECIAL_HANDLING, NONE) |
++		  NVDEF(NVC57D, UPDATE, INHIBIT_INTERRUPTS, FALSE));
++
++	return PUSH_KICK(push);
++}
++
+ const struct nv50_head_func
+ headc57d = {
+ 	.view = headc37d_view,
+@@ -424,6 +511,8 @@ headc57d = {
+ 	.curs_clr = headc37d_curs_clr,
+ 	.dither = headc37d_dither,
+ 	.procamp = headc57d_procamp,
++	.vrr = headc57d_set_vrr,
++	.vrr_pace = headc57d_vrr_pace,
+ 	.or = headc57d_or,
+ 	/* TODO: flexible window mappings */
+ 	.static_wndw_map = headc37d_static_wndw_map,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index 928f78aaf351..ee0a6dc15a63 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -314,6 +314,71 @@ headca7d_view(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+ 
++/* EvoSetStallLockC9() + EvoSetDisplayRateC9(): in one-shot mode the head holds
++ * vblank until the next flip, or until the timeout repeats the old frame.
++ */
++static int
++headca7d_vrr(struct nv50_head *head, struct nv50_head *pair, u32 timeout_us)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, 4);
++	if (ret)
++		return ret;
++
++	if (timeout_us) {
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_STALL_LOCK(i),
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, ENABLE, TRUE) |
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, MODE, ONE_SHOT) |
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, LOCK_PIN, LOCK_PIN_NONE) |
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, LINE_LOCK));
++
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_DISPLAY_RATE(i),
++			  NVDEF(NVCA7D, HEAD_SET_DISPLAY_RATE, RUN_MODE, ONE_SHOT) |
++			  NVVAL(NVCA7D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH_INTERVAL, timeout_us) |
++			  NVDEF(NVCA7D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH, ENABLE));
++	} else {
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_STALL_LOCK(i),
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, ENABLE, FALSE) |
++			  NVDEF(NVCA7D, HEAD_SET_STALL_LOCK, UNSTALL_MODE, LINE_LOCK));
++
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_DISPLAY_RATE(i),
++			  NVDEF(NVCA7D, HEAD_SET_DISPLAY_RATE, RUN_MODE, CONTINUOUS));
++	}
++
++	return 0;
++}
++
++/* SetTimeoutPerFrame(): the update leaves RELEASE_ELV out, otherwise it would
++ * start a new frame itself.
++ */
++static int
++headca7d_vrr_pace(struct nv50_head *head, struct nv50_head *pair, u32 timeout_us)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, 7);
++	if (ret)
++		return ret;
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_DISPLAY_RATE(i),
++		  NVDEF(NVCA7D, HEAD_SET_DISPLAY_RATE, RUN_MODE, ONE_SHOT) |
++		  NVVAL(NVCA7D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH_INTERVAL, timeout_us) |
++		  NVDEF(NVCA7D, HEAD_SET_DISPLAY_RATE, MIN_REFRESH, ENABLE));
++
++	PUSH_MTHD(push, NVCA7D, SET_INTERLOCK_FLAGS, 0,
++				SET_WINDOW_INTERLOCK_FLAGS, 0);
++	PUSH_MTHD(push, NVCA7D, UPDATE,
++		  NVDEF(NVCA7D, UPDATE, SPECIAL_HANDLING, NONE) |
++		  NVDEF(NVCA7D, UPDATE, INHIBIT_INTERRUPTS, FALSE));
++
++	return PUSH_KICK(push);
++}
++
+ const struct nv50_head_func
+ headca7d = {
+ 	.view = headca7d_view,
+@@ -330,6 +395,8 @@ headca7d = {
+ 	.curs_clr = headca7d_curs_clr,
+ 	.dither = headca7d_dither,
+ 	.procamp = headca7d_procamp,
++	.vrr = headca7d_vrr,
++	.vrr_pace = headca7d_vrr_pace,
+ 	.or = headca7d_or,
+ 	.static_wndw_map = headc37d_static_wndw_map,
+ 	.display_id = headca7d_display_id,
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+index 098c60cd75c8..e195b053b824 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+@@ -146,6 +146,34 @@
+ #define NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS_UPSCALING_ALLOWED_FALSE           (0x00000000)
+ #define NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS_UPSCALING_ALLOWED_TRUE            (0x00000001)
+ 
++#define NVC57D_UPDATE                                                           (0x00000200)
++#define NVC57D_UPDATE_SPECIAL_HANDLING                                          21:20
++#define NVC57D_UPDATE_SPECIAL_HANDLING_NONE                                     (0x00000000)
++#define NVC57D_UPDATE_INHIBIT_INTERRUPTS                                        24:24
++#define NVC57D_UPDATE_INHIBIT_INTERRUPTS_FALSE                                  (0x00000000)
++#define NVC57D_SET_INTERLOCK_FLAGS                                              (0x00000218)
++#define NVC57D_SET_WINDOW_INTERLOCK_FLAGS                                       (0x0000021C)
++#define NVC57D_HEAD_SET_STALL_LOCK(a)                                           (0x00002034 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_STALL_LOCK_ENABLE                                       0:0
++#define NVC57D_HEAD_SET_STALL_LOCK_ENABLE_FALSE                                 (0x00000000)
++#define NVC57D_HEAD_SET_STALL_LOCK_ENABLE_TRUE                                  (0x00000001)
++#define NVC57D_HEAD_SET_STALL_LOCK_MODE                                         2:2
++#define NVC57D_HEAD_SET_STALL_LOCK_MODE_CONTINUOUS                              (0x00000000)
++#define NVC57D_HEAD_SET_STALL_LOCK_MODE_ONE_SHOT                                (0x00000001)
++#define NVC57D_HEAD_SET_STALL_LOCK_LOCK_PIN                                     8:4
++#define NVC57D_HEAD_SET_STALL_LOCK_LOCK_PIN_LOCK_PIN_NONE                       (0x00000000)
++#define NVC57D_HEAD_SET_STALL_LOCK_LOCK_PIN_INTERNAL_SCAN_LOCK(i)               (0x00000018 +(i))
++#define NVC57D_HEAD_SET_STALL_LOCK_UNSTALL_MODE                                 12:12
++#define NVC57D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_CRASH_LOCK                      (0x00000000)
++#define NVC57D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_LINE_LOCK                       (0x00000001)
++#define NVC57D_HEAD_SET_DISPLAY_RATE(a)                                         (0x000021A8 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_DISPLAY_RATE_RUN_MODE                                   0:0
++#define NVC57D_HEAD_SET_DISPLAY_RATE_RUN_MODE_CONTINUOUS                        (0x00000000)
++#define NVC57D_HEAD_SET_DISPLAY_RATE_RUN_MODE_ONE_SHOT                          (0x00000001)
++#define NVC57D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_INTERVAL                       25:4
++#define NVC57D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH                                2:2
++#define NVC57D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_DISABLE                        (0x00000000)
++#define NVC57D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_ENABLE                         (0x00000001)
+ #define NVC57D_HEAD_SET_PROCAMP(a)                                              (0x00002000 + (a)*0x00000400)
+ #define NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE                                     1:0
+ #define NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_RGB                                 (0x00000000)
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+index a04571dafa76..99597360e800 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -495,6 +495,26 @@
+ #define NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_EXT_PACKET_WIN_WIN30            (0x0000001E)
+ #define NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_EXT_PACKET_WIN_WIN31            (0x0000001F)
+ #define NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_EXT_PACKET_WIN_NONE             (0x0000003F)
++#define NVCA7D_HEAD_SET_STALL_LOCK(a)                                           (0x00002034 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_STALL_LOCK_ENABLE                                       0:0
++#define NVCA7D_HEAD_SET_STALL_LOCK_ENABLE_FALSE                                 (0x00000000)
++#define NVCA7D_HEAD_SET_STALL_LOCK_ENABLE_TRUE                                  (0x00000001)
++#define NVCA7D_HEAD_SET_STALL_LOCK_MODE                                         2:2
++#define NVCA7D_HEAD_SET_STALL_LOCK_MODE_CONTINUOUS                              (0x00000000)
++#define NVCA7D_HEAD_SET_STALL_LOCK_MODE_ONE_SHOT                                (0x00000001)
++#define NVCA7D_HEAD_SET_STALL_LOCK_LOCK_PIN                                     8:4
++#define NVCA7D_HEAD_SET_STALL_LOCK_LOCK_PIN_LOCK_PIN_NONE                       (0x00000000)
++#define NVCA7D_HEAD_SET_STALL_LOCK_UNSTALL_MODE                                 12:12
++#define NVCA7D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_CRASH_LOCK                      (0x00000000)
++#define NVCA7D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_LINE_LOCK                       (0x00000001)
++#define NVCA7D_HEAD_SET_DISPLAY_RATE(a)                                         (0x000021A8 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_RUN_MODE                                   1:0
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_RUN_MODE_CONTINUOUS                        (0x00000000)
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_RUN_MODE_ONE_SHOT                          (0x00000001)
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_INTERVAL                       25:4
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH                                2:2
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_DISABLE                        (0x00000000)
++#define NVCA7D_HEAD_SET_DISPLAY_RATE_MIN_REFRESH_ENABLE                         (0x00000001)
+ #define NVCA7D_HEAD_SET_CONTROL(a)                                              (0x00002008 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_CONTROL_STRUCTURE                                       1:0
+ #define NVCA7D_HEAD_SET_CONTROL_STRUCTURE_PROGRESSIVE                           (0x00000000)
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h b/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
+index 01145db32c53..f59219b0475c 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
+@@ -88,4 +88,7 @@ int gv100_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct
+ int tu102_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
+ int ga102_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
+ int gb202_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
++
++int r535_disp_arm_lwsv(struct nvkm_disp *, u32 id, bool arm, bool vrr, u32 vactive, u32 vfp);
++int r535_disp_clear_elv_block(struct nvkm_disp *, u32 id);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index a1f0b76a90f9..179ff92b5d34 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -282,6 +282,34 @@ nouveau_conn_reset(struct drm_connector *connector)
+ 	}
+ }
+ 
++static void
++nouveau_connector_update_vrr(struct nouveau_connector *nv_connector,
++			     enum drm_connector_status status)
++{
++	struct drm_connector *connector = &nv_connector->base;
++	const struct drm_monitor_range_info *range = &connector->display_info.monitor_range;
++	struct nouveau_encoder *outp = find_encoder(connector, DCB_OUTPUT_DP);
++	u32 min = 0;
++
++	if (!outp)
++		return;
++
++	/* A passive adapter makes it HDMI, and dpcd is from the monitor before. An active
++	 * one can say that it ignores the timing, whatever the monitor behind it does.
++	 */
++	if (status == connector_status_connected && nv_connector->detected_encoder == outp &&
++	    !drm_dp_is_branch(outp->dp.dpcd) &&
++	    (outp->dp.dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED) &&
++	    range->min_vfreq && range->max_vfreq > range->min_vfreq + 10)
++		min = range->min_vfreq;
++
++	if (outp->dp.vrr_min_hz != min)
++		NV_INFO(nouveau_drm(connector->dev), "%s: VRR range %u-%u Hz\n",
++			connector->name, min, min ? range->max_vfreq : 0);
++	WRITE_ONCE(outp->dp.vrr_min_hz, min);
++	drm_connector_set_vrr_capable_property(connector, min != 0);
++}
++
+ void
+ nouveau_conn_attach_properties(struct drm_connector *connector)
+ {
+@@ -315,6 +343,9 @@ nouveau_conn_attach_properties(struct drm_connector *connector)
+ 					   disp->underscan_vborder_property, 0);
+ 	}
+ 
++	if (nouveau_dp_vrr(dev) && nouveau_connector_dp_extras(connector))
++		drm_connector_attach_vrr_capable_property(connector);
++
+ 	/* Add hue and saturation options. */
+ 	if (disp->vibrant_hue_property)
+ 		drm_object_attach_property(&connector->base,
+@@ -681,6 +712,9 @@ detect_analog:
+ 	pm_runtime_mark_last_busy(dev->dev);
+ 	pm_runtime_put_autosuspend(dev->dev);
+ 
++	if (connector->vrr_capable_property && nouveau_connector_dp_extras(connector))
++		nouveau_connector_update_vrr(nv_connector, conn_status);
++
+ 	return conn_status;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index 17247cfa2a64..0e7498de2eee 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -33,7 +33,9 @@
+ #include "nouveau_crtc.h"
+ #include "nouveau_dp_dsc.h"
+ 
++#include <nvif/class.h>
+ #include <nvif/if0011.h>
++#include <subdev/gsp.h>
+ 
+ MODULE_PARM_DESC(mst, "Enable DisplayPort multi-stream (default: enabled)");
+ static int nouveau_mst = 1;
+@@ -51,6 +53,67 @@ MODULE_PARM_DESC(dsc_heads, "Heads a DisplayPort DSC mode may use (1: one, 2: tw
+ int nouveau_dsc_heads = 2;
+ module_param_named(dsc_heads, nouveau_dsc_heads, int, 0400);
+ 
++static int dp_vrr = -1;
++module_param(dp_vrr, bint, 0400);
++MODULE_PARM_DESC(dp_vrr, "DisplayPort VRR on RTX 20 and newer (default: only on RTX 30 and newer, as no RTX 20 has tested it)");
++
++MODULE_PARM_DESC(dp_vrr_heads, "Heads a DisplayPort VRR mode may use on RTX 20 to 40 (1: one, 2: two as well (default))");
++int nouveau_dp_vrr_heads = 2;
++module_param_named(dp_vrr_heads, nouveau_dp_vrr_heads, int, 0400);
++
++/* Switching a head without a full modeset is up to GSP. */
++bool
++nouveau_dp_vrr(struct drm_device *dev)
++{
++	const s32 first = dp_vrr < 0 ? GA102_DISP : TU102_DISP;
++
++	return dp_vrr && nouveau_display(dev)->disp.object.oclass >= first &&
++	       nvkm_gsp_rm(nvxx_device(nouveau_drm(dev))->gsp);
++}
++
++static bool
++nouveau_dp_can_ignore_msa(struct nouveau_encoder *outp)
++{
++	return outp->dp.dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED;
++}
++
++/* DSC on one head left both monitors of an RTX 3090 black until they ignored the MSA timing.
++ * An RTX 4090 doesn't need that, and neither do two heads, see nv50_sor_dp_msa().
++ */
++static bool
++nouveau_dp_one_head_needs_msa(struct nouveau_encoder *outp)
++{
++	return nouveau_display(outp->base.base.dev)->disp.object.oclass < AD102_DISP;
++}
++
++/* The sink must ignore the MSA timing before vblank may be stretched, and for
++ * nouveau_dp_one_head_needs_msa(). Set it after every link training: some sinks drop the
++ * bit on power changes.
++ */
++static void
++nouveau_dp_ignore_msa(struct nouveau_encoder *outp)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	u8 val, chk = 0;
++
++	if (outp->dp.lt.mst || (!READ_ONCE(outp->dp.vrr_min_hz) &&
++				!(outp->dp.lt.dsc && nouveau_dp_can_ignore_msa(outp))))
++		return;
++
++	if (drm_dp_dpcd_readb(aux, DP_DOWNSPREAD_CTRL, &val) != 1 ||
++	    drm_dp_dpcd_writeb(aux, DP_DOWNSPREAD_CTRL, val | DP_MSA_TIMING_PAR_IGNORE_EN) != 1 ||
++	    drm_dp_dpcd_readb(aux, DP_DOWNSPREAD_CTRL, &chk) != 1 ||
++	    !(chk & DP_MSA_TIMING_PAR_IGNORE_EN)) {
++		NV_ERROR(drm, "%s: sink refused to ignore MSA timing\n", outp->conn->base.name);
++		return;
++	}
++
++	outp->dp.msa_ignored = true;
++	NV_INFO(drm, "%s: sink ignores MSA timing (%02x -> %02x)\n",
++		outp->conn->base.name, val, chk);
++}
++
+ static bool
+ nouveau_dp_has_sink_count(struct drm_connector *connector,
+ 			  struct nouveau_encoder *outp)
+@@ -162,6 +225,10 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 			    DRM_MODE_FLAG_3D_MASK)))
+ 		return false;
+ 
++	if (mode->clock <= link.head_clock_max && nouveau_dp_one_head_needs_msa(outp) &&
++	    !nouveau_dp_can_ignore_msa(outp))
++		return false;
++
+ 	if (outp->caps.dsc_dual && mode->clock > link.head_clock_max) {
+ 		/* each head gets half of every horizontal timing */
+ 		if (outp->dp.dsc.limit != NOUVEAU_DSC_LIMIT_NONE ||
+@@ -534,6 +601,8 @@ nouveau_dp_train_link(struct nouveau_encoder *outp, bool retrain)
+ 	bool post_lt = false;
+ 	int ret, retries = 0;
+ 
++	outp->dp.msa_ignored = false;
++
+ 	if ( (outp->dp.dpcd[DP_MAX_LANE_COUNT] & 0x20) &&
+ 	    !(outp->dp.dpcd[DP_MAX_DOWNSPREAD] & DP_TPS4_SUPPORTED))
+ 	    post_lt = true;
+@@ -611,6 +680,8 @@ retry:
+ 
+ 	if (ret == 0)
+ 		ret = nouveau_dp_train_dsc(outp);
++	if (ret == 0)
++		nouveau_dp_ignore_msa(outp);
+ 
+ 	return ret == 0;
+ }
+@@ -664,6 +735,9 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc,
+ 		NV_ERROR(drm, "%s: link training for DSC failed\n", outp->conn->base.name);
+ 	ret = false;
+ done:
++	/* The screen would stay black. If it keeps failing, there's no more DSC. */
++	if (dsc && dsc->heads == 1 && !outp->dp.msa_ignored && nouveau_dp_one_head_needs_msa(outp))
++		ret = false;
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c b/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c
+index 26931ec523b7..9c7d7e94df92 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c
+@@ -152,7 +152,7 @@ nouveau_dp_hdr_stop(struct nouveau_encoder *outp, int head)
+ 
+ /* What detection does later, but nobody has asked for that yet. */
+ static bool
+-nouveau_dp_monitor_needs_atomic(struct nouveau_connector *nv_connector)
++nouveau_dp_monitor_needs_atomic(struct nouveau_connector *nv_connector, const u8 *dpcd)
+ {
+ 	struct drm_connector *connector = &nv_connector->base;
+ 	const struct drm_display_info *info = &connector->display_info;
+@@ -161,13 +161,22 @@ nouveau_dp_monitor_needs_atomic(struct nouveau_connector *nv_connector)
+ 
+ 	edid = drm_edid_read_ddc(connector, &nv_connector->aux.ddc);
+ 	drm_edid_connector_update(connector, edid);
+-	needs = info->hdr_sink_metadata.hdmi_type1.eotf & BIT(HDMI_EOTF_SMPTE_ST2084);
++	/* HDR10 on a laptop's own screen is no reason: that can wait for Linux 7.4. */
++	needs = connector->connector_type != DRM_MODE_CONNECTOR_eDP &&
++		(info->hdr_sink_metadata.hdmi_type1.eotf & BIT(HDMI_EOTF_SMPTE_ST2084));
++	/* as in nouveau_connector_update_vrr() */
++	needs |= nouveau_dp_vrr(connector->dev) &&
++		 (dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED) &&
++		 info->monitor_range.min_vfreq &&
++		 info->monitor_range.max_vfreq > info->monitor_range.min_vfreq + 10;
+ 	drm_edid_connector_update(connector, NULL);
+ 	drm_edid_free(edid);
+ 	return needs;
+ }
+ 
+-/* Whether a monitor that can do HDR10 is there while the driver starts. */
++/* Whether a monitor that can do HDR10 or VRR, or an eDP panel with VRR, is there while the
++ * driver starts.
++ */
+ bool
+ nouveau_dp_needs_atomic(struct drm_device *dev)
+ {
+@@ -184,8 +193,7 @@ nouveau_dp_needs_atomic(struct drm_device *dev)
+ 		u8 dpcd[DP_RECEIVER_CAP_SIZE] = {};
+ 
+ 		/* Where nv50_sor_create() found that the card can do it. */
+-		if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort ||
+-		    !connector->colorspace_property)
++		if (!nouveau_connector_dp_extras(connector) || !connector->colorspace_property)
+ 			continue;
+ 
+ 		outp = find_encoder(connector, DCB_OUTPUT_DP);
+@@ -195,7 +203,7 @@ nouveau_dp_needs_atomic(struct drm_device *dev)
+ 		nvif_outp_dp_aux_pwr(&outp->outp, true);
+ 		if (drm_dp_read_dpcd_caps(&nv_connector->aux, dpcd) >= 0 &&
+ 		    !drm_dp_is_branch(dpcd) &&
+-		    nouveau_dp_monitor_needs_atomic(nv_connector)) {
++		    nouveau_dp_monitor_needs_atomic(nv_connector, dpcd)) {
+ 			found = true;
+ 			break;
+ 		}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index a43557420eb1..ff86079ebe90 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -84,6 +84,9 @@ struct nouveau_encoder {
+ 			} lttpr;
+ 
+ 			u8 dpcd[DP_RECEIVER_CAP_SIZE];
++			/* Lowest DP Adaptive-Sync refresh rate of the sink, 0 = none. */
++			u32 vrr_min_hz;
++			bool msa_ignored;
+ 
+ 			struct nvif_outp_dp_rate rate[8];
+ 			int rate_nr;
+@@ -199,6 +202,7 @@ enum nouveau_dsc_mode {
+ };
+ extern int nouveau_dsc;
+ extern int nouveau_dsc_heads;
++extern int nouveau_dp_vrr_heads;
+ bool nouveau_dp_may_have_dsc(struct nouveau_encoder *);
+ bool nv50_head_dual_possible(struct nouveau_encoder *, const struct drm_display_mode *);
+ bool nv50_disp_dual_fits(struct nouveau_encoder *);
+@@ -213,6 +217,7 @@ void nouveau_dp_hdr_stop(struct nouveau_encoder *, int head);
+ bool nouveau_dp_needs_atomic(struct drm_device *);
+ bool nouveau_dp_link_check(struct nouveau_connector *);
+ void nouveau_dp_irq(struct work_struct *);
++bool nouveau_dp_vrr(struct drm_device *);
+ enum drm_mode_status nv50_dp_mode_valid(struct nouveau_encoder *,
+ 					const struct drm_display_mode *,
+ 					unsigned *clock);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 5a6edfe50bdb..3e0e0103b9fc 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1849,6 +1849,59 @@ r535_disp_new(const struct nvkm_disp_func *hw, struct nvkm_device *device,
+ 	return ret;
+ }
+ 
++/* NV0073_CTRL_CMD_SYSTEM_ARM_LIGHTWEIGHT_SUPERVISOR: tell RM that the next core
++ * update only switches VRR, so that it doesn't run a full modeset for it.
++ */
++int
++r535_disp_arm_lwsv(struct nvkm_disp *disp, u32 id, bool arm, bool vrr, u32 vactive, u32 vfp)
++{
++	struct {
++		u32 subDeviceInstance;
++		u32 displayId;
++		u8  bArmLWSV;
++		u8  bVrrState;
++		u32 vActive;
++		u32 vfp;
++	} *ctrl;
++	int ret;
++
++	static_assert(sizeof(*ctrl) == 20);
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, 0x73012f, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->displayId = BIT(id);
++	ctrl->bArmLWSV = arm;
++	ctrl->bVrrState = vrr;
++	ctrl->vActive = vactive;
++	ctrl->vfp = vfp;
++
++	/* nvkm_gsp_rm_ctrl_wr() doesn't say if RM refuses. */
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	return ret;
++}
++
++/* NV0073_CTRL_CMD_SYSTEM_CLEAR_ELV_BLOCK: needed before a core update that takes a
++ * head out of one-shot mode, RM sets the block again after it if necessary.
++ */
++int
++r535_disp_clear_elv_block(struct nvkm_disp *disp, u32 id)
++{
++	struct {
++		u32 subDeviceInstance;
++		u32 displayId;
++	} *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, 0x73012e, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->displayId = BIT(id);
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
++}
++
+ const struct nvkm_rm_api_disp
+ r535_disp = {
+ 	.get_static_info = r535_disp_get_static_info,

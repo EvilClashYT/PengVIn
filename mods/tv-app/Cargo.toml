@@ -1,0 +1,17 @@
+# A game for the console and a channel for every TV (ABI v1.13).
+# Not a workspace member; build standalone:
+#   cargo build --release --manifest-path mods/tv-app/Cargo.toml
+[package]
+name = "tv-app"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[workspace]

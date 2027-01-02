@@ -5,7 +5,7 @@ use super::flow::{Swap, place, swap_values};
 use super::graph::{Graph, NONE};
 use super::ir::*;
 use super::pass::{clean, needed};
-use super::{Covered, LANE_SAMPLER, Literals, REFUSAL, Raised, Refused, caught, family, lower, raise_as, refuse};
+use super::{Covered, LANE_SAMPLER, Literals, Names, REFUSAL, Raised, Refused, caught, family, lower, raise_as, refuse};
 use crate::spirv::{CompiledShader, ShaderOptions, ShaderStage};
 
 pub const VERSION: u32 = 1;
@@ -155,7 +155,8 @@ fn fused(programs: &[Program<'_>], relation: &Relation, warps: &dyn Fn(u32, u32)
 }
 
 fn whole(programs: &[Program<'_>], relation: &Relation, warps: &dyn Fn(u32, u32) -> u32, short: bool, plain: bool) -> Result<CompiledShader, Refused> {
-    let raised = programs.iter().map(|program| raise_as(program.code, program.opts, short, plain)).collect::<Result<Vec<_>, _>>()?;
+    let names = if short { Names::ShortSamplers } else { Names::Slots };
+    let raised = programs.iter().map(|program| raise_as(program.code, program.opts, names, plain)).collect::<Result<Vec<_>, _>>()?;
     if raised.iter().any(|raised| raised.f.size.is_some() || raised.f.joined != 0) {
         return refuse("a program rebuilt on a group of its own");
     }

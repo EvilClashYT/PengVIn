@@ -1,4 +1,5 @@
 use crate::{
+    bridge,
     cache::Store,
     evidence::{Capture, End, Probe, ReportIssue, Trace},
     model::{
@@ -48,6 +49,9 @@ pub enum Tasks {
     },
 }
 pub trait Source: Sync {
+    fn shared(&self, _source: &str, _compiler: &str, _output: &Path) -> Result<Option<Build>> {
+        Ok(None)
+    }
     fn fetch(&self, payload: &str) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
 }
 impl Source for Path {
@@ -176,12 +180,14 @@ impl Checkpoint {
 }
 pub(super) struct Build {
     pub(super) mesa: Option<crate::mesa::Artifact>,
+    /// The bridge to AMD Ray Regeneration it runs with, in a setup that starts it.
+    pub(super) bridge: Option<PathBuf>,
     pub(super) binary: PathBuf,
-    hash: String,
-    revision: String,
+    pub(super) hash: String,
+    pub(super) revision: String,
 }
 impl Build {
-    fn read(path: &Path) -> Result<Self> {
+    pub(super) fn read(path: &Path) -> Result<Self> {
         let binary = path.join("pengvin");
         let hash = elf_digest(&binary, BINARY_BYTES, "invalid executable")?;
         let mut revision = String::new();
@@ -189,6 +195,7 @@ impl Build {
         ensure!(model::hex(&revision, 40), "invalid local build revision");
         Ok(Self {
             mesa: None,
+            bridge: None,
             binary,
             hash,
             revision,
@@ -275,7 +282,7 @@ pub(crate) fn elf_digest(path: &Path, limit: u64, invalid: &'static str) -> Resu
         .to_string())
 }
 
-async fn cancellable<T>(
+pub(crate) async fn cancellable<T>(
     cancel: &mut watch::Receiver<bool>,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T> {
@@ -369,7 +376,8 @@ impl Executor {
         toolchain: String,
     ) -> Result<Self> {
         storage::folder(&storage::cache())?;
-        let hw = crate::hardware::detect(profile.gpu)?;
+        let hw = crate::hardware::detect(profile.gpu, profile.mesa)?;
+        ensure!(hw.nvk_rm() == profile.nvk_rm, "The selected card's kernel driver changed");
         let device = format!("{:?}:{}:{}", hw.vendor, hw.device, hw.driver);
         Ok(Self {
             device,
@@ -454,6 +462,7 @@ impl Executor {
         &self,
         input: &Work<'_, impl Source + ?Sized>,
         which: usize,
+        shared: &Path,
         failure: &mut Option<Failure>,
         times: &mut crate::cache::Times,
         cancel: &mut watch::Receiver<bool>,
@@ -463,7 +472,7 @@ impl Executor {
         let content = &builds[which].content;
         let delta = &input.deltas[which];
         let folder = self.folder();
-        storage::folder(&folder)?;
+        storage::folder(&folder).context(SourceIssue("Could not create the build cache"))?;
         let cached = folder.join(content);
         *failure = Some(Failure::Build);
         let driver = input.experiment.settings.mesa.as_ref();
@@ -472,6 +481,15 @@ impl Executor {
             build.revision == *content
                 && fs::read_to_string(cached.join("checksum")).is_ok_and(|text| text == build.hash)
         });
+        if existing.is_none() {
+            existing = input
+                .source
+                .shared(content, &self.toolchain, &shared.join(content))
+                .unwrap_or_else(|e| {
+                    eprintln!("Could not use the shared build: {e}");
+                    None
+                });
+        }
         if let Some(build) = &existing {
             let _ = File::open(&build.binary)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -565,6 +583,37 @@ impl Executor {
         build.mesa = mesa;
         Ok(build)
     }
+    /// The bridge to AMD Ray Regeneration that the build of a setup takes, or None where the setup doesn't start it.
+    async fn bridge(
+        &self,
+        exp: &Experiment,
+        which: usize,
+        build: &Build,
+        failure: &mut Option<Failure>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &mut impl FnMut(Stage, usize, usize, Option<Tasks>),
+    ) -> Result<Option<PathBuf>> {
+        let config = self.profile.benchmark_config(exp, &exp.config(which))?;
+        if !(self.profile.regenerates)(&config, &self.profile.deps)? {
+            return Ok(None);
+        }
+        *failure = Some(Failure::Build);
+        let total = exp.plan.variants.len();
+        let found = bridge::find(build, &self.profile, cancel)
+            .await
+            .inspect_err(|_| progress(Stage::BuildingBridge, which + 1, total, None))?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        *failure = Some(Failure::Source);
+        progress(Stage::Downloading, which + 1, total, None);
+        let downloads = bridge::download(cancel)
+            .await
+            .context(SourceIssue("Could not download what AMD Ray Regeneration is built from"))?;
+        *failure = Some(Failure::Build);
+        progress(Stage::BuildingBridge, which + 1, total, None);
+        bridge::build(build, &downloads, &self.profile, cancel).await.map(Some)
+    }
     pub async fn execute(
         &self,
         input: &Work<'_, impl Source + ?Sized>,
@@ -579,8 +628,9 @@ impl Executor {
         };
         let mut issue = None;
         let mut exit_code = None;
+        let mut journals = Journals::default();
         match self
-            .execute_inner(input, &mut report, &mut result, &mut cancel)
+            .execute_inner(input, &mut report, &mut result, &mut journals, &mut cancel)
             .await
         {
             Ok(()) => {
@@ -593,6 +643,9 @@ impl Executor {
             }
             Err(error) => {
                 exit_code = error.downcast_ref::<std::process::ExitStatus>().and_then(|s| s.code());
+                if last.is_none() && matches!(result.failure, Some(Failure::Source)) {
+                    last = Some((Stage::Downloading, 1));
+                }
                 issue = crate::evidence::route_reason(&error.to_string());
                 if last.is_some_and(|(stage, _)| stage.is_build()) {
                     if let Ok(failure) = error.downcast::<crate::compiler::Failed>() {
@@ -610,6 +663,12 @@ impl Executor {
                     };
                 }
             }
+        }
+        if result.outcome == Outcome::Completed {
+            result.shaders = journals.unshipped(&self.profile).await.unwrap_or_else(|error| {
+                eprintln!("Could not collect missing shader variants: {error:#}");
+                None
+            });
         }
         let exp = input.experiment;
         if result.outcome != Outcome::Completed
@@ -635,10 +694,11 @@ impl Executor {
         input: &Work<'_, impl Source + ?Sized>,
         progress: &mut impl FnMut(Stage, usize, usize, Option<Tasks>),
         result: &mut Execution,
+        journals: &mut Journals,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let exp = input.experiment;
-        exp.validate()?;
+        exp.validate().context(SourceIssue("The experiment plan is invalid"))?;
         let snapshots = exp.plan.builds();
         ensure!(
             snapshots.len() == input.deltas.len()
@@ -646,14 +706,17 @@ impl Executor {
                     .iter()
                     .zip(input.deltas)
                     .all(|(s, d)| s.deltas.contains(d)),
-            "source offer did not match"
+            "The source changes do not match the experiment plan"
         );
         let root = storage::cache();
-        storage::folder(&storage::state())?;
-        let _gpu = storage::lock(&storage::state().join("run.lock"))?
-            .context("the title is already running")?;
-        let _active = storage::lock(&root.join("execute.lock"))?
-            .context("an experiment is already running")?;
+        let state = storage::state();
+        storage::folder(&state).context(SourceIssue("Could not create the experiment state folder"))?;
+        let _gpu = storage::lock(&state.join("run.lock"))
+            .context(SourceIssue("Could not lock the title for the experiment"))?
+            .context("The title is already running")?;
+        let _active = storage::lock(&root.join("execute.lock"))
+            .context(SourceIssue("Could not lock the experiment cache"))?
+            .context("Another experiment is already running")?;
         let resume = match &self.checkpoint {
             Some(c) => match c.restore(exp, result) {
                 Ok(n) => n,
@@ -689,7 +752,7 @@ impl Executor {
         } else {
             None
         };
-        let view = tempfile::tempdir_in(root)?;
+        let view = tempfile::tempdir_in(root).context(SourceIssue("Could not create a temporary experiment folder"))?;
         let view = view.path();
         result.failure = Some(Failure::Build);
         let mut times = crate::cache::Times::read(&self.hardware);
@@ -699,15 +762,19 @@ impl Executor {
             if builds.contains_key(&index) {
                 continue;
             }
-            let build = self
+            let mut build = self
                 .build(
                     input,
                     index,
+                    &view.join("shared"),
                     &mut result.failure,
                     &mut times,
                     cancel,
                     progress,
                 )
+                .await?;
+            build.bridge = self
+                .bridge(exp, index, &build, &mut result.failure, cancel, progress)
                 .await?;
             builds.insert(index, build);
         }
@@ -839,14 +906,26 @@ impl Executor {
                 report(None);
                 let run = runner(v);
                 let key = run.identify(build, cancel).await?;
-                let seed = (0..v)
+                let driver = if self.profile.mesa.is_none() { "nvidia" } else { "mesa" };
+                let (seed, driver) = (0..v)
                     .rev()
                     .filter(|&i| hints[i] == hints[v])
                     .find_map(|i| caches.get(&i))
-                    .map(|path| path.join("PengVIn"))
-                    .or_else(|| build.mesa.is_none().then(|| self.profile.shader_cache.clone()));
+                    .map(|path| (path.join("PengVIn"), Some(driver)))
+                    .unwrap_or_else(|| {
+                        if build.mesa.is_none() {
+                            return (self.profile.shader_cache.clone(), Some(driver));
+                        }
+                        // Prefer a prepared setup over the player's cache. Across drivers,
+                        // reuse only translations that pass the shader compiler's own checks.
+                        let seed = (0..v)
+                            .rev()
+                            .find_map(|i| caches.get(&i))
+                            .map_or_else(|| self.profile.shader_cache.clone(), |path| path.join("PengVIn"));
+                        (seed, None)
+                    });
                 let cache = store
-                    .select(&key, &build.revision, seed, self.profile.mesa.is_none(), cancel)
+                    .select(&key, &build.revision, seed, driver, cancel)
                     .await?;
                 let phase = if !exp.config(v).precompile_off()
                     && caches.values().any(|p| p == &cache)
@@ -881,9 +960,10 @@ impl Executor {
         let runs = study.traces_per_pass();
         let budget = 11_000_000 / order.len() / runs;
         let interval_limit = exp.plan.frame_limit();
+        let mut retry_route = study.warm() && study.scenario == Scenario::RushHour;
         for (pass, &variant) in order.iter().enumerate().skip(resume) {
             let compiled = &builds[&variant];
-            let run = runner(variant);
+            let mut run = runner(variant);
             let cold;
             let cache = if study.warm() {
                 &caches[&variant]
@@ -921,255 +1001,429 @@ impl Executor {
             };
             result.failure = Some(Failure::Benchmark);
             for diag in [false, true].into_iter().take(runs) {
-                let mut report = |frames, expected, route| {
-                    progress(
-                        Stage::Benchmarking,
-                        pass + 1,
-                        order.len(),
-                        Some(Tasks::Benchmark {
-                            frames,
-                            expected,
-                            route,
-                        }),
-                    );
-                };
-                let mut expected = times.pass_seconds(exp, variant, diag);
-                report(0, expected, None);
-                let mut route = None;
-                let mut route_start = None;
-                let folder = run.folder()?;
-                (self.profile.install_profile)(
-                    &self.profile.game,
-                    &folder.path().join("data/saves"),
-                    story.as_ref().map(crate::save::Save::blobs),
-                )
-                .context("Could not prepare the isolated benchmark profile")?;
-                let started = Instant::now();
-                let mut startup_ms = 0;
-                let mut capture = Capture::new(study, variant, budget, diag);
-                let mut remaining = exp.plan.pixel_budget();
-                let mut reported = 0;
-                let mut frames = 0;
-                let phase = if study.native() {
-                    Phase::Native(
-                        cache,
-                        study.scenario,
-                        diag,
-                        study.collect.contains(&Collector::Gpu),
-                        &study.shaders,
-                    )
-                } else if diag {
-                    Phase::Diagnostics(cache)
-                } else {
-                    Phase::Measure(cache)
-                };
-                let mut readings = Readings::default();
-                let status = run
-                    .invoke(compiled, folder.path(), phase, cancel, &mut readings, |event| {
-                        if matches!(&event,Event::Phase{phase,state} if state=="started" && phase=="warmup")
-                            && startup_ms == 0
-                        {
-                            startup_ms = millis(started);
-                        }
-                        if let Event::Picture {source} = event {
-                            use base64::Engine;
-                            ensure!(!diag && source.iter().all(crate::evidence::side), "unexpected capture");
-                            let index = capture.data.pictures.len();
-                            let shot = study.shots.get(index).context("unexpected capture")?;
-                            let mut picture = crate::evidence::Picture {source,area: shot.region(source),rgb:None};
-                            let count = picture.pixels();
-                            if count > 0 && count <= remaining {
-                                let bytes = count * 3;
-                                let mut buf = Vec::with_capacity(bytes);
-                                let path = folder.path().join(format!("out/frame{index:02}.rgb"));
-                                regular(&path,bytes as u64)?.take(bytes as u64).read_to_end(&mut buf)?;
-                                ensure!(buf.len()==bytes, "incomplete image");
-                                picture.rgb = Some(base64::engine::general_purpose::STANDARD.encode(buf));
-                                remaining -= count;
-                            }
-                            capture.data.pictures.push(picture);
-                            return Ok(());
-                        }
-                        let previous = route;
-                        if let Event::RouteProgress { permille } = event
-                            && permille <= 1000 && route.is_none_or(|p| permille > p)
-                        {
-                            let now = started.elapsed();
-                            let start = *route_start.get_or_insert(now);
-                            route = Some(permille);
-                            if permille >= 50 {
-                                let lap = (now - start).as_millis() as u64;
-                                expected = (start.as_secs() + lap.div_ceil(u64::from(permille))).clamp(1, study.timeout);
-                            }
-                        }
-                        capture.event(event)?;
-                        let elapsed = started.elapsed().as_secs();
-                        if route != previous || (capture.frames_seen > frames && (frames == 0 || elapsed > reported)) {
-                            reported = elapsed;
-                            frames = capture.frames_seen;
-                            report(frames, expected, route);
-                        }
-                        Ok(())
-                    })
-                    .await;
-                let trace = &mut capture.data;
-                exp.compact_readings(
-                    &mut readings,
-                    if diag { Scope::Diagnostic } else { Scope::Run },
-                    trace.measured(),
-                );
-                trace.readings = readings;
-                if let Some(exit) = status
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.downcast_ref::<std::process::ExitStatus>())
-                {
-                    trace.exit_code = trace.exit_code.or_else(|| exit.code());
-                }
-                if let Err(error) = &status
-                    && trace.route_reason.is_none()
-                    && matches!(trace.end, End::Unknown | End::Failed)
-                {
-                    trace.route_reason = crate::evidence::route_reason(&error.to_string());
-                }
-                if trace.end == End::Unknown {
-                    trace.end = if *cancel.borrow() {
-                        End::Interrupted
-                    } else if status.is_ok() && study.native() && !trace.route_completed {
-                        End::RouteLost
-                    } else if status.is_ok() || (!study.native() && trace.route_completed) {
-                        End::Completed
-                    } else if started.elapsed().as_secs() >= study.timeout {
-                        End::Timeout
-                    } else {
-                        End::Failed
+                let attempt = Instant::now();
+                run.timeout = study.timeout;
+                loop {
+                    let mut report = |frames, expected, route| {
+                        progress(
+                            Stage::Benchmarking,
+                            pass + 1,
+                            order.len(),
+                            Some(Tasks::Benchmark {
+                                frames,
+                                expected,
+                                route,
+                            }),
+                        );
                     };
-                }
-                let seconds = started.elapsed().as_secs();
-                trace.diagnosis.elapsed_ms = millis(started);
-                trace.diagnosis.frames = capture.frames_seen;
-                trace.diagnosis.rejected = trace.rejected;
-                trace.diagnosis.lost = trace.lost;
-                trace.driver_writes_bytes =
-                    crate::cache::driver_bytes(&folder.path().join("writes"));
-                let completed = trace.route_completed && trace.end == End::Completed;
-                let visual = if study.shots.is_empty() {
-                    trace.rgb_320x180.is_some()
-                } else {
-                    trace.pictures.len() == study.shots.len()
-                };
-                trace.compact(interval_limit);
-                result.traces.push(capture.data);
-                let trace = result.traces.last_mut().unwrap();
-                if diag {
-                    if !study.native() && trace.end != End::Completed {
-                        trace.read_report(&self.services, folder.path(), &compiled.revision)?;
+                    let mut expected = times.pass_seconds(exp, variant, diag);
+                    report(0, expected, None);
+                    let mut route = None;
+                    let mut route_start = None;
+                    let folder = run.folder()?;
+                    (self.profile.install_profile)(
+                        &self.profile.game,
+                        &folder.path().join("data/saves"),
+                        story.as_ref().map(crate::save::Save::blobs),
+                    )
+                    .context("Could not prepare the isolated benchmark profile")?;
+                    let started = Instant::now();
+                    let mut startup_ms = 0;
+                    let mut capture = Capture::new(study, variant, budget, diag);
+                    let mut remaining = exp.plan.pixel_budget();
+                    let mut reported = 0;
+                    let mut frames = 0;
+                    let phase = if study.native() {
+                        Phase::Native(
+                            cache,
+                            study.scenario,
+                            diag,
+                            study.collect.contains(&Collector::Gpu),
+                            &study.shaders,
+                        )
+                    } else if diag {
+                        Phase::Diagnostics(cache)
+                    } else {
+                        Phase::Measure(cache)
+                    };
+                    let mut readings = Readings::default();
+                    let status = run
+                        .invoke(compiled, folder.path(), phase, cancel, &mut readings, |event| {
+                            if matches!(&event,Event::Phase{phase,state} if state=="started" && phase=="warmup")
+                                && startup_ms == 0
+                            {
+                                startup_ms = millis(started);
+                            }
+                            if let Event::Picture {source} = event {
+                                use base64::Engine;
+                                ensure!(!diag && source.iter().all(crate::evidence::side), "unexpected capture");
+                                let index = capture.data.pictures.len();
+                                let shot = study.shots.get(index).context("unexpected capture")?;
+                                let mut picture = crate::evidence::Picture {source,area: shot.region(source),rgb:None};
+                                let count = picture.pixels();
+                                if count > 0 && count <= remaining {
+                                    let bytes = count * 3;
+                                    let mut buf = Vec::with_capacity(bytes);
+                                    let path = folder.path().join(format!("out/frame{index:02}.rgb"));
+                                    regular(&path,bytes as u64)?.take(bytes as u64).read_to_end(&mut buf)?;
+                                    ensure!(buf.len()==bytes, "incomplete image");
+                                    picture.rgb = Some(base64::engine::general_purpose::STANDARD.encode(buf));
+                                    remaining -= count;
+                                }
+                                capture.data.pictures.push(picture);
+                                return Ok(());
+                            }
+                            let previous = route;
+                            if let Event::RouteProgress { permille } = event
+                                && permille <= 1000 && route.is_none_or(|p| permille > p)
+                            {
+                                let now = started.elapsed();
+                                let start = *route_start.get_or_insert(now);
+                                route = Some(permille);
+                                if permille >= 50 {
+                                    let lap = (now - start).as_millis() as u64;
+                                    expected = (start.as_secs() + lap.div_ceil(u64::from(permille))).clamp(1, study.timeout);
+                                }
+                            }
+                            let view = matches!(event, Event::View(_));
+                            capture.event(event)?;
+                            if view && study.scenario == Scenario::RushHour
+                                && let Some(reference) = result.traces.first()
+                                && let Some(reason) = capture.data.rush_difference(reference, false)
+                            {
+                                capture.data.end = End::RouteLost;
+                                capture.data.route_reason = Some(reason.clone());
+                                anyhow::bail!(reason);
+                            }
+                            let elapsed = started.elapsed().as_secs();
+                            if route != previous || (capture.frames_seen > frames && (frames == 0 || elapsed > reported)) {
+                                reported = elapsed;
+                                frames = capture.frames_seen;
+                                report(frames, expected, route);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    if let Err(error) = journals.keep(&storage::cache(), cache, folder.path()) {
+                        eprintln!("Could not keep the shader journal of a pass: {error:#}");
                     }
-                    if !completed {
+                    let trace = &mut capture.data;
+                    exp.compact_readings(
+                        &mut readings,
+                        if diag { Scope::Diagnostic } else { Scope::Run },
+                        trace.measured(),
+                    );
+                    trace.readings = readings;
+                    if let Some(exit) = status
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<std::process::ExitStatus>())
+                    {
+                        trace.exit_code = trace.exit_code.or_else(|| exit.code());
+                    }
+                    if let Err(error) = &status
+                        && trace.route_reason.is_none()
+                        && matches!(trace.end, End::Unknown | End::Failed)
+                    {
+                        trace.route_reason = crate::evidence::route_reason(&error.to_string());
+                    }
+                    if capture.closed_after_route
+                        && matches!(trace.end, End::Failed | End::Killed)
+                        && trace.route_completed
+                        && study.native()
+                        && status.is_ok()
+                        && !*cancel.borrow()
+                    {
+                        trace.end = End::Completed;
+                    }
+                    if trace.end == End::Unknown {
+                        trace.end = if *cancel.borrow() {
+                            End::Interrupted
+                        } else if status.is_ok() && study.native() && !trace.route_completed {
+                            End::RouteLost
+                        } else if status.is_ok() || (!study.native() && trace.route_completed) {
+                            End::Completed
+                        } else if started.elapsed().as_secs() >= run.timeout {
+                            End::Timeout
+                        } else {
+                            End::Failed
+                        };
+                    }
+                    if retry_route
+                        && trace.end == End::RouteLost
+                        && !*cancel.borrow()
+                        && !trace.exit_code.is_some_and(model::crashed)
+                        && !trace
+                            .diagnosis
+                            .reasons
+                            .iter()
+                            .any(|r| matches!(r.as_str(), "device_lost" | "card_fault"))
+                        && attempt.elapsed().as_secs().saturating_add(expected) < study.timeout
+                    {
+                        run.timeout = study.timeout.saturating_sub(attempt.elapsed().as_secs());
+                        retry_route = false;
+                        continue;
+                    }
+                    let seconds = started.elapsed().as_secs();
+                    trace.diagnosis.elapsed_ms = millis(started);
+                    trace.diagnosis.frames = capture.frames_seen;
+                    trace.diagnosis.rejected = trace.rejected;
+                    trace.diagnosis.lost = trace.lost;
+                    trace.driver_writes_bytes =
+                        crate::cache::driver_bytes(&folder.path().join("writes"));
+                    let completed = trace.route_completed && trace.end == End::Completed;
+                    let visual = if study.shots.is_empty() {
+                        trace.rgb_320x180.is_some()
+                    } else {
+                        trace.pictures.len() == study.shots.len()
+                    };
+                    trace.compact(interval_limit);
+                    result.traces.push(capture.data);
+                    let trace = result.traces.last_mut().unwrap();
+                    if diag {
+                        if !study.native() && trace.end != End::Completed {
+                            trace.read_report(&self.services, folder.path(), &compiled.revision)?;
+                        }
+                        if !completed {
+                            status?;
+                        }
+                        ensure!(
+                            trace.end == End::Completed && (!study.native() || completed),
+                            "incomplete diagnostic route"
+                        );
+                        check_pass(result, exp, pass)?;
+                        times.record_pass(exp, variant, true, millis(started));
+                        break;
+                    }
+                    let mut output = if study.native() {
+                        let effective = trace.observed.clone().unwrap_or_default();
+                        startup_ms = trace.start_us.unwrap_or_default() / 1000;
+                        Report {
+                            valid: completed,
+                            settings: effective,
+                            measured_ms: trace
+                                .end_us
+                                .unwrap_or_default()
+                                .saturating_sub(trace.start_us.unwrap_or_default())
+                                / 1000,
+                            intervals_ns: capture.intervals,
+                            peak_vram: trace
+                                .memory
+                                .iter()
+                                .filter_map(|r| r[2])
+                                .max()
+                                .unwrap_or_default(),
+                            peak_ram: trace
+                                .memory
+                                .iter()
+                                .filter_map(|r| r[1])
+                                .max()
+                                .unwrap_or_default(),
+                        }
+                    } else {
+                        trace.read_report(&self.services, folder.path(), &compiled.revision)?
+                    };
+                    if !study.collect.contains(&Collector::Frames) {
+                        output.intervals_ns.clear();
+                    }
+                    if !study.collect.contains(&Collector::Memory) {
+                        output.peak_ram = 0;
+                        output.peak_vram = 0;
+                    }
+                    let overflow =
+                        capture.overflow || output.intervals_ns.len() > crate::evidence::MAX_FRAMES;
+                    if overflow {
+                        output.intervals_ns.clear();
+                    }
+                    let mut settings = output.settings;
+                    if let Some(preset) = trace.readings.configuration.get("graphics.preset") {
+                        settings.preset = Some(preset.clone());
+                    }
+                    settings.profile_hash = model::digest(configs[variant].as_bytes());
+                    if !settings.labels_ok() {
+                        return Err(trace.report_error(ReportIssue::InvalidSettings));
+                    }
+                    let missing = if overflow {
+                        Some("The recording exceeded the frame limit")
+                    } else if !output.valid {
+                        Some("The benchmark did not finish recording the measurement")
+                    } else if mode == Mode::FirstUse && startup_ms == 0 {
+                        Some("The title did not report its startup time")
+                    } else if study.scenario == Scenario::Visual && !visual {
+                        Some("The benchmark did not capture all requested images")
+                    } else {
+                        None
+                    };
+                    let valid = missing.is_none();
+                    if let Some(reason) = missing
+                        && matches!(trace.end, End::Completed | End::IncompleteEvidence)
+                    {
+                        trace.end = End::IncompleteEvidence;
+                        trace.route_reason.get_or_insert_with(|| reason.into());
+                    }
+                    let mut measurement = Measurement {
+                        full: None,
+                        startup_ms,
+                        measured_ms: output.measured_ms,
+                        variant,
+                        snapshot: snapshots[variant].content.clone(),
+                        settings,
+                        valid,
+                        intervals_ns: output.intervals_ns,
+                        peak_vram: output.peak_vram,
+                        peak_ram: output.peak_ram,
+                        seconds,
+                    };
+                    measurement.compact(interval_limit);
+                    result.measurements.push(measurement);
+                    if !valid {
+                        result.failure = Some(Failure::Incomplete);
+                    }
+                    ensure!(valid, "incomplete route");
+                    if status.is_err() && !completed {
                         status?;
                     }
-                    ensure!(
-                        trace.end == End::Completed && (!study.native() || completed),
-                        "incomplete diagnostic route"
-                    );
                     check_pass(result, exp, pass)?;
-                    times.record_pass(exp, variant, true, millis(started));
-                    continue;
+                    times.record_pass(exp, variant, false, millis(started));
+                    break;
                 }
-                let mut output = if study.native() {
-                    let effective = trace.observed.clone().unwrap_or_default();
-                    startup_ms = trace.start_us.unwrap_or_default() / 1000;
-                    Report {
-                        valid: completed,
-                        settings: effective,
-                        measured_ms: trace
-                            .end_us
-                            .unwrap_or_default()
-                            .saturating_sub(trace.start_us.unwrap_or_default())
-                            / 1000,
-                        intervals_ns: capture.intervals,
-                        peak_vram: trace
-                            .memory
-                            .iter()
-                            .filter_map(|r| r[2])
-                            .max()
-                            .unwrap_or_default(),
-                        peak_ram: trace
-                            .memory
-                            .iter()
-                            .filter_map(|r| r[1])
-                            .max()
-                            .unwrap_or_default(),
-                    }
-                } else {
-                    trace.read_report(&self.services, folder.path(), &compiled.revision)?
-                };
-                if !study.collect.contains(&Collector::Frames) {
-                    output.intervals_ns.clear();
-                }
-                if !study.collect.contains(&Collector::Memory) {
-                    output.peak_ram = 0;
-                    output.peak_vram = 0;
-                }
-                let overflow =
-                    capture.overflow || output.intervals_ns.len() > crate::evidence::MAX_FRAMES;
-                if overflow {
-                    output.intervals_ns.clear();
-                }
-                let mut settings = output.settings;
-                if let Some(preset) = trace.readings.configuration.get("graphics.preset") {
-                    settings.preset = Some(preset.clone());
-                }
-                settings.profile_hash = model::digest(configs[variant].as_bytes());
-                if !settings.labels_ok() {
-                    return Err(trace.report_error(ReportIssue::InvalidSettings));
-                }
-                let missing = if overflow {
-                    Some("The recording exceeded the frame limit")
-                } else if !output.valid {
-                    Some("The benchmark did not finish recording the measurement")
-                } else if mode == Mode::FirstUse && startup_ms == 0 {
-                    Some("The title did not report its startup time")
-                } else if study.scenario == Scenario::Visual && !visual {
-                    Some("The benchmark did not capture all requested images")
-                } else {
-                    None
-                };
-                let valid = missing.is_none();
-                if let Some(reason) = missing
-                    && matches!(trace.end, End::Completed | End::IncompleteEvidence)
-                {
-                    trace.end = End::IncompleteEvidence;
-                    trace.route_reason.get_or_insert_with(|| reason.into());
-                }
-                let mut measurement = Measurement {
-                    full: None,
-                    startup_ms,
-                    measured_ms: output.measured_ms,
-                    variant,
-                    snapshot: snapshots[variant].content.clone(),
-                    settings,
-                    valid,
-                    intervals_ns: output.intervals_ns,
-                    peak_vram: output.peak_vram,
-                    peak_ram: output.peak_ram,
-                    seconds,
-                };
-                measurement.compact(interval_limit);
-                result.measurements.push(measurement);
-                if !valid {
-                    result.failure = Some(Failure::Incomplete);
-                }
-                ensure!(valid, "incomplete route");
-                if status.is_err() && !completed {
-                    status?;
-                }
-                check_pass(result, exp, pass)?;
-                times.record_pass(exp, variant, false, millis(started));
             }
             save(pass + 1, result)?;
         }
         Ok(())
+    }
+}
+
+/// Keep journals only from title passes. A completed pass may add nothing to an already warm cache.
+#[derive(Default)]
+struct Journals {
+    played: bool,
+    kept: Vec<tempfile::TempDir>,
+    seen: std::collections::HashSet<blake3::Hash>,
+    bytes: u64,
+    /// Holds the folders in `kept`, as a run's own folder does: Clear cache finds it after a crash.
+    parent: Option<tempfile::TempDir>,
+}
+
+impl Journals {
+    // A repeated pass can discover different uses even when the journal size stays the same.
+    // Bound the combined input to the merge, including the snapshot of earlier play.
+    const BUDGET: u64 = 256 << 20;
+    const FILES: [(&str, u64); 4] = [
+        ("first-use.bin", 8 << 20),
+        ("first-use-masked.bin", 8 << 20),
+        ("native-roots.bin", 1 << 20),
+        ("origins.bin", 256 << 20),
+    ];
+
+    /// Takes each file from the first of `from` that has it. The build under test wrote these folders: nothing in them
+    /// is followed or trusted to be a file.
+    fn copy(from: &[&Path], to: &Path, budget: u64) -> Result<(blake3::Hash, u64)> {
+        use std::io::Write;
+        fs::create_dir(to)?;
+        let mut digest = blake3::Hasher::new();
+        let mut bytes = 0;
+        let mut buf = [0u8; 32768];
+        for (name, limit) in Self::FILES {
+            for root in from {
+                let shaders = root.join("shaders");
+                let path = shaders.join(name);
+                if !crate::cache::directory(root) || !crate::cache::directory(&shaders)
+                    || fs::symlink_metadata(&path).is_err()
+                {
+                    continue;
+                }
+                let file = regular(&path, limit.min(budget - bytes))?;
+                let size = file.metadata()?.len();
+                ensure!(size <= limit.min(budget - bytes), "shader journal too large");
+                let mut input = file.take(size);
+                let mut output = File::create_new(to.join(name))?;
+                digest.update(name.as_bytes()).update(&size.to_le_bytes());
+                while input.limit() > 0 {
+                    let n = input.read(&mut buf)?;
+                    ensure!(n > 0, "shader journal changed during copy");
+                    digest.update(&buf[..n]);
+                    output.write_all(&buf[..n])?;
+                }
+                bytes += size;
+                break;
+            }
+        }
+        Ok((digest.finalize(), bytes))
+    }
+
+    fn keep(&mut self, root: &Path, cache: &Path, work: &Path) -> Result<()> {
+        self.played = true;
+        let written = work.join("writes/PengVIn");
+        let shaders = written.join("shaders");
+        if !crate::cache::directory(&written) || !crate::cache::directory(&shaders)
+            || !["first-use.bin", "first-use-masked.bin"].iter()
+                .any(|name| fs::symlink_metadata(shaders.join(name)).is_ok())
+        {
+            return Ok(());
+        }
+        let parent = match &mut self.parent {
+            Some(parent) => parent,
+            none => none.insert(tempfile::tempdir_in(root)?),
+        };
+        let folder = tempfile::tempdir_in(parent.path())?;
+        let dir = folder.path().join("run");
+        // A pass only writes the files it adds to. Resolve unchanged files from its own cache.
+        let (digest, size) = Self::copy(&[&written, &cache.join("PengVIn")], &dir, Self::BUDGET - self.bytes)?;
+        // An incomplete journal cannot be merged. Keep the other passes usable.
+        if dir.join("first-use.bin").is_file() && self.seen.insert(digest) {
+            self.bytes += size;
+            self.kept.push(folder);
+        }
+        Ok(())
+    }
+
+    fn collect(
+        &self,
+        game: &Path,
+        player: &Path,
+        root: &Path,
+        compare: sandbox::UnshippedShaders,
+    ) -> Result<Option<model::ShaderLists>> {
+        let mut runs: Vec<_> = self.kept.iter().map(|folder| folder.path().join("run")).collect();
+        // Keep experiment discoveries first when space is limited. Only the launcher reads prior play.
+        // The copy lies beside the passes, where "Clear cache" still finds it after a crash.
+        let snapshot = (|| -> Result<_> {
+            let own = self.parent.is_none().then(|| tempfile::tempdir_in(root)).transpose()?;
+            let parent = own.as_ref().or(self.parent.as_ref()).context("no folder for the shader lists")?;
+            let folder = tempfile::tempdir_in(parent.path())?;
+            // The player's cache may be a link to another drive, what is inside it may not.
+            Self::copy(&[&player.canonicalize()?], &folder.path().join("prior"), Self::BUDGET - self.bytes)?;
+            Ok((folder, own))
+        })();
+        match snapshot {
+            Ok((folder, _own)) => {
+                let prior = folder.path().join("prior");
+                if prior.join("first-use.bin").is_file() {
+                    runs.push(prior);
+                    match compare(game, &runs) {
+                        Err(error) if runs.len() > 1 => {
+                            // A stale or incompatible local journal must not hide a good experiment.
+                            eprintln!("Retrying without the local shader list: {error:#}");
+                            runs.pop();
+                        }
+                        result => return result,
+                    }
+                }
+            }
+            Err(error) => eprintln!("Could not read the local shader list: {error:#}"),
+        }
+        compare(game, &runs)
+    }
+
+    async fn unshipped(self, profile: &Profile) -> Result<Option<model::ShaderLists>> {
+        if !self.played {
+            return Ok(None);
+        }
+        let (compare, game) = (profile.unshipped_shaders, profile.game.clone());
+        let player = profile.shader_cache.clone();
+        tokio::task::spawn_blocking(move || self.collect(&game, &player, &storage::cache(), compare))
+        .await?
     }
 }
 
@@ -1243,7 +1497,7 @@ impl<'a> Runner<'a> {
             scope.and_then(|s| settings.instruments(s, config, self.exp.plan.pixel_budget()));
         let count = instruments.as_ref().map_or(0, |i| i.metrics.len());
         let display = crate::display::Display::open()?;
-        let mut child = sandbox::benchmark(
+        let (mut command, memory_max) = sandbox::benchmark(
             work,
             build,
             self.profile,
@@ -1251,8 +1505,8 @@ impl<'a> Runner<'a> {
             self.first,
             instruments,
             &display,
-        )?
-        .spawn()?;
+        )?;
+        let mut child = command.spawn()?;
         let pipe = child
             .stdout
             .take()
@@ -1310,6 +1564,9 @@ impl<'a> Runner<'a> {
             }))
         };
         let result = supervised(&mut child, cancel, Duration::from_secs(seconds), None, capture).await;
+        if scope == Some(Scope::Run) && header_received {
+            settings.record_limits(readings, memory_max, self.profile.swap_max);
+        }
         let scratch = work.join("scratch/work");
         if scratch.is_dir() {
             fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))?;
@@ -1383,6 +1640,7 @@ impl<'a> Runner<'a> {
         let mut finished = false;
         let mut last = None;
         let mut at_end = false;
+        let mut unseen = 0;
         let verify = matches!(phase, Phase::Verify(_));
         let status = self
             .invoke(
@@ -1412,6 +1670,8 @@ impl<'a> Runner<'a> {
                                         .all(|n| n <= 100_000_000),
                                 "invalid progress"
                             );
+                            unseen = shaders.unseen.min(shaders.failed);
+                            let shaders = Shaders { failed: shaders.failed - unseen, ..shaders };
                             prep.compiled = shaders.compiled;
                             prep.cached = shaders.cached;
                             prep.failed = shaders.failed;
@@ -1440,6 +1700,9 @@ impl<'a> Runner<'a> {
                 },
             )
             .await;
+        if unseen != 0 {
+            eprintln!("Shader preparation skipped {unseen} failed translations outside recorded play");
+        }
         self.exp
             .compact_readings(&mut prep.readings, Scope::Prepare, None);
         prep.millis = millis(started);

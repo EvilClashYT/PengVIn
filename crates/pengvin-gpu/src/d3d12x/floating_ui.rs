@@ -122,6 +122,10 @@ impl History {
         self.pending.last_mut()
     }
 
+    fn let_go(&mut self, frame: u64) {
+        self.pending.retain(|p| !floating::done(p.frame, frame));
+    }
+
     fn take(&mut self, image: u64, frame: u64) -> usize {
         let Some(i) = self
             .pending
@@ -271,6 +275,15 @@ pub(super) fn present(planes: &[PresentPlane], frame: u64) {
     let phases = history.take(image.image, frame);
     drop(history);
     floating::publish(image, frame, phases);
+}
+
+/// The present of a frame with frame generation off, not only paused.
+pub(super) fn released(planes: &[PresentPlane], frame: u64) {
+    // A draw recorded before the switch and never presented still holds the generated images.
+    HISTORY.lock().unwrap().let_go(frame);
+    for image in planes.iter().filter_map(|plane| plane.image.as_ref()) {
+        floating::release(image, frame);
+    }
 }
 
 // Only screen-space HUD draws can be inset on ultrawide displays.

@@ -339,7 +339,7 @@ impl Shape {
 }
 
 pengvin_core::switch!(
-    pub(crate) DIRECT_DEPTH = "dev.gpu.direct_depth", NvidiaAndNvk, Launch,
+    pub(crate) DIRECT_DEPTH = "dev.gpu.direct_depth", NvidiaNvkAndIntel, Launch,
     "Reads depth where it was drawn. Off copies it after every pass."
 );
 pengvin_core::switch!(
@@ -347,8 +347,8 @@ pengvin_core::switch!(
     "Does the same for depth that has stencil between its texels, as cards before the RTX 50 store it."
 );
 pengvin_core::switch!(
-    SHARED_SHADOWS = "dev.gpu.shared_shadows", NvidiaAndNvk, Launch,
-    "Keeps the depth that compute writes too in one texture on NVK. Off copies it each time compute takes it or gives it back."
+    SHARED_SHADOWS = "dev.gpu.shared_shadows", NvidiaNvkAndIntel, Launch,
+    "Keeps the depth that compute writes too in one texture on NVK and Arc. Off copies it each time compute takes it or gives it back."
 );
 
 pub(crate) struct TrackedTexture {
@@ -396,6 +396,8 @@ pub(crate) struct TrackedTexture {
     told_since_evicted: std::sync::atomic::AtomicBool,
     husk: bool,
     released: bool,
+    /// The store's newest entry when the title released this one.
+    newest_at_release: u64,
     told_since_covered: std::sync::atomic::AtomicBool,
     cover_named: std::sync::atomic::AtomicU8,
     gpu_writes: std::sync::atomic::AtomicU64,
@@ -468,6 +470,7 @@ impl TrackedTexture {
             told_since_evicted: std::sync::atomic::AtomicBool::new(false),
             husk: false,
             released: false,
+            newest_at_release: 0,
             told_since_covered: std::sync::atomic::AtomicBool::new(false),
             cover_named: std::sync::atomic::AtomicU8::new(0),
             gpu_writes: std::sync::atomic::AtomicU64::new(0),
@@ -1052,24 +1055,29 @@ impl GpuWriteGuard {
 
 /// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), and committed title
 /// memory no store backs has no page on the card, yet the title makes textures in both (the phone's photos, the HUD's
-/// tint ramps): the CPU copies such a source into a buffer the card reads.
+/// tint ramps): the CPU copies such a source into a buffer the card reads. So with a streamed chunk the stream pager
+/// keeps in plain RAM out of a small GTT: the card's view of it is empty. `parts` has the CPU's address of what the CPU
+/// copies; the rest of the source is the card's to copy ([`card_parts`]).
 fn source_from_cpu(
     ctx: &'static crate::vk::VkContext,
     src_va: u64,
     len: u64,
+    parts: &[(u64, u64, Option<u64>)],
     what: &'static str,
 ) -> Option<crate::vk::VkBufferAlloc> {
     use crate::vk::ffi::{
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
     };
     static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if len > isize::MAX as u64 || !pengvin_linux::mem::readable(src_va as usize, len as usize) {
+    let mut of_cpu = parts.iter().filter_map(|&(at, bytes, cpu)| Some((at, bytes, cpu?)));
+    if len > isize::MAX as u64 || !of_cpu.clone().all(|(_, bytes, cpu)| pengvin_linux::mem::readable(cpu as usize, bytes as usize)) {
         return None;
     }
     let buffer = ctx
         .create_buffer(
             len,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             true,
         )
@@ -1081,7 +1089,7 @@ fn source_from_cpu(
         buffer.mapped.write_bytes(0, len as usize);
         std::slice::from_raw_parts_mut(buffer.mapped, len as usize)
     };
-    if !read(src_va, dst) {
+    if !of_cpu.all(|(at, bytes, cpu)| read(cpu, &mut dst[(at - src_va) as usize..][..bytes as usize])) {
         return None;
     }
     let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1095,6 +1103,70 @@ fn source_from_cpu(
         );
     }
     Some(buffer)
+}
+
+/// The bytes `runs` are filled from, as `(at, end)`, in order and apart from each other.
+fn sources_of(va: u64, three_d: bool, plane: &texture::Plane, runs: &[(u32, u32, u32)]) -> Vec<(u64, u64)> {
+    let mut spans: Vec<_> = runs
+        .iter()
+        .flat_map(|&(mip, first, count)| (first..first + count).filter_map(move |layer| layout_mip_span(va, three_d, plane, mip, layer)))
+        .map(|(at, len)| (at, at.saturating_add(len)))
+        .collect();
+    spans.sort_unstable();
+    spans.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
+    spans
+}
+
+/// Copies the parts of a source at `src_va` the card can read into `copy`, beside those the CPU copied there. A page
+/// the title doesn't map reads zero, as it does for a retile straight from title memory.
+fn card_parts(vk: &backend::VkBackend, cmd: VkCommandBuffer, src_va: u64, parts: &[(u64, u64, Option<u64>)], copy: u64) {
+    use crate::vk::ffi::*;
+    let regions: Vec<_> = parts
+        .iter()
+        .filter(|(.., cpu)| cpu.is_none())
+        .map(|&(at, size, _)| {
+            crate::um::reach("a retile's source", at, size);
+            VkDeviceMemoryCopy {
+                sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+                pNext: std::ptr::null(),
+                src: VkDeviceAddressRange { address: crate::um::to_gpu_va(at), size },
+                srcFlags: backend::TITLE_ADDRESS,
+                dst: VkDeviceAddressRange { address: copy + (at - src_va), size },
+                dstFlags: 0,
+            }
+        })
+        .collect();
+    if regions.is_empty() {
+        return;
+    }
+    let info = VkCopyDeviceMemoryInfo {
+        sType: VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+        pNext: std::ptr::null(),
+        regionCount: regions.len() as u32,
+        regions: regions.as_ptr(),
+    };
+    unsafe {
+        vk.ctx.order(
+            cmd,
+            (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+            (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+        );
+        (vk.fns.cmd_copy_memory)(cmd, &info);
+        vk.ctx.order(
+            cmd,
+            (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+            (
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+            ),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -1322,6 +1394,24 @@ impl Store {
                 Some((id, runs))
             })
             .collect()
+    }
+
+    /// Whether a released image's wait is over and the title gave its memory to a render target or depth image it made
+    /// afterwards. Its descriptors can still name the old image, but on the console they'd show the new one's pixels.
+    fn reused_since_release(&self, id: u64, frame: u64) -> bool {
+        /// Placed resources start at multiples of this, so a smaller overlap is only padding.
+        const PLACED: u64 = 64 << 10;
+        let Some(e) = self.entries.get(&id).filter(|e| e.released && !e.from_memory() && !e.bound_in_place()) else { return false };
+        if e.credit_through != 0 && !e.credit_expired(frame) {
+            return false;
+        }
+        let end = e.va.saturating_add(e.live_reach());
+        let mut reused = false;
+        self.visit_overlapping(e.va, e.live_reach(), |other, x| {
+            let shared = end.min(x.va.saturating_add(x.live_reach())).saturating_sub(e.va.max(x.va));
+            reused |= other > e.newest_at_release && x.owners != 0 && !x.released && x.desc.flags & 0x3 != 0 && shared >= PLACED;
+        });
+        reused
     }
 
     fn dead_by(&self, id: u64, witness: u64) -> bool {
@@ -2318,7 +2408,7 @@ fn shared_member(&(va, size, desc): &Sharing) -> Option<crate::vk::shared_target
 fn allocate_native_image_shared(one: &Sharing, others: Vec<Sharing>) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let vk = backend::get()?;
     if !others.is_empty() {
-        vk.plan_sharing(others.iter().filter_map(|other| Some((other.0, other.2, shared_member(other)?))).collect());
+        vk.plan_sharing(others.iter().filter_map(|other| Some((other.0, other.1, other.2, shared_member(other)?))).collect());
     }
     let image = vk.create_native_image_sharing(&one.2, one.0, shared_member(one)?)?;
     Some(finish_native_image(&one.2, image, false))
@@ -2502,7 +2592,10 @@ pub(crate) fn destroyed(texture: TextureId) {
                     super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
                 }
             }
-            store.entries.get_mut(&id).unwrap().set_released(id, true);
+            let newest = store.next;
+            let e = store.entries.get_mut(&id).unwrap();
+            e.set_released(id, true);
+            e.newest_at_release = newest;
             super::slot_map::res_note(|r| r.released_kept += 1);
             return;
         }
@@ -2584,7 +2677,7 @@ fn retire_released(frame: u64) {
         .iter()
         .copied()
         .collect();
-    let mut unmapped = Vec::new();
+    let mut given_up = Vec::new();
     let mut bytes = 0;
     for chunk in ids.chunks(256) {
         let entries: Vec<_> = {
@@ -2593,8 +2686,8 @@ fn retire_released(frame: u64) {
                 .iter()
                 .filter_map(|&id| {
                     let e = store.entries.get(&id).filter(|e| e.released)?;
-                    if !title_mapped(e) {
-                        unmapped.push(id);
+                    if !title_mapped(e) || e.held() != 0 && store.reused_since_release(id, frame) {
+                        given_up.push(id);
                         return None;
                     }
                     Some((id, e.native?.image, e.credit_expired(frame)))
@@ -2620,7 +2713,7 @@ fn retire_released(frame: u64) {
             }
         }
     }
-    bytes += retire_unmapped_released(&unmapped);
+    bytes += retire_given_up(&given_up, frame);
     if bytes >= SEND_AT_BYTES && let Err(res) = sync::send_prologue_now() {
         tracing::warn!(res, "the descriptors of released images were not cleared on the card ahead of the title's next submission");
     }
@@ -2630,18 +2723,25 @@ fn retire_released(frame: u64) {
 /// over a second, and its new images have no room on a full card before then.
 const SEND_AT_BYTES: u64 = 256 << 20;
 
-fn retire_unmapped_released(ids: &[u64]) -> u64 {
-    static NAMED: Mutex<Vec<(Vec<u64>, u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+/// Lets go of released images whose memory the title unmapped or uses for something else, though its descriptors still name them.
+fn retire_given_up(ids: &[u64], frame: u64) -> u64 {
+    static NAMED: Mutex<Vec<(Vec<u64>, u64, u64, bool, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     for chunk in ids.chunks(64) {
         let mut store = write_store();
         for &id in chunk {
-            let Some(e) = store.entries.get(&id).filter(|e| e.released && !title_mapped(e)) else { continue };
+            let Some(e) = store.entries.get(&id).filter(|e| e.released) else { continue };
+            let unmapped = !title_mapped(e);
+            let why = match unmapped {
+                true => "the title released it and unmapped its memory",
+                false if store.reused_since_release(id, frame) => "the title released it and reused its memory",
+                false => continue,
+            };
             let bytes = e.held();
             let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
             let images = images.into_iter().map(super::slot_map::image_id).collect();
-            if let Some((parts, _)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
-                named.push((images, bytes, Box::new(parts)));
+            if let Some((parts, born)) = store.take_out(id, &|| why.into()) {
+                named.push((images, bytes, born, unmapped, Box::new(parts)));
             }
         }
     }
@@ -2651,15 +2751,17 @@ fn retire_unmapped_released(ids: &[u64]) -> u64 {
     let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, ..)| images).copied().collect());
     let settled = sync::settled();
     let mut gone = 0;
-    for (_, bytes, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
+    for (_, bytes, born, unmapped, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
         gone += bytes;
-        sync::retire_since(parts, settled);
+        // the title sends some lists it recorded once in every frame, which keeps `settled` at the first of them. Memory that is
+        // still mapped waits for every list that could draw to the image, as one that isn't queued now can be sent again
+        sync::retire_since(parts, if unmapped { settled.max(born) } else { born });
     }
-    UNMAPPED_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    GIVEN_UP_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
     gone
 }
 
-pub(crate) static UNMAPPED_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static GIVEN_UP_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static RELEASED: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());
@@ -2857,6 +2959,11 @@ fn ensure_reaching_urgent(
             Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
             allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
+        } else if sharing.is_some()
+            && let Some((i, reason)) = backend::get()?.create_native_image_in_title_pool(&image_desc, place)
+        {
+            let (h, i) = finish_native_image(&image_desc, i, false);
+            Some((h, i, reason))
         } else if let Some((h, i)) = sharing.and_then(|(one, others)| allocate_native_image_shared(&one, others)) {
             Some((h, i, "shared"))
         } else {
@@ -4152,23 +4259,48 @@ fn record_retile_job(
     let source_len = plane.layout.slice_size.saturating_mul(u64::from(plane.layout.slices.max(1))).max(1);
     let three_d = job.desc.dimension == 4;
     let reach_source = |at: u64, len: u64| crate::um::reach("a retile's source", at, len);
+    let min_mip = job.runs.iter().map(|r| r.0).min();
+    let uncovered = min_mip.and_then(|m| job.image.reach_uncovering(m));
+    let Some(levels) = uncovered else {
+        retile_again(&job, &job.runs);
+        return;
+    };
+    if levels.len() > 1 {
+        let mut unshown = 0;
+        job.runs = with_uncovered_levels(&job.runs, levels, |mip| {
+            let shown = layout_mip_span(job.va, false, plane, mip, 0)
+                .is_none_or(|(at, len)| crate::um::shown_page_counts(at as usize, len as usize).0 != 0);
+            unshown += u64::from(!shown);
+            shown
+        });
+        retile_reach_stats::note_gap_unshown(unshown);
+    }
     let mut unshown_span: Option<(u64, u64)> = None;
     let copy_source = if job.gpu_write.is_some() || src_va == 0 {
         None
     } else if crate::um::cpu_only_holds(src_va as usize, source_len as usize) {
-        Some("asked for without GPU access")
+        Some((vec![(src_va, source_len, Some(src_va))], "asked for without GPU access"))
     } else if cpu_alone(src_va, source_len) {
-        Some("committed with no store behind it")
+        Some((vec![(src_va, source_len, Some(src_va))], "committed with no store behind it"))
+    } else if crate::um::keeps_any_from_card(src_va, source_len) {
+        let parts: Vec<_> = sources_of(job.va, three_d, plane, &job.runs)
+            .into_iter()
+            .flat_map(|(at, end)| crate::um::kept_from_card_parts(at, end - at))
+            .collect();
+        parts.iter().any(|part| part.2.is_some()).then_some((parts, "a streamed chunk kept in the CPU's memory alone"))
     } else {
         None
     };
     let mut copied = None;
-    if let Some(what) = copy_source {
-        let Some(copy) = source_from_cpu(ctx, src_va, source_len, what) else {
+    if let Some((parts, what)) = copy_source {
+        let from = parts[0].0;
+        let len = parts[parts.len() - 1].0 + parts[parts.len() - 1].1 - from;
+        let Some((copy, vk)) = source_from_cpu(ctx, from, len, &parts, what).zip(backend::get()) else {
             requeue_runs(job.id, &job.image, &job.runs);
             return;
         };
-        copied = Some(copy.device_address);
+        card_parts(vk, cmd, from, &parts, copy.device_address);
+        copied = Some((copy.device_address, from - src_va));
         hold._sources.push(copy);
     } else if three_d {
         let total_checks = job.runs.len() as u64;
@@ -4252,24 +4384,8 @@ fn record_retile_job(
     if let Some((at, len)) = job.image.address() {
         crate::um::used("an image a retile or copy job writes", at, len);
     }
-    let card_src = copied.unwrap_or_else(|| crate::um::to_gpu_va(src_va));
-    let mut upload = retiler.upload(cmd, card_src, &job.image, &plane.layout, last_pipeline);
-    let min_mip = job.runs.iter().map(|r| r.0).min();
-    let uncovered = min_mip.and_then(|m| job.image.reach_uncovering(m));
-    let Some(levels) = uncovered else {
-        retile_again(&job, &job.runs);
-        return;
-    };
-    if levels.len() > 1 {
-        let mut unshown = 0;
-        job.runs = with_uncovered_levels(&job.runs, levels, |mip| {
-            let shown = layout_mip_span(job.va, false, plane, mip, 0)
-                .is_none_or(|(at, len)| crate::um::shown_page_counts(at as usize, len as usize).0 != 0);
-            unshown += u64::from(!shown);
-            shown
-        });
-        retile_reach_stats::note_gap_unshown(unshown);
-    }
+    let (card_src, skipped) = copied.unwrap_or_else(|| (crate::um::to_gpu_va(src_va), 0));
+    let mut upload = retiler.upload(cmd, card_src, &job.image, &plane.layout, last_pipeline).without(skipped);
     #[cfg(feature = "frame-work")]
     let converted = |mip, count| {
         if let Some(range) = plane.layout.mip_range(mip) {
@@ -4277,6 +4393,14 @@ fn record_retile_job(
         }
     };
     let mut pending = job.runs.as_slice();
+    let flags = if copied.is_some() { 0 } else { backend::TITLE_ADDRESS };
+    if let Some((rows, vk)) = upload.rows(pending, flags).zip(backend::get()) {
+        super::list::copy_memory_image(vk, cmd, job.image.image, &rows, true);
+        #[cfg(feature = "frame-work")]
+        for &(mip, _, count) in pending { converted(mip, count); }
+        pending = &[];
+        pengvin_probe::tally!("textures: pictures in RAM filled by a copy", 1);
+    }
     while let Some(&(mip, layer, count)) = pending.first() {
         if pending.len() > 1 {
             let mut batch = upload.batch(pending.iter().map(|&(m, l, n)| {
@@ -5533,10 +5657,10 @@ type LetGo = (Mutex<Vec<ReleaseJob>>, pengvin_probe::Condvar);
 
 fn let_go() -> &'static LetGo {
     static QUEUE: OnceLock<LetGo> = OnceLock::new();
-    static THREAD: OnceLock<()> = OnceLock::new();
+    static THREAD: crate::host_thread::Helper = crate::host_thread::Helper::new();
     let queue = QUEUE.get_or_init(|| (Mutex::new(Vec::new()), pengvin_probe::Condvar::new()));
-    THREAD.get_or_init(|| {
-        let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image levels", 0, move || {
+    THREAD.ensure("no thread to let image levels go: images keep the levels the title hides", || {
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image levels", 0, move || {
             crate::topology::pin_background_worker();
             let (lock, bell) = queue;
             loop {
@@ -5550,10 +5674,8 @@ fn let_go() -> &'static LetGo {
                     job.finish();
                 }
             }
-        });
-        if let Err(why) = spawned {
-            tracing::warn!(%why, "no thread to let image levels go: images keep the levels the title hides");
-        }
+        })
+        .map(drop)
     });
     queue
 }
@@ -7250,7 +7372,7 @@ mod defer_finer_tests {
             write_store().insert(e)
         };
         let claim = |mip| Claim { call: "a test's view", mip };
-        let resource = Made { texture: None, address: va, desc: desc(0) };
+        let resource = Made { texture: None, address: va, desc: desc(0), upload: false };
         assert!(ensure_reaching(&resource, 3, claim(3), false).is_some());
         {
             let store = read_store();

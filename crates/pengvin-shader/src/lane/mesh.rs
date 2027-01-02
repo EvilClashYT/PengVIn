@@ -325,7 +325,13 @@ pub(super) fn settle(mut f: Func, opts: &ShaderOptions) -> Result<Func, Stop> {
     }
     let together = quiet(&mut f, opts)?;
     f = hollow(clean(f));
-    f = if together { gather(f, opts)? } else { compose(f, opts)? };
+    f = if together {
+        gather(f, opts)?
+    } else if opts.target.nvk_ir && streams(opts) && prefer_stream_gather(&f) {
+        gather(f.clone(), opts).or_else(|_| compose(f, opts))?
+    } else {
+        compose(f, opts)?
+    };
     Ok(precise(hollow(clean(f))))
 }
 
@@ -801,6 +807,28 @@ fn work(f: &Func, outputs: &[V], known: &HashMap<V, V>) -> Option<u32> {
         }
     }
     Some(work)
+}
+
+fn prefer_stream_gather(f: &Func) -> bool {
+    let mut exports = [Vec::new(), Vec::new()];
+    for block in Graph::of(f).order {
+        for &v in &f.blocks[block as usize].body {
+            let op = f.op(v);
+            if shows(op) {
+                exports[usize::from(per_primitive(op))].push(v);
+            }
+        }
+    }
+    let [mut vertex, mut primitive] = exports;
+    let known = HashMap::default();
+    let [Some(vertices), Some(primitives)] = [&vertex, &primitive].map(|out| work(f, out, &known)) else {
+        return false;
+    };
+    vertex.append(&mut primitive);
+    // Splitting the exports lets each section skip work for inactive lanes. Keep that
+    // when the sections mostly use different inputs. Gathering helps when splitting
+    // would repeat much of the same work across both sections.
+    work(f, &vertex, &known).is_some_and(|joint| vertices + primitives > joint + joint / 2)
 }
 
 fn placed(op: Op) -> bool {
@@ -2372,5 +2400,35 @@ impl Shapes {
             _ => unreachable!("{op:?} is no output"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_gathers_when_both_exports_reuse_a_lane_load() {
+        let mut f = Func::default();
+        let entry = f.block();
+        let index = f.u(Op::Input(Input::Index), &[]);
+        let zero = f.word(0);
+        let yes = f.yes(true);
+        let address = f.pure(Op::Join64, Ty::U64, &[index, zero]);
+        let load = Op::Memory { dwords: 1, align: 4, coherent: false, fixed: false };
+        let word = f.anchor(entry, load, Ty::U32, &[address, yes]);
+        let coord = f.cast(word, Ty::F32);
+        let position = f.anchor(entry, Op::Position, Ty::None, &[coord, coord, coord, coord, index]);
+        f.anchor(entry, Op::Triangle, Ty::None, &[word, word, word, index, yes]);
+        f.end(entry, End::Stop);
+        assert!(prefer_stream_gather(&f));
+
+        let four = f.word(4);
+        let offset = f.u(Op::IAdd, &[index, four]);
+        let address = f.pure(Op::Join64, Ty::U64, &[offset, zero]);
+        let other = f.anchor(entry, load, Ty::U32, &[address, yes]);
+        let coord = f.cast(other, Ty::F32);
+        f.insts[position.0 as usize].args = Args::from_slice(&[coord, coord, coord, coord, index]);
+        assert!(!prefer_stream_gather(&f));
     }
 }

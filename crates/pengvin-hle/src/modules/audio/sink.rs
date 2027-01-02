@@ -1075,6 +1075,42 @@ struct CtrlState {
     shutdown: bool,
 }
 
+struct RequestPacer {
+    spacing: Duration,
+    next: Instant,
+    since_refill: u32,
+}
+
+impl RequestPacer {
+    const REFILL_EVERY: u32 = 16;
+
+    fn new(spec: AudioSpec) -> Self {
+        Self {
+            spacing: spec.period_duration() * 9 / 10,
+            next: Instant::now(),
+            since_refill: 0,
+        }
+    }
+
+    fn wait(&mut self) {
+        thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        self.next = Instant::now() + self.spacing;
+    }
+
+    fn refill_due(&mut self, shared: &SharedState) -> bool {
+        self.since_refill += 1;
+        if self.since_refill < Self::REFILL_EVERY || shared.source != "spatial" {
+            return false;
+        }
+        let ring = lock(&shared.ring);
+        let due = ring.primed && ring.len_frames < ring.reserve_frames;
+        if due {
+            self.since_refill = 0;
+        }
+        due
+    }
+}
+
 const SINK_CALLER_DEPTH: usize = 8;
 
 static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
@@ -1455,6 +1491,7 @@ impl AudioSink {
                 let channels = spec.channels as usize;
                 let mut period_buf = vec![0.0_f32; period_frames * channels];
                 let mut was_running = false;
+                let mut pacer = RequestPacer::new(spec);
 
                 loop {
                     if let Some(failed) = pw_failed.take() {
@@ -1542,6 +1579,13 @@ impl AudioSink {
                     if paused {
                         period_buf.fill(0.0);
                     } else {
+                        if backend.kind() == SinkBackend::PipeWirePulse {
+                            pacer.wait();
+                            if pacer.refill_due(&thread_shared) {
+                                thread_shared.call_back();
+                                pacer.wait();
+                            }
+                        }
                         lock(&thread_shared.ring).read_frames(&mut period_buf);
                         thread_shared.call_back();
                     }
@@ -1681,7 +1725,7 @@ impl AudioSink {
             && ring.primed
             && ring.len_frames < ring.reserve_frames;
         drop(ring);
-        if refill {
+        if refill && *lock(&self.shared.backend_kind) != SinkBackend::PipeWirePulse {
             self.shared.call_back();
         }
         if check_silence {

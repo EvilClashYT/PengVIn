@@ -48,15 +48,21 @@ impl ElfFile {
         if len == 0 {
             return None;
         }
-        // SAFETY: a private read-only mapping of the whole file, kept for the life of the recorder.
+        // SAFETY: a private read-only mapping of the whole file, unmapped when this `ElfFile` drops.
         let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
         if map == libc::MAP_FAILED {
             return None;
         }
-        // SAFETY: the mapping above, never unmapped.
+        // SAFETY: the mapping above, which lasts until drop; `data` and `cfi` lend it no longer
+        // than `self`.
         let data: &'static [u8] = unsafe { std::slice::from_raw_parts(map.cast(), len) };
-        let loads = crate::symbols::loads(data)?;
-        Some(Self { data, loads, cfi: OnceLock::new(), symbols: OnceLock::new(), apart: OnceLock::new(), asked: AtomicBool::new(false) })
+        let mut opened = Self { data, loads: Vec::new(), cfi: OnceLock::new(), symbols: OnceLock::new(), apart: OnceLock::new(), asked: AtomicBool::new(false) };
+        opened.loads = crate::symbols::loads(data)?;
+        Some(opened)
+    }
+
+    fn data(&self) -> &[u8] {
+        self.data
     }
 
     fn cfi(&self) -> Option<&Cfi> {
@@ -69,6 +75,14 @@ impl ElfFile {
 
     fn apart(&self, downloads: &Downloads) -> Option<&Elf> {
         self.apart.get_or_init(|| self.symbols().filter(|symbols| symbols.stripped).and_then(|symbols| symbols.apart(downloads))).as_ref()
+    }
+}
+
+impl Drop for ElfFile {
+    fn drop(&mut self) {
+        self.cfi.take();
+        // SAFETY: the mapping `open` made; every borrow of it ended with the borrow of `self`.
+        unsafe { libc::munmap(self.data.as_ptr().cast_mut().cast(), self.data.len()) };
     }
 }
 
@@ -314,7 +328,7 @@ impl Modules {
         }
         for (_, file, wanted) in by {
             let addresses: Vec<u64> = wanted.iter().map(|&(address, _)| address).collect();
-            let found = super::lines::lines(file.data, &addresses);
+            let found = super::lines::lines(file.data(), &addresses);
             for (address, frame) in wanted {
                 if let Some(line) = found.get(&address) {
                     rows.row(&[super::drain::NAME_SITE, u64::from(frame)], &[line]);
@@ -638,7 +652,7 @@ impl Modules {
                         let offset = address.checked_sub(base)?;
                         if offset >= len { return None; }
                         let at = usize::try_from(start.checked_add(offset)?).ok()?;
-                        file.data.get(at..at.checked_add(15)?)
+                        file.data().get(at..at.checked_add(15)?)
                     })
                 }
                 _ => None,

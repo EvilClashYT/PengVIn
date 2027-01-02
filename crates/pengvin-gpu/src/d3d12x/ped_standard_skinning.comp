@@ -1,0 +1,1013 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "nvk.glsl"
+
+// Match the shipped wave32 program's F32 mode.
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+spirv_execution_mode(capabilities = [4465], 4460, 32);
+
+layout(local_size_x = 32) in;
+
+#ifndef PENGVIN_ROWS
+layout(push_constant, std430) uniform Inputs {
+    uint words[8];
+} root;
+#define userWords root.words
+#define dispatchGroup gl_WorkGroupID.x
+#define takeRow(index)
+#endif
+
+spirv_instruction(set = "RADV.alu", id = 1) float sinTurns(float x);
+spirv_instruction(set = "RADV.alu", id = 2) float cosTurns(float x);
+
+// Vertex stream words encode the byte offset above the low-byte stride.
+uint streamOffset(uint stream, uint vertex) {
+    return ((stream >> 8u) + (stream & 255u) * vertex) & ~3u;
+}
+
+uvec4 heapRecord(uint heap, uint index, uint offset) {
+    return moduleLoad4(titleTable(heap), index << 5u, true, offset, 16u, FIXED);
+}
+
+vec3 normalizeFrame(vec3 v) {
+    return v * inversesqrt(fma(v.x, v.x, fma(v.z, v.z, v.y * v.y)));
+}
+
+vec3 octDecode(vec2 v) {
+    float z = (1.0 - abs(v.x)) - abs(v.y);
+    float fold = satFast(-z);
+    vec2 correction = mix(vec2(fold), vec2(-fold), greaterThanEqual(v, vec2(0.0)));
+    return normalizeFrame(vec3(v + correction, z));
+}
+
+void decodeAngleFrame(uint frame, out vec3 normal, out vec3 tangent) {
+    vec2 oct = vec2(frame & 1023u, bitfieldExtract(frame, 10, 10));
+    normal = octDecode(fma(oct, vec2(uintBitsToFloat(0x3b002008u)), vec2(-1.0)));
+    float angle = fma(uintBitsToFloat(0x3bc9422cu), float(bitfieldExtract(frame, 20, 10)),
+                      uintBitsToFloat(0xc0490fdbu));
+    float turns = angle * uintBitsToFloat(0x3e22f983u);
+    float sine = sinTurns(turns);
+    float cosine = cosTurns(turns);
+    float signZ = normal.z >= 0.0 ? 1.0 : -1.0;
+    float inv = 1.0 / (signZ + normal.z);
+    float signedX = signZ * normal.x;
+    float xy = (normal.y * inv) * normal.x;
+    float b1y = fma(normal.y * inv, normal.y, -signZ);
+    float b2x = fma(inv * normal.x, signedX, -1.0);
+    tangent = fma(vec3(b2x, signZ * xy, signedX), vec3(cosine),
+                  -vec3(xy, b1y, normal.y) * sine);
+}
+
+void decodeOctFrame(uint frame, out vec3 normal, out vec3 tangent) {
+    vec2 n = vec2(frame & 255u, bitfieldExtract(frame, 8, 8));
+    vec2 t = vec2(bitfieldExtract(frame, 16, 7), bitfieldExtract(frame, 23, 7));
+    normal = octDecode(fma(n, vec2(uintBitsToFloat(0x3c008081u)), vec2(-1.0)));
+    tangent = octDecode(fma(t, vec2(uintBitsToFloat(0x3c810204u)), vec2(-1.0)));
+}
+
+void decodeFrame(uint frame, out vec3 normal, out vec3 tangent) {
+    if (int(frame) < 0) decodeAngleFrame(frame, normal, tangent);
+    else decodeOctFrame(frame, normal, tangent);
+}
+
+vec2 octEncode(vec3 v) {
+    float inv = 1.0 / ((abs(v.y) + abs(v.x)) + abs(v.z));
+    vec2 xy = v.xy * inv;
+    float fold = satFast(-v.z * inv);
+    vec2 correction = mix(vec2(-fold), vec2(fold), greaterThanEqual(xy, vec2(0.0)));
+    precise vec2 encoded = (xy + correction) * 0.5 + 0.5;
+    return encoded;
+}
+
+uint encodeFrame(vec3 normal, vec3 tangent, uint original) {
+    vec2 n = octEncode(normal);
+    vec2 t = octEncode(tangent);
+    uvec2 ni = uvec2(fma(vec2(satFast(n.x), satFast(n.y)), vec2(255.0), vec2(0.5)));
+    uvec2 ti = uvec2(fma(vec2(satFast(t.x), satFast(t.y)), vec2(127.0), vec2(0.5)));
+    return (original & 0x40000000u) | ni.x | (ni.y << 8u) | (ti.x << 16u) | (ti.y << 23u);
+}
+
+// Joint zero is reserved. The original mask loads are 16-byte range checked.
+bool masked(Bytes masks, int index, uint set, uint joint, uint bank) {
+    uint bit = joint - 1u;
+    if (set >= 20u || bit >= 256u) return false;
+    uint offset = uint(index) * 1280u + bank + set * 32u + (bit & 128u) / 8u;
+    uint wordOffset = offset + ((bit >> 3u) & 12u);
+    uint bits = moduleLoad1(masks.base, wordOffset, holds(masks, offset, 16u), 0u, 4u, 0u);
+    return ((bits >> (bit & 31u)) & 1u) != 0u;
+}
+
+bool culled(uint table, Constants parameters, Bytes vertices, uint vertex, uint object) {
+    uvec2 sets = constant2(parameters, 32u);
+    uint stream = constant1(parameters, 8u);
+    if ((sets.x & sets.y) == 0xffffffffu || stream == 0u) return false;
+    Bytes objects = bytesOf(tableRow(table, 0x120u), 4u);
+    uint objectType = load1(objects, object * 48u, 28u) >> 16u;
+    Bytes instances = bytesOf(tableRow(table, 0x00u), 4u);
+    int index = int(load1(instances, objectType * 416u, 160u));
+    if (index < 0) return false;
+
+    uint joints = load1(vertices, streamOffset(stream, vertex), 0u);
+    Bytes masks = bytesOf(tableRow(table, 0xc0u), 4u);
+    return masked(masks, index, sets.x, joints & 255u, 0u)
+        || masked(masks, index, sets.y, bitfieldExtract(joints, 8, 8), 640u);
+}
+
+uint positionStride(bool full, bool compact) {
+    return full ? 12u : compact ? 4u : 8u;
+}
+
+uint compactPosition(vec3 shifted) {
+    vec3 v = shifted * uintBitsToFloat(0x3e2aaaabu);
+    v = vec3(satFast(v.x), satFast(v.y), satFast(v.z));
+    uvec3 q = uvec3(fma(v, vec3(1023.0), vec3(0.5)));
+    return 0x80000000u | q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+uvec2 packedPosition(vec3 shifted) {
+    vec3 v = shifted * vec3(uintBitsToFloat(0x4a2aaaaau), uintBitsToFloat(0x4a2aaaaau),
+                            uintBitsToFloat(0x462aaa00u));
+    v = mix(clamp(v, vec3(0.0), vec3(16777215.0, 16777215.0, 65535.0)),
+            vec3(0.0), isnan(v));
+    uvec3 q = uvec3(v);
+    return uvec2((q.x << 8u) | (q.y & 255u), (q.y >> 8u) | (q.z << 16u));
+}
+
+void storePositions(Bytes outputBuffer, uint first, uint second, bool full, bool compact,
+                    vec3 current, vec3 previous) {
+    if (full) {
+        store3(outputBuffer, first, 0u, 4u, floatBitsToUint(current));
+        store3(outputBuffer, second, 0u, 4u, floatBitsToUint(previous));
+    } else if (compact) {
+        store1(outputBuffer, first, 0u, compactPosition(current + 3.0));
+        store1(outputBuffer, second, 0u, compactPosition(previous + 3.0));
+    } else {
+        store2(outputBuffer, first, 0u, 4u, packedPosition(current + 3.0));
+        store2(outputBuffer, second, 0u, 4u, packedPosition(previous + 3.0));
+    }
+}
+
+struct Matrix {
+    vec4 x;
+    vec4 y;
+    vec4 z;
+};
+
+Matrix loadBone(Bytes bones, uint index) {
+    uint offset = index * 48u;
+    return Matrix(uintBitsToFloat(load4(bones, offset, 0u, 16u)),
+                  uintBitsToFloat(load4(bones, offset, 16u, 16u)),
+                  uintBitsToFloat(load4(bones, offset, 32u, 16u)));
+}
+
+Matrix weightBone(Matrix m, float w) {
+    return Matrix(m.x * w, m.y * w, m.z * w);
+}
+
+void accumulateBone(inout Matrix m, Matrix bone, float w) {
+    m.x = fma(bone.x, vec4(w), m.x);
+    m.y = fma(bone.y, vec4(w), m.y);
+    m.z = fma(bone.z, vec4(w), m.z);
+}
+
+void skinMatrices(Bytes bones, uvec2 palettes, uvec4 indices, vec4 weights,
+                  out Matrix current, out Matrix previous) {
+    current = weightBone(loadBone(bones, palettes.x + indices.x), weights.x);
+    previous = weightBone(loadBone(bones, palettes.y + indices.x), weights.x);
+    // The first zero weight ends both palette blends. Preserve the FMA order.
+    [[dont_unroll]] for (uint i = 1u; i < 4u; ++i) {
+        float weight = weights[i];
+        if (weight == 0.0) break;
+        uint index = indices[i];
+        accumulateBone(current, loadBone(bones, palettes.x + index), weight);
+        accumulateBone(previous, loadBone(bones, palettes.y + index), weight);
+    }
+}
+
+vec3 transformPoint(Matrix m, vec3 v) {
+    return fma(vec3(m.x.z, m.y.z, m.z.z), vec3(v.z),
+           fma(vec3(m.x.y, m.y.y, m.z.y), vec3(v.y),
+           fma(vec3(m.x.x, m.y.x, m.z.x), vec3(v.x), vec3(m.x.w, m.y.w, m.z.w))));
+}
+
+vec3 multiplyDirection(Matrix m, vec3 v) {
+    return fma(vec3(m.x.z, m.y.z, m.z.z), vec3(v.z),
+        fma(vec3(m.x.y, m.y.y, m.z.y), vec3(v.y),
+            vec3(m.x.x, m.y.x, m.z.x) * v.x));
+}
+
+uvec4 remapIndices(uvec3 cell, uvec4 index) {
+    return uvec4(cellU(cell, index.x).x, cellU(cell, index.y).x,
+                 cellU(cell, index.z).x, cellU(cell, index.w).x) & 4095u;
+}
+
+uvec4 unpackBytes(uint word) {
+    return uvec4(word & 255u, bitfieldExtract(word, 8, 8), bitfieldExtract(word, 16, 8), word >> 24u);
+}
+
+vec3 unpackPosition(uvec2 position, vec3 bias, vec3 scale) {
+    uvec3 packed = uvec3(position.x >> 8u, ((position.y & 65535u) << 8u) | (position.x & 255u),
+                         position.y >> 16u);
+    return fma(scale, vec3(packed), bias);
+}
+
+vec3 decodePosition(uvec2 position, vec4 bias, vec3 scale) {
+    vec3 p = unpackPosition(position, bias.xyz, scale);
+    uint permutation = floatBitsToUint(bias.w);
+    return permutation == 0u ? p.zyx : permutation == 1u ? p.yzx : p;
+}
+
+#ifdef PED_STANDARD_DELTA
+vec3 applyDelta(uint table, vec3 position, uvec4 indices) {
+    uvec4 view = tableRow(table, 0xa0u);
+    if ((view.z & ~15u) == 0u) return position;
+    // Wide influence records carry the optional one-based delta index.
+    uint index = (indices.z >> 16u) - 1u;
+    vec3 delta = vec3(0.0);
+    if ((indices.w >> 24u) == 0xb6u && index < 65535u) {
+        Bytes deltas = bytesOf(view, 4u);
+        uvec4 header = field4(deltas, 0u);
+        if (header.x == 0u) {
+            delta = uintBitsToFloat(load3(deltas, index * 12u, 32u, 4u));
+        } else {
+            uvec2 packed = load2(deltas, index * 8u, 32u, 4u);
+            vec3 scale = uintBitsToFloat(load3(deltas, 0u, 16u, 4u));
+            delta = unpackPosition(packed, uintBitsToFloat(header.yzw), scale);
+        }
+    }
+    return position + delta;
+}
+#endif
+
+#if defined(PED_STANDARD_MORPH) || defined(PED_STANDARD_WIND)
+#ifdef PED_STANDARD_MORPH
+uvec4 loadMorph(Bytes vertices, uint stream, uint vertex, uint alignedOffset) {
+    uint byteOffset = (stream >> 8u) + (stream & 255u) * vertex;
+    uint shift = (byteOffset & 3u) * 8u;
+    uvec4 words = uvec4(load1(vertices, alignedOffset, 0u), load1(vertices, alignedOffset, 4u),
+                        load1(vertices, alignedOffset, 8u), load1(vertices, alignedOffset, 12u));
+    if (shift != 0u) {
+        uint tail = load1(vertices, alignedOffset, 16u);
+        uvec3 typed = (words.yzw >> shift) | (uvec3(words.zw, tail) << (32u - shift));
+        words.yzw = mix(uvec3(0u), typed, lessThan(
+            uvec3(byteOffset) + uvec3(4u, 8u, 12u), uvec3(max(vertices.size, 3u) - 3u)));
+    }
+    return words;
+}
+
+vec3 fusedCross(vec3 a, vec3 b) {
+    precise vec3 product = a.yzx * b.zxy;
+    return fma(-a.zxy, b.yzx, product);
+}
+
+#endif
+
+float frameError(vec3 n, vec3 t, vec3 pn, vec3 pt) {
+    // Both encodings preserve handedness, contributing +1 to the tangent dot.
+    float normalError = fma(-n.x, pn.x, -fma(n.y, pn.y, fma(n.z, pn.z, -2.0)));
+    return normalError - fma(t.x, pt.x, fma(t.y, pt.y, fma(t.z, pt.z, 1.0)));
+}
+
+uint encodeMorphFrame(vec3 n, vec3 t, uint original) {
+    float inverseL1 = 1.0 / ((abs(n.y) + abs(n.x)) + abs(n.z));
+    vec2 xy = n.xy * inverseL1;
+    float fold = satFast(-n.z * inverseL1);
+    vec2 correction = mix(vec2(-fold), vec2(fold), greaterThanEqual(xy, vec2(0.0)));
+    vec2 oct = xy + correction;
+    vec3 decoded = octDecode(oct);
+    float signZ = decoded.z >= 0.0 ? 1.0 : -1.0;
+    float inv = 1.0 / (signZ + decoded.z);
+    float sx = signZ * decoded.x;
+    float nx = decoded.x * inv;
+    float ny = decoded.y * inv;
+    float xyInv = ny * decoded.x;
+    float b1y = fma(ny, decoded.y, -signZ);
+    float b2x = fma(nx, sx, -1.0);
+    float b2y = signZ * xyInv;
+
+    float turnSign = t.x * xyInv < -fma(t.y, b1y, t.z * decoded.y)
+        ? uintBitsToFloat(0x3e22f983u) : -uintBitsToFloat(0x3e22f983u);
+    float cosine = fma(t.x, b2x, fma(t.y, b2y, t.z * sx));
+    cosine = isnan(cosine) ? -1.0 : clamp(cosine, -1.0, 1.0);
+    float c = abs(cosine);
+    float polynomial = fma(c, uintBitsToFloat(0xbc996e30u), uintBitsToFloat(0x3d981627u));
+    polynomial = fma(c, polynomial, uintBitsToFloat(0xbe593484u));
+    polynomial = fma(c, polynomial, uintBitsToFloat(0x3fc90da4u));
+    float halfPi = uintBitsToFloat(0x3fc90fdbu);
+    float acosPart = fma(-sqrt(1.0 - c), polynomial, halfPi);
+    float angle = fma(-sign(cosine), acosPart, halfPi);
+    uint yaw = uint(fma(1023.0, satFast(fma(turnSign, angle, 0.5)), 0.5));
+
+    vec2 no = fma(vec2(0.5), oct, vec2(0.5));
+    no = vec2(satFast(no.x), satFast(no.y));
+    uvec2 n10 = uvec2(fma(vec2(1023.0), no, vec2(0.5)));
+    uvec2 n8 = uvec2(fma(vec2(255.0), no, vec2(0.5)));
+    vec2 to = octEncode(t);
+    uvec2 t7 = uvec2(fma(vec2(127.0), vec2(satFast(to.x), satFast(to.y)), vec2(0.5)));
+
+    uint signBit = original & 0x40000000u;
+    uint packedA = 0x80000000u | signBit | (yaw << 20u) | (n10.y << 10u) | n10.x;
+    uint packedB = signBit | (t7.y << 23u) | (t7.x << 16u) | (n8.y << 8u) | n8.x;
+    vec3 normalA, tangentA, normalB, tangentB;
+    decodeAngleFrame(packedA, normalA, tangentA);
+    decodeOctFrame(packedB, normalB, tangentB);
+    return frameError(n, t, normalA, tangentA) < frameError(n, t, normalB, tangentB) ? packedA : packedB;
+}
+
+#ifdef PED_STANDARD_MORPH
+vec2 morphTerm(uvec4 morph, uint influence, float strength) {
+    const float center = uintBitsToFloat(0xbf008081u);
+    uint word = morph[influence >> 1u];
+    if (influence == 1u) {
+        vec2 bytes = vec2(bitfieldExtract(word, 16, 8), word >> 24u);
+        return fma(bytes, vec2(uintBitsToFloat(0x3b808081u)), vec2(center)) * strength;
+    }
+    vec4 bytes = unpackUnorm4x8(word);
+    vec2 pair = (influence & 1u) == 0u ? bytes.xy : bytes.zw;
+    precise vec2 coefficients = (pair + center) * strength;
+    return coefficients;
+}
+
+float limitMorph(vec3 value) {
+    float magnitude = inversesqrt(fma(value.x, value.x, fma(value.z, value.z, value.y * value.y)));
+    return min(1.0, 0.9 * magnitude);
+}
+
+#endif
+
+#ifdef PED_STANDARD_WIND
+Matrix blendEightBones(Bytes bones, uint palette, uvec4 idxLo, uvec4 idxHi,
+                       vec4 wLo, vec4 wHi) {
+#else
+vec3 previousMorphPosition(Bytes bones, uint palette, uvec4 idxLo, uvec4 idxHi,
+                           vec4 wLo, vec4 wHi, vec3 position) {
+#endif
+    Matrix previous = weightBone(loadBone(bones, palette + idxLo.x), wLo.x);
+    [[dont_unroll]] for (uint i = 1u; i < 8u; ++i) {
+        uint index = i < 4u ? idxLo[i] : idxHi[i - 4u];
+        float weight = i < 4u ? wLo[i] : wHi[i - 4u];
+        if (weight == 0.0) break;
+        accumulateBone(previous, loadBone(bones, palette + index), weight);
+    }
+#ifdef PED_STANDARD_WIND
+    return previous;
+#else
+    return transformPoint(previous, position);
+#endif
+}
+
+#ifdef PED_STANDARD_MORPH
+void morphSkin(Bytes bones, uvec2 palettes, uvec4 idxLo, uvec4 idxHi, vec4 wLo, vec4 wHi,
+               uvec4 morph, vec3 position, uint frame, out vec3 currentPosition,
+               out vec3 previousPosition,
+#ifdef PED_STANDARD_WIND
+               out vec3 previousNormal, out vec3 currentNormal,
+#endif
+               out uint packedFrame) {
+#ifdef PED_STANDARD_WIND
+    Matrix previous = blendEightBones(bones, palettes.y, idxLo, idxHi, wLo, wHi);
+    previousPosition = transformPoint(previous, position);
+#else
+    previousPosition = previousMorphPosition(bones, palettes.y, idxLo, idxHi, wLo, wHi, position);
+#endif
+    vec3 normal, tangent;
+    decodeFrame(frame, normal, tangent);
+#ifdef PED_STANDARD_WIND
+    previousNormal = normalizeFrame(multiplyDirection(previous, normal));
+#endif
+    float handedness = (frame & 0x40000000u) != 0u ? -1.0 : 1.0;
+    // Keep the fused operand order of each component of tangent × normal.
+    vec3 bitangent = vec3(fma(normal.z, tangent.y, -(normal.y * tangent.z)),
+                          fma(-normal.z, tangent.x, normal.x * tangent.z),
+                          fma(-normal.x, tangent.y, normal.y * tangent.x)) * handedness;
+    float halfStrength = unpackHalf2x16(morph.x).x;
+    float strength = halfStrength > 0.0 ? halfStrength : 0.0;
+
+    Matrix first = loadBone(bones, palettes.x + idxLo.x);
+    // Blend positions relative to the unweighted first bone for the morph differentials.
+    vec3 reference = transformPoint(first, position);
+    Matrix m = weightBone(first, wLo.x);
+    currentPosition = reference;
+    vec3 bitangentDelta = vec3(0.0);
+    vec3 tangentDelta = vec3(0.0);
+    [[dont_unroll]] for (uint i = 1u; i < 8u; ++i) {
+        uint index = i < 4u ? idxLo[i] : idxHi[i - 4u];
+        float weight = i < 4u ? wLo[i] : wHi[i - 4u];
+        Matrix bone = loadBone(bones, palettes.x + index);
+        bone.x.w -= reference.x;
+        bone.y.w -= reference.y;
+        bone.z.w -= reference.z;
+        vec3 relative = transformPoint(bone, position);
+        currentPosition = fma(relative, vec3(weight), currentPosition);
+        vec2 coefficient = morphTerm(morph, i, strength);
+        if (i == 1u) {
+            bitangentDelta = coefficient.y * relative;
+            tangentDelta = coefficient.x * relative;
+        } else {
+            bitangentDelta = fma(relative, vec3(coefficient.y), bitangentDelta);
+            tangentDelta = fma(relative, vec3(coefficient.x), tangentDelta);
+        }
+        accumulateBone(m, bone, weight);
+    }
+    tangent = normalizeFrame(fma(vec3(limitMorph(tangentDelta)), tangentDelta, multiplyDirection(m, tangent)));
+    bitangent = normalizeFrame(fma(vec3(-limitMorph(bitangentDelta)), bitangentDelta, multiplyDirection(m, bitangent)));
+    normal = normalizeFrame(fusedCross(bitangent, tangent)) * handedness;
+#ifdef PED_STANDARD_WIND
+    currentNormal = normal;
+#endif
+    packedFrame = encodeMorphFrame(normal, tangent, frame);
+}
+#endif
+#endif
+
+#ifdef PED_STANDARD_DQ
+const float DQ_UNORM = uintBitsToFloat(0x3b808081u);
+
+struct DualQuaternion {
+    vec4 real;
+    vec4 dual;
+};
+
+DualQuaternion loadDualQuaternion(Bytes quaternions, uint index) {
+    uvec4 packed = load4(quaternions, index << 4u, 0u, 16u);
+    vec2 x = unpackHalf2x16(packed.x);
+    vec2 y = unpackHalf2x16(packed.y);
+    vec2 z = unpackHalf2x16(packed.z);
+    vec2 w = unpackHalf2x16(packed.w);
+    return DualQuaternion(vec4(x.x, y.x, z.x, w.x), vec4(x.y, y.y, z.y, w.y));
+}
+
+void accumulateQuaternion(inout DualQuaternion a, DualQuaternion b, float weight) {
+    // Compare in the shipped hemisphere-test order before applying the signed weight.
+    float x = fma(a.real.x, b.real.x, -0.0);
+    float rest = fma(a.real.y, b.real.y,
+                     fma(a.real.z, b.real.z, fma(a.real.w, b.real.w, -0.0)));
+    float w = x < -rest ? -weight : weight;
+    a.real = fma(vec4(w), b.real, a.real);
+    a.dual = fma(vec4(w), b.dual, a.dual);
+}
+
+DualQuaternion blendQuaternions(Bytes quaternions, uvec3 rows, vec3 weights) {
+    DualQuaternion a = loadDualQuaternion(quaternions, rows.x);
+    a.real = fma(vec4(weights.x), a.real, vec4(-0.0));
+    a.dual = fma(vec4(weights.x), a.dual, vec4(-0.0));
+    accumulateQuaternion(a, loadDualQuaternion(quaternions, rows.y), weights.y);
+    accumulateQuaternion(a, loadDualQuaternion(quaternions, rows.z), weights.z);
+
+    vec4 r = a.real;
+    float inv = inversesqrt(fma(r.w, r.w, fma(r.z, r.z, fma(r.x, r.x, r.y * r.y))));
+    return DualQuaternion(r * inv, a.dual * inv);
+}
+
+vec3 quaternionCross(vec3 r, vec3 v) {
+    return fma(-r.zxy, v.yzx, r.yzx * v.zxy);
+}
+
+vec3 rotateOffset(vec4 r, vec3 v) {
+    return quaternionCross(r.xyz, fma(vec3(r.w), v, quaternionCross(r.xyz, v)));
+}
+
+vec3 transformQuaternionPoint(DualQuaternion q, vec3 v) {
+    vec4 r = q.real;
+    vec4 d = q.dual;
+    vec3 c = fma(vec3(r.w), v, quaternionCross(r.xyz, v));
+    vec3 t = fma(-vec3(d.w), r.xyz, fma(-r.zxy, d.yzx, r.w * d.xyz));
+    vec3 sum = c + d.xyz;
+    return fma(vec3(2.0), fma(sum.zxy, r.yzx, fma(-c.yzx, r.zxy, t)), v);
+}
+
+float dqMaskByte(Bytes quaternions, uint base, uint index) {
+    uint offset = (base + (index >> 4u)) << 4u;
+    uint wordOffset = offset + ((index >> 2u) & 3u) * 4u;
+    uint bits = moduleLoad1(quaternions.base, wordOffset, holds(quaternions, offset, 16u), 0u, 4u, 0u);
+    return float(bitfieldExtract(bits, int((index & 3u) << 3u), 8));
+}
+
+float dqBulge(vec3 oldPosition, vec3 newPosition, vec3 oldNormal, vec3 newNormal, float scale) {
+    vec3 d = oldPosition - newPosition;
+    float distSq = fma(d.x, d.x, fma(d.z, d.z, d.y * d.y));
+    float cosine = fma(oldNormal.x, newNormal.x,
+                       fma(oldNormal.y, newNormal.y, oldNormal.z * newNormal.z));
+    precise float diameterSq = (1.0 - cosine) * 2.0;
+    precise float halfAngleSq = (1.0 + cosine) * 0.5;
+    const float minimumDiameterSq = uintBitsToFloat(0x3a83126fu);
+    float denominator = diameterSq >= minimumDiameterSq ? diameterSq : minimumDiameterSq;
+    float halfAngle = sqrt(halfAngleSq > 0.0 ? halfAngleSq : 0.0);
+    return scale * (1.0 - halfAngle) * sqrt(distSq * (1.0 / denominator));
+}
+
+vec3 applyBulge(vec3 p, vec3 n, float bulge) {
+    float lengthSq = fma(n.x, n.x, fma(n.z, n.z, n.y * n.y));
+    const float minimumLengthSq = uintBitsToFloat(0x34000000u);
+    float inv = inversesqrt(lengthSq >= minimumLengthSq ? lengthSq : minimumLengthSq);
+    return fma(n * bulge, vec3(inv), p);
+}
+
+void deformDualQuaternion(uint table, uvec4 indices, vec3 position, vec3 normal, vec3 tangent,
+#ifdef PED_STANDARD_WIND
+                          inout vec3 previousNormal,
+#else
+                          vec3 previousNormal,
+#endif
+                          inout vec3 currentPosition, inout vec3 previousPosition,
+                          inout vec3 currentNormal, inout vec3 currentTangent) {
+    if ((indices.w >> 24u) != 0xb2u) return;
+    uint slot = bitfieldExtract(indices.w, 20, 4) - 1u;
+    if (slot >= 4u) return;
+    Bytes metadata = bytesOf(tableRow(table, 0xe0u), 4u);
+    uint base = load1(metadata, slot << 2u, 0u);
+    if (base == ~0u) return;
+
+    uvec3 boneIndex = (indices.xyz >> 20u) - 1u;
+    vec3 weights = vec3(bitfieldExtract(indices.xyz, 12, 8)) * DQ_UNORM;
+    float scale = uintBitsToFloat(load1(metadata, slot << 2u, 16u));
+    uint directMask = field1(metadata, 64u);
+    Bytes quaternions = bytesOf(tableRow(table, 0x40u), 16u);
+    float influence;
+    if (directMask == 0u) {
+        uint maskBase = load1(metadata, slot << 2u, 32u) + base;
+        vec3 mask = vec3(dqMaskByte(quaternions, maskBase, boneIndex.x),
+                         dqMaskByte(quaternions, maskBase, boneIndex.y),
+                         dqMaskByte(quaternions, maskBase, boneIndex.z));
+        influence = (scale * DQ_UNORM) * fma(mask.z, weights.z, fma(mask.y, weights.y, mask.x * weights.x));
+    } else {
+        influence = scale * fma(-DQ_UNORM, float(bitfieldExtract(indices.w, 12, 8)), 1.0);
+    }
+    if (!(influence > 0.0)) return;
+
+    bool expand = field1(metadata, 68u) != 0u;
+    float expansion = uintBitsToFloat(field1(metadata, 72u));
+    float blend = satFast(influence);
+    float bulgeWeight = (4.0 * blend) * (1.0 - blend);
+
+    DualQuaternion current = blendQuaternions(quaternions, base + boneIndex, weights);
+    vec3 p = transformQuaternionPoint(current, position);
+    vec3 n = fma(vec3(2.0), rotateOffset(current.real, normal), normal);
+    float bulge = dqBulge(currentPosition, p, currentNormal, n, bulgeWeight) * expansion;
+    currentPosition = fma(p - currentPosition, vec3(influence), currentPosition);
+    currentNormal = fma(n - currentNormal, vec3(influence), currentNormal);
+    precise vec3 tangentDiff = (tangent - currentTangent) + 2.0 * rotateOffset(current.real, tangent);
+    currentTangent = fma(tangentDiff, vec3(influence), currentTangent);
+    if (expand) currentPosition = applyBulge(currentPosition, currentNormal, bulge);
+
+    Bytes history = bytesOf(tableRow(table, 0x20u), 16u);
+    DualQuaternion previous = blendQuaternions(history, base + boneIndex, weights);
+    p = transformQuaternionPoint(previous, position);
+    n = fma(vec3(2.0), rotateOffset(previous.real, normal), normal);
+    bulge = dqBulge(previousPosition, p, previousNormal, n, bulgeWeight) * expansion;
+    previousPosition = fma(p - previousPosition, vec3(influence), previousPosition);
+#ifdef PED_STANDARD_WIND
+    previousNormal = fma(n - previousNormal, vec3(influence), previousNormal);
+#endif
+    if (expand) {
+#ifndef PED_STANDARD_WIND
+        previousNormal = fma(n - previousNormal, vec3(influence), previousNormal);
+#endif
+        previousPosition = applyBulge(previousPosition, previousNormal, bulge);
+    }
+}
+#endif
+
+#ifdef PED_STANDARD_WIND
+layout(constant_id = 0) const uint windVolumeSampler = 0u;
+layout(constant_id = 1) const uint windPlaneSampler = 0u;
+layout(constant_id = 2) const uint windPointSampler = 0u;
+
+struct WindBlock {
+    uint64_t base;
+    uint rows;
+    uint skew;
+};
+WindBlock windBlock(uvec4 view) {
+    uint skew = view.x & 12u;
+    uint size = min(view.z, 65536u) * max(bitfieldExtract(view.y, 16, 14), 1u);
+    return WindBlock(packUint2x32(uvec2(view.x & ~15u, titleHigh(view.y))), min((size + skew + 15u) >> 4u, 4096u), skew);
+}
+#define scene1(b, at) moduleConstants1((b).base, (b).skew, (b).rows, at, 4u, 16u)
+#define scene2(b, at) uintBitsToFloat(moduleConstants2((b).base, (b).skew, (b).rows, at, 4u, 16u))
+#define scene3(b, at) uintBitsToFloat(moduleConstants3((b).base, (b).skew, (b).rows, at, 4u, 16u))
+#define scene4(b, at) uintBitsToFloat(moduleConstants4((b).base, (b).skew, (b).rows, at, 4u, 16u))
+
+#define windFloat(c, at) uintBitsToFloat(constant1(c, at))
+#define windVec2(c, at) uintBitsToFloat(constant2(c, at))
+#define windVec3(c, at) uintBitsToFloat(constant3(c, at))
+#define windVec4(c, at) uintBitsToFloat(constantRow(c, at))
+// SMEM uses uniform scalar loads. Keep the record index separate from the field.
+#define recordWord(b, row, at)     moduleLoad1((b).base, row, holds(b, row, (at) + 4u), at, 4u, FIXED)
+#define recordVector(b, row, at) \
+    uvec3(recordWord(b, row, (at) + 0u), recordWord(b, row, (at) + 4u), recordWord(b, row, (at) + 8u))
+#define recordFour(b, row, at) \
+    uvec4(recordWord(b, row, (at) + 0u), recordWord(b, row, (at) + 4u), recordWord(b, row, (at) + 8u), recordWord(b, row, (at) + 12u))
+#define recordFloat(b, row, at) uintBitsToFloat(recordWord(b, row, at))
+#define recordVec3(b, row, at) uintBitsToFloat(recordVector(b, row, at))
+#define recordVec4(b, row, at) uintBitsToFloat(recordFour(b, row, at))
+
+// Fade a sampled volume into the next, coarser field near its edges.
+float windCentred(vec3 uv, float scale) {
+    vec3 edge = abs(uv - 0.5);
+    return satFast(-scale * (max(edge.y, max(edge.z, edge.x)) - 0.5));
+}
+
+vec3 windInnerVolume(uint table, WindBlock scene, vec3 point) {
+    vec3 uv = (point - scene3(scene, 0x248u)) * scene3(scene, 0x26cu);
+    uv *= uintBitsToFloat(scene1(scene, 0x27cu));
+    return uintBitsToFloat(scene1(scene, 0x124u)) *
+        sampleBase3(tableImage(table, 0x260u), windVolumeSampler, uv).xyz;
+}
+
+vec3 windVolume(uint table, WindBlock scene, vec3 point, out float fade) {
+    vec3 uv = (point - scene3(scene, 0x128u)) * scene3(scene, 0x14cu);
+    uv *= uintBitsToFloat(scene1(scene, 0x15cu));
+    fade = windCentred(uv, 5.0);
+    vec3 velocity = vec3(0.0);
+    if (all(lessThanEqual(abs(uv - 0.5), vec3(0.5)))) {
+        velocity = sampleBase3(tableImage(table, 0x180u), windVolumeSampler, uv).xyz;
+    }
+    if (fade < 1.0) {
+        uv = (point - scene3(scene, 0x188u)) * uintBitsToFloat(scene1(scene, 0x1bcu));
+        uv *= scene3(scene, 0x1acu);
+        if (all(lessThanEqual(abs(uv - 0.5), vec3(0.5)))) {
+            vec3 field = sampleBase3(tableImage(table, 0x220u), windVolumeSampler, uv).xyz;
+            vec4 base = scene4(scene, 0xa0u);
+            vec2 range = scene2(scene, 0xb0u);
+            vec3 air = base.xyz * fma(range.y - range.x, satFast(base.w * point.z), range.x);
+            field = fma(vec3(uintBitsToFloat(scene1(scene, 0x120u))), field - air, air);
+            velocity = fma(velocity - field, vec3(fade), field);
+            fade = windCentred(uv, 10.0);
+        }
+    }
+    return velocity;
+}
+
+float windDotYZX(vec3 a, vec3 b) {
+    return fma(a.x, b.x, fma(a.z, b.z, a.y * b.y));
+}
+
+vec3 windLocalGusts(uint table, WindBlock scene, vec3 point, vec3 motion) {
+    vec3 sampleInfo = scene3(scene, 0xb8u);
+    vec3 field = sampleBase2(tableImage(table, 0x200u), windPlaneSampler,
+                            (point.xy - sampleInfo.xy) * sampleInfo.z).xyz;
+    vec4 maskInfo = scene4(scene, 0xc8u);
+    vec3 mask = sampleBase2(tableImage(table, 0x2c0u), windPlaneSampler,
+                           (point.xy - maskInfo.xy) * maskInfo.z).xyz;
+    mask *= vec3(maskInfo.w, scene2(scene, 0xd8u));
+    uint count = scene1(scene, 0x11cu);
+    if (count == 0u) return motion;
+
+    vec2 jitter = fma(vec2(2.0), field.xy, vec2(-1.0));
+    float lenSq = windDotYZX(field, field);
+    vec3 direction = lenSq > 0.001 ? field * inversesqrt(lenSq) : vec3(0.0);
+    vec3 impulse = vec3(0.0);
+    vec3 strength = vec3(0.0);
+    Bytes gusts = bytesOf(tableRow(table, 0x80u), 4u);
+    uint image = tableImage(table, 0x2a0u);
+    float jitterScale = uintBitsToFloat(scene1(scene, 0xc4u));
+    [[dont_unroll]] for (uint i = 0u; i < count; ++i) {
+        uint at = 60u * i;
+        vec3 delta = point - recordVec3(gusts, at, 0u);
+        delta.xy = fma(vec2(jitterScale), jitter, delta.xy);
+        vec3 axisU = recordVec3(gusts, at, 36u);
+        vec3 axisV = recordVec3(gusts, at, 12u);
+        float uvScale = recordFloat(gusts, at, 52u);
+        vec2 uv = vec2(uvScale * fma(axisU.x, delta.x, fma(axisU.y, delta.y, axisU.z * delta.z)),
+                      -uvScale * fma(axisV.x, delta.x, fma(axisV.y, delta.y, axisV.z * delta.z)));
+        vec3 sampled = sampleBase2(image, windPlaneSampler, uv).xyz;
+        vec3 gust = recordVec3(gusts, at, 24u);
+        impulse = mix(impulse, gust, lessThan(abs(impulse), abs(gust)));
+        strength = max(strength, ((recordFloat(gusts, at, 56u) * mask) * sampled) * direction);
+    }
+    return fma(impulse, vec3((strength.y + strength.x) + strength.z), motion);
+}
+
+// Sum the perturbed local wind from the 144-byte wake records.
+vec3 windObstacles(uint table, uint heap, uint count, vec3 point, float height) {
+    if (count == 0u) return vec3(0.0);
+    Bytes obstacles = bytesOf(tableRow(table, 0x100u), 4u);
+    vec3 flow = vec3(0.0);
+    float above = point.z - height;
+    float below = height - point.z;
+    [[dont_unroll]] for (uint i = 0u; i < count; ++i) {
+        uint at = 0x90u * i;
+        vec3 delta = point - recordVec3(obstacles, at, 0u);
+        vec4 uvScale = recordVec4(obstacles, at, 24u);
+        vec4 weight = recordVec4(obstacles, at, 40u);
+        vec4 threshold = recordVec4(obstacles, at, 56u);
+        vec4 remap = recordVec4(obstacles, at, 80u);
+        vec4 bias = recordVec4(obstacles, at, 96u);
+        vec4 scale = recordVec4(obstacles, at, 112u);
+        float lod = recordFloat(obstacles, at, 132u) * delta.z;
+        uint image = heapImage(heap, recordWord(obstacles, at, 140u));
+        vec2 uv = vec2(uvScale.x * delta.x, fma(-uvScale.y, delta.y, 1.0));
+        vec3 texel = sampleLevel2(image, windVolumeSampler, uv, lod).xyz;
+        vec3 cutoff = vec3(threshold.zw, recordFloat(obstacles, at, 72u));
+        vec3 v = fma(scale.xyz, vec3(satFast(remap.x * (texel.x - cutoff.x)), satFast(remap.y * (texel.y - cutoff.y)), satFast(remap.z * (texel.z - cutoff.z))), bias.xyz);
+        precise float len2 = v.x * v.x + v.y * v.y;
+        precise float len3 = v.x * v.x + fma(v.z, v.z, v.y * v.y);
+        uint normalization = recordWord(obstacles, at, 136u);
+        vec2 horizontal = v.xy * (len2 > 0.0001 ? inversesqrt(len2) : 0.0);
+        vec3 unit = v * (len3 > 0.0001 ? inversesqrt(len3) : 0.0);
+        v.xy = mix(v.xy, horizontal, bvec2(normalization == 1u));
+        v = mix(v, unit, bvec3(normalization == 2u));
+        float under = satFast(weight.w * (weight.z + below));
+        float rise = (above - threshold.x) * threshold.y;
+        float over = satFast(rise);
+        float planar = over > 0.0 ? weight.x * over : uvScale.w * under;
+        float gate = recordFloat(obstacles, at, 128u) * (max(0.0, rise) < 1.0 ? 1.0 : 0.0);
+        precise vec3 weighted = vec3(planar * v.xy, (weight.y * v.z) * (1.0 - max(over, under)));
+        flow = fma(weighted, vec3(gate), flow);
+    }
+    return flow;
+}
+
+vec3 windTerrain(uint table, uint heap, WindBlock scene, vec3 point) {
+    uint image = tableImage(table, 0x1e0u);
+    vec4 mapping = scene4(scene, 0xe8u);
+    vec4 scale = scene4(scene, 0x100u);
+    vec2 stepSize = scene2(scene, 0x110u);
+    vec2 delta = point.xy - mapping.yz;
+    vec2 uv = vec2(scale.y * delta.x, fma(-scale.z, delta.y, 1.0));
+    vec4 h = gather2(image, windPointSampler, uv);
+    vec2 t = fract(fma(vec2(moduleSize(DIM_2D | PLACED, image, 0).xy), uv, vec2(-0.5)));
+    float dx = h.z - h.w;
+    float dy = h.x - h.w;
+    float dd = (h.y - h.z) - dy;
+    float bottom = fma(dx, t.x, h.w);
+    float top = fma(h.y - h.x, t.x, h.x);
+    float height = fma(scale.x, fma(top - bottom, t.y, bottom), mapping.w);
+    float sx = 2.0 * stepSize.x;
+    float sy = 2.0 * scale.w;
+    vec3 normal = vec3(sx * fma(fma(stepSize.y, h.y, fma(-stepSize.y, h.x, -(stepSize.y * dx))), t.y,
+                              stepSize.y * dx),
+                       (-sy) * fma(stepSize.y * dd, t.x, stepSize.y * dy),
+                       sx * sy);
+    normal = normalizeFrame(normal);
+    vec4 base = scene4(scene, 0xa0u);
+    vec2 range = scene2(scene, 0xb0u);
+    float baseStrength = fma(range.y - range.x, satFast(base.w * point.z), range.x);
+    vec3 flow = fma(base.xyz, vec3(baseStrength), windObstacles(table, heap, scene1(scene, 0u), point, height));
+
+    // Project off the terrain normal, retaining the original speed.
+    float projection = fma(normal.x, flow.x, fma(normal.y, flow.y, -(normal.z * flow.z)));
+    vec3 projected = fma(vec3(-projection), vec3(normal.xy, -normal.z), flow);
+    float lenSq = windDotYZX(projected, projected);
+    projected = lenSq > 0.001 ? (projected * inversesqrt(lenSq)) *
+        sqrt(fma(flow.z, flow.z, fma(flow.x, flow.x, flow.y * flow.y))) : vec3(0.0);
+    vec3 lift = scene3(scene, 0xe0u);
+    float blend = satFast(lift.y * (lift.x + (height - point.z))) * lift.z;
+    return fma(vec3(blend), projected - flow, flow);
+}
+
+vec3 windAt(uint table, uint heap, WindBlock scene, vec3 point, bool volumes, bool alternate) {
+    if (alternate) {
+        return volumes ? windInnerVolume(table, scene, point) : vec3(0.0);
+    }
+    float fade = 0.0;
+    vec3 motion = vec3(0.0);
+    if (volumes) motion = windVolume(table, scene, point, fade);
+    motion = windLocalGusts(table, scene, point, motion);
+    if (fade < 1.0) {
+        vec3 terrain = windTerrain(table, heap, scene, point);
+        motion = fma(motion - terrain, vec3(fade), terrain);
+    }
+    return motion;
+}
+
+vec3 windDirection(mat3 axes, vec3 n) {
+    return fma(axes[2], vec3(n.z), fma(axes[1], vec3(n.y), axes[0] * n.x));
+}
+
+vec3 windPoint(mat3 axes, vec3 origin, vec3 p) {
+    return fma(axes[2], vec3(p.z), fma(axes[0], vec3(p.x), fma(axes[1], vec3(p.y), origin)));
+}
+
+vec3 windBend(uint table, uint heap, Constants effect, WindBlock scene, vec3 point, vec3 worldNormal,
+              vec3 localPosition, vec3 response, float strength, float phase, float limit, float falloff, float objectWeight,
+              bool volumes, bool alternate, uint timeOffset) {
+    vec3 air = fma(vec3(uintBitsToFloat(scene1(scene, 0x118u))), windAt(table, heap, scene, point, volumes, alternate), -response);
+    float speedSq = fma(air.z, air.z, fma(air.x, air.x, air.y * air.y));
+    float speed = sqrt(speedSq);
+    air = speed > 0.0 ? air * inversesqrt(speedSq) : vec3(0.0);
+    vec3 across = fma(-worldNormal.zxy, air.yzx, worldNormal.yzx * air.zxy);
+    vec3 side = fma(-across.zxy, worldNormal.yzx, across.yzx * worldNormal.zxy);
+    vec3 tuning = windVec3(effect, 0x71cu);
+    float time = tuning.x * windFloat(effect, timeOffset);
+    float angle = fma(phase, fma(localPosition.x, across.x,
+                      fma(localPosition.y, across.y, localPosition.z * across.z)), time);
+    float repeat = angle * uintBitsToFloat(0x3ea2f983u);
+    float folded = (repeat >= 0.0 ? fract(abs(repeat)) : -fract(abs(repeat))) * uintBitsToFloat(0x40490fdbu);
+    float exponent = folded < uintBitsToFloat(0x3fc90fdbu) ? 10.0 : 2.0;
+    float pulse = exp2(exponent * log2(abs(cosTurns(angle * uintBitsToFloat(0x3e22f983u)))));
+    float sampleAt = (angle + uintBitsToFloat(0x3fc90fdbu)) * uintBitsToFloat(0x3ba2f983u);
+    float envelope = sampleArrayBase(tableImage(table, 0x240u), windPointSampler, vec3(sampleAt, 0.0, 0.0)).x;
+    float amplitude = (strength * (1.0 - exp2(falloff * speed))) * objectWeight;
+    amplitude = (amplitude * fma(-tuning.z, envelope, 1.0)) * pulse;
+    float sideBlend = fma(side.x, air.x, fma(side.y, air.y, side.z * air.z));
+    float normalBlend = max(fma(worldNormal.x, air.x, fma(worldNormal.y, air.y, worldNormal.z * air.z)), -limit);
+    return amplitude * fma(vec3(normalBlend), worldNormal, sideBlend * side);
+}
+
+void windDeform(uint table, uint paramsTable, uint heap, Constants parameters, Bytes vertices,
+                uint vertex, uint object, vec3 normal, vec3 previousNormal,
+                inout vec3 currentPosition, inout vec3 previousPosition) {
+    uvec3 settings = constant3(parameters, 80u);
+    float error = fma(-normal.x, normal.x, -fma(normal.y, normal.y, fma(normal.z, normal.z, -1.0)));
+    if (settings.x == 0u || !(abs(error) < 0.1)) return;
+
+    uint at = (settings.x >> 8u) + (settings.x & 255u) * vertex;
+    uint aligned = at & ~3u;
+    bool inRange = holds(vertices, at, 4u);
+    uint word = moduleLoad1(vertices.base, aligned, inRange, 0u, 4u, 0u);
+    uint shift = (at & 3u) << 3u;
+    if (shift != 0u) {
+        uint tail = moduleLoad1(vertices.base, aligned, inRange, 4u, 4u, 0u);
+        word = (word >> shift) | (tail << (32u - shift));
+    }
+    vec4 amounts = unpackUnorm4x8(word);
+    Constants effect = cbvOf(tableRow(table, 0xa0u));
+    // Bit 24 makes the fourth UNORM channel a per-vertex wind mask.
+    if (((settings.y & (1u << 24u)) != 0u && amounts.w < 0.5) || windFloat(effect, 0x51cu) == 0.0) return;
+
+    Constants transforms = cbvOf(tableRow(paramsTable, 0x80u));
+    Constants origin = cbvOf(tableRow(paramsTable, 0xc0u));
+    vec3 centre = windVec3(origin, 0xc0u);
+    Bytes objects = bytesOf(tableRow(table, 0x120u), 4u);
+    uint objectType = load1(objects, object * 48u, 28u) >> 16u;
+    Bytes instances = bytesOf(tableRow(table, 0x00u), 4u);
+    uint objectOffset = objectType * 416u;
+    bool alternate = uintBitsToFloat(load1(instances, objectOffset, 0x7cu)) != 0.0;
+    vec3 response = uintBitsToFloat(load3(instances, objectOffset, 0x90u, 4u));
+    float objectWeight = uintBitsToFloat(load1(instances, objectOffset, 0x78u));
+    WindBlock scene = windBlock(tableRow(table, 0x60u));
+
+    vec2 coefficient;
+    if (settings.z != 0u) {
+        Bytes packed = bytesOf(tableRow(table, 0x40u), 4u);
+        uint offset = settings.z & ~3u;
+        coefficient = uintBitsToFloat(uvec2(load1(packed, offset, 0xeccu), load1(packed, offset, 0xedcu)));
+    } else {
+        coefficient = vec2(unpackBytes(settings.y).yz) * uintBitsToFloat(0x3b808081u);
+    }
+    float phase = 10.0 * coefficient.y;
+    float limit = amounts.z * windFloat(effect, 0x718u);
+    float strength = coefficient.x * amounts.x;
+    float falloff = float(settings.y & 255u) * uintBitsToFloat(0xbbb9639fu);
+    bool volumes = constant1(effect, 0x728u) != 0u;
+
+    // Use the same wind field for both palettes, with separate transforms and phase clocks.
+    [[dont_unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint offset = i * 64u;
+        mat3 axes = mat3(windVec3(transforms, offset), windVec3(transforms, offset + 16u),
+                         windVec3(transforms, offset + 32u));
+        vec3 translate = windVec3(transforms, offset + 48u);
+        vec3 position = i == 0u ? currentPosition : previousPosition;
+        vec3 point = windPoint(axes, translate, position) - centre;
+        vec3 worldNormal = windDirection(axes, i == 0u ? normal : previousNormal);
+        vec3 delta = windBend(table, heap, effect, scene, point, worldNormal, position, response,
+                              strength, phase, limit, falloff, objectWeight, volumes, alternate, 0x608u + i * 4u);
+        position = fma(vec3(delta.z), vec3(axes[0].z, axes[1].z, axes[2].z),
+                   fma(vec3(delta.y), vec3(axes[0].y, axes[1].y, axes[2].y),
+                   fma(vec3(delta.x), vec3(axes[0].x, axes[1].x, axes[2].x), position)));
+#ifdef PED_STANDARD_MORPH
+        // A zero previous blend has an undefined normal and yields a quiet NaN in the shipped wind path.
+        position = mix(position, vec3(uintBitsToFloat(0x7fc00000u)),
+                       bvec3(i != 0u && any(isnan(previousNormal))));
+#endif
+        if (i == 0u) currentPosition = position;
+        else previousPosition = position;
+    }
+}
+#endif
+
+void main() {
+    takeRow(gl_WorkGroupID.z);
+    uint vertex = (dispatchGroup << 5u) + gl_LocalInvocationID.x;
+    uint table = userWords[4];
+    uint paramsTable = userWords[5];
+    uint heap = userWords[6];
+    Constants parameters = cbvOf(tableRow(paramsTable, 0x100u));
+    uvec4 record = constantRow(parameters, 48u);
+    uint flags = record.y;
+    uint count = record.z;
+    uint base = (flags & 0x00ffffffu) << 4u;
+
+    bool full = (flags & (1u << 29u)) != 0u;
+    bool compact = (flags & (1u << 28u)) != 0u;
+    uint secondStride = (flags & (1u << 30u)) != 0u ? 4u + positionStride(full, compact) : 0u;
+    Bytes outputBuffer = bytesOf(tableRow(table, (flags & 0x03000000u) == 0u ? 0x300u : 0x320u), 4u);
+    // The header is present even for an empty dispatch.
+    if (vertex == 0u) {
+        store4(outputBuffer, base, 0u, 4u, uvec4(count, 0xdeadbeefu, 0u, 0u));
+        store4(outputBuffer, base, 16u, 4u, uvec4(0u));
+    }
+    if (vertex >= count) return;
+
+    uint firstStride = positionStride(full, compact);
+    uint firstOffset = base + 32u + vertex * firstStride;
+    uvec2 heapSlots = constant2(parameters, 64u);
+    uvec4 view = heapRecord(heap, heapSlots.x, 0u);
+    Bytes vertexBuffer = bytesOf(view, 4u);
+    if (culled(table, parameters, vertexBuffer, vertex, record.w)) {
+        if (full) store3(outputBuffer, firstOffset, 0u, 4u, uvec3(~0u));
+        else if (compact) store1(outputBuffer, firstOffset, 0u, ~0u);
+        else store2(outputBuffer, firstOffset, 0u, 4u, uvec2(~0u));
+        return;
+    }
+
+    uvec4 streams = constantRow(parameters, 0u);
+    vec4 bias = uintBitsToFloat(field4(vertexBuffer, 96u));
+    vec3 scale = uintBitsToFloat(load3(vertexBuffer, 0u, 112u, 4u));
+    vec3 position = decodePosition(load2(vertexBuffer, streamOffset(streams.x, vertex), 0u, 4u), bias, scale);
+    uint frame = load1(vertexBuffer, streamOffset(streams.y, vertex), 0u);
+    uint indexOffset = streamOffset(streams.w, vertex);
+    uvec4 indices = (streams.w & 255u) == 16u
+        ? load4(vertexBuffer, indexOffset, 0u, 4u)
+        : unpackBytes(load1(vertexBuffer, indexOffset, 0u));
+#ifdef PED_STANDARD_DELTA
+    position = applyDelta(paramsTable, position, indices);
+#endif
+#ifdef PED_STANDARD_DQ
+    uvec4 rawIndices = indices;
+#endif
+    indices = (indices & 4095u) + record.x;
+
+    uvec3 remap = heapRecord(heap, heapSlots.y, 16u).xyz;
+    indices = remapIndices(remap, indices);
+    uint weightStream = constant1(parameters, 16u);
+    vec4 weightBytes = vec4(unpackBytes(load1(vertexBuffer, streamOffset(weightStream, vertex), 0u)));
+    float unorm = uintBitsToFloat(0x3b808081u);
+    float sum = ((weightBytes.y + weightBytes.x) + weightBytes.z) + weightBytes.w;
+    Bytes bones = bytesOf(tableRow(table, 0x20u), 16u);
+    uvec2 palettes = constant2(parameters, 40u);
+    vec3 currentPosition, previousPosition;
+    uint packedFrame;
+#if defined(PED_STANDARD_MORPH) || defined(PED_STANDARD_WIND)
+    uvec4 extraStreams = constantRow(parameters, 16u);
+    uint extraOffset = streamOffset(extraStreams.y, vertex);
+    uvec4 extraIndices = (streams.w & 255u) == 16u
+        ? load4(vertexBuffer, extraOffset, 0u, 4u)
+        : unpackBytes(load1(vertexBuffer, extraOffset, 0u));
+    extraIndices = remapIndices(remap, (extraIndices & 4095u) + record.x);
+    vec4 extraWeights = vec4(unpackBytes(load1(vertexBuffer, streamOffset(extraStreams.z, vertex), 0u)));
+    sum = (((sum + extraWeights.x) + extraWeights.y) + extraWeights.z) + extraWeights.w;
+    float inverseSum = 1.0 / (sum * unorm);
+#ifdef PED_STANDARD_MORPH
+    uint morphOffset = streamOffset(extraStreams.w, vertex);
+    uvec4 morph = loadMorph(vertexBuffer, extraStreams.w, vertex, morphOffset);
+#ifdef PED_STANDARD_WIND
+    vec3 previousNormal, currentNormal;
+#endif
+    morphSkin(bones, palettes, indices, extraIndices, (weightBytes * unorm) * inverseSum,
+              (extraWeights * unorm) * inverseSum, morph, position, frame,
+              currentPosition, previousPosition,
+#ifdef PED_STANDARD_WIND
+              previousNormal, currentNormal,
+#endif
+              packedFrame);
+#else
+    vec4 weights = (weightBytes * unorm) * inverseSum;
+    vec4 extra = (extraWeights * unorm) * inverseSum;
+    Matrix current = blendEightBones(bones, palettes.x, indices, extraIndices, weights, extra);
+    Matrix previous = blendEightBones(bones, palettes.y, indices, extraIndices, weights, extra);
+    currentPosition = transformPoint(current, position);
+    previousPosition = transformPoint(previous, position);
+    vec3 normal, tangent;
+    decodeFrame(frame, normal, tangent);
+    vec3 currentNormal = normalizeFrame(multiplyDirection(current, normal));
+    vec3 currentTangent = normalizeFrame(multiplyDirection(current, tangent));
+    vec3 previousNormal = normalizeFrame(multiplyDirection(previous, normal));
+#ifdef PED_STANDARD_DQ
+    deformDualQuaternion(paramsTable, rawIndices, position, normal, tangent,
+                         previousNormal,
+                         currentPosition, previousPosition, currentNormal, currentTangent);
+#endif
+    packedFrame = encodeMorphFrame(currentNormal, currentTangent, frame);
+#endif
+#else
+    float inverseSum = 1.0 / (sum * unorm);
+    vec4 weights = (weightBytes * unorm) * inverseSum;
+    Matrix current, previous;
+    skinMatrices(bones, palettes, indices, weights, current, previous);
+    currentPosition = transformPoint(current, position);
+    previousPosition = transformPoint(previous, position);
+    vec3 normal, tangent;
+    decodeFrame(frame, normal, tangent);
+    vec3 currentNormal = normalizeFrame(multiplyDirection(current, normal));
+    vec3 currentTangent = normalizeFrame(multiplyDirection(current, tangent));
+#ifdef PED_STANDARD_DQ
+    deformDualQuaternion(paramsTable, rawIndices, position, normal, tangent,
+                         normalizeFrame(multiplyDirection(previous, normal)),
+                         currentPosition, previousPosition, currentNormal, currentTangent);
+#endif
+    packedFrame = encodeFrame(currentNormal, currentTangent, frame);
+#endif
+#ifdef PED_STANDARD_WIND
+    windDeform(table, paramsTable, heap, parameters, vertexBuffer, vertex, record.w,
+               currentNormal, previousNormal, currentPosition, previousPosition);
+#endif
+    // The secondary stream begins with the packed frame, followed by the previous position.
+    uint frameOffset = base + 32u + count * firstStride + vertex * secondStride;
+    storePositions(outputBuffer, firstOffset, frameOffset + 4u, full, compact,
+                   currentPosition, previousPosition);
+    store1(outputBuffer, frameOffset, 0u, packedFrame);
+}

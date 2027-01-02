@@ -12,8 +12,11 @@ pub const LOOP_CAP_HEAD: u64 = 64;
 pub const LOOP_CAP_WORDS: usize = 8;
 pub const LOOP_CAP_KEPT: usize = 126;
 
-const BUDGET: u32 = 1 << 22;
-const TURN: u32 = 64;
+/// The pace of a loop the lane translator ends: `at` is then the loop's block, and nothing compared is told.
+pub const LOOP_CAP_BLOCK: u32 = 3;
+
+pub(crate) const BUDGET: u32 = 1 << 22;
+pub(crate) const TURN: u32 = 64;
 const SPENT: u32 = 1 << 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

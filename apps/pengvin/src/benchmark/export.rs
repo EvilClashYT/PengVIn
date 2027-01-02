@@ -29,7 +29,8 @@ const SHOWN_STATISTICS_KEYS: [&str; 11] = [
     "pacing_jitter_ms",
     "pacing_p95_delta_ms",
 ];
-const EVIDENCE_KEYS: [&str; 6] = [
+const EVIDENCE_KEYS: [&str; 7] = [
+    "track",
     "run_id",
     "route_hash",
     "clock",
@@ -60,7 +61,14 @@ const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
 const BEFORE_SCHEMA_5_REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
 const BEFORE_SCHEMA_5_QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
 const BEFORE_SCHEMA_5_VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
-const EVENT_KEYS: [&str; 18] = [
+const EVENT_KEYS: [&str; 26] = [
+    "scenario",
+    "camera",
+    "cpu_percent",
+    "handles",
+    "threads",
+    "working_set_bytes",
+    "private_bytes",
     "seq",
     "at_ns",
     "event",
@@ -79,8 +87,10 @@ const EVENT_KEYS: [&str; 18] = [
     "losses",
     "timestamps_ns",
     "generated_count",
+    "failure",
 ];
-const TIMING_KEYS: [&str; 11] = [
+const TIMING_KEYS: [&str; 12] = [
+    "host_present_call_ns",
     "sim_to_present_ns",
     "cpu_busy_ns", "gpu_busy_ns", "gpu_span_ns", "gfx_busy_ns", "composition_gpu_span_ns",
     "gpu_status", "title_queries_lost", "composition_query_lost",
@@ -104,7 +114,65 @@ const BEFORE_SCHEMA_5_CHECK_KEYS: [&str; 6] = [
     "peak_gtt",
     "display_changed",
 ];
-const DIAGNOSIS_KEYS: [&str; 3] = ["segments", "reported_lost_events", "rush_hour"];
+const DIAGNOSIS_KEYS: [&str; 4] = ["segments", "reported_lost_events", "rush_hour", "track"];
+const TRACK_RUN_KEYS: [&str; 6] = [
+    "passes",
+    "max_background_cpu_percent",
+    "max_background_gpu_percent",
+    "title_settings_sha256",
+    "load",
+    "host_failure",
+];
+const TRACK_PASS_KEYS: [&str; 27] = [
+    "track",
+    "track_sha256",
+    "part",
+    "part_sha256",
+    "name",
+    "environment_names",
+    "pedestrian_density",
+    "vehicle_density",
+    "seconds",
+    "requested_speed_mps",
+    "anchor",
+    "anchor_radius",
+    "start",
+    "via",
+    "end",
+    "path_samples",
+    "path_sha256",
+    "id",
+    "target_speed_mps",
+    "step_ms",
+    "hour",
+    "hour_after_half",
+    "weather",
+    "weather_after_half",
+    "hour_changes",
+    "camera_nudge_s",
+    "trace",
+];
+const LOAD_KEYS: [&str; 6] = [
+    "at_ns",
+    "phase",
+    "overloaded",
+    "background_cpu_percent",
+    "background_gpu_busiest_engine_percent",
+    "invalid_gpu_counters",
+];
+const SCENARIO_KEYS: [&str; 6] = ["kind", "pass", "position", "hour", "weather_hash", "error"];
+const CAMERA_KEYS: [&str; 7] = [
+    "pass",
+    "seconds",
+    "position",
+    "route_error_m",
+    "route_yaw_deg",
+    "camera_yaw",
+    "camera_yaw_error",
+];
+const TRACK_KEYS: [&str; 5] = ["status", "failure", "frame_source", "virage", "pengvin_host_accept"];
+const INTERVAL_KEYS: [&str; 5] =
+    ["samples", "fps_mean", "frametime_p50_ms", "frametime_p95_ms", "frametime_p99_ms"];
 const SLICE_KEYS: [&str; 16] = [
     "name",
     "start_s",
@@ -388,6 +456,11 @@ fn check_allowlist(value: &Value, before_schema_5: bool) -> Result<(), String> {
             return Err("invalid shader-object cache observation".into());
         }
     }
+    allow_optional(evidence, "track", &TRACK_RUN_KEYS)?;
+    if let Some(track) = evidence.get("track").and_then(Value::as_object) {
+        allow_array_entries(track, "passes", &TRACK_PASS_KEYS)?;
+        allow_array_entries(track, "load", &LOAD_KEYS)?;
+    }
     allow_optional(evidence, "checks", &BEFORE_SCHEMA_5_CHECK_KEYS)?;
     if let Some(checks) = evidence.get("checks").and_then(Value::as_object) {
         allow_optional(checks, "peak_gtt", &["status", "percent"])?;
@@ -405,6 +478,8 @@ fn check_allowlist(value: &Value, before_schema_5: bool) -> Result<(), String> {
         allowed(event, &EVENT_KEYS, "an event")?;
         allow_optional(event, "work", &WORK_KEYS)?;
         allow_optional(event, "timing", &TIMING_KEYS)?;
+        allow_optional(event, "scenario", &SCENARIO_KEYS)?;
+        allow_optional(event, "camera", &CAMERA_KEYS)?;
         allow_array_entries(event, "levels", &["at_ns", "level"])?;
         allow_array_entries(event, "sampler", &["start_ns", "end_ns"])?;
         allow_array_entries(event, "losses", &["start_ns", "end_ns"])?;
@@ -427,6 +502,24 @@ fn check_allowlist(value: &Value, before_schema_5: bool) -> Result<(), String> {
             .chain(rush.get("first_pass"))
         {
             allowed(object(slice, "scene")?, &SLICE_KEYS, "scene")?;
+        }
+    }
+    allow_optional(diagnosis, "track", &TRACK_KEYS)?;
+    if let Some(track) = diagnosis.get("track").and_then(Value::as_object) {
+        allow_optional(track, "failure", &["code", "event", "pass"])?;
+        for series in ["virage", "pengvin_host_accept"] {
+            allow_optional(track, series, &["passes", "summary", "fps_mean_of_passes"])?;
+            let Some(series) = track.get(series).and_then(Value::as_object) else { continue };
+            allow_optional(series, "summary", &INTERVAL_KEYS)?;
+            allow_array_entries(series, "passes", &["index", "status", "summary", "phases"])?;
+            for pass in series.get("passes").and_then(Value::as_array).into_iter().flatten() {
+                let pass = object(pass, "a track pass")?;
+                allow_optional(pass, "summary", &INTERVAL_KEYS)?;
+                allow_array_entries(pass, "phases", &["name", "summary"])?;
+                for phase in pass.get("phases").and_then(Value::as_array).into_iter().flatten() {
+                    allow_optional(object(phase, "a phase")?, "summary", &INTERVAL_KEYS)?;
+                }
+            }
         }
     }
     let segments = member(diagnosis, "segments")?

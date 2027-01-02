@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use pengvin_core::switch;
@@ -26,6 +27,13 @@ const TELL_EVERY: Duration = Duration::from_secs(5);
 const COVERED_EVERY: Duration = Duration::from_secs(30);
 const DRAIN_MOST: Duration = Duration::from_secs(5);
 const DRAIN_AGAIN: Duration = Duration::from_secs(20);
+/// The most blocks emptied at the same time, and what lies unused in the blocks for each of them. A block is free only
+/// once the frames that used it have ended, so one after the other gives back little while frames are slow.
+const DRAINS: u64 = 8;
+const DRAIN_EACH: u64 = 64 * MIB;
+/// How old the list of what lies in which block may get while blocks are emptied. Reading every texture for it takes
+/// tens of milliseconds, and a block being emptied takes nothing new, so an older list only misses what was not shown yet.
+const PLACES_AGAIN: Duration = Duration::from_secs(1);
 const RETURN_AGAIN: Duration = Duration::from_secs(10);
 const PASS_BYTES: u64 = 24 * MIB;
 const PASS_BYTES_NVK: u64 = 8 * MIB;
@@ -41,6 +49,7 @@ pub(super) struct Seen {
     pub reserve: u64,
     pub spilled: u64,
     pub geometry: u64,
+    pub shortfall: u64,
 }
 
 impl Seen {
@@ -49,11 +58,11 @@ impl Seen {
     }
 
     pub(super) fn squeezed(&self) -> bool {
-        self.free < self.headroom / 2
+        self.shortfall != 0 || self.free < self.headroom / 2
     }
 
     pub(super) fn relieved(&self) -> bool {
-        self.free >= self.headroom / 4 * 3
+        self.shortfall == 0 && self.free >= self.headroom / 4 * 3
     }
 
     pub(super) fn spare(&self) -> u64 {
@@ -61,12 +70,14 @@ impl Seen {
     }
 }
 
-pub(super) fn victim(loads: &[Load], resting: impl Fn(usize) -> bool) -> Option<Load> {
+/// The least filled block whose textures fit into the others of its class, beside those of the blocks being emptied.
+pub(super) fn victim(loads: &[Load], draining: &[Load], resting: impl Fn(usize) -> bool) -> Option<Load> {
     let mut loads = loads.to_vec();
     loads.sort_unstable_by_key(|load| (load.used, load.block));
     loads.iter().copied().find(|load| {
         let room: u64 = loads.iter().filter(|other| other.class == load.class && other.block != load.block).map(|other| BLOCK - other.used).sum();
-        load.used * 4 <= BLOCK * 3 && room >= load.used + load.used / 4 && !resting(load.block)
+        let moving = load.used + draining.iter().filter(|other| other.class == load.class).map(|other| other.used).sum::<u64>();
+        load.used * 4 <= BLOCK * 3 && room >= moving + moving / 4 && !resting(load.block)
     })
 }
 
@@ -78,7 +89,7 @@ enum Carried {
 }
 
 struct Drain {
-    block: usize,
+    load: Load,
     since: Instant,
     to_ram: bool,
 }
@@ -89,6 +100,7 @@ struct Done {
     packed: (u64, u64),
     left: (u64, u64),
     emptied: u64,
+    targets_returned: u64,
     refused: u64,
 }
 
@@ -96,8 +108,11 @@ struct Homes {
     ctx: &'static VkContext,
     heap: u32,
     pass_bytes: u64,
-    drain: Option<Drain>,
+    drains: Vec<Drain>,
     drained: HashMap<usize, Instant>,
+    /// The block and handle of every texture at rest, and when that was read.
+    places: Vec<(usize, u64)>,
+    places_read: Option<Instant>,
     returns_after: Option<Instant>,
     done: Done,
     told: Instant,
@@ -115,8 +130,10 @@ pub(super) fn start(front: &'static Front) {
         ctx,
         heap,
         pass_bytes: if nvk { PASS_BYTES_NVK } else { PASS_BYTES },
-        drain: None,
+        drains: Vec::new(),
         drained: HashMap::new(),
+        places: Vec::new(),
+        places_read: None,
         returns_after: None,
         done: Done::default(),
         told: Instant::now(),
@@ -149,20 +166,23 @@ impl Homes {
         let Some(room) = self.ctx.measured_heap(self.heap) else {
             return false;
         };
-        let seen = self.look(front, room);
-        crate::um::textures_wait(seen.spilled);
+        let mut seen = self.look(front, room);
+        if seen.short() && crate::vk::shared_targets::any() {
+            let returned = crate::vk::shared_targets::return_unclaimed();
+            self.done.targets_returned += returned;
+            if returned != 0 && let Some(room) = self.ctx.measured_heap(self.heap) {
+                seen.free = room.free;
+            }
+        }
         let now = Instant::now();
         self.tell(front, seen, now);
         self.settle(front, seen, now);
         let mut left = self.pass_bytes;
         let mut busy = false;
-        if self.drain.is_none() {
-            self.choose(front, seen, now);
-        }
-        if let Some(drain) = &self.drain {
+        self.choose(front, seen, now);
+        if !self.drains.is_empty() {
             busy = true;
-            let (block, to_ram) = (drain.block, drain.to_ram);
-            self.empty(front, block, to_ram, &mut left);
+            self.empty(front, now, &mut left);
         }
         if TEXTURE_RETURN.on() && seen.spilled != 0 && !seen.squeezed() && self.returns_after.is_none_or(|after| now >= after) {
             busy |= self.bring_back(front, seen, &mut left);
@@ -178,31 +198,35 @@ impl Homes {
     fn look(&self, front: &Front, room: HeapBudget) -> Seen {
         let blocks = front.hosts.heap().stats();
         let kept = front.model.kept_stats().map_or(0, |kept| kept.kept_spilled_bytes);
+        let spilled = (blocks.spilled_used_bytes + blocks.spilled_own_bytes).saturating_sub(kept);
+        crate::um::textures_wait(spilled, blocks.block_bytes);
         Seen {
             free: room.free,
             headroom: room.headroom,
             reserve: room.reserve,
-            spilled: (blocks.spilled_used_bytes + blocks.spilled_own_bytes).saturating_sub(kept),
+            spilled,
             geometry: crate::um::waiting_for_card(),
+            shortfall: crate::um::texture_shortfall(),
         }
     }
 
     fn settle(&mut self, front: &Front, seen: Seen, now: Instant) {
         self.drained.retain(|_, until| now < *until);
-        let Some(drain) = &self.drain else { return };
         let heap = front.hosts.heap();
-        let wanted = if drain.to_ram { TEXTURE_YIELD.on() && !seen.relieved() } else { TEXTURE_COMPACT.on() };
-        let empty = heap.is_empty(drain.block);
-        if !empty && wanted && now.duration_since(drain.since) < DRAIN_MOST {
-            return;
+        for Drain { load, since, to_ram } in std::mem::take(&mut self.drains) {
+            let wanted = if to_ram { TEXTURE_YIELD.on() && !seen.relieved() } else { TEXTURE_COMPACT.on() };
+            let empty = heap.is_empty(load.block);
+            if !empty && wanted && now.duration_since(since) < DRAIN_MOST {
+                self.drains.push(Drain { load, since, to_ram });
+                continue;
+            }
+            heap.drain(load.block, false);
+            if empty {
+                self.done.emptied += 1;
+            } else {
+                self.drained.insert(load.block, now + DRAIN_AGAIN);
+            }
         }
-        heap.drain(drain.block, false);
-        if empty {
-            self.done.emptied += 1;
-        } else {
-            self.drained.insert(drain.block, now + DRAIN_AGAIN);
-        }
-        self.drain = None;
     }
 
     fn choose(&mut self, front: &Front, seen: Seen, now: Instant) {
@@ -211,38 +235,74 @@ impl Homes {
             return;
         }
         let heap = front.hosts.heap();
-        let loads = heap.loads();
-        let fits = victim(&loads, |block| self.drained.contains_key(&block)).map(|load| (load, false));
-        let least = || loads.iter().copied().filter(|load| !self.drained.contains_key(&load.block)).min_by_key(|load| load.used);
-        let Some((load, to_ram)) = fits.filter(|_| TEXTURE_COMPACT.on()).or_else(|| squeezed.then(least).flatten().map(|load| (load, true))) else {
-            return;
-        };
-        if to_ram {
-            self.returns_after = Some(now + RETURN_AGAIN);
+        let blocks = heap.stats();
+        let needed = if squeezed { seen.shortfall.div_ceil(BLOCK) } else { 0 };
+        let packing = blocks.block_bytes.saturating_sub(blocks.used_bytes) / DRAIN_EACH;
+        let most = packing.max(needed).clamp(1, DRAINS) as usize;
+        while self.drains.len() < most {
+            let loads = heap.loads();
+            let draining: Vec<Load> = self.drains.iter().map(|drain| drain.load).collect();
+            let fits = victim(&loads, &draining, |block| self.drained.contains_key(&block)).map(|load| (load, false));
+            let leave = squeezed && if needed == 0 {
+                !self.drains.iter().any(|drain| drain.to_ram)
+            } else {
+                self.drains.len() < needed as usize
+            };
+            let least = || loads.iter().copied().filter(|load| !self.drained.contains_key(&load.block)).min_by_key(|load| load.used);
+            let Some((load, to_ram)) = fits.filter(|_| TEXTURE_COMPACT.on()).or_else(|| leave.then(least).flatten().map(|load| (load, true))) else {
+                return;
+            };
+            if to_ram {
+                self.returns_after = Some(now + RETURN_AGAIN);
+            }
+            heap.drain(load.block, true);
+            front.model.drop_kept(|t| t.block() == Some(load.block) && !t.spilled());
+            self.drains.push(Drain { load, since: now, to_ram });
         }
-        heap.drain(load.block, true);
-        front.model.drop_kept(|t| t.block() == Some(load.block) && !t.spilled());
-        self.drain = Some(Drain { block: load.block, since: now, to_ram });
     }
 
-    fn empty(&mut self, front: &Front, block: usize, to_ram: bool, left: &mut u64) {
-        let mut inside = front.model.resting(|t| t.block() == Some(block) && !t.spilled() && t.settled());
-        inside.sort_unstable_by_key(|(_, t)| Reverse(t.bytes()));
-        let mut refused = 0;
-        for (handle, from) in inside.into_iter().take(PASS_TEXTURES) {
-            if *left < from.bytes() && *left != self.pass_bytes {
-                break;
+    /// The textures at rest in the blocks being emptied.
+    fn inside(&mut self, front: &Front, now: Instant) -> HashMap<usize, Vec<(u64, Arc<HostTexture>)>> {
+        if self.places_read.is_none_or(|read| now.duration_since(read) >= PLACES_AGAIN) {
+            self.places_read = Some(now);
+            self.places.clear();
+            front.model.each_resting(|handle, t| self.places.extend(t.block().map(|block| (block, handle))));
+        }
+        let mut inside: HashMap<usize, Vec<_>> = self.drains.iter().map(|drain| (drain.load.block, Vec::new())).collect();
+        let blocks: Vec<usize> = inside.keys().copied().collect();
+        for &(block, handle) in self.places.iter().filter(|(block, _)| blocks.contains(block)) {
+            let at_rest = front.model.resting_at(handle).filter(|t| t.block() == Some(block) && !t.spilled() && t.settled());
+            if let (Some(texture), Some(textures)) = (at_rest, inside.get_mut(&block)) {
+                textures.push((handle, texture));
             }
-            if self.carry(front, handle, &from, MoveTo::Held, left) == Carried::Moved {
-                self.done.packed.0 += 1;
-                self.done.packed.1 += from.bytes();
-            } else if to_ram && self.carry(front, handle, &from, MoveTo::Ram, left) == Carried::Moved {
-                self.done.left.0 += 1;
-                self.done.left.1 += from.bytes();
-            } else {
-                refused += 1;
-                if refused == REFUSALS {
-                    break;
+        }
+        inside
+    }
+
+    fn empty(&mut self, front: &Front, now: Instant, left: &mut u64) {
+        let mut inside = self.inside(front, now);
+        let drains: Vec<_> = self.drains.iter().map(|drain| (drain.load.block, drain.to_ram)).collect();
+        let mut tries = PASS_TEXTURES;
+        for (block, to_ram) in drains {
+            let mut textures = inside.remove(&block).unwrap_or_default();
+            textures.sort_unstable_by_key(|(_, t)| Reverse(t.bytes()));
+            let mut refused = 0;
+            for (handle, from) in textures {
+                if tries == 0 || *left < from.bytes() && *left != self.pass_bytes {
+                    return;
+                }
+                tries -= 1;
+                if self.carry(front, handle, &from, MoveTo::Held, left) == Carried::Moved {
+                    self.done.packed.0 += 1;
+                    self.done.packed.1 += from.bytes();
+                } else if to_ram && self.carry(front, handle, &from, MoveTo::Ram, left) == Carried::Moved {
+                    self.done.left.0 += 1;
+                    self.done.left.1 += from.bytes();
+                } else {
+                    refused += 1;
+                    if refused == REFUSALS {
+                        break;
+                    }
                 }
             }
         }
@@ -251,7 +311,7 @@ impl Homes {
     fn bring_back(&mut self, front: &Front, seen: Seen, left: &mut u64) -> bool {
         let mut away = front.model.resting(|t| t.spilled() && t.settled());
         away.sort_unstable_by_key(|(_, t)| Reverse(t.born()));
-        let to = MoveTo::Card { spare: seen.spare() };
+        let to = MoveTo::Card { spare: crate::um::texture_return_spare(seen.headroom, seen.spare()) };
         let mut unfit = HashMap::new();
         let (mut tries, mut refused, mut moved) = (0, 0, false);
         for (handle, from) in away {
@@ -311,15 +371,24 @@ impl Homes {
         let shared = crate::vk::shared_targets::held();
         let blocks = front.hosts.heap().stats();
         let targets = crate::vk::memory::targets_in_ram();
+        let card = crate::d3d12x::accounts::cached_budget_sample();
         let done = &self.done;
         let mb = |bytes: u64| bytes / MIB;
         tracing::info!(
             free_mb = mb(seen.free),
+            texture_shortfall_mb = seen.shortfall.div_ceil(MIB),
             headroom_mb = mb(seen.headroom),
+            ram_side_used_mb = mb(card.gtt_used),
+            ram_side_cap_mb = mb(card.gtt_total),
+            cpu_blocks = crate::pager_vram::CPU_BLOCKS.load(Relaxed),
+            backed_ram_mb = mb(crate::pager_vram::PLAIN_RAM.load(Relaxed)),
             targets_in_ram_mb = mb(targets),
             targets_shared = shared.images,
             targets_shared_mb = mb(shared.asked),
             targets_shared_hold_mb = mb(shared.blocks),
+            targets_shared_occupied_mb = mb(shared.occupied),
+            targets_shared_unclaimed_mb = mb(shared.unclaimed),
+            targets_shared_returned_mb = mb(done.targets_returned),
             title_memory_under_images_mb = self.covered.map_or(0, |(_, bytes)| mb(bytes)),
             geometry_in_ram_mb = mb(seen.geometry),
             textures_in_ram_mb = mb(seen.spilled),

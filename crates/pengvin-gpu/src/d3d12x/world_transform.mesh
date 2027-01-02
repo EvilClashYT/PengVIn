@@ -1,0 +1,620 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_null_initializer : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "nvk.glsl"
+
+// The world's meshes whose instances have a matrix for this frame and one for the last (MS_VS_TransformD), on NVK.
+//   PENGVIN_PALETTE   the color comes from a palette, not from the vertex
+//   PENGVIN_TEXTURED  with coordinates for a texture, and a tangent
+//   PENGVIN_WORN      with the instance's bytes of dirt and wear
+//   PENGVIN_WIND      plants, whose boughs the wind moves
+//   PENGVIN_OBJECT    a draw is of one object, whose matrices it has itself
+spirv_instruction(set = "RADV.alu", id = 1) float sine(float turns);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine(float turns);
+spirv_instruction(set = "RADV.alu", id = 8) uint saturateToUint(float n);
+#ifdef PENGVIN_WIND
+layout(constant_id = 0) const uint gatherSamp = 0u;
+#endif
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+out gl_MeshPerVertexEXT {
+    vec4 gl_Position;
+} gl_MeshVerticesEXT[];
+
+#include "meshlet_nvk.glsl"
+
+layout(location = 0) out vec4 param0[];
+layout(location = 1) out vec4 param1[];
+layout(location = 2) out vec4 param2[];
+#ifndef PENGVIN_OBJECT
+layout(location = 3) out vec4 param3[];
+#endif
+#ifdef PENGVIN_OBJECT
+layout(location = 4) out vec4 basisLow[];
+layout(location = 5) out vec4 basisHigh[];
+#elif defined(PENGVIN_WORN) || !defined(PENGVIN_PALETTE)
+layout(location = 4) out vec4 param4[];
+layout(location = 6) out vec4 basisLow[];
+layout(location = 7) out vec4 basisHigh[];
+#else
+layout(location = 5) out vec4 basisLow[];
+layout(location = 6) out vec4 basisHigh[];
+#endif
+
+const uint sceneTable = 8u, modelTable = 9u, uniformTable = 10u, streamsLow = 11u, streamsHigh = 12u, drawMode = 13u,
+           paletteSlot = 14u, resourceHeap = 15u;
+
+#define table(slot, offset) bytesOf(tableRow(root.p[slot], offset), 4u)
+#define tableRows(slot, offset) bytesOf(tableRow(root.p[slot], offset), 16u)
+#define tableUniforms(slot, offset) constantsOf(tableRow(root.p[slot], offset))
+#define rowOf(b, offset, at) uintBitsToFloat(load4(b, offset, at, 16u))
+#define uniformRow(c, at) uintBitsToFloat(constantRow(c, at))
+#define streamRow(c, at) uintBitsToFloat(card4(c, at, 4u))
+
+// Where the model's table has what these need.
+#ifdef PENGVIN_WIND
+const uint WAS = 0x40u, HEADER = 0x60u, NOW = 0x80u, MESH = 0xa0u, VIEW = 0xc0u, LISTED = 0xe0u, HIDDEN = 0x100u, CAMERA = 0x160u;
+#elif defined(PENGVIN_OBJECT)
+const uint HEADER = 0x20u, MESH = 0x40u, VIEW = 0x60u, OWN = 0x80u, CAMERA = 0xa0u;
+#else
+const uint WAS = 0x20u, HEADER = 0x40u, NOW = 0x60u, MESH = 0x80u, VIEW = 0xa0u, LISTED = 0xc0u, HIDDEN = 0xe0u, CAMERA = 0x120u;
+#endif
+
+// And the material's own what moves the texture.
+#ifdef PENGVIN_OBJECT
+const uint MAPPING = 0x8u;
+#elif defined(PENGVIN_WORN)
+const uint MAPPING = 0x2cu;
+#else
+const uint MAPPING = 0x24u;
+#endif
+
+const float BYTE = uintBitsToFloat(0x3b808081u);
+const float SHORT_NORMAL = uintBitsToFloat(0x3dcccccdu);
+
+float byteOf(uint word, int k) {
+    precise float v = BYTE * float(bitfieldExtract(word, 8 * k, 8));
+    return v;
+}
+
+float lengthSquared(vec3 v) {
+    precise float m = fma(v.x, v.x, fma(v.z, v.z, v.y * v.y));
+    return m;
+}
+
+// The rows of an object's own matrices have a fourth number.
+#ifdef PENGVIN_OBJECT
+#define PLACE vec4
+#define ALL(v) (v).xxxx
+#else
+#define PLACE vec3
+#define ALL(v) (v).xxx
+#endif
+
+PLACE turned(PLACE x, PLACE y, PLACE z, vec3 v) {
+    precise PLACE r = fma(z, ALL(v.z), fma(y, ALL(v.y), x * v.x));
+    return r;
+}
+
+// An instance's matrix in a frame, from the camera.
+struct Frame {
+    PLACE x, y, z, at;
+};
+
+struct Instance {
+    uint id;
+    bool hidden;
+    uint marks, tints;
+    vec3 world;
+    Frame now, was;
+};
+
+#ifdef PENGVIN_OBJECT
+Frame frameOf(Constants own, uint at) {
+    return Frame(uniformRow(own, at), uniformRow(own, at + 16u), uniformRow(own, at + 32u), uniformRow(own, at + 48u));
+}
+
+Instance instanceOf(uint slot) {
+    Constants own = tableUniforms(modelTable, OWN);
+    Instance it = {};
+    it.now = frameOf(own, 0u);
+    it.was = frameOf(own, 64u);
+    return it;
+}
+#else
+// Places are kept to 32 units, and the camera's own tile is a whole number of those.
+vec3 fromCamera(vec3 place, vec4 camera) {
+    int tile = floatBitsToInt(camera.w);
+    vec2 middle = vec2(bitfieldExtract(tile, 0, 16), bitfieldExtract(tile, 16, 16));
+    precise vec2 cell = trunc(place.xy * uintBitsToFloat(0x3d000000u));
+    precise vec2 near = fma(vec2(32.0), cell - middle, fma(vec2(-32.0), cell, place.xy - camera.xy));
+    precise float height = place.z - camera.z;
+    return vec3(near, height);
+}
+
+Instance instanceOf(uint slot) {
+    Instance it;
+    it.id = load1(table(modelTable, LISTED), slot << 2, 0u);
+    uint record = it.id & 0xffffu, offset = record << 6;
+    it.hidden = (load1(table(modelTable, HIDDEN), (record >> 5) << 2, 0u) >> (it.id & 31u) & 1u) != 0u;
+    vec4 camera = uniformRow(tableUniforms(modelTable, CAMERA), 0xd0u);
+
+    Bytes now = tableRows(modelTable, NOW), was = tableRows(modelTable, WAS);
+    uvec4 words = load4(now, offset, 48u, 16u);
+    it.marks = words.y;
+    it.tints = words.w;
+
+    vec4 x = rowOf(now, offset, 0u), y = rowOf(now, offset, 16u), z = rowOf(now, offset, 32u);
+    it.world = vec3(x.w, y.w, z.w);
+    it.now = Frame(x.xyz, y.xyz, z.xyz, fromCamera(it.world, camera));
+
+    x = rowOf(was, offset, 0u);
+    y = rowOf(was, offset, 16u);
+    z = rowOf(was, offset, 32u);
+    it.was = Frame(x.xyz, y.xyz, z.xyz, fromCamera(vec3(x.w, y.w, z.w), camera));
+    return it;
+}
+#endif
+
+uint streamAt(uint how, uint index) {
+    return (how >> 7 & 0x1fffffcu) + (how >> 3 & 60u) * index;
+}
+
+vec3 position(Bytes data, Card head, uint index) {
+    uvec2 v = load2(data, streamAt(card1(head, 0u), index), 0u, 4u);
+    vec4 bias = streamRow(head, 0x60u);
+    vec3 whole = vec3(v.x >> 8, v.y << 8 & 0xffff00u | v.x & 0xffu, v.y >> 16);
+    precise vec3 p = whole * streamRow(head, 0x70u).xyz + bias.xyz;
+    uint axis = floatBitsToUint(bias.w);
+    return axis == 0u ? p.zyx : axis == 1u ? p.yzx : p;
+}
+
+// What an octahedron's face unfolds to, before it has a length of one.
+vec3 unfolded(vec2 v) {
+    precise float z = 1.0 - abs(v.x) - abs(v.y);
+    float fold = clamp(-z, 0.0, 1.0);
+    precise vec2 xy = mix(vec2(fold), vec2(-fold), greaterThanEqual(v, vec2(0.0))) + v;
+    return vec3(xy, z);
+}
+
+vec3 unit(vec3 v) {
+    precise vec3 r = v * inversesqrt(lengthSquared(v));
+    return r;
+}
+
+vec3 halfUnit(vec3 v) {
+    precise vec3 r = v * inversesqrt(lengthSquared(v));
+    return vec3(asHalves(r.xy), asHalf(r.z));
+}
+
+vec3 normalOf(uint code) {
+    bool fine = int(code) < 0;
+    vec2 whole = fine ? vec2(bitfieldExtract(code, 0, 10), bitfieldExtract(code, 10, 10))
+                      : vec2(bitfieldExtract(code, 0, 8), bitfieldExtract(code, 8, 8));
+    precise vec2 v = fma(vec2(uintBitsToFloat(fine ? 0x3b002008u : 0x3c008081u)), whole, vec2(-1.0));
+    return unit(unfolded(v));
+}
+
+#ifdef PENGVIN_TEXTURED
+vec3 tangentOf(uint code, vec3 n) {
+    if (int(code) < 0) {
+        // An angle around the normal.
+        precise float turns = fma(uintBitsToFloat(0x3bc9422cu), float(bitfieldExtract(code, 20, 10)),
+                                  uintBitsToFloat(0xc0490fdbu)) * uintBitsToFloat(0x3e22f983u);
+        float s = sine(turns), c = cosine(turns), side = n.z >= 0.0 ? 1.0 : -1.0;
+        precise float over = recip(side + n.z), across = side * n.x, y = n.y * over, both = y * n.x;
+        precise vec3 a = vec3(fma(over * n.x, across, -1.0), side * both, across);
+        precise vec3 b = vec3(both, fma(y, n.y, -side), n.y);
+        precise vec3 t = fma(a, vec3(c), -(s * b));
+        return t;
+    }
+    vec2 whole = vec2(bitfieldExtract(code, 16, 7), bitfieldExtract(code, 23, 7));
+    precise vec2 v = fma(vec2(uintBitsToFloat(0x3c810204u)), whole, vec2(-1.0));
+    return unit(unfolded(v));
+}
+
+vec2 coordinates(Bytes data, Card head, uint index) {
+    uint how = card1(head, 0xcu), offset = streamAt(how, index);
+    bool whole = (how & 15u) == 2u;
+    uint first = load1(data, offset, 0u), second = moduleLoad1(data.base, offset, whole, 4u, 4u, 0u);
+    precise vec2 packed = unpackSnorm2x16(first) * uintBitsToFloat(card1(head, 0x7cu));
+    vec2 v = whole ? uintBitsToFloat(uvec2(first, second)) : packed;
+#ifdef PENGVIN_WIND
+    return v;
+#else
+
+    // The object may move its texture.
+    vec3 u = vec3(1.0, 0.0, 0.0), w = vec3(0.0, 1.0, 0.0);
+    float mapping = uintBitsToFloat(constant1(tableUniforms(uniformTable, 0u), MAPPING));
+    if (mapping >= 0.0) {
+        uint object = load1(table(modelTable, HEADER), 0x14u, 0u) * 48u;
+        uint transform = load1(table(sceneTable, 0xb20u), object, 4u) >> 16;
+        Bytes maps = table(sceneTable, 0x600u);
+        uint at = transform * 96u + saturateToUint(mapping) * 12u;
+        u = uintBitsToFloat(load3(maps, at, 0u, 4u));
+        w = uintBitsToFloat(load3(maps, at, 48u, 4u));
+    }
+    precise vec2 r = fma(vec2(u.x, w.x), v.xx, fma(vec2(u.y, w.y), v.yy, vec2(u.z, w.z)));
+    return r;
+#endif
+}
+#endif
+
+#ifdef PENGVIN_PALETTE
+#ifdef PENGVIN_TEXTURED
+const uint PALETTE = 8u;
+#else
+const uint PALETTE = 4u;
+#endif
+
+float shadeOf(Bytes data, Card head, uint index, uint k) {
+    uint how = card1(head, 4u), offset = streamAt(how, index);
+    bool packed = (how & 15u) == 6u;
+    uint word = load1(data, packed ? offset : offset + 4u * k, 0u);
+    return packed ? unpackUnorm4x8(word)[k] : uintBitsToFloat(word);
+}
+
+uint paletteRow(Instance it) {
+#ifdef PENGVIN_OBJECT
+    // The object's own, or the material's.
+    uint object = load1(table(sceneTable, 0xb20u), load1(table(modelTable, HEADER), 0x14u, 0u) * 48u, 0u) & 0xffffu;
+    float row = uintBitsToFloat(load1(table(sceneTable, 0x920u), object << 3, 0u));
+    return saturateToUint(row >= 0.0 ? row : uintBitsToFloat(constant1(tableUniforms(uniformTable, 0u), 0u)));
+#else
+    return int(it.marks) >= 0 ? it.marks >> 24 : 0u;
+#endif
+}
+
+// That row of the palette, at the vertex's own column.
+vec3 paletteColor(Bytes data, Card head, uint index, Instance it) {
+    precise float column = fma(255.0, shadeOf(data, head, index, 2u), 0.5);
+
+    uint image = heapImage(root.p[resourceHeap], load1(table(sceneTable, 0xac0u), (root.p[paletteSlot] & ~3u) + PALETTE, 0u));
+    uint width = moduleSize(DIM_1D | PLACED, image, 0).x, few = width & 7u, rows = width >> (8u - few);
+    uint row = paletteRow(it);
+    row = row >= rows ? rows - 1u : row;
+    return moduleFetch1F(DIM_1D | PLACED, image, int(row * (256u >> few) + saturateToUint(column))).xyz;
+}
+#else
+vec4 vertexColor(Bytes data, Card head, uint index) {
+    uint how = card1(head, 4u), offset = streamAt(how, index);
+    bool whole = (how & 15u) != 6u;
+    uint first = load1(data, offset, 0u);
+    uvec3 rest = moduleLoad3(data.base, offset, whole, 4u, 4u, 0u);
+    return whole ? uintBitsToFloat(uvec4(first, rest)) : unpackUnorm4x8(first);
+}
+#endif
+
+#ifdef PENGVIN_WIND
+#include "world_wind_nvk.glsl"
+
+// The wind an instance has in a frame.
+struct Wind {
+    bool any;
+    Phase phase;
+    Sway sway;
+};
+
+Wind windOf(Instance it, bool last) {
+    Bytes header = table(modelTable, HEADER);
+    uint object = load1(table(sceneTable, 0xb20u), load1(header, 0x14u, 0u) * 48u, 36u) & 0xffffu;
+    Bytes kinds = table(sceneTable, 0x320u);
+    uvec3 how = load3(header, 0x24u, 0u, 4u);
+    bool owned = how.x != 0u;
+    Wind w = {}; // Emptied like those of `vertices`.
+    w.any = !it.hidden && uintBitsToFloat(load1(header, 0u, 0u)) == 0.0 && !(owned && byteOf(it.tints, 2) != 0.0)
+            && (load1(kinds, object * 0x4cu, 0x48u) & 1u) == 0u;
+    if (!w.any) return w;
+
+    uint seed = how.z;
+    if (owned) {
+        seed = floatBitsToUint(byteOf(it.tints, 3));
+    } else if ((how.y & 1u) == 0u) {
+        precise ivec3 cell = ivec3(10.0 * it.world);
+        uvec3 part = uvec3(cell) * 0x915f77f5u;
+        uint a = part.z + STIR_MORE, b = part.y + STIR_MORE, c = b * a + STIR_MORE + part.x, d = c * a + b, e = c * d + a;
+        seed = (d >> 16 ^ d) * (e >> 16 ^ e) + (c >> 16 ^ c);
+    }
+    w.phase = phaseOf(seed);
+
+    uvec4 boughs = tableRow(root.p[modelTable], 0u);
+    float height = unpackHalf2x16(load1(bytesOf(boughs, 16u), boughs.z * BOUGH - BOUGH, 0u)).y;
+    float shelter = uintBitsToFloat(constant1(tableUniforms(uniformTable, 0u), 0x48u));
+    precise vec2 fade = vec2(uintBitsToFloat(load1(table(sceneTable, 0x640u), 0x7f0u, 0u))
+                                 * uintBitsToFloat(load1(kinds, object * 0x4cu, 0x34u)),
+                             uintBitsToFloat(load1(kinds, object * 0x4cu, 0x3cu)));
+    w.sway = swayOf(last ? it.was : it.now, fade, shelter, height, last);
+    return w;
+}
+#endif
+
+#ifdef PENGVIN_OBJECT
+vec4 seenNow(Constants camera, uint at, vec4 place) {
+    precise vec4 clip = fma(uniformRow(camera, at + 48u), place.wwww, fma(uniformRow(camera, at + 32u), place.zzzz,
+                            fma(uniformRow(camera, at + 16u), place.yyyy, uniformRow(camera, at) * place.x)));
+    return clip;
+}
+#define seenBefore seenNow
+#else
+vec4 seenNow(Constants camera, uint at, vec3 place) {
+    precise vec4 clip = fma(uniformRow(camera, at + 32u), place.zzzz,
+                            fma(uniformRow(camera, at + 16u), place.yyyy, uniformRow(camera, at) * place.x))
+                        + uniformRow(camera, at + 48u);
+    return clip;
+}
+
+vec4 seenBefore(Constants camera, uint at, vec3 place) {
+    precise vec4 clip = fma(uniformRow(camera, at + 32u), place.zzzz, fma(uniformRow(camera, at + 16u), place.yyyy,
+                            fma(uniformRow(camera, at), place.xxxx, uniformRow(camera, at + 48u))));
+    return clip;
+}
+#endif
+
+// Where a vertex was on the screen, and how deep.
+vec3 history(Frame was, vec3 local) {
+    precise PLACE place = fma(was.z, ALL(local.z), fma(was.y, ALL(local.y), fma(was.x, ALL(local.x), was.at)));
+    vec3 clip = seenBefore(tableUniforms(modelTable, CAMERA), 0x1a0u, place).xyw;
+    vec2 screen = uintBitsToFloat(constant2(tableUniforms(modelTable, VIEW), 0x44u));
+    precise vec2 motion = screen * (vec2(0.5, -0.5) * clip.xy);
+    return vec3(motion, clip.z);
+}
+
+void vertex(uint at, uint index, Bytes data, Card head, Instance it, vec3 local) {
+    precise PLACE place = turned(it.now.x, it.now.y, it.now.z, local) + it.now.at;
+    placeVertex(at, seenNow(tableUniforms(modelTable, CAMERA), 0x160u, place));
+
+    uint code = load1(data, streamAt(card1(head, 8u), index), 0u);
+    vec3 n = normalOf(code);
+#ifdef PENGVIN_TEXTURED
+    vec3 t = tangentOf(code, n);
+#endif
+    if (lengthSquared(n) < SHORT_NORMAL) n = vec3(0.0, 0.0, 1.0);
+    n = halfUnit(turned(it.now.x, it.now.y, it.now.z, n).xyz);
+#ifdef PENGVIN_TEXTURED
+    t = turned(it.now.x, it.now.y, it.now.z, t).xyz;
+    t = vec3(asHalves(t.xy), asHalf(t.z));
+    basisLow[at] = vec4(n.x, n.z, t.y, (code & 0x40000000u) != 0u ? -1.0 : 1.0);
+    basisHigh[at].xyz = vec3(n.y, t.x, t.z);
+#else
+    basisLow[at].xy = n.xz;
+    basisHigh[at].x = n.y;
+#endif
+
+    float kind = byteOf(it.id, 2);
+#ifndef PENGVIN_PALETTE
+    param0[at] = vertexColor(data, head, index);
+    param1[at] = vec4(place, byteOf(it.marks, 0));
+    param2[at].xy = vec2(byteOf(it.marks, 1), byteOf(it.marks, 2));
+    param4[at].xyz = vec3(kind, byteOf(it.tints, 2), byteOf(it.tints, 3));
+#else
+    vec3 color = paletteColor(data, head, index, it);
+#ifndef PENGVIN_TEXTURED
+    param0[at] = vec4(color, place.x);
+    param1[at].xy = place.yz;
+    param3[at].xyz = vec3(kind, byteOf(it.tints, 2), byteOf(it.tints, 3));
+#else
+    vec2 uv = coordinates(data, head, index);
+    param0[at] = vec4(color, uv.x);
+#if !defined(PENGVIN_WORN) && !defined(PENGVIN_OBJECT)
+    param1[at] = vec4(uv.y, place);
+    param3[at].x = kind;
+#else
+    vec3 x = it.now.x.xyz;
+#ifdef PENGVIN_WIND
+    precise float scale = sqrt(fma(x.z, x.z, fma(x.y, x.y, x.x * x.x)));
+#else
+    precise float scale = sqrt(fma(x.z, x.z, fma(x.x, x.x, x.y * x.y)));
+#endif
+    param1[at] = vec4(uv.y, scale, place.xy);
+#ifdef PENGVIN_OBJECT
+    param2[at].x = place.z;
+#else
+    precise float worn = uintBitsToFloat(0x3c010204u) * float(bitfieldExtract(it.marks, 24, 7));
+    param2[at] = vec4(place.z, byteOf(it.marks, 0), byteOf(it.marks, 1), byteOf(it.marks, 2));
+    param3[at].x = int(it.marks) >= 0 ? 1.0 : worn;
+    param4[at].x = kind;
+#endif
+#endif
+#endif
+#endif
+}
+
+void vertexBefore(uint at, vec3 was) {
+#ifndef PENGVIN_PALETTE
+    param2[at].zw = was.xy;
+    param3[at].x = was.z;
+#elif !defined(PENGVIN_TEXTURED)
+    param1[at].zw = was.xy;
+    param2[at].x = was.z;
+#elif defined(PENGVIN_OBJECT)
+    param2[at].yzw = was;
+#elif !defined(PENGVIN_WORN)
+    param2[at].xyz = was;
+#else
+    param3[at].yzw = was;
+#endif
+}
+
+// The list a draw may have of its meshlets, and where it is in it.
+struct Listing {
+    bool any;
+    uvec3 cells;
+    uint from, total;
+};
+
+#define heapTexels(id) moduleLoad4(titleTable(root.p[resourceHeap]), (id) << 5, true, 16u, 16u, FIXED).xyz
+
+Listing listingOf(uint mode) {
+    Listing l = Listing(false, uvec3(0u), 0u, 0u);
+    if ((mode & 0x10000000u) == 0u) return l;
+#ifndef PENGVIN_OBJECT
+    if ((mode & 0x08000000u) != 0u) {
+        uint word = load1(table(sceneTable, 0xac0u), (mode & 0x7ffffffu) << 2, 0u);
+        l.total = word >> 15;
+        if ((word & 0x7fffu) != 0x7fffu) {
+            l.any = true;
+            l.cells = heapTexels(load1(table(sceneTable, 0x640u), 0x7f8u, 0u));
+            l.from = (word & 0x7fffu) << 4;
+        }
+        return l;
+    }
+#endif
+    return Listing(true, heapTexels(mode & 0x3ffu), mode >> 6 & 0x1ffff0u, 0u);
+}
+
+// A meshlet of an instance: the sizes of its two lists and where they start.
+struct Meshlet {
+    uint instance, vertices, triangles, firstVertex, firstTriangle;
+};
+
+// What a group draws: `1 << shift` instances of a small mesh, or a meshlet of one of another.
+struct Group {
+    Bytes mesh, data;
+    Card head;
+    Listing list;
+    uint first, shift, meshlets, indices;
+    vec2 each;
+};
+
+Meshlet meshletOf(Group g, uint k) {
+    Meshlet m;
+#ifdef PENGVIN_OBJECT
+    m.instance = 0u;
+    uint which = g.list.any ? texelU(g.list.cells, g.list.from + g.first).x & 0xffffu : g.first < g.meshlets ? g.first : 0u;
+#else
+    uint at = g.first + k, place = g.shift != 0u && g.list.total != 0u ? min(at, g.list.total - 1u) : at;
+    uint listed = g.list.any ? texelU(g.list.cells, g.list.from + place).x : ~0u;
+    uint which = listed & 0xffffu;
+    m.instance = listed >> 16;
+    if (int(listed) < 0) {
+        m.instance = g.meshlets == 0u ? 0u : at / g.meshlets;
+        which = at - m.instance * g.meshlets;
+    }
+#endif
+    uvec2 words = load2(g.mesh, 12u + (which << 4), 0u, 4u);
+    m.vertices = (words.x & 0x7fu) + 1u;
+    m.triangles = bitfieldExtract(words.x, 7, 7) + 1u;
+    m.firstVertex = words.x << 2 & 0x10000u | words.y & 0xffffu;
+    m.firstTriangle = words.x << 1 & 0x10000u | words.y >> 16;
+    return m;
+}
+
+// The vertices of a group, as they are now and as they were in the last frame.
+void vertices(Group g, uint count, bool now, bool before) {
+#ifdef PENGVIN_OBJECT
+    // The same for every lane.
+    const uint k = 0u;
+    Meshlet own = meshletOf(g, k);
+    Instance it = instanceOf(own.instance);
+#else
+    // Calls share their variables once they are inlined. Not emptied, these would keep the first pass's to the second's end.
+    uint held = ~0u;
+    Meshlet own = {};
+    Instance it = {};
+#endif
+#ifdef PENGVIN_WIND
+    Boughs boughs = boughsOf(before);
+    Wind wind = {};
+#endif
+    EACH_32(at, count) {
+        if (at >= count) continue;
+#ifndef PENGVIN_OBJECT
+        uint k = uint((float(at) + 0.5) * g.each.x);
+        if (k != held) {
+            held = k;
+            own = meshletOf(g, k);
+            it = instanceOf(own.instance);
+#ifdef PENGVIN_WIND
+            wind = windOf(it, before);
+#endif
+        }
+#endif
+        if (it.hidden) {
+            if (now) {
+                placeVertex(at, vec4(0.0, 0.0, 0.0, 1.0));
+                corners[at] = PAST_ALL;
+            }
+            continue;
+        }
+        uint offset = g.indices + (at - own.vertices * k + own.firstVertex << 1);
+        uint pair = load1(g.mesh, offset & ~3u, 0u), index = (offset & 2u) != 0u ? pair >> 16 : pair & 0xffffu;
+        vec3 local = position(g.data, g.head, index);
+#ifdef PENGVIN_WIND
+        if (wind.any) {
+            precise float shade = 255.0 * shadeOf(g.data, g.head, index, 0u) + 0.5;
+            precise vec3 moved = swayed(wind.sway, wind.phase, boughs, saturateToUint(shade), local, before) + local;
+            local = moved;
+        }
+#endif
+        if (before) vertexBefore(at, history(it.was, local));
+        if (now) vertex(at, index, g.data, g.head, it, local);
+    }
+}
+
+void main() {
+    Group g;
+    g.mesh = table(modelTable, MESH);
+    uvec2 header = load2(g.mesh, 0u, 0u, 4u);
+    g.meshlets = header.x & 0x1ffffu;
+    uint triangleBase = g.meshlets << 4 | 12u;
+    g.indices = triangleBase + (header.y << 2);
+    g.data = Bytes(packUint2x32(uvec2(root.p[streamsLow] & ~3u, root.p[streamsHigh] & 0xffffu)), ~0u);
+    g.head = Card(packUint2x32(uvec2(root.p[streamsLow] & ~63u, root.p[streamsHigh] & 0xffffu)), root.p[streamsLow] & 60u, 4096u);
+    g.list = listingOf(root.p[drawMode]);
+#ifdef PENGVIN_OBJECT
+    g.shift = 0u;
+#else
+    g.shift = root.p[drawMode] >> 29;
+#endif
+    g.first = (meshGroup & 0x1ffffffu) << g.shift;
+    g.each = vec2(1.0 / 128.0);
+
+    Meshlet own = meshletOf(g, 0u);
+    Instance it = instanceOf(own.instance);
+    uint count = own.vertices, triangles = own.triangles;
+    if (g.shift != 0u) {
+        uint most = load1(g.mesh, 12u, 0u);
+        g.each = 1.0 / vec2(uvec2(most & 0x7fu, bitfieldExtract(most, 7, 7)) + 1u);
+        uint instances = min(g.list.total - min(g.first, g.list.total), 1u << g.shift);
+        count = min(count * instances, 128u);
+        triangles = min(triangles * instances, 128u);
+    } else if (it.hidden) {
+        count = 0u;
+    }
+    if (min(count, triangles) == 0u) {
+        SetMeshOutputsEXT(0u, 0u);
+        return;
+    }
+
+#ifdef PENGVIN_WIND
+    // One frame after the other: an instance's matrix and wind of both would take too many registers.
+    vertices(g, count, true, false);
+    vertices(g, count, false, true);
+#else
+    vertices(g, count, true, true);
+#endif
+
+    uint kept = 0u, held = 0u;
+    EACH_32(at, triangles) {
+        uvec3 corner = uvec3(0u);
+        if (at < triangles) {
+            uvec2 k = uvec2((float(at) + 0.5) * g.each);
+            if (k.x != held) {
+                held = k.x;
+                own = meshletOf(g, k.x);
+            }
+            uint packed = load1(g.mesh, triangleBase + (at - own.triangles * k.y + own.firstTriangle << 2), 0u);
+            corner = uvec3(packed & 0x7fu, bitfieldExtract(packed, 7, 7), bitfieldExtract(packed, 14, 7));
+            corner = min(corner + own.vertices * k.y, uvec3(count - 1u));
+        }
+        kept = keepTriangle(at < triangles, corner, kept);
+    }
+    SetMeshOutputsEXT(count, kept);
+}

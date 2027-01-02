@@ -88,7 +88,10 @@ impl Desk {
 
     /// App `id` is no more; its place waits for it.
     pub(super) fn remove(&mut self, id: u32) {
-        self.own.retain(|&(own, _)| own != id);
+        if let Some(at) = self.own.iter().position(|&(own, _)| own == id) {
+            let (_, key) = self.own.remove(at);
+            self.places.leave(&key);
+        }
         self.lay();
     }
 

@@ -1,0 +1,856 @@
+drm/nouveau/dp: support HDR10 over DisplayPort
+Author: Venican
+
+Add the HDR_OUTPUT_METADATA and Colorspace properties, so that userspace can
+send a PQ picture in BT.2020. The metadata goes to the sink as an infoframe SDP
+and the colour space as a VSC SDP, and the output is told to say that the colour
+space is in the VSC SDP. This follows NVIDIA's driver.
+
+From Turing to Ada, GSP-RM sends both. Blackwell writes the metadata to the same
+packet registers it uses for HDMI, and has the VSC SDP in the head's state.
+
+The packets belong to the head, so they are stopped before it can drive another
+monitor. New metadata alone doesn't set the mode again.
+
+A monitor can still be in HDR from before the driver was loaded. So every SDR mode tells
+one that knows HDR10 that it's SDR, as NVIDIA's driver does. Found and fixed by
+joostintheshell#3787.
+
+GNOME needs atomic commits for it, which are off by default before Linux 7.4.
+nouveau.sed turns them on there, but they are left out again if there is no
+DisplayPort monitor with HDR10 when the driver loads, so that nothing changes for
+anybody else. One plugged in later needs the driver to be loaded again.
+nouveau.atomic=0 or 1 overrides that.
+
+Only with GSP-RM. HDMI, passive HDMI adapters and MST are not done, and the built-in
+screen of a laptop only gets it with nouveau.edp=1.
+
+diff --git a/drivers/gpu/drm/nouveau/Kbuild b/drivers/gpu/drm/nouveau/Kbuild
+index 9e3585b6ae60..14390b46ab03 100644
+--- a/drivers/gpu/drm/nouveau/Kbuild
++++ b/drivers/gpu/drm/nouveau/Kbuild
+@@ -55,6 +55,7 @@ nouveau-y += nouveau_bios.o
+ nouveau-y += nouveau_connector.o
+ nouveau-y += nouveau_display.o
+ nouveau-y += nouveau_dp.o
++nouveau-y += nouveau_dp_hdr.o
+ nouveau-y += nouveau_dp_dsc.o
+ include $(src)/dispnv04/Kbuild
+ include $(src)/dispnv50/Kbuild
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index 07d79dddd079..3adc2b976b9b 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -120,6 +120,7 @@ struct nv50_head_atom {
+ 		u8 nvsync:1;
+ 		u8 depth:4;
+ 		u8 crc_raster:2;
++		u8 bt2020:1;
+ 		u8 bpc;
+ 	} or;
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 97e24afb56c8..21a08ee97ca8 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -54,6 +54,8 @@
+ #include <nvif/if0014.h>
+ #include <nvif/timer.h>
+ 
++#include <subdev/gsp.h>
++
+ #include <nvhw/class/cl507c.h>
+ #include <nvhw/class/cl507d.h>
+ #include <nvhw/class/cl837d.h>
+@@ -1635,6 +1637,7 @@ nv50_sor_atomic_disable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 	}
+ 
+ 	if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
++		nouveau_dp_hdr_stop(nv_encoder, head->base.index);
+ 		nouveau_dp_power_down(nv_encoder);
+ 
+ 		if (nv_encoder->outp.or.id2 >= 0) {
+@@ -2171,6 +2174,16 @@ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ 			if (ret)
+ 				return ret;
+ 		}
++
++		if (nouveau_connector_dp_extras(connector) &&
++		    disp->disp->object.oclass >= TU102_DISP &&
++		    disp->disp->object.oclass <= GB202_DISP &&
++		    nvkm_gsp_rm(nvxx_device(drm)->gsp) &&
++		    !drm_mode_create_dp_colorspace_property(connector,
++							    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB))) {
++			drm_connector_attach_colorspace_property(connector);
++			drm_connector_attach_hdr_output_metadata_property(connector);
++		}
+ 	} else
+ 	if (nv_encoder->outp.info.ddc != NVIF_OUTP_DDC_INVALID) {
+ 		struct nvkm_i2c_bus *bus =
+@@ -2582,7 +2595,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+ 	struct drm_device *dev = state->dev;
+ 	struct drm_crtc_state *new_crtc_state, *old_crtc_state;
+-	struct drm_connector_state *new_conns;
++	struct drm_connector_state *old_conns, *new_conns;
+ 	struct drm_connector *connector;
+ 	struct drm_crtc *crtc;
+ 	struct drm_plane_state *new_plane_state;
+@@ -2820,6 +2833,30 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		kfree(outp);
+ 	}
+ 
++	for_each_oldnew_connector_in_state(state, connector, old_conns, new_conns, i) {
++		struct nouveau_encoder *nv_encoder;
++		int head;
++
++		if (!new_conns->crtc || !new_conns->best_encoder || !connector->colorspace_property)
++			continue;
++
++		/* The same connector drives HDMI through a passive adapter. */
++		nv_encoder = nouveau_encoder(new_conns->best_encoder);
++		if (nv_encoder->dcb->type != DCB_OUTPUT_DP)
++			continue;
++		head = nv50_head(new_conns->crtc)->base.index;
++
++		new_crtc_state = drm_atomic_get_new_crtc_state(state, new_conns->crtc);
++		if (!new_crtc_state || !new_crtc_state->active)
++			continue;
++
++		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
++			nouveau_dp_hdr(nv_encoder, head, new_conns,
++				       nv50_head_atom(new_crtc_state)->or.bpc);
++		else if (!drm_connector_atomic_hdr_metadata_equal(old_conns, new_conns))
++			nouveau_dp_hdr_metadata(nv_encoder, head, new_conns);
++	}
++
+ 	/* Wait for HW to signal completion. */
+ 	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
+ 		struct nv50_wndw_atom *asyw = nv50_wndw_atom(new_plane_state);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 952f0383c362..8c0a2aba61cc 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -708,6 +708,11 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 		    (nouveau_dsc != NOUVEAU_DSC_OFF && asyh->state.active_changed))
+ 			nv50_head_atomic_check_mode(head, asyh);
+ 
++		/* MST connectors don't have the property, so this is never one of them. */
++		if (asyc)
++			asyh->or.bt2020 = asyc->state.colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
++					  nouveau_encoder(asyc->state.best_encoder)->dcb->type == DCB_OUTPUT_DP;
++
+ 		if (check_lut)
+ 			asyh->olut.visible = asyh->olut.handle != 0;
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+index b85702a19b0a..b41a18ce998f 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+@@ -70,7 +70,11 @@ headc57d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 		  NVVAL(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, HSYNC_POLARITY, asyh->or.nhsync) |
+ 		  NVVAL(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, VSYNC_POLARITY, asyh->or.nvsync) |
+ 		  NVVAL(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, PIXEL_DEPTH, depth) |
+-		  NVDEF(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_OVERRIDE, DISABLE) |
++		  /* tells the sink to look for the colour space in the VSC SDP */
++		  NVVAL(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_OVERRIDE,
++			asyh->or.bt2020) |
++		  NVVAL(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_FLAG,
++			asyh->or.bt2020 ? BIT(11) : 0) |
+ 		  NVDEF(NVC57D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, EXT_PACKET_WIN, NONE));
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index eeaeb15aa664..928f78aaf351 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -5,6 +5,7 @@
+ #include "head.h"
+ #include "atom.h"
+ #include "core.h"
++#include "nouveau_encoder.h"
+ 
+ #include <nvif/pushc97b.h>
+ 
+@@ -26,6 +27,40 @@ headca7d_display_id(struct nv50_head *head, u32 display_id)
+ 	return 0;
+ }
+ 
++/* The colour space of a DisplayPort output, for what the main stream attributes have
++ * no value for. Earlier heads have no methods for it, there RM sends the packet.
++ */
++static int
++headca7d_vsc(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const int i = head->base.index;
++	struct dp_sdp sdp = {};
++	u32 data[9];
++	int ret;
++
++	ret = PUSH_WAIT(push, 2 + 1 + ARRAY_SIZE(data));
++	if (ret)
++		return ret;
++
++	if (!asyh->or.bt2020 || nouveau_dp_vsc_sdp(asyh->or.bpc, &sdp) < 0) {
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_VSC_SDP_CTRL(i),
++			  NVDEF(NVCA7D, HEAD_SET_VSC_SDP_CTRL, ENABLE, DISABLE));
++		return 0;
++	}
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_VSC_SDP_CTRL(i),
++		  NVDEF(NVCA7D, HEAD_SET_VSC_SDP_CTRL, ENABLE, ENABLE) |
++		  NVDEF(NVCA7D, HEAD_SET_VSC_SDP_CTRL, MODE, PSR1) |
++		  NVDEF(NVCA7D, HEAD_SET_VSC_SDP_CTRL, LOCATION, VSYNC));
++
++	/* The header and the 32 bytes of data have consecutive methods. */
++	for (int j = 0; j < ARRAY_SIZE(data); j++)
++		data[j] = get_unaligned_le32((u8 *)&sdp + j * 4);
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_VSC_SDP_HEADER(i), data, ARRAY_SIZE(data));
++	return 0;
++}
++
+ static int
+ headca7d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -61,10 +96,14 @@ headca7d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 		  NVVAL(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, HSYNC_POLARITY, asyh->or.nhsync) |
+ 		  NVVAL(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, VSYNC_POLARITY, asyh->or.nvsync) |
+ 		  NVVAL(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, PIXEL_DEPTH, depth) |
+-		  NVDEF(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_OVERRIDE, DISABLE) |
++		  /* tells the sink to look for the colour space in the VSC SDP */
++		  NVVAL(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_OVERRIDE,
++			asyh->or.bt2020) |
++		  NVVAL(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, COLOR_SPACE_FLAG,
++			asyh->or.bt2020 ? BIT(11) : 0) |
+ 		  NVDEF(NVCA7D, HEAD_SET_CONTROL_OUTPUT_RESOURCE, EXT_PACKET_WIN, NONE));
+ 
+-	return 0;
++	return headca7d_vsc(head, asyh);
+ }
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+index 0fec6fc21d44..a04571dafa76 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -860,6 +860,35 @@
+ #define NVCA7D_HEAD_SET_OLUT_CONTROL_SEGMENT_SIZE_BITS_SIZE_4BITS               (0x00000001)
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE(a)                                   (0x00002284 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE_VALUE                                31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL(a)                                         (0x00002448 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_ENABLE                                     0:0
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_ENABLE_DISABLE                             (0x00000000)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_ENABLE_ENABLE                              (0x00000001)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_MODE                                       3:2
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_MODE_PSR1                                  (0x00000000)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_MODE_PANEL_REPLAY                          (0x00000002)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_LOCATION                                   7:6
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_LOCATION_VBLANK                            (0x00000000)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_LOCATION_VSYNC                             (0x00000001)
++#define NVCA7D_HEAD_SET_VSC_SDP_CTRL_LOCATION_LINE                              (0x00000002)
++#define NVCA7D_HEAD_SET_VSC_SDP_HEADER(a)                                       (0x0000244C + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_HEADER_HEADER_BYTE                              31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA0(a)                                        (0x00002450 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA0_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA1(a)                                        (0x00002454 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA1_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA2(a)                                        (0x00002458 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA2_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA3(a)                                        (0x0000245C + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA3_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA4(a)                                        (0x00002460 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA4_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA5(a)                                        (0x00002464 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA5_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA6(a)                                        (0x00002468 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA6_DATA_BYTE                                 31:0
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA7(a)                                        (0x0000246C + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_VSC_SDP_DATA7_DATA_BYTE                                 31:0
+ 
+ #define NVCA7D_TILE_SET_TILE_SIZE(a)                                            (0x00006000 + (a)*0x00000200)
+ #define NVCA7D_TILE_SET_TILE_SIZE_START                                         14:0
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+index a254ded9dc44..8c5792702070 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -73,6 +73,7 @@ union nvif_outp_args {
+ #define NVIF_OUTP_V0_DP_MST_ID_PUT 0x77
+ #define NVIF_OUTP_V0_DP_MST_VCPI   0x78
+ #define NVIF_OUTP_V0_DP_FEC        0x79
++#define NVIF_OUTP_V0_DP_SDP        0x7a
+ 
+ union nvif_outp_detect_args {
+ 	struct nvif_outp_detect_v0 {
+@@ -288,6 +289,22 @@ union nvif_outp_dp_mst_id_put_args {
+ 	} v0;
+ };
+ 
++union nvif_outp_dp_sdp_args {
++	struct nvif_outp_dp_sdp_v0 {
++		__u8  version;
++#define NVIF_OUTP_DP_SDP_V0_OFF  0x00
++#define NVIF_OUTP_DP_SDP_V0_ON   0x01 /* in every frame */
++#define NVIF_OUTP_DP_SDP_V0_ONCE 0x02
++		__u8  mode;
++#define NVIF_OUTP_DP_SDP_V0_VSC  0x00
++#define NVIF_OUTP_DP_SDP_V0_HDR  0x01
++		__u8  slot; /* the same as in NVIDIA's driver */
++		__u8  head;
++		__u8  size;
++		__u8  data[36]; /* with the header */
++	} v0;
++};
++
+ union nvif_outp_dp_mst_id_get_args {
+ 	struct nvif_outp_dp_mst_id_get_v0 {
+ 		__u8  version;
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/outp.h b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+index 3ed5a6a6add9..6bfee6a3f8f7 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/outp.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+@@ -115,6 +115,7 @@ int nvif_outp_dp_train(struct nvif_outp *, u8 dpcd[DP_RECEIVER_CAP_SIZE],
+ int nvif_outp_dp_fec(struct nvif_outp *, bool enable);
+ int nvif_outp_dp_drive(struct nvif_outp *, u8 link_nr, u8 pe[4], u8 vs[4]);
+ int nvif_outp_dp_sst(struct nvif_outp *, int head, u32 watermark, u32 hblanksym, u32 vblanksym);
++int nvif_outp_dp_sdp(struct nvif_outp *, int head, u8 slot, u8 mode, const void *data, u8 size);
+ int nvif_outp_dp_mst_id_get(struct nvif_outp *, u32 *id);
+ int nvif_outp_dp_mst_id_put(struct nvif_outp *, u32 id);
+ int nvif_outp_dp_mst_vcpi(struct nvif_outp *, int head,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index 04659cabecc1..a1f0b76a90f9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -1187,6 +1187,24 @@ nouveau_connector_atomic_check(struct drm_connector *connector, struct drm_atomi
+ 	struct nouveau_connector *nv_conn = nouveau_connector(connector);
+ 	struct drm_connector_state *conn_state =
+ 		drm_atomic_get_new_connector_state(state, connector);
++	struct drm_connector_state *old_conn_state =
++		drm_atomic_get_old_connector_state(state, connector);
++	const bool hdr = nouveau_dp_hdr_wanted(conn_state);
++
++	/* The colour space is part of the output's setup, and HDR may need another
++	 * depth. New metadata alone is sent without setting the mode again. The CRTC is
++	 * always in the commit, drm_atomic_get_connector_state() adds it.
++	 */
++	if (conn_state->crtc &&
++	    (conn_state->colorspace != old_conn_state->colorspace ||
++	     hdr != nouveau_dp_hdr_wanted(old_conn_state))) {
++		/* Only DisplayPort does HDR, and a passive adapter makes this HDMI. */
++		if ((conn_state->colorspace || hdr) &&
++		    conn_state->best_encoder &&
++		    nouveau_encoder(conn_state->best_encoder)->dcb->type != DCB_OUTPUT_DP)
++			return -EINVAL;
++		drm_atomic_get_new_crtc_state(state, conn_state->crtc)->mode_changed = true;
++	}
+ 
+ 	if (!nv_conn->dp_encoder || !nv_conn->dp_encoder->dp.mstm)
+ 		return 0;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c b/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c
+new file mode 100644
+index 000000000000..26931ec523b7
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_hdr.c
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: MIT
++/*
++ * HDR10 over DisplayPort. What is sent and when follows NVIDIA's open driver.
++ */
++#include <drm/display/drm_dp_helper.h>
++#include <drm/display/drm_hdmi_helper.h>
++#include <drm/drm_edid.h>
++
++#include "nouveau_drv.h"
++#include "nouveau_connector.h"
++#include "nouveau_display.h"
++#include "nouveau_encoder.h"
++
++#include <nvif/class.h>
++#include <nvif/if0012.h>
++
++/* The colour space, for what the main stream attributes have no value for. */
++int
++nouveau_dp_vsc_sdp(u8 bpc, struct dp_sdp *sdp)
++{
++	const struct drm_dp_vsc_sdp vsc = {
++		.sdp_type = DP_SDP_VSC,
++		.revision = 0x5,
++		.length = 0x13,
++		.pixelformat = DP_PIXELFORMAT_RGB,
++		.colorimetry = DP_COLORIMETRY_BT2020_RGB,
++		/* the same default as nv50_dp_bpc_to_depth() */
++		.bpc = bpc ?: 10,
++		.dynamic_range = DP_DYNAMIC_RANGE_VESA,
++		.content_type = DP_CONTENT_TYPE_GRAPHICS,
++	};
++	int ret;
++
++	ret = drm_dp_vsc_sdp_pack(&vsc, sdp);
++	return ret < 0 ? ret : sizeof(sdp->sdp_header) + vsc.length;
++}
++
++/* Some desktops always set metadata, and say in it that it's SDR while HDR is off. */
++bool
++nouveau_dp_hdr_wanted(const struct drm_connector_state *conn_state)
++{
++	const struct hdr_output_metadata *metadata;
++
++	if (!conn_state || !conn_state->hdr_output_metadata)
++		return false;
++
++	metadata = conn_state->hdr_output_metadata->data;
++	return metadata->metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
++	       metadata->hdmi_metadata_type1.eotf != HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
++}
++
++static void
++nouveau_dp_send_vsc(struct nouveau_encoder *outp, int head, bool bt2020, u8 bpc)
++{
++	struct dp_sdp sdp = {};
++	int size = 0;
++
++	/* It's part of the head's state there. */
++	if (nouveau_display(outp->base.base.dev)->disp.object.oclass >= GB202_DISP)
++		return;
++
++	if (bt2020)
++		size = nouveau_dp_vsc_sdp(bpc, &sdp);
++
++	nvif_outp_dp_sdp(&outp->outp, head, NVIF_OUTP_DP_SDP_V0_VSC,
++			 size > 0 ? NVIF_OUTP_DP_SDP_V0_ON : NVIF_OUTP_DP_SDP_V0_OFF,
++			 &sdp, max(size, 0));
++}
++
++/* The dynamic range and mastering infoframe, or one that says SDR. */
++static void
++nouveau_dp_send_hdr(struct nouveau_encoder *outp, int head, struct drm_connector_state *conn_state)
++{
++	const bool hdr = nouveau_dp_hdr_wanted(conn_state);
++	u8 buf[HDMI_INFOFRAME_HEADER_SIZE + HDMI_DRM_INFOFRAME_SIZE];
++	struct hdmi_drm_infoframe frame;
++	struct dp_sdp sdp = {
++		.sdp_header.HB1 = HDMI_INFOFRAME_TYPE_DRM,
++		.sdp_header.HB2 = 0x1d,
++		.sdp_header.HB3 = 0x13 << 2, /* SDP version 1.3 */
++	};
++
++	if (hdr) {
++		if (drm_hdmi_infoframe_set_hdr_metadata(&frame, conn_state))
++			return;
++	} else {
++		hdmi_drm_infoframe_init(&frame);
++	}
++
++	if (hdmi_drm_infoframe_pack_only(&frame, buf, sizeof(buf)) != sizeof(buf))
++		return;
++
++	sdp.db[0] = frame.version;
++	sdp.db[1] = frame.length;
++	memcpy(&sdp.db[2], &buf[HDMI_INFOFRAME_HEADER_SIZE], HDMI_DRM_INFOFRAME_SIZE);
++
++	nvif_outp_dp_sdp(&outp->outp, head, NVIF_OUTP_DP_SDP_V0_HDR,
++			 hdr ? NVIF_OUTP_DP_SDP_V0_ON : NVIF_OUTP_DP_SDP_V0_ONCE,
++			 &sdp, sizeof(sdp.sdp_header) + 2 + HDMI_DRM_INFOFRAME_SIZE);
++}
++
++/* Call after a mode is set, as RM looks up the head from what's on the output. */
++void
++nouveau_dp_hdr(struct nouveau_encoder *outp, int head, struct drm_connector_state *conn_state,
++	       u8 bpc)
++{
++	const bool bt2020 = conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
++	const bool hdr = bt2020 || nouveau_dp_hdr_wanted(conn_state);
++
++	/* An HDR-capable sink may still be in HDR after a driver handover. */
++	if (!nvif_outp_acquired(&outp->outp) ||
++	    (!hdr && !outp->dp.hdr &&
++	     !(outp->conn->base.display_info.hdr_sink_metadata.hdmi_type1.eotf &
++	       BIT(HDMI_EOTF_SMPTE_ST2084))))
++		return;
++
++	NV_INFO(nouveau_drm(outp->base.base.dev), "%s: HDR %s, %s, %d bpc\n",
++		outp->conn->base.name, nouveau_dp_hdr_wanted(conn_state) ? "on" : "off",
++		bt2020 ? "BT.2020" : "default colours", bpc);
++
++	nouveau_dp_send_hdr(outp, head, conn_state);
++	nouveau_dp_send_vsc(outp, head, bt2020, bpc);
++	outp->dp.hdr = hdr;
++}
++
++/* New metadata for the mode that's already set. */
++void
++nouveau_dp_hdr_metadata(struct nouveau_encoder *outp, int head,
++			struct drm_connector_state *conn_state)
++{
++	/* Without HDR before and after, there's nothing to tell the monitor. */
++	if ((!nouveau_dp_hdr_wanted(conn_state) && !outp->dp.hdr) || !nvif_outp_acquired(&outp->outp))
++		return;
++
++	nouveau_dp_send_hdr(outp, head, conn_state);
++}
++
++/*
++ * Call while the output is still on. The packets belong to the head, which would go on
++ * sending them to whatever monitor it drives next. The monitor may miss the last one, so
++ * dp.hdr stays set for the next mode to tell it again.
++ */
++void
++nouveau_dp_hdr_stop(struct nouveau_encoder *outp, int head)
++{
++	if (!outp->dp.hdr || !nvif_outp_acquired(&outp->outp))
++		return;
++
++	nouveau_dp_send_hdr(outp, head, NULL);
++	nouveau_dp_send_vsc(outp, head, false, 0);
++}
++
++/* What detection does later, but nobody has asked for that yet. */
++static bool
++nouveau_dp_monitor_needs_atomic(struct nouveau_connector *nv_connector)
++{
++	struct drm_connector *connector = &nv_connector->base;
++	const struct drm_display_info *info = &connector->display_info;
++	const struct drm_edid *edid;
++	bool needs;
++
++	edid = drm_edid_read_ddc(connector, &nv_connector->aux.ddc);
++	drm_edid_connector_update(connector, edid);
++	needs = info->hdr_sink_metadata.hdmi_type1.eotf & BIT(HDMI_EOTF_SMPTE_ST2084);
++	drm_edid_connector_update(connector, NULL);
++	drm_edid_free(edid);
++	return needs;
++}
++
++/* Whether a monitor that can do HDR10 is there while the driver starts. */
++bool
++nouveau_dp_needs_atomic(struct drm_device *dev)
++{
++	struct drm_connector_list_iter iter;
++	struct drm_connector *connector;
++	bool found = false;
++
++	/* An event of a monitor can already start detection. */
++	mutex_lock(&dev->mode_config.mutex);
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		struct nouveau_connector *nv_connector = nouveau_connector(connector);
++		struct nouveau_encoder *outp;
++		u8 dpcd[DP_RECEIVER_CAP_SIZE] = {};
++
++		/* Where nv50_sor_create() found that the card can do it. */
++		if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort ||
++		    !connector->colorspace_property)
++			continue;
++
++		outp = find_encoder(connector, DCB_OUTPUT_DP);
++		if (!outp || nvif_outp_detect(&outp->outp) != PRESENT)
++			continue;
++
++		nvif_outp_dp_aux_pwr(&outp->outp, true);
++		if (drm_dp_read_dpcd_caps(&nv_connector->aux, dpcd) >= 0 &&
++		    !drm_dp_is_branch(dpcd) &&
++		    nouveau_dp_monitor_needs_atomic(nv_connector)) {
++			found = true;
++			break;
++		}
++	}
++	drm_connector_list_iter_end(&iter);
++	mutex_unlock(&dev->mode_config.mutex);
++
++	return found;
++}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 4fca12220831..90e1dd8f84f5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -27,6 +27,7 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
++#include <linux/version.h>
+ #include <linux/vga_switcheroo.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/dynamic_debug.h>
+@@ -679,6 +680,14 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 			goto fail_dispinit;
+ 	}
+ 
++	/* Desktops only use HDR and VRR with atomic commits, which are off by default before
++	 * Linux 7.4. nouveau.sed turns them on there, so leave them out again if nobody needs
++	 * them.
++	 */
++	if (nouveau_atomic < 0 && LINUX_VERSION_CODE < KERNEL_VERSION(7, 4, 0) &&
++	    !nouveau_dp_needs_atomic(dev))
++		dev->driver_features &= ~DRIVER_ATOMIC;
++
+ 	nouveau_debugfs_init(drm);
+ 	nouveau_hwmon_init(dev);
+ 	nouveau_svm_init(drm);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 33ba9088f9d1..a43557420eb1 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -117,6 +117,7 @@ struct nouveau_encoder {
+ 			 */
+ 			struct mutex hpd_irq_lock;
+ 
++			bool hdr; /* the monitor was last told HDR or a wide colour space */
+ 			u8 downstream_ports[DP_MAX_DOWNSTREAM_PORTS];
+ 			struct drm_dp_desc desc;
+ 
+@@ -204,6 +205,12 @@ bool nv50_disp_dual_fits(struct nouveau_encoder *);
+ bool nouveau_dp_dsc_prepare(struct nouveau_encoder *, const struct drm_display_mode *,
+ 			    u8 bpc, struct nouveau_dp_dsc *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
++int nouveau_dp_vsc_sdp(u8 bpc, struct dp_sdp *);
++bool nouveau_dp_hdr_wanted(const struct drm_connector_state *);
++void nouveau_dp_hdr(struct nouveau_encoder *, int head, struct drm_connector_state *, u8 bpc);
++void nouveau_dp_hdr_metadata(struct nouveau_encoder *, int head, struct drm_connector_state *);
++void nouveau_dp_hdr_stop(struct nouveau_encoder *, int head);
++bool nouveau_dp_needs_atomic(struct drm_device *);
+ bool nouveau_dp_link_check(struct nouveau_connector *);
+ void nouveau_dp_irq(struct work_struct *);
+ enum drm_mode_status nv50_dp_mode_valid(struct nouveau_encoder *,
+diff --git a/drivers/gpu/drm/nouveau/nvif/outp.c b/drivers/gpu/drm/nouveau/nvif/outp.c
+index 0218b6b415f0..e74deabd853c 100644
+--- a/drivers/gpu/drm/nouveau/nvif/outp.c
++++ b/drivers/gpu/drm/nouveau/nvif/outp.c
+@@ -46,6 +46,30 @@ nvif_outp_dp_mst_vcpi(struct nvif_outp *outp, int head,
+ 	return ret;
+ }
+ 
++int
++nvif_outp_dp_sdp(struct nvif_outp *outp, int head, u8 slot, u8 mode, const void *data, u8 size)
++{
++	struct nvif_outp_dp_sdp_v0 args = {
++		.version = 0,
++		.mode = mode,
++		.slot = slot,
++		.head = head,
++		.size = size,
++	};
++	int ret;
++
++	if (WARN_ON(size > sizeof(args.data)))
++		return -EINVAL;
++
++	if (size)
++		memcpy(args.data, data, size);
++
++	ret = nvif_object_mthd(&outp->object, NVIF_OUTP_V0_DP_SDP, &args, sizeof(args));
++	NVIF_ERRON(ret, &outp->object, "[DP_SDP head:%d slot:%d mode:%d size:%d]",
++		   head, slot, mode, size);
++	return ret;
++}
++
+ int
+ nvif_outp_dp_mst_id_put(struct nvif_outp *outp, u32 id)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+index d0360610f9fa..f03dd3c9e568 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+@@ -8,6 +8,8 @@
+ 
+ #include <subdev/timer.h>
+ 
++#include <nvif/if0012.h>
++
+ /* GB20x (NVD5.0) reorganised the SF HDMI packet units. The AVI unit is
+  * unchanged from GV100, but the legacy VSI unit is gone. Vendor infoframes
+  * are sent through the shared generic infoframe units instead. Register
+@@ -65,6 +67,56 @@ gb202_sor_hdmi_infoframe_vsi(struct nvkm_ior *ior, int head, void *data, u32 siz
+ 	nvkm_wr32(device, 0x6f03f8 + hoff, 0x00000002);
+ }
+ 
++/* The HDR metadata over DisplayPort goes through generic infoframe unit 0, as in
++ * NVIDIA's driver, with the packet as it is. The colour space (VSC) is part of the
++ * core channel's head state on these chips, see headca7d_vsc().
++ */
++static int
++gb202_sor_dp_sdp(struct nvkm_ior *ior, int head, u8 slot, u8 mode, const void *data, u8 size)
++{
++	struct nvkm_device *device = ior->disp->engine.subdev.device;
++	const u32 hoff = head * 0x400;
++	const u32 ctrl = 0x6f0130 + hoff;
++	u8 buf[36] = {};
++	int i;
++
++	if (slot != NVIF_OUTP_DP_SDP_V0_HDR || size > sizeof(buf))
++		return -EINVAL;
++
++	/* Disable the unit and wait for it to go idle. */
++	nvkm_mask(device, ctrl, 0x00000001, 0x00000000);
++	if (nvkm_msec(device, 2000,
++		if (!(nvkm_rd32(device, ctrl) & 0x00400000))
++			break;
++	) < 0)
++		return -ETIMEDOUT;
++
++	if (mode == NVIF_OUTP_DP_SDP_V0_OFF)
++		return 0;
++
++	/* Clear SENT status, and point the data port at unit 0's slot. */
++	nvkm_mask(device, ctrl, 0x00800000, 0x00800000);
++	nvkm_wr32(device, 0x6f03f0 + hoff, 0x00000000);
++
++	/* Always write the whole slot, 9 dwords. */
++	memcpy(buf, data, size);
++	for (i = 0; i < 36; i += 4) {
++		nvkm_wr32(device, 0x6f03f4 + hoff, buf[i + 0] | buf[i + 1] << 8 |
++						   buf[i + 2] << 16 |
++						   (u32)buf[i + 3] << 24);
++	}
++
++	/* No flip ID or scanline matching, and no checksum. */
++	nvkm_wr32(device, 0x6f0134 + hoff, 0x00000000);
++
++	/* ENABLE | RUN_MODE=ALWAYS or ONCE | LOC=VBLANK | OFFSET=0 | SIZE=0. */
++	nvkm_wr32(device, ctrl, mode == NVIF_OUTP_DP_SDP_V0_ONCE ? 0x00000003 : 0x00000001);
++
++	/* Audio priority low (the init value). */
++	nvkm_wr32(device, 0x6f03f8 + hoff, 0x00000002);
++	return 0;
++}
++
+ /* General Control Packet AVMute bracket. The GCP unit moved to slot 1 on
+  * NVD5.0. Only SB0 (the AVMute bit) is ours to write so we must not do a
+  * full write here: SB1 carries the deep-color CD/PP fields, and SB1_CTRL
+@@ -181,6 +233,7 @@ gb202_gsp_disp = {
+ 	/* The legacy AVI unit is unchanged on GB20x. */
+ 	.gsp.hdmi_infoframe_avi = gv100_sor_hdmi_infoframe_avi,
+ 	.gsp.hdmi_infoframe_vsi = gb202_sor_hdmi_infoframe_vsi,
++	.gsp.dp_sdp = gb202_sor_dp_sdp,
+ };
+ 
+ int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
+index 5d682a774f2d..d07fcb3267ac 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
+@@ -84,6 +84,8 @@ struct nvkm_ior_func {
+ 		void (*pattern)(struct nvkm_ior *, int pattern);
+ 		void (*drive)(struct nvkm_ior *, int ln, int pc,
+ 			      int dc, int pe, int tx_pu);
++		int (*sdp)(struct nvkm_ior *, int head, u8 slot, u8 mode,
++			   const void *data, u8 size);
+ 		int (*sst)(struct nvkm_ior *, int head, bool ef,
+ 			   u32 watermark, u32 hblanksym, u32 vblanksym);
+ 		void (*vcpi)(struct nvkm_ior *, int head, u8 slot,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
+index fde321dbd7c8..0c120e4764bb 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
+@@ -48,6 +48,9 @@ struct nvkm_disp_func {
+ 		void (*hdmi_gcp)(struct nvkm_ior *, int head, bool enable);
+ 		void (*hdmi_infoframe_avi)(struct nvkm_ior *, int head, void *data, u32 size);
+ 		void (*hdmi_infoframe_vsi)(struct nvkm_ior *, int head, void *data, u32 size);
++		/* Optional, without it RM sends the packets. */
++		int (*dp_sdp)(struct nvkm_ior *, int head, u8 slot, u8 mode,
++			      const void *data, u8 size);
+ 	} gsp;
+ 
+ 	u16 ramht_size;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+index 0ff2c3144b93..6dd592936b4e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -45,6 +45,26 @@ nvkm_uoutp_mthd_dp_mst_vcpi(struct nvkm_outp *outp, void *argv, u32 argc)
+ 	return 0;
+ }
+ 
++static int
++nvkm_uoutp_mthd_dp_sdp(struct nvkm_outp *outp, void *argv, u32 argc)
++{
++	struct nvkm_ior *ior = outp->ior;
++	union nvif_outp_dp_sdp_args *args = argv;
++
++	if (argc != sizeof(args->v0) || args->v0.version != 0)
++		return -EINVAL;
++	if (outp->info.type != DCB_OUTPUT_DP || !ior->func->dp || !ior->func->dp->sdp)
++		return -ENODEV;
++	if (!nvkm_head_find(outp->disp, args->v0.head) ||
++	    args->v0.slot > NVIF_OUTP_DP_SDP_V0_HDR ||
++	    args->v0.mode > NVIF_OUTP_DP_SDP_V0_ONCE ||
++	    args->v0.size > sizeof(args->v0.data))
++		return -EINVAL;
++
++	return ior->func->dp->sdp(ior, args->v0.head, args->v0.slot, args->v0.mode,
++				  args->v0.data, args->v0.size);
++}
++
+ static int
+ nvkm_uoutp_mthd_dp_mst_id_put(struct nvkm_outp *outp, void *argv, u32 argc)
+ {
+@@ -526,6 +546,7 @@ nvkm_uoutp_mthd_acquired(struct nvkm_outp *outp, u32 mthd, void *argv, u32 argc)
+ 	case NVIF_OUTP_V0_DP_FEC       : return nvkm_uoutp_mthd_dp_fec       (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_DRIVE     : return nvkm_uoutp_mthd_dp_drive     (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_SST       : return nvkm_uoutp_mthd_dp_sst       (outp, argv, argc);
++	case NVIF_OUTP_V0_DP_SDP       : return nvkm_uoutp_mthd_dp_sdp       (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_ID_GET: return nvkm_uoutp_mthd_dp_mst_id_get(outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_ID_PUT: return nvkm_uoutp_mthd_dp_mst_id_put(outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_VCPI  : return nvkm_uoutp_mthd_dp_mst_vcpi  (outp, argv, argc);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 60e5fed5179f..5a6edfe50bdb 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -37,6 +37,7 @@
+ #include <rm/gpu.h>
+ 
+ #include <nvhw/drf.h>
++#include <nvif/if0012.h>
+ 
+ #include "nvrm/disp.h"
+ 
+@@ -432,6 +433,43 @@ r535_dp_vcpi(struct nvkm_ior *sor, int head, u8 slot, u8 slot_nr, u16 pbn, u16 a
+ 	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
+ }
+ 
++/* Secondary data packets, for what the main stream can't say about the picture. */
++static int
++r535_sor_dp_sdp(struct nvkm_ior *sor, int head, u8 slot, u8 mode, const void *data, u8 size)
++{
++	struct nvkm_disp *disp = sor->disp;
++	NV0073_CTRL_SPECIFIC_SET_OD_PACKET_PARAMS *ctrl;
++
++	if (disp->func->gsp.dp_sdp)
++		return disp->func->gsp.dp_sdp(sor, head, slot, mode, data, size);
++
++	if (WARN_ON(size > sizeof(ctrl->aPacket)))
++		return -EINVAL;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
++				    NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->displayId = BIT(sor->asy.outp->index);
++	ctrl->packetSize = size;
++	memcpy(ctrl->aPacket, data, size);
++
++	if (mode != NVIF_OUTP_DP_SDP_V0_OFF)
++		ctrl->transmitControl |=
++			NVDEF(NV0073_CTRL_SPECIFIC, SET_OD_PACKET_TRANSMIT_CONTROL, ENABLE, YES);
++	if (mode == NVIF_OUTP_DP_SDP_V0_ONCE)
++		ctrl->transmitControl |=
++			NVDEF(NV0073_CTRL_SPECIFIC, SET_OD_PACKET_TRANSMIT_CONTROL, SINGLE_FRAME,
++			      ENABLE);
++	if (slot == NVIF_OUTP_DP_SDP_V0_HDR)
++		ctrl->transmitControl |=
++			NVDEF(NV0073_CTRL_SPECIFIC, SET_OD_PACKET_TRANSMIT_CONTROL, GEN_INFOFRAME_MODE,
++			      INFOFRAME1);
++
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
++}
++
+ static void
+ r535_sor_dp_vcpi(struct nvkm_ior *sor, int head, u8 slot, u8 slot_nr, u16 pbn, u16 aligned_pbn)
+ {
+@@ -481,6 +519,7 @@ r535_sor_dp_sst(struct nvkm_ior *sor, int head, bool ef,
+ static const struct nvkm_ior_func_dp
+ r535_sor_dp = {
+ 	.sst = r535_sor_dp_sst,
++	.sdp = r535_sor_dp_sdp,
+ 	.vcpi = r535_sor_dp_vcpi,
+ 	.audio = r535_sor_dp_audio,
+ };

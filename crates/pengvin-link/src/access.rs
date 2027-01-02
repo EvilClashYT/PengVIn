@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use pengvin_core::updates::Host;
 use std::{fs, io::Write, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,11 +14,27 @@ impl Access {
         pengvin_core::paths::config_home().join("iroh")
     }
 
-    pub fn current() -> Self {
+    fn saved() -> Self {
         match fs::read(Self::path()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Ask,
             Ok(value) if value == b"experiments\n" => Self::Experiments,
             _ => Self::Blocked,
+        }
+    }
+
+    pub fn current() -> Self {
+        if Host::p2p_enabled() {
+            Self::saved()
+        } else {
+            Self::Blocked
+        }
+    }
+
+    pub async fn p2p_disabled() {
+        let period = std::time::Duration::from_millis(500);
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        while Host::p2p_enabled() {
+            poll.tick().await;
         }
     }
 
@@ -38,7 +55,7 @@ impl Access {
     }
 
     pub fn save(self) -> Result<()> {
-        if self == Self::current() {
+        if !Host::p2p_enabled() || self == Self::saved() {
             return Ok(());
         }
         let path = Self::path();

@@ -1,10 +1,23 @@
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 const NAME: &str = "PengVIn";
+
+static PROGRAM: OnceLock<String> = OnceLock::new();
+
+/// Says once, at the start, how the running program can be typed in a shell.
+pub fn set_program(typed: String) {
+    let _ = PROGRAM.set(typed);
+}
+
+/// The running program for messages that name a command.
+pub fn program() -> &'static str {
+    PROGRAM.get().map_or("pengvin", String::as_str)
+}
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")

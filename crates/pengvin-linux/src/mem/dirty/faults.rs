@@ -420,6 +420,29 @@ fn live_words(at: usize, end: usize) -> impl Iterator<Item = &'static AtomicU64>
     })
 }
 
+pub(super) fn armed(at: usize) -> bool {
+    state(at).is_some_and(|word| word.load(Ordering::SeqCst) & (WRITE | SIGNALLED | DIRTY) == WRITE)
+}
+
+pub(super) fn hold_back(at: usize, end: usize) {
+    // Drain in address order since open() can hold earlier pages while acquiring later ones.
+    for word in live_words(at, end) {
+        if word.load(Ordering::SeqCst) & (WRITE | SIGNALLED) == WRITE {
+            word.fetch_or(REPLACING, Ordering::SeqCst);
+            quiet(word);
+        }
+    }
+}
+
+pub(super) fn let_go(at: usize, end: usize, access: Access) -> bool {
+    let access_of = |page: usize| state(page).map_or(access.bits(), |word| kernel_access(word.load(Ordering::SeqCst)));
+    let given = runs(at, end, access_of).into_iter().all(|(start, stop, prot)| protect(start, stop, prot));
+    for word in live_words(at, end) {
+        word.fetch_and(!REPLACING, Ordering::SeqCst);
+    }
+    given
+}
+
 /// Replaces the mappings of `[at, end)`: `replace` returns the end of the prefix it replaced.
 pub(super) fn replace(
     at: usize,
@@ -428,13 +451,7 @@ pub(super) fn replace(
     replace: impl FnOnce() -> usize,
 ) -> usize {
     if mprotect {
-        // Drain in address order since open() can hold earlier pages while acquiring later ones.
-        for word in live_words(at, end) {
-            if word.load(Ordering::SeqCst) & (WRITE | SIGNALLED) == WRITE {
-                word.fetch_or(REPLACING, Ordering::SeqCst);
-                quiet(word);
-            }
-        }
+        hold_back(at, end);
     }
     let done = replace();
     // The pages left in place let go first: an open() holding a replaced page may wait on one.

@@ -46,10 +46,12 @@ impl FsrPresenter {
 pub struct Settings {
     pub cache: Place,
     pub shader_cache_bytes: u64,
+    /// Keeps the shaders of replaced driver builds within `shader_cache_bytes`.
+    pub keep_invalid_cache: bool,
     pub splash: bool,
     pub vsync: bool,
-    /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
-    /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
+    /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, unless the
+    /// refresh is variable (the menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
     /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
     /// [`crate::vk::dlssg::set_xefg_async`]).
@@ -85,7 +87,7 @@ pub struct Settings {
     /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
     pub ray_tracing_parts_off: u32,
     pub radiance_cache: bool,
-    pub fast_lighting: bool,
+    pub planar_car_mirrors: bool,
     pub coarse_shading: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
@@ -93,6 +95,8 @@ pub struct Settings {
     pub ngx: Option<crate::vk::ngx::Libraries>,
     pub apex_nr: Option<crate::vk::dlssg::Asked>,
     pub xefg: Option<crate::vk::dlssg::xefg::Asked>,
+    /// Intel's kernels for the matrix unit ([`crate::vk::xmx`]), when what runs them is installed.
+    pub xmx_kernels: Option<crate::vk::xmx::Asked>,
     pub dlssg: Option<crate::vk::dlssg::Asked>,
     pub frame_start: FrameStart,
     /// `display.frame_latency`: how many frames may be on the card at once (see [`FrameLatency`]).
@@ -296,11 +300,13 @@ pub enum CardDetail {
     #[default]
     Passes,
     Draws,
+    Sampled,
 }
 
 pengvin_core::choices!(CardDetail {
     CardDetail::Passes => "Passes",
     CardDetail::Draws => "Draws",
+    CardDetail::Sampled => "Sampled",
 });
 
 pengvin_core::choices!(rows FrameStart {
@@ -370,6 +376,7 @@ impl Settings {
         Self {
             cache: Place::new(cache),
             shader_cache_bytes: 16 << 30,
+            keep_invalid_cache: false,
             splash: false,
             vsync: false,
             refresh_slots: false,
@@ -398,13 +405,14 @@ impl Settings {
             ray_tracing: true,
             ray_tracing_parts_off: 0,
             radiance_cache: false,
-            fast_lighting: false,
+            planar_car_mirrors: false,
             coarse_shading: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
             ngx: None,
             apex_nr: None,
             xefg: None,
+            xmx_kernels: None,
             dlssg: None,
             frame_start: FrameStart::default(),
             frame_latency: FrameLatency::default(),

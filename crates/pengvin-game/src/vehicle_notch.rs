@@ -1,7 +1,7 @@
 //! Ports the PS5's R2 throttle notch (source 1937662562) to run after the Xbox producer `0x140d1b510`, which only turns the source off.
 //! The throttle here is the pad's right trigger after its dead zone (pad +0x4c), not the accelerate action's control value.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 const CALL_SITE: usize = 0xd1_ab6a;
 const PRODUCER: usize = 0xd1_b510;
@@ -31,6 +31,17 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The PS5's recorded throttle (its global 0xA97B390), as f32 bits; -1 at start.
 static RECORDED: AtomicU32 = AtomicU32::new(0xbf80_0000);
 static THROTTLE: AtomicU32 = AtomicU32::new((-1.0f32).to_bits());
+
+/// Without it R2 is left as the Xbox producer leaves it: free.
+static ON: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set(on: bool) {
+    ON.store(on, Ordering::Relaxed);
+}
 
 pub(crate) fn sample_throttle(value: f32) {
     let value = if value.is_finite() {
@@ -75,8 +86,10 @@ extern "win64" fn producer(owner: usize, player: usize) -> u8 {
     // wrapped once `BASE` was set.
     let original: Producer = unsafe { at(PRODUCER) };
     let result = original(owner, player);
-    // SAFETY: called where the title calls its producer, with its arguments.
-    unsafe { notch(owner, player) };
+    if on() {
+        // SAFETY: called where the title calls its producer, with its arguments.
+        unsafe { notch(owner, player) };
+    }
     result
 }
 

@@ -25,6 +25,7 @@ struct Launch {
     place: [u64; 3],
     groups: u64,
     send: u64,
+    words: Send,
 }
 
 type Send = [u32; 4];
@@ -89,7 +90,7 @@ impl Sized {
 
     pub(in crate::d3d12x) fn filled_with(&self) -> ([u64; 3], [u32; 4]) {
         let row = unsafe { (self.table.at as *const Launch).add(self.row as usize).read() };
-        (row.place, unsafe { (sent_by(self.table.at, self.row) as *const Send).read() })
+        (row.place, row.words)
     }
 
     pub(in crate::d3d12x) fn forget(&self) {
@@ -99,7 +100,7 @@ impl Sized {
     pub(in crate::d3d12x) fn fill(&self, call: DrawCall, place: [u64; 3], send: [u32; 4]) {
         let DrawCall::DispatchIndirect { va, .. } = call else { return };
         let at = sent_by(self.table.at, self.row);
-        let row = Launch { place, groups: to_gpu_va(va), send: to_gpu_va(at) };
+        let row = Launch { place, groups: to_gpu_va(va), send: to_gpu_va(at), words: send };
         unsafe {
             (self.table.at as *mut Launch).add(self.row as usize).write(row);
             (at as *mut Send).write(send);
@@ -120,11 +121,12 @@ impl Sized {
         let send = sent_by(table, self.row);
         row.groups = groups;
         row.send = to_gpu_va(send);
-        let send = send as *mut Send;
+        let mut words = [0; 4];
         unsafe {
-            send.write([0; 4]);
-            launch(cmd, groups, &mut row.place, send);
+            launch(cmd, groups, &mut row.place, &mut words);
+            (send as *mut Send).write(words);
         }
+        row.words = words;
         true
     }
 }

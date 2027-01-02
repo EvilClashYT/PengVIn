@@ -443,6 +443,7 @@ fn unpack_settings(words: [u64; SETTINGS_WORDS]) -> Settings {
             3 => Upscaler::Fsr4,
             4 => Upscaler::Xess,
             5 => Upscaler::BuiltIn,
+            6 => Upscaler::ApexNr,
             _ => Upscaler::Native,
         },
         upscaler_quality: byte(words[2], 40),

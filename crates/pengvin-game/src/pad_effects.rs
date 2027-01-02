@@ -21,6 +21,28 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHOW: AtomicBool = AtomicBool::new(false);
 /// The title's trigger effects reach the pad; off, both triggers are sent free of any effect.
 static ADAPTIVE: AtomicBool = AtomicBool::new(true);
+// Shared by the input poll and the worker that renders the DualSense motors.
+static RUMBLE_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pengvin_core::bounded!(
+    /// Controller rumble motor strength: 0.0 turns rumble off, 1.0 leaves it at the title's level.
+    pub struct RumbleStrength(f32) = 1.0,
+    level if (0.0..=1.0).contains(&level),
+    "a strength from 0.0 to 1.0",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
+pub fn rumble_strength() -> RumbleStrength {
+    let raw = f32::from_bits(RUMBLE_STRENGTH.load(Ordering::Acquire));
+    RumbleStrength::new(raw).unwrap_or_default()
+}
+
+/// True when the input poll has to refresh a held effect.
+pub fn replace_rumble_strength(strength: RumbleStrength) -> bool {
+    let bits = strength.get().to_bits();
+    RUMBLE_STRENGTH.swap(bits, Ordering::AcqRel) != bits
+}
+
 /// DualSense adaptive trigger strength scalar in `0.0..=1.0`, stored as `f32::to_bits`.
 static TRIGGER_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
@@ -43,8 +65,7 @@ pengvin_core::bounded!(
     slider 0.0 ..= 1.0 by 0.05
 );
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LightBarColor {
     #[default]
     Title,
@@ -57,6 +78,45 @@ pub enum LightBarColor {
     Pink,
     Purple,
     White,
+    /// A color of the player's own, written as `#ff8800`.
+    Custom([u8; 3]),
+}
+
+impl std::fmt::Display for LightBarColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Custom([red, green, blue]) => write!(f, "#{red:02x}{green:02x}{blue:02x}"),
+            named => f.write_str(&named.label().to_lowercase()),
+        }
+    }
+}
+
+impl std::str::FromStr for LightBarColor {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if let Some(code) = text.strip_prefix('#').filter(|code| code.len() == 6 && code.bytes().all(|digit| digit.is_ascii_hexdigit())) {
+            let [_, red, green, blue] = u32::from_str_radix(code, 16).map_err(|why| why.to_string())?.to_be_bytes();
+            return Ok(Self::Custom([red, green, blue]));
+        }
+        Self::ALL
+            .into_iter()
+            .find(|color| color.to_string() == text)
+            .ok_or_else(|| format!("{text:?} is neither a color's name nor a code like #ff8800"))
+    }
+}
+
+impl serde::Serialize for LightBarColor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LightBarColor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 impl LightBarColor {
@@ -84,8 +144,29 @@ impl LightBarColor {
             Self::Pink => en("Pink"),
             Self::Purple => en("Purple"),
             Self::White => en("White"),
+            Self::Custom(_) => en("Custom"),
         }
     }
+
+    /// Its place in the pause menu's list. The player's own color is its own number, above every place.
+    pub fn row(self) -> i32 {
+        match self {
+            Self::Custom([red, green, blue]) => i32::from_be_bytes([1, red, green, blue]),
+            named => Self::ALL.iter().position(|color| *color == named).map_or(0, |at| at as i32),
+        }
+    }
+
+    pub fn at(row: i32) -> Option<Self> {
+        match row.to_be_bytes() {
+            [1, red, green, blue] => Some(Self::Custom([red, green, blue])),
+            _ => Self::ALL.get(usize::try_from(row).ok()?).copied(),
+        }
+    }
+}
+
+/// The color the player typed, also while another one is picked.
+pub fn own_light_bar_color() -> Option<LightBarColor> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).own_light_bar_color
 }
 
 impl pengvin_core::config::Setting for LightBarColor {
@@ -109,6 +190,9 @@ pub fn light_bar_color() -> LightBarColor {
 
 pub fn set_light_bar_color(value: LightBarColor) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(value, LightBarColor::Custom(_)) {
+        state.own_light_bar_color = Some(value);
+    }
     if state.light_bar_color != value {
         state.light_bar_color = value;
         state.refresh_light_bar();
@@ -197,6 +281,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     records: [None, None],
     dirty: false,
     light_bar_color: LightBarColor::Title,
+    own_light_bar_color: None,
     light_bar_level: LightBarLevel::Custom,
     preview: None,
     raw_light_bar: None,
@@ -211,6 +296,7 @@ struct State {
     records: [Option<Trigger>; 2],
     dirty: bool,
     light_bar_color: LightBarColor,
+    own_light_bar_color: Option<LightBarColor>,
     light_bar_level: LightBarLevel,
     preview: Option<LightBarPreview>,
     raw_light_bar: Option<[u8; 3]>,
@@ -285,6 +371,13 @@ fn player_indicator_for(brightness: f32) -> (u8, u8) {
 }
 
 impl State {
+    /// Another pad is in use, and what the title asked for on the one before is not for it.
+    fn forget_triggers(&mut self) {
+        self.records = [None; 2];
+        self.out.triggers = [Some(Trigger::Off); 2];
+        self.dirty = true;
+    }
+
     fn stop_vibration(&mut self) {
         // Clear both the current report and the records used when settings change.
         for effect in self.records.iter_mut().chain(&mut self.out.triggers) {
@@ -294,16 +387,13 @@ impl State {
         }
     }
 
-    fn send(&mut self, adaptive: bool) -> bool {
+    fn send(&mut self, adaptive: bool) {
         if !std::mem::take(&mut self.dirty) {
-            return true;
+            return;
         }
         if !adaptive {
             self.out.triggers = [Some(Trigger::Off); 2];
-            return true;
-        }
-        if !self.records.iter().flatten().all(Trigger::in_range) {
-            return false;
+            return;
         }
         let scale = trigger_strength().get();
         let effects = self.records.map(|r| Some(scale_trigger(r.unwrap_or(Trigger::Off), scale)));
@@ -312,7 +402,6 @@ impl State {
             Button::Rt => effects[1],
             _ => Some(Trigger::Off),
         });
-        true
     }
 
     fn refresh_light_bar(&mut self) {
@@ -346,6 +435,7 @@ impl State {
             LightBarColor::Pink => Some([255, 0, 96]),
             LightBarColor::Purple => Some([128, 0, 255]),
             LightBarColor::White => Some([255, 255, 255]),
+            LightBarColor::Custom(rgb) => Some(rgb),
         };
         self.out.light_bar = match rgb {
             Some(rgb) => Some(scale_light_bar(rgb, brightness)),
@@ -406,6 +496,12 @@ fn apply(state: &mut State, kind: i32, fields: &[u8; 24]) {
         _ => return,
     };
     if let Some(i) = trigger {
+        // A bad record frees that trigger without blocking a change to the other one.
+        let effect = if effect.in_range() {
+            effect
+        } else {
+            Trigger::Off
+        };
         if state.records[i] != Some(effect) {
             tracing::debug!(trigger = i, ?effect, "pad effects: title trigger effect");
         }
@@ -463,6 +559,16 @@ pub fn set_adaptive_triggers(on: bool) {
         crate::sony_pad::show(state.out);
     }
     tracing::info!(on, "pad effects: adaptive triggers switched");
+}
+
+/// Whether R2 stiffens partway while driving, as on the PS5.
+pub fn throttle_notch() -> bool {
+    crate::vehicle_notch::on()
+}
+
+/// Switches it at the next frame that the player drives.
+pub fn set_throttle_notch(on: bool) {
+    crate::vehicle_notch::set(on);
 }
 
 /// DualSense adaptive trigger strength in `0.0..=1.0`.
@@ -530,6 +636,9 @@ extern "win64" fn hook(pad: usize, list: *const EffectList) {
             let list = &*list;
             let show = SHOW.load(Ordering::Relaxed);
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if list.count != 0 && crate::sony_pad::SONY.first_effects() {
+                state.forget_triggers();
+            }
             for i in 0..list.count as usize {
                 let effect = *list.items.add(i);
                 if effect.is_null() {

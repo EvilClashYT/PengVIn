@@ -5,6 +5,7 @@ pub(crate) mod native;
 pub(crate) mod slot;
 #[allow(clippy::missing_safety_doc)]
 pub mod staged;
+pub(crate) mod world_samplers;
 
 use std::sync::Arc;
 
@@ -93,17 +94,29 @@ fn border_code(color: [f32; 4]) -> u32 {
     BORDERS.iter().position(|&b| b == color).map_or(0, |i| i as u32)
 }
 
+fn title_bias(desc: &SamplerDesc) -> f32 {
+    if desc.bias_secondary.is_finite() { desc.bias_secondary.clamp(-2.0, 1.9375) } else { 0.0 }
+}
+
+pub(crate) fn takes_world_bias(desc: &SamplerDesc) -> bool {
+    !desc.unnormalized && (desc.min >= 2 && desc.mip >= 2 || title_bias(desc) != 0.0)
+}
+
 /// The title writes its bias for the upscaler into `bias_secondary` of its shared samplers, always FidelityFX's amount:
 /// with an upscaler of ours running it only marks them, and `offset` is that upscaler's amount, 0 at native included.
 fn world_bias(desc: &SamplerDesc, offset: impl FnOnce() -> f32) -> f32 {
-    let title = if desc.bias_secondary.is_finite() { desc.bias_secondary.clamp(-2.0, 1.9375) } else { 0.0 };
-    let world = desc.min >= 2 && desc.mip >= 2;
-    if desc.unnormalized || !world && title == 0.0 {
+    if !takes_world_bias(desc) {
         return desc.bias;
     }
     let offset = offset();
     let ours = offset != 0.0 || crate::frame::external_upscaler();
-    desc.bias + if ours { offset } else { title }
+    desc.bias + if ours { offset } else { title_bias(desc) }
+}
+
+/// What a slot of a sampler heap holds for `desc` under the upscaler that runs now.
+pub(crate) fn sampler_words(desc: &SamplerDesc) -> [u32; 4] {
+    let fallback = encode_gfx10_ssharp(desc);
+    crate::d3d12x::backend::get().map_or(fallback, |vk| vk.descriptors.sampler_slot(desc, fallback).1)
 }
 
 pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {

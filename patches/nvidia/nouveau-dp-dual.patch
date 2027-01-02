@@ -1,0 +1,2986 @@
+drm/nouveau/dp: drive one DisplayPort output from two heads
+Author: Venican
+
+A mode whose pixel clock is too high for one head, such as 4K240 on Ada, is
+split down the middle: an even head and the odd one above it each scan out
+half of every line, raster locked, and the RG merges them into one DSC
+stream. NVIDIA calls this 2Heads1OR.
+
+Only used for modes that are too fast for one head, and nouveau.dsc_heads=1 turns
+it off. Desktops take the heads in the order they are created. If there is a
+DisplayPort 1.4 monitor when the driver loads, one that doesn't say, or with
+nouveau.edp=1 an eDP panel with DSC, the odd ones come last, so that the first two monitors don't take
+each other's second one. The crtc and the head no longer have the same number then.
+Without such a screen, the order is as before, and no mode with two heads is offered.
+eDP panels scale lower resolutions to their fastest mode for one head, as two can't.
+
+Such modes are only offered if GSP-RM says that the card can do them, and if every
+connected monitor still gets a head, so not with three or more of them. If one is
+plugged in later, the desktop has to set another mode on the first one before it gets
+a picture.
+No overlay planes in such a mode. Needs nouveau-dp-dsc.patch.
+
+GSP-RM is asked first whether there is enough bandwidth for all monitors, as too
+little can hang it. It is also told when a mode with two heads is set. Without
+one, it gets the same calls as before.
+
+Merged heads flip with a flip lock of their own, so if a commit has other monitors
+in it too, their two windows are updated separately.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index 549458fad4e1..07d79dddd079 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -132,6 +132,7 @@ struct nv50_head_atom {
+ 	} dp;
+ 
+ 	struct nouveau_dp_dsc dsc;
++	bool was_dual; /* two heads before this commit */
+ 
+ 	union nv50_head_atom_mask {
+ 		struct {
+@@ -152,6 +153,13 @@ struct nv50_head_atom {
+ 	} set, clr;
+ };
+ 
++/* Whether the head's partner scans out the right half of the picture. */
++static inline bool
++nv50_head_dual(const struct nv50_head_atom *asyh)
++{
++	return asyh->dsc.enable && asyh->dsc.heads == 2;
++}
++
+ static inline struct nv50_head_atom *
+ nv50_head_atom_get(struct drm_atomic_commit *state, struct drm_crtc *crtc)
+ {
+@@ -195,6 +203,10 @@ struct nv50_wndw_atom {
+ 	struct drm_property_blob *ilut;
+ 	bool visible;
+ 
++	/* Width of the part each of two heads shows, 0 with one head. */
++	u16 half;
++	u16 was_half; /* before this commit */
++
+ 	struct {
+ 		u32  handle;
+ 		u16  offset:12;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/corec37d.c b/drivers/gpu/drm/nouveau/dispnv50/corec37d.c
+index 83eec2f091f0..e5ea7f9dd63a 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/corec37d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/corec37d.c
+@@ -67,6 +67,7 @@ corec37d_update(struct nv50_core *core, u32 *interlock, bool ntfy)
+ 	PUSH_MTHD(push, NVC37D, SET_INTERLOCK_FLAGS, interlock[NV50_DISP_INTERLOCK_CURS],
+ 				SET_WINDOW_INTERLOCK_FLAGS, interlock[NV50_DISP_INTERLOCK_WNDW]);
+ 	PUSH_MTHD(push, NVC37D, UPDATE, 0x00000001 |
++		  NVVAL(NVC37D, UPDATE, FLIP_LOCK_PIN, interlock[NV50_DISP_INTERLOCK_FLIP]) |
+ 		  NVDEF(NVC37D, UPDATE, SPECIAL_HANDLING, NONE) |
+ 		  NVDEF(NVC37D, UPDATE, INHIBIT_INTERRUPTS, FALSE));
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 76dc29c1372b..b32eb488f1d7 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -57,6 +57,7 @@
+ #include <nvhw/class/cl507c.h>
+ #include <nvhw/class/cl507d.h>
+ #include <nvhw/class/cl837d.h>
++#include <nvhw/class/clc37e.h>
+ #include <nvhw/class/cl887d.h>
+ #include <nvhw/class/cl907d.h>
+ #include <nvhw/class/cl917d.h>
+@@ -69,6 +70,9 @@
+ #include "nouveau_fence.h"
+ #include "nv50_display.h"
+ 
++#include <subdev/gsp.h>
++#include <rm/rm.h>
++
+ /******************************************************************************
+  * EVO channel
+  *****************************************************************************/
+@@ -366,6 +370,13 @@ nv50_outp_atomic_check_view(struct drm_encoder *encoder,
+ 		mode = native_mode;
+ 	}
+ 
++	/* Two heads can't scale. */
++	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP &&
++	    (crtc_state->mode.hdisplay != native_mode->hdisplay ||
++	     crtc_state->mode.vdisplay != native_mode->vdisplay) &&
++	    nouveau_connector(connector)->one_head.clock)
++		mode = &nouveau_connector(connector)->one_head;
++
+ 	if (!drm_mode_equal(adjusted_mode, mode)) {
+ 		drm_mode_copy(adjusted_mode, mode);
+ 		crtc_state->mode_changed = true;
+@@ -402,7 +413,9 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 		if (nv_encoder->conn->base.connector_type == DRM_MODE_CONNECTOR_eDP)
+ 			bpc = min_t(u8, bpc, 8);
+ 		mode_rate = DIV_ROUND_UP(mode->clock * bpc * 3, 8);
+-		if ((mode_rate > max_rate || nouveau_dsc == NOUVEAU_DSC_FORCE) &&
++		if ((mode_rate > max_rate || nouveau_dsc == NOUVEAU_DSC_FORCE ||
++		     (nv_encoder->caps.dsc_dual &&
++		      mode->clock > nv_encoder->caps.dsc_clock_max)) &&
+ 		    nouveau_dp_dsc_prepare(nv_encoder, mode, asyh->or.bpc, &asyh->dsc)) {
+ 			asyh->or.bpc = asyh->dsc.bpc;
+ 			break;
+@@ -440,9 +453,21 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed)
+ 		asyh->or.bpc = connector->display_info.bpc;
+ 
++	/* Without a modeset, the link and the heads stay as they are. */
++	if (nouveau_dsc != NOUVEAU_DSC_OFF && !drm_atomic_crtc_needs_modeset(crtc_state))
++		return 0;
++
+ 	/* We might have to reduce the bpc */
+ 	nv50_outp_atomic_fix_depth(encoder, crtc_state);
+ 
++	/* The mode was fine when it was picked, but the monitor may report less by
++	 * now, as some do while they wake up. One head can't do it without DSC.
++	 */
++	if (nouveau_dsc != NOUVEAU_DSC_OFF && crtc_state->active && !asyh->dsc.enable &&
++	    nouveau_encoder(encoder)->caps.dsc_clock_max &&
++	    crtc_state->adjusted_mode.clock > nouveau_encoder(encoder)->caps.dsc_clock_max)
++		return -EINVAL;
++
+ 	return 0;
+ }
+ 
+@@ -1071,6 +1096,7 @@ nv50_msto_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 		return;
+ 
+ 	if (!mstm->links++) {
++		mstm->outp->outp.or.dual = false;
+ 		nvif_outp_acquire_sor(&mstm->outp->outp, false /*TODO: MST audio... */);
+ 		nouveau_dp_train(mstm->outp, true, 0, 0, NULL);
+ 	}
+@@ -1162,7 +1188,7 @@ nv50_mstc_atomic_best_encoder(struct drm_connector *connector,
+ 	struct nv50_mstc *mstc = nv50_mstc(connector);
+ 	struct drm_crtc *crtc = connector_state->crtc;
+ 
+-	if (!(mstc->mstm->outp->dcb->heads & drm_crtc_mask(crtc)))
++	if (!(mstc->mstm->outp->dcb->heads & BIT(nv50_head(crtc)->base.index)))
+ 		return NULL;
+ 
+ 	return &nv50_head(crtc)->msto->encoder;
+@@ -1307,7 +1333,7 @@ nv50_mstc_new(struct nv50_mstm *mstm, struct drm_dp_mst_port *port,
+ 	nouveau_conn_attach_properties(&mstc->connector);
+ 
+ 	drm_for_each_crtc(crtc, dev) {
+-		if (!(mstm->outp->dcb->heads & drm_crtc_mask(crtc)))
++		if (!(mstm->outp->dcb->heads & BIT(nv50_head(crtc)->base.index)))
+ 			continue;
+ 
+ 		drm_connector_attach_encoder(&mstc->connector,
+@@ -1608,13 +1634,23 @@ nv50_sor_atomic_disable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 		nv_encoder->hdmi.enabled = false;
+ 	}
+ 
+-	if (nv_encoder->dcb->type == DCB_OUTPUT_DP)
++	if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
+ 		nouveau_dp_power_down(nv_encoder);
+ 
++		if (nv_encoder->outp.or.id2 >= 0) {
++			struct nv50_core *core = head->disp->core;
++			struct nv50_head *pair = nv50_head_partner(head);
++
++			pair->func->display_id(pair, 0);
++			core->func->sor->ctrl(core, nv_encoder->outp.or.id2, 0, NULL);
++		}
++	}
++
+ 	if (head->func->display_id)
+ 		head->func->display_id(head, 0);
+ 
+-	nv_encoder->update(nv_encoder, head->base.index, NULL, 0, 0);
++	if (nvif_outp_acquired(&nv_encoder->outp) || !nv_encoder->outp.or.dual)
++		nv_encoder->update(nv_encoder, head->base.index, NULL, 0, 0);
+ 	nv50_audio_disable(encoder, &head->base);
+ 	nv_encoder->crtc = NULL;
+ }
+@@ -1761,6 +1797,35 @@ nv50_sor_dp_watermark_sst(struct nouveau_encoder *outp,
+ 	return nvif_outp_dp_sst(&outp->outp, head->base.index, waterMark, hBlankSym, vBlankSym);
+ }
+ 
++/* The steps NVIDIA's driver takes around link training, which two heads need. */
++static void
++nv50_sor_dp_flush(struct nouveau_encoder *nv_encoder, bool enable, u32 heads)
++{
++	struct nouveau_drm *drm = nouveau_drm(nv_encoder->base.base.dev);
++	struct nvkm_device *device = nvxx_device(drm);
++	const struct nvkm_rm_api_disp *rm = device->gsp->rm->api->disp;
++	int ret;
++
++	ret = rm->sor_flush ? rm->sor_flush(device->disp, nv_encoder->outp.or.id, enable, heads) :
++			      -ENODEV;
++	if (ret)
++		NV_ERROR(drm, "%s: failed to %s flush mode: %d\n", nv_encoder->base.base.name,
++			 enable ? "start" : "end", ret);
++}
++
++static void
++nv50_sor_dp_msa(struct nouveau_encoder *nv_encoder)
++{
++	struct nouveau_drm *drm = nouveau_drm(nv_encoder->base.base.dev);
++	struct nvkm_device *device = nvxx_device(drm);
++	const struct nvkm_rm_api_disp *rm = device->gsp->rm->api->disp;
++	int ret;
++
++	ret = rm->dp_msa ? rm->dp_msa(device->disp, BIT(nv_encoder->outp.id)) : -ENODEV;
++	if (ret)
++		NV_ERROR(drm, "%s: failed to set MSA: %d\n", nv_encoder->base.base.name, ret);
++}
++
+ static void
+ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *state)
+ {
+@@ -1783,6 +1848,7 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	u8 proto = NV507D_SOR_SET_CONTROL_PROTOCOL_CUSTOM;
+ 	u8 depth = NV837D_SOR_SET_CONTROL_PIXEL_DEPTH_DEFAULT;
+ 
++	outp->or.dual = nv50_head_dual(asyh);
+ 	nv_connector = nv50_outp_get_new_connector(state, nv_encoder);
+ 	nv_encoder->crtc = &nv_crtc->base;
+ 
+@@ -1792,8 +1858,9 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	    nv_connector->base.display_info.has_audio)
+ 		hda = true;
+ 
+-	if (!nvif_outp_acquired(outp))
+-		nvif_outp_acquire_sor(outp, hda);
++	/* Two heads can't send anything without two SORs, so leave the output off. */
++	if (!nvif_outp_acquired(outp) && nvif_outp_acquire_sor(outp, hda) && nv50_head_dual(asyh))
++		return;
+ 
+ 	switch (nv_encoder->dcb->type) {
+ 	case DCB_OUTPUT_TMDS:
+@@ -1847,15 +1914,24 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		nvif_outp_lvds(&nv_encoder->outp, lvds_dual, lvds_8bpc);
+ 		break;
+ 	case DCB_OUTPUT_DP:
++		if (nv50_head_dual(asyh))
++			nv50_sor_dp_flush(nv_encoder, true, 0);
+ 		nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc, asyh->dsc.enable ? &asyh->dsc : NULL);
+ 		if (asyh->dsc.enable) {
+-			NV_INFO(drm, "%s: DSC %dx%d@%d kHz, %d bpc to %d bpp, %d slices of %d lines\n",
++			NV_INFO(drm, "%s: DSC %dx%d@%d kHz, %d bpc to %d bpp, %d slices of %d lines, %d head(s)\n",
+ 				nv_connector->base.name, mode->hdisplay, mode->vdisplay,
+ 				mode->clock, asyh->dsc.bpc, asyh->dsc.bpp_x16 / 16,
+-				asyh->dsc.slices, asyh->dsc.slice_height);
++				asyh->dsc.slices, asyh->dsc.slice_height, asyh->dsc.heads);
+ 			nvif_outp_dp_sst(&nv_encoder->outp, head->base.index,
+ 					 asyh->dsc.watermark, asyh->dsc.hblanksym,
+ 					 asyh->dsc.vblanksym);
++			if (nv50_head_dual(asyh)) {
++				nv50_sor_dp_flush(nv_encoder, false, 3 << head->base.index);
++				nvif_outp_dp_sst(&nv_encoder->outp, head->base.index,
++						 asyh->dsc.watermark, asyh->dsc.hblanksym,
++						 asyh->dsc.vblanksym);
++				nv50_sor_dp_msa(nv_encoder);
++			}
+ 		} else {
+ 			nv50_sor_dp_watermark_sst(nv_encoder, head, asyh);
+ 		}
+@@ -1883,6 +1959,15 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		head->func->display_id(head, BIT(nv_encoder->outp.id));
+ 
+ 	nv_encoder->update(nv_encoder, nv_crtc->index, asyh, proto, depth);
++
++	if (nv50_head_dual(asyh) && outp->or.id2 >= 0) {
++		struct nv50_head *pair = nv50_head_partner(head);
++
++		pair->func->display_id(pair, BIT(nv_encoder->outp.id));
++		disp->core->func->sor->ctrl(disp->core, outp->or.id2,
++					    NVVAL(NV507D, SOR_SET_CONTROL, PROTOCOL, proto) |
++					    BIT(pair->base.index), asyh);
++	}
+ }
+ 
+ static const struct drm_encoder_helper_funcs
+@@ -1933,6 +2018,88 @@ nv50_sor_dsc_clock_max(struct nv50_disp *disp, struct nouveau_encoder *outp)
+ 	return max;
+ }
+ 
++/* Whether two heads can share a picture, an even one and the odd one after it. */
++static bool
++nv50_disp_pairs_heads(struct drm_device *dev)
++{
++	struct nvkm_gsp *gsp = nvxx_device(nouveau_drm(dev))->gsp;
++
++	/* Without RM to ask about the bandwidth, there are no such modes. */
++	return nouveau_dsc != NOUVEAU_DSC_OFF && nouveau_dsc_heads > 1 &&
++	       nv50_disp(dev)->core->func->head->lock &&
++	       nvkm_gsp_rm(gsp) && gsp->rm->api->disp->dual_check;
++}
++
++/* How many monitors there are. */
++static unsigned int
++nv50_disp_monitors(struct drm_device *dev)
++{
++	struct drm_connector_list_iter iter;
++	struct drm_connector *connector;
++	unsigned int monitors = 0;
++
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		const enum drm_connector_status status = READ_ONCE(connector->status);
++
++		if (status == connector_status_connected ||
++		    (status == connector_status_unknown &&
++		     nv50_disp(dev)->present & drm_connector_mask(connector)))
++			monitors++;
++	}
++	drm_connector_list_iter_end(&iter);
++
++	return monitors;
++}
++
++/* Whether to offer this monitor modes with two heads: only if every monitor still gets one,
++ * or the last one would stay dark. And only if it's on the right one, or will be. Desktops
++ * can't know that they'd have to move it, or another one, for that. In the normal order, the
++ * next monitor would get the second head.
++ */
++bool
++nv50_disp_dual_fits(struct nouveau_encoder *outp)
++{
++	struct drm_device *dev = outp->base.base.dev;
++	const u32 heads = nv50_disp(dev)->disp->head_mask;
++	const u32 pairs = heads & (heads >> 1) & 0x55; /* those with an odd one after them */
++	const unsigned int monitors = nv50_disp_monitors(dev);
++	struct drm_connector_list_iter iter;
++	struct drm_connector *connector;
++	u32 own = 0, others = 0;
++	struct drm_crtc *crtc;
++
++	drm_modeset_lock_assert_held(&dev->mode_config.connection_mutex);
++
++	if (!nv50_disp(dev)->even_first)
++		return false;
++
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		const struct drm_connector_state *conns = connector->state;
++
++		if (!conns || !conns->crtc)
++			continue;
++		if (connector == &outp->conn->base)
++			own = BIT(nv50_head(conns->crtc)->base.index);
++		else if (READ_ONCE(connector->status) != connector_status_disconnected)
++			others |= BIT(nv50_head(conns->crtc)->base.index);
++	}
++	drm_connector_list_iter_end(&iter);
++
++	if ((own & ~pairs) || (others & ((own ?: pairs) << 1)))
++		return false;
++
++	/* Desktops take the first ones. */
++	drm_for_each_crtc(crtc, dev) {
++		if (drm_crtc_index(crtc) < monitors &&
++		    !(BIT(nv50_head(crtc)->base.index) & pairs))
++			return false;
++	}
++
++	return monitors <= dev->mode_config.num_crtc;
++}
++
+ static int
+ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ {
+@@ -1968,6 +2135,8 @@ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ 
+ 	if (dcbe->type == DCB_OUTPUT_DP) {
+ 		nv_encoder->caps.dsc_clock_max = nv50_sor_dsc_clock_max(disp, nv_encoder);
++		nv_encoder->caps.dsc_dual = nv_encoder->caps.dsc_clock_max &&
++					    nv50_disp_pairs_heads(connector->dev);
+ 		mutex_init(&nv_encoder->dp.hpd_irq_lock);
+ 
+ 		if (disp->disp->object.oclass < GF110_DISP) {
+@@ -2151,6 +2320,75 @@ nv50_pior_create(struct nouveau_encoder *nv_encoder)
+  * Atomic
+  *****************************************************************************/
+ 
++/* The displays that are on once this state is. Other states can be committed at
++ * the same time, so don't look at anything that's not in this one.
++ */
++static void
++nv50_disp_update_displays(struct nv50_disp *disp, struct drm_atomic_commit *state)
++{
++	struct drm_connector_state *old_conns, *new_conns;
++	struct drm_connector *connector;
++	int i;
++
++	lockdep_assert_held(&disp->mutex);
++
++	for_each_old_connector_in_state(state, connector, old_conns, i) {
++		if (old_conns->best_encoder &&
++		    old_conns->best_encoder->encoder_type != DRM_MODE_ENCODER_DPMST)
++			disp->displays &= ~BIT(nouveau_encoder(old_conns->best_encoder)->outp.id);
++	}
++
++	for_each_new_connector_in_state(state, connector, new_conns, i) {
++		struct drm_crtc_state *crtc_state;
++
++		if (!new_conns->crtc || !new_conns->best_encoder ||
++		    new_conns->best_encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
++			continue;
++
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_conns->crtc);
++		if (crtc_state && crtc_state->active)
++			disp->displays |= BIT(nouveau_encoder(new_conns->best_encoder)->outp.id);
++	}
++}
++
++/* Which heads have a second one once this state is. Whether one has or had. */
++static bool
++nv50_disp_update_pairs(struct nv50_disp *disp, struct drm_atomic_commit *state)
++{
++	const u8 before = disp->pairs;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	lockdep_assert_held(&disp->mutex);
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		const u8 head = BIT(nv50_head(crtc)->base.index);
++
++		disp->pairs &= ~head;
++		if (crtc_state->active && nv50_head_dual(nv50_head_atom(crtc_state)))
++			disp->pairs |= head;
++	}
++
++	return before || disp->pairs;
++}
++
++/* Tell RM that a mode change starts or ends, and what will be on after it. */
++static void
++nv50_disp_display_change(struct nouveau_drm *drm, bool start)
++{
++	struct nvkm_device *device = nvxx_device(drm);
++	struct nv50_disp *disp = nv50_disp(drm->dev);
++	int ret;
++
++	if (!device->gsp->rm->api->disp->display_change)
++		return;
++
++	ret = device->gsp->rm->api->disp->display_change(device->disp, disp->displays, start);
++	if (ret)
++		NV_ERROR(drm, "display change %d for %08x: %d\n", start, disp->displays, ret);
++}
++
+ static void
+ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
+ {
+@@ -2188,13 +2426,17 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
+ 		if (outp->encoder->encoder_type != DRM_MODE_ENCODER_DPMST) {
+ 			struct nouveau_encoder *nv_encoder = nouveau_encoder(outp->encoder);
+ 
++			/* Without a SOR, nv50_sor_atomic_enable() has left it off. */
+ 			if (outp->enabled) {
+-				nv50_audio_enable(outp->encoder, nouveau_crtc(nv_encoder->crtc),
+-						  nv_encoder->conn, NULL, NULL);
++				if (nvif_outp_acquired(&nv_encoder->outp))
++					nv50_audio_enable(outp->encoder,
++							  nouveau_crtc(nv_encoder->crtc),
++							  nv_encoder->conn, NULL, NULL);
+ 				outp->enabled = outp->disabled = false;
+ 			} else {
+ 				if (outp->disabled) {
+-					nvif_outp_release(&nv_encoder->outp);
++					if (nvif_outp_acquired(&nv_encoder->outp))
++						nvif_outp_release(&nv_encoder->outp);
+ 					outp->disabled = false;
+ 				}
+ 			}
+@@ -2205,24 +2447,119 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
+ static void
+ nv50_disp_atomic_commit_wndw(struct drm_atomic_commit *state, u32 *interlock)
+ {
++	u32 done[NV50_DISP_INTERLOCK__SIZE] = {};
+ 	struct drm_plane_state *new_plane_state;
+ 	struct drm_plane *plane;
+ 	int i;
+ 
+ 	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		struct nv50_wndw_atom *asyw = nv50_wndw_atom(new_plane_state);
+ 		struct nv50_wndw *wndw = nv50_wndw(plane);
+-		if (interlock[wndw->interlock.type] & wndw->interlock.data) {
++
++		/* With two heads, the partner's window has to be updated as well.
++		 * Its own plane may be in the state too, and it must not get a
++		 * second update: it would be one ahead of the others for good.
++		 */
++		for (int n = 0; n < (asyw->half || asyw->was_half ? 2 : 1); n++) {
++			if (n)
++				wndw = nv50_wndw_partner(wndw);
++			if (!(interlock[wndw->interlock.type] & wndw->interlock.data) ||
++			    (done[wndw->interlock.type] & wndw->interlock.data))
++				continue;
++
++			done[wndw->interlock.type] |= wndw->interlock.data;
+ 			if (wndw->func->update)
+ 				wndw->func->update(wndw, interlock);
+ 		}
+ 	}
+ }
+ 
++/* Whether a commit is about nothing but one head, or the two it drives. */
++static bool
++nv50_disp_is_only_crtc(struct drm_atomic_commit *state, struct drm_crtc *only)
++{
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++		if (crtc != only && (old_crtc_state->active || new_crtc_state->active))
++			return false;
++	}
++
++	return true;
++}
++
++/* Two merged heads have to flip at once, so their windows wait for a flip lock.
++ * Without it, both get stuck. A mode change doesn't have it, as the heads aren't
++ * merged then. An update can only wait for one lock, and what waits for it can't
++ * have anything of other monitors in it. So if there's more in the commit, update
++ * the two windows on their own first.
++ */
++static void
++nv50_disp_atomic_commit_dual(struct drm_atomic_commit *state, u32 *interlock)
++{
++	struct drm_plane_state *old_plane_state, *new_plane_state;
++	struct drm_plane *plane;
++	int i;
++
++	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
++		struct nv50_wndw_atom *asyw = nv50_wndw_atom(new_plane_state);
++		struct drm_crtc *crtc = new_plane_state->crtc ?: old_plane_state->crtc;
++		u32 dual[NV50_DISP_INTERLOCK__SIZE] = {};
++		struct drm_crtc_state *crtc_state;
++		struct nv50_head *head;
++		u32 wndws, pin;
++
++		if (plane->type != DRM_PLANE_TYPE_PRIMARY || !crtc ||
++		    (!asyw->half && !asyw->was_half))
++			continue;
++
++		crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++		if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state))
++			continue;
++
++		head = nv50_head(crtc);
++		wndws = nv50_wndw(plane)->interlock.data |
++			nv50_wndw_partner(nv50_wndw(plane))->interlock.data;
++		if (!head->merged || !(interlock[NV50_DISP_INTERLOCK_WNDW] & wndws))
++			continue;
++
++		pin = NVC37E_UPDATE_FLIP_LOCK_PIN_INTERNAL_FLIP_LOCK_0 + head->base.index;
++		if (nv50_disp_is_only_crtc(state, crtc)) {
++			interlock[NV50_DISP_INTERLOCK_FLIP] = pin;
++			return;
++		}
++
++		dual[NV50_DISP_INTERLOCK_CURS] = interlock[NV50_DISP_INTERLOCK_CURS] &
++						 (3 << head->base.index);
++		dual[NV50_DISP_INTERLOCK_WNDW] = interlock[NV50_DISP_INTERLOCK_WNDW] & wndws;
++		dual[NV50_DISP_INTERLOCK_WIMM] = interlock[NV50_DISP_INTERLOCK_WIMM] & wndws;
++		dual[NV50_DISP_INTERLOCK_FLIP] = pin;
++		nv50_disp_atomic_commit_wndw(state, dual);
++
++		interlock[NV50_DISP_INTERLOCK_CURS] &= ~dual[NV50_DISP_INTERLOCK_CURS];
++		interlock[NV50_DISP_INTERLOCK_WNDW] &= ~wndws;
++		interlock[NV50_DISP_INTERLOCK_WIMM] &= ~wndws;
++	}
++}
++
++static void
++nv50_disp_merge(struct drm_connector_state *conns, struct drm_crtc_state *crtc_state)
++{
++	struct nouveau_encoder *outp = nouveau_encoder(conns->best_encoder);
++
++	if (outp->outp.or.id2 >= 0)
++		nv50_head_merge(nv50_head(conns->crtc));
++}
++
+ static void
+ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+ 	struct drm_device *dev = state->dev;
+ 	struct drm_crtc_state *new_crtc_state, *old_crtc_state;
++	struct drm_connector_state *new_conns;
++	struct drm_connector *connector;
+ 	struct drm_crtc *crtc;
+ 	struct drm_plane_state *new_plane_state;
+ 	struct drm_plane *plane;
+@@ -2233,7 +2570,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct nv50_outp_atom *outp, *outt;
+ 	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
+ 	int i;
+-	bool flushed = false;
++	bool flushed = false, modeset = false, pairs = false;
+ 
+ 	NV_ATOMIC(drm, "commit %d %d\n", atom->lock_core, atom->flush_disable);
+ 	nv50_crc_atomic_stop_reporting(state);
+@@ -2246,6 +2583,18 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	if (atom->lock_core)
+ 		mutex_lock(&disp->mutex);
+ 
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
++		modeset |= drm_atomic_crtc_needs_modeset(new_crtc_state);
++	/* Without the lock, there's nothing to change in the core channel. */
++	modeset &= atom->lock_core;
++	if (modeset) {
++		nv50_disp_update_displays(disp, state);
++		/* With one head for each picture, RM never needed to know. */
++		pairs = nv50_disp_update_pairs(disp, state);
++	}
++	if (pairs)
++		nv50_disp_display_change(drm, true);
++
+ 	/* Disable head(s). */
+ 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+ 		struct nv50_head_atom *asyh = nv50_head_atom(new_crtc_state);
+@@ -2259,7 +2608,10 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 			drm_crtc_vblank_off(crtc);
+ 		}
+ 
+-		if (asyh->clr.mask) {
++		/* Two heads have to be taken apart even if they showed nothing. */
++		if (asyh->clr.mask ||
++		    (old_crtc_state->active && asyh->was_dual &&
++		     drm_atomic_crtc_needs_modeset(new_crtc_state))) {
+ 			nv50_head_flush_clr(head, asyh, atom->flush_disable);
+ 			interlock[NV50_DISP_INTERLOCK_CORE] |= 1;
+ 		}
+@@ -2299,6 +2651,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	/* Flush disable. */
+ 	if (interlock[NV50_DISP_INTERLOCK_CORE]) {
+ 		if (atom->flush_disable) {
++			nv50_disp_atomic_commit_dual(state, interlock);
+ 			nv50_disp_atomic_commit_wndw(state, interlock);
+ 			nv50_disp_atomic_commit_core(state, interlock);
+ 			memset(interlock, 0x00, sizeof(interlock));
+@@ -2409,6 +2762,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	}
+ 
+ 	/* Flush update. */
++	nv50_disp_atomic_commit_dual(state, interlock);
+ 	nv50_disp_atomic_commit_wndw(state, interlock);
+ 
+ 	if (interlock[NV50_DISP_INTERLOCK_CORE]) {
+@@ -2421,6 +2775,21 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 			disp->core->func->update(disp->core, interlock, false);
+ 	}
+ 
++	/* Both halves of a new two-head mode are running, so merge them. */
++	for_each_new_connector_in_state(state, connector, new_conns, i) {
++		if (!new_conns->crtc || !new_conns->best_encoder)
++			continue;
++
++		new_crtc_state = drm_atomic_get_new_crtc_state(state, new_conns->crtc);
++		if (new_crtc_state && new_crtc_state->active &&
++		    drm_atomic_crtc_needs_modeset(new_crtc_state) &&
++		    nv50_head_dual(nv50_head_atom(new_crtc_state)))
++			nv50_disp_merge(new_conns, new_crtc_state);
++	}
++
++	if (pairs)
++		nv50_disp_display_change(drm, false);
++
+ 	if (atom->lock_core)
+ 		mutex_unlock(&disp->mutex);
+ 
+@@ -2506,6 +2875,12 @@ nv50_disp_atomic_commit(struct drm_device *dev,
+ 			goto err_cleanup;
+ 	}
+ 
++	if (nv50_disp_pairs_heads(dev)) {
++		ret = nv50_head_dual_wait(state);
++		if (ret)
++			goto err_cleanup;
++	}
++
+ 	ret = drm_atomic_helper_swap_state(state, true);
+ 	if (ret)
+ 		goto err_cleanup;
+@@ -2651,6 +3026,12 @@ nv50_disp_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 	if (ret)
+ 		return ret;
+ 
++	if (nv50_disp_pairs_heads(dev)) {
++		ret = nv50_head_dual_check(state);
++		if (ret)
++			return ret;
++	}
++
+ 	for_each_oldnew_connector_in_state(state, connector, old_connector_state, new_connector_state, i) {
+ 		ret = nv50_disp_outp_atomic_check_clr(atom, old_connector_state);
+ 		if (ret)
+@@ -2779,7 +3160,7 @@ nv50_display_read_hw_or_state(struct drm_device *dev, struct nv50_disp *disp,
+ 	head_idx = ret;
+ 
+ 	drm_for_each_crtc(crtc, dev) {
+-		if (crtc->index != head_idx)
++		if (nv50_head(crtc)->base.index != head_idx)
+ 			continue;
+ 
+ 		armh = nv50_head_atom(crtc->state);
+@@ -2808,7 +3189,7 @@ nv50_display_read_hw_or_state(struct drm_device *dev, struct nv50_disp *disp,
+ 	pm_runtime_get_noresume(dev->dev);
+ 
+ 	outp->crtc = crtc;
+-	outp->ctrl = NVVAL(NV507D, SOR_SET_CONTROL, PROTOCOL, proto) | BIT(crtc->index);
++	outp->ctrl = NVVAL(NV507D, SOR_SET_CONTROL, PROTOCOL, proto) | BIT(head_idx);
+ 
+ 	drm_connector_get(conn);
+ 	conn->state->crtc = crtc;
+@@ -2881,6 +3262,21 @@ nv50_display_destroy(struct drm_device *dev)
+ 	kfree(disp);
+ }
+ 
++/* The crtcs of these heads. With nv50_disp_pairs_heads(), they're in another order. */
++static u32
++nv50_head_crtcs(struct drm_device *dev, u32 heads)
++{
++	struct drm_crtc *crtc;
++	u32 crtcs = 0;
++
++	drm_for_each_crtc(crtc, dev) {
++		if (heads & BIT(nv50_head(crtc)->base.index))
++			crtcs |= drm_crtc_mask(crtc);
++	}
++
++	return crtcs;
++}
++
+ int
+ nv50_display_create(struct drm_device *dev)
+ {
+@@ -3036,10 +3432,34 @@ nv50_display_create(struct drm_device *dev)
+ 		connector->funcs->destroy(connector);
+ 	}
+ 
+-	/* create crtc objects to represent the hw heads */
+-	for_each_set_bit(i, &disp->disp->head_mask, sizeof(disp->disp->head_mask) * 8) {
++	/* nv50_disp_monitors() has to know before everybody was asked. A DisplayPort
++	 * connector has a second encoder, for HDMI adapters.
++	 */
++	if (nv50_disp_pairs_heads(dev)) {
++		struct drm_encoder *encoder;
++
++		drm_for_each_encoder(encoder, dev) {
++			struct nouveau_encoder *outp = nouveau_encoder(encoder);
++
++			if (nvif_outp_detect(&outp->outp) != PRESENT)
++				continue;
++			disp->present |= drm_connector_mask(&outp->conn->base);
++			if (nouveau_dp_may_have_dsc(outp))
++				disp->even_first = true;
++		}
++	}
++
++	/* Create crtc objects to represent the hw heads. Desktops take them in this order. With
++	 * a monitor that may need two for a picture, the odd ones go last, so that the first two
++	 * monitors don't take each other's second one.
++	 */
++	for (int n = 0; n < 8; n++) {
+ 		struct nv50_head *head;
+ 
++		i = disp->even_first ? n * 2 % 8 + n / 4 : n;
++		if (!(disp->disp->head_mask & BIT(i)))
++			continue;
++
+ 		head = nv50_head_create(dev, i);
+ 		if (IS_ERR(head)) {
+ 			ret = PTR_ERR(head);
+@@ -3068,6 +3488,16 @@ nv50_display_create(struct drm_device *dev)
+ 		}
+ 	}
+ 
++	if (nv50_disp_pairs_heads(dev)) {
++		struct drm_encoder *encoder;
++
++		drm_for_each_encoder(encoder, dev) {
++			if (encoder->encoder_type != DRM_MODE_ENCODER_DPMST)
++				encoder->possible_crtcs =
++					nv50_head_crtcs(dev, encoder->possible_crtcs);
++		}
++	}
++
+ 	/* Disable vblank irqs aggressively for power-saving, safe on nv50+ */
+ 	dev->vblank_disable_immediate = true;
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.h b/drivers/gpu/drm/nouveau/dispnv50/disp.h
+index 5d998f0319dc..6c3c3dbc2f7a 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.h
+@@ -28,6 +28,10 @@ struct nv50_disp {
+ 	struct nouveau_bo *sync;
+ 
+ 	struct mutex mutex;
++	u32 displays; /* that are on, protected by mutex */
++	bool even_first; /* the heads that can have a second one are the first crtcs */
++	u8 pairs; /* heads that have a second one now, protected by mutex */
++	u32 present; /* connectors with a monitor when the driver loaded */
+ };
+ 
+ static inline struct nv50_disp *
+@@ -44,6 +48,7 @@ struct nv50_disp_interlock {
+ 		NV50_DISP_INTERLOCK_OVLY,
+ 		NV50_DISP_INTERLOCK_WNDW,
+ 		NV50_DISP_INTERLOCK_WIMM,
++		NV50_DISP_INTERLOCK_FLIP, /* flip lock pin, not a mask */
+ 		NV50_DISP_INTERLOCK__SIZE
+ 	} type;
+ 	u32 data;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 98239381a90f..952f0383c362 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -28,6 +28,8 @@
+ 
+ #include <nvif/class.h>
+ #include <nvif/event.h>
++#include <nvif/head.h>
++#include <nvif/if0013.h>
+ #include <nvif/cl0046.h>
+ 
+ #include <drm/drm_atomic.h>
+@@ -36,6 +38,188 @@
+ #include <drm/drm_vblank.h>
+ #include "nouveau_connector.h"
+ 
++/* What NVIDIA allows for the scaler to read past the edges. */
++static u16
++nv50_head_dual_pixels(const struct nv50_head_atom *asyh)
++{
++	return asyh->state.adjusted_mode.hdisplay / 2 + 14 + 8;
++}
++
++/* What a head has to read and send, or each half of a mode with two heads. */
++static void
++nv50_head_dual_check_add(struct nvif_head_dual_check_v0 *args, const struct nv50_head *head,
++			 const struct nv50_head_atom *asyh)
++{
++	const struct nv50_head_mode *m = &asyh->mode;
++	const bool dual = nv50_head_dual(asyh);
++
++	for (int i = 0; i < (dual ? 2 : 1) && args->nr < ARRAY_SIZE(args->head); i++) {
++		args->head[args->nr++] = (struct nvif_head_dual_check_head) {
++			.head = head->base.index + i,
++			.dual = dual,
++			.windows = dual ? 1 : 2,
++			.dsc = asyh->dsc.enable,
++			.pixels = dual ? nv50_head_dual_pixels(asyh) : 0x7fff,
++			.khz = m->clock,
++			.htotal = m->h.active,
++			.hblanke = m->h.blanke,
++			.hblanks = m->h.blanks,
++			.vtotal = m->v.active,
++			.vblanke = m->v.blanke,
++			.vblanks = m->v.blanks,
++		};
++	}
++}
++
++/* Without a mode for a head that's on, bandwidth use can only go down. */
++static bool
++nv50_head_dual_modeset(struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		if (crtc_state->active && drm_atomic_crtc_needs_modeset(crtc_state))
++			return true;
++	}
++
++	return false;
++}
++
++/* Heads that another commit is still turning off use bandwidth until it's done, but
++ * nv50_head_dual_check() no longer counts them. So wait for it. The check has locked all
++ * heads, and drm_atomic_helper_swap_state() waits for those in this commit.
++ */
++int
++nv50_head_dual_wait(struct drm_atomic_commit *state)
++{
++	struct drm_crtc *crtc;
++	int ret;
++
++	if (!nv50_head_dual_modeset(state))
++		return 0;
++
++	drm_for_each_crtc(crtc, state->dev) {
++		if (drm_atomic_get_new_crtc_state(state, crtc) || !crtc->state->commit)
++			continue;
++
++		ret = wait_for_completion_interruptible(&crtc->state->commit->hw_done);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int
++nv50_head_ask_rm(struct nouveau_drm *drm, struct nv50_head *head,
++		 struct nvif_head_dual_check_v0 *args)
++{
++	int ret;
++
++	/* The card may be asleep, and only a commit wakes it up. */
++	ret = pm_runtime_get_sync(drm->dev->dev);
++	if (ret < 0 && ret != -EACCES) {
++		pm_runtime_put_autosuspend(drm->dev->dev);
++		return ret;
++	}
++
++	ret = nvif_head_dual_check(&head->base.head, args);
++	pm_runtime_mark_last_busy(drm->dev->dev);
++	pm_runtime_put_autosuspend(drm->dev->dev);
++	NV_ATOMIC(drm, "%d heads: ret %d possible %d margin %d/1024 (%.8s)\n",
++		  args->nr, ret, args->possible, args->margin, (char *)args->domain);
++	return ret;
++}
++
++/* Whether a screen that stays off gets another mode. It needs its heads when it wakes up. */
++static bool
++nv50_head_dual_asleep(struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		if (crtc_state->enable && !crtc_state->active &&
++		    (crtc_state->mode_changed || crtc_state->connectors_changed))
++			return true;
++	}
++
++	return false;
++}
++
++/* A mode that takes more bandwidth than there is can hang GSP-RM, so ask it. All heads
++ * share it, so that goes for everything that will be on if one of them has two heads.
++ */
++int
++nv50_head_dual_check(struct drm_atomic_commit *state)
++{
++	struct nouveau_drm *drm = nouveau_drm(state->dev);
++	struct nvif_head_dual_check_v0 args = {};
++	struct drm_crtc_state *crtc_state;
++	const bool modeset = nv50_head_dual_modeset(state);
++	struct nv50_head *head = NULL;
++	struct drm_crtc *crtc;
++	u32 heads = 0, mask;
++	int ret;
++
++	if (!modeset && !nv50_head_dual_asleep(state))
++		return 0;
++
++	drm_for_each_crtc(crtc, state->dev) {
++		crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++		if (!crtc_state) {
++			ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
++			if (ret)
++				return ret;
++			crtc_state = crtc->state;
++		}
++
++		/* Also with the screen asleep, or its second head may be gone when it wakes up. */
++		if (!crtc_state->enable)
++			continue;
++		mask = BIT(nv50_head(crtc)->base.index);
++		if (nv50_head_dual(nv50_head_atom(crtc_state))) {
++			if (crtc_state->active)
++				head = nv50_head(crtc);
++			mask |= mask << 1;
++		}
++
++		/* The second one can still have a monitor from before the driver loaded. */
++		if (heads & mask)
++			return -EINVAL;
++		heads |= mask;
++		if (!crtc_state->active)
++			continue;
++		nv50_head_dual_check_add(&args, nv50_head(crtc), nv50_head_atom(crtc_state));
++	}
++
++	if (!head || !modeset)
++		return 0;
++
++	ret = nv50_head_ask_rm(drm, head, &args);
++	if (ret)
++		return ret;
++
++	return args.possible ? 0 : -EINVAL;
++}
++
++/* The hardware can only pair heads 0 and 1, or 2 and 3. */
++struct nv50_head *
++nv50_head_partner(struct nv50_head *head)
++{
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, head->base.base.dev) {
++		if (nv50_head(crtc)->base.index == (head->base.index ^ 1))
++			return nv50_head(crtc);
++	}
++
++	return NULL;
++}
++
+ void
+ nv50_head_flush_clr(struct nv50_head *head,
+ 		    struct nv50_head_atom *asyh, bool flush)
+@@ -50,18 +234,63 @@ nv50_head_flush_clr(struct nv50_head *head,
+ 	if (clr.olut) head->func->olut_clr(head);
+ 	if (clr.core) head->func->core_clr(head);
+ 	if (clr.curs) head->func->curs_clr(head);
++
++	if (asyh->was_dual) {
++		struct nv50_head *pair = nv50_head_partner(head);
++
++		if (clr.olut) pair->func->olut_clr(pair);
++		if (clr.curs) pair->func->curs_clr(pair);
++
++		if (drm_atomic_crtc_needs_modeset(&asyh->state)) {
++			head->merged = false;
++			head->func->lock(head, false, false);
++			pair->func->lock(pair, false, false);
++			head->func->bounds(head, asyh, 0);
++			pair->func->bounds(pair, asyh, 0);
++		}
++	}
+ }
+ 
+ void
+ nv50_head_flush_set_wndw(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
++	struct nv50_head *pair = nv50_head_dual(asyh) ? nv50_head_partner(head) : NULL;
++
+ 	if (asyh->set.curs   ) head->func->curs_set(head, asyh);
++	if (asyh->set.curs && pair)
++		pair->func->curs_set(pair, asyh);
+ 	if (asyh->set.olut   ) {
+ 		asyh->olut.offset = nv50_lut_load(&head->olut,
+ 						  asyh->olut.buffer,
+ 						  asyh->state.gamma_lut,
+ 						  asyh->olut.load);
+ 		head->func->olut_set(head, asyh);
++		if (pair)
++			pair->func->olut_set(pair, asyh);
++	}
++}
++
++/* The partner gets the same state, it's only the planes that differ. */
++static void
++nv50_head_flush_set_dual(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nv50_head *pair = nv50_head_partner(head);
++
++	if (asyh->set.view   ) pair->func->view   (pair, asyh);
++	if (asyh->set.mode   ) pair->func->mode   (pair, asyh);
++	if (asyh->set.dsc    ) pair->func->dsc    (pair, asyh);
++	if (asyh->set.dither ) pair->func->dither (pair, asyh);
++	if (asyh->set.procamp) pair->func->procamp(pair, asyh);
++	if (asyh->set.or     ) pair->func->or     (pair, asyh);
++
++	/* after mode(), which sets the same method */
++	if (asyh->set.mode) {
++		const u16 pixels = nv50_head_dual_pixels(asyh);
++
++		head->func->bounds(head, asyh, pixels);
++		pair->func->bounds(pair, asyh, pixels);
++		head->func->lock(head, true, false);
++		pair->func->lock(pair, true, false);
+ 	}
+ }
+ 
+@@ -77,12 +306,56 @@ nv50_head_flush_set(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	if (asyh->set.ovly   ) head->func->ovly    (head, asyh);
+ 	if (asyh->set.dsc && head->func->dsc)
+ 		head->func->dsc(head, asyh);
++	if (nv50_head_dual(asyh))
++		nv50_head_flush_set_dual(head, asyh);
+ 	if (asyh->set.dither ) head->func->dither  (head, asyh);
+ 	if (asyh->set.procamp) head->func->procamp (head, asyh);
+ 	if (asyh->set.crc    ) nv50_crc_atomic_set (head, asyh);
+ 	if (asyh->set.or     ) head->func->or      (head, asyh);
+ }
+ 
++/* With both heads running, let them send one picture. They have to be in
++ * raster lock first, or the output may hang. False if that takes too long.
++ */
++bool
++nv50_head_merge(struct nv50_head *head)
++{
++	struct nouveau_drm *drm = nouveau_drm(head->base.base.dev);
++	struct nv50_head *pair = nv50_head_partner(head);
++	struct nv50_core *core = head->disp->core;
++	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
++	int a = 0, b = 0;
++
++	lockdep_assert_held(&head->disp->mutex);
++
++	for (int i = 0; i < 100; i++) {
++		a = nvif_head_locked(&head->base.head);
++		b = nvif_head_locked(&pair->base.head);
++		if (a < 0 || b < 0 || (a && b))
++			break;
++		usleep_range(2000, 3000);
++	}
++
++	if (a <= 0 || b <= 0) {
++		NV_ERROR(drm, "%s: no raster lock with %s (%d %d), not merging\n",
++			 head->base.base.name, pair->base.base.name, a, b);
++		return false;
++	}
++
++	head->merged = true;
++	head->func->lock(head, true, true);
++	pair->func->lock(pair, true, true);
++
++	core->func->ntfy_init(head->disp->sync, NV50_DISP_CORE_NTFY);
++	core->func->update(core, interlock, true);
++	if (core->func->ntfy_wait_done(head->disp->sync, NV50_DISP_CORE_NTFY,
++				       core->chan.base.device)) {
++		NV_ERROR(drm, "%s: merge timed out\n", head->base.base.name);
++		return false;
++	}
++	return true;
++}
++
+ static void
+ nv50_head_atomic_check_procamp(struct nv50_head_atom *armh,
+ 			       struct nv50_head_atom *asyh,
+@@ -220,6 +493,11 @@ nv50_head_atomic_check_view(struct nv50_head_atom *armh,
+ 		break;
+ 	}
+ 
++	if (nv50_head_dual(asyh)) {
++		asyh->view.iW /= 2;
++		asyh->view.oW /= 2;
++	}
++
+ 	asyh->set.view = true;
+ }
+ 
+@@ -325,6 +603,14 @@ nv50_head_atomic_check_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	}
+ 	m->clock = mode->crtc_clock;
+ 
++	if (nv50_head_dual(asyh)) {
++		m->h.active /= 2;
++		m->h.synce  /= 2; /* these are one less than an even number */
++		m->h.blanke /= 2;
++		m->h.blanks /= 2;
++		m->clock    /= 2;
++	}
++
+ 	asyh->or.nhsync = !!(mode->flags & DRM_MODE_FLAG_NHSYNC);
+ 	asyh->or.nvsync = !!(mode->flags & DRM_MODE_FLAG_NVSYNC);
+ 	asyh->set.or = head->func->or != NULL;
+@@ -332,6 +618,43 @@ nv50_head_atomic_check_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	asyh->set.mode = true;
+ }
+ 
++/* Whether RM lets two heads show a mode while the others are off. If not, it has to stay out
++ * of the list, or the desktop may pick it and show nothing.
++ */
++bool
++nv50_head_dual_possible(struct nouveau_encoder *outp, const struct drm_display_mode *mode)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	struct nvif_head_dual_check_v0 args = {};
++	struct nv50_head_atom *asyh;
++	struct drm_crtc *crtc;
++	int ret = -ENODEV;
++
++	asyh = kzalloc(sizeof(*asyh), GFP_KERNEL);
++	if (!asyh)
++		return false;
++
++	drm_mode_copy(&asyh->state.adjusted_mode, mode);
++	asyh->dsc.enable = true;
++	asyh->dsc.heads = 2;
++
++	/* Any pair will do. */
++	drm_for_each_crtc(crtc, drm->dev) {
++		struct nv50_head *head = nv50_head(crtc);
++
++		if (head->base.index & 1 || !nv50_head_partner(head))
++			continue;
++
++		nv50_head_atomic_check_mode(head, asyh);
++		nv50_head_dual_check_add(&args, head, asyh);
++		ret = nv50_head_ask_rm(drm, head, &args);
++		break;
++	}
++
++	kfree(asyh);
++	return !ret && args.possible;
++}
++
+ static int
+ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ {
+@@ -380,15 +703,28 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 			asyh->set.or = head->func->or != NULL;
+ 		}
+ 
+-		if (asyh->state.mode_changed || asyh->state.connectors_changed)
++		/* Turning a screen on again may change how many heads drive it. */
++		if (asyh->state.mode_changed || asyh->state.connectors_changed ||
++		    (nouveau_dsc != NOUVEAU_DSC_OFF && asyh->state.active_changed))
+ 			nv50_head_atomic_check_mode(head, asyh);
+ 
+ 		if (check_lut)
+ 			asyh->olut.visible = asyh->olut.handle != 0;
+ 
++		if (asyc && nv50_head_dual(armh) != nv50_head_dual(asyh))
++			asyc->set.mask = ~0; /* the other head has none of it */
++
+ 		if (asyc) {
+ 			if (asyc->set.scaler)
+ 				nv50_head_atomic_check_view(armh, asyh, asyc);
++			/* no scaling or borders across two heads */
++			if (nv50_head_dual(asyh) &&
++			    (asyh->view.iW != asyh->view.oW || asyh->view.iH != asyh->view.oH ||
++			     asyh->view.oW != asyh->state.adjusted_mode.hdisplay / 2))
++				return -EINVAL;
++			/* A card can have a head without a partner. */
++			if (nv50_head_dual(asyh) && (head->base.index & 1 || !nv50_head_partner(head)))
++				return -EINVAL;
+ 			if (asyc->set.dither)
+ 				nv50_head_atomic_check_dither(armh, asyh, asyc);
+ 			if (asyc->set.procamp)
+@@ -490,6 +826,7 @@ nv50_head_atomic_duplicate_state(struct drm_crtc *crtc)
+ 	asyh->or = armh->or;
+ 	asyh->dp = armh->dp;
+ 	asyh->dsc = armh->dsc;
++	asyh->was_dual = nv50_head_dual(armh);
+ 	asyh->clr.mask = 0;
+ 	asyh->set.mask = 0;
+ 	return &asyh->state;
+@@ -614,6 +951,10 @@ nv50_head_create(struct drm_device *dev, int index)
+ 	crtc = &nv_crtc->base;
+ 	drm_crtc_init_with_planes(dev, crtc, &base->plane, &curs->plane,
+ 				  funcs, "head-%d", head->base.index);
++	/* With nv50_disp_pairs_heads(), the crtc and the head can have different numbers. */
++	base->plane.possible_crtcs = drm_crtc_mask(crtc);
++	ovly->plane.possible_crtcs = drm_crtc_mask(crtc);
++	curs->plane.possible_crtcs = drm_crtc_mask(crtc);
+ 	drm_crtc_helper_add(crtc, &nv50_head_help);
+ 	/* Keep the legacy gamma size at 256 to avoid compatibility issues */
+ 	drm_mode_crtc_set_gamma_size(crtc, 256);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.h b/drivers/gpu/drm/nouveau/dispnv50/head.h
+index 6a9d57439b0a..be66a0a7347f 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.h
+@@ -12,6 +12,7 @@
+ #include "nouveau_encoder.h"
+ 
+ struct nv50_head {
++	bool merged; /* sends one picture together with its partner */
+ 	const struct nv50_head_func *func;
+ 	struct nv50_disp *disp;
+ 
+@@ -21,6 +22,10 @@ struct nv50_head {
+ 	struct nv50_msto *msto;
+ };
+ 
++struct nv50_head *nv50_head_partner(struct nv50_head *);
++bool nv50_head_merge(struct nv50_head *);
++int nv50_head_dual_check(struct drm_atomic_commit *);
++int nv50_head_dual_wait(struct drm_atomic_commit *);
+ struct nv50_head *nv50_head_create(struct drm_device *, int index);
+ void nv50_head_flush_set(struct nv50_head *head, struct nv50_head_atom *asyh);
+ void nv50_head_flush_set_wndw(struct nv50_head *head, struct nv50_head_atom *asyh);
+@@ -53,6 +58,10 @@ struct nv50_head_func {
+ 	void (*static_wndw_map)(struct nv50_head *, struct nv50_head_atom *);
+ 	int (*display_id)(struct nv50_head *, u32 display_id);
+ 	int (*dsc)(struct nv50_head *, struct nv50_head_atom *);
++	/* two heads on one output */
++	int (*lock)(struct nv50_head *, bool dual, bool merge);
++	/* most pixels a line the planes fetch, 0 for the default */
++	int (*bounds)(struct nv50_head *, struct nv50_head_atom *, u16 pixels);
+ };
+ 
+ extern const struct nv50_head_func head507d;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+index 27393db338e5..b85702a19b0a 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+@@ -75,6 +75,118 @@ headc57d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+ 
++/* Raster lock an odd head to the even one below it, for the two to drive one
++ * output. RG_MERGE has to go through SETUP, until both report the lock.
++ */
++static int
++headc57d_lock(struct nv50_head *head, bool dual, bool merge)
++{
++	struct nvif_push *push = &nv50_disp(head->base.base.dev)->core->chan.push;
++	const int i = head->base.index;
++	const bool master = !(i & 1);
++	u32 control = 0, offset = 0, mode = NVC57D_HEAD_SET_RG_MERGE_MODE_DISABLE;
++	int ret;
++
++	if ((ret = PUSH_WAIT(push, 10)))
++		return ret;
++
++	if (dual) {
++		if (master) {
++			control = NVDEF(NVC57D, HEAD_SET_CONTROL, MASTER_LOCK_MODE, RASTER_LOCK) |
++				  NVVAL(NVC57D, HEAD_SET_CONTROL, MASTER_LOCK_PIN,
++					NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK(i));
++			offset = 27;
++		} else {
++			control = NVDEF(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCK_MODE, RASTER_LOCK) |
++				  NVVAL(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCK_PIN,
++					NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK(i - 1)) |
++				  NVVAL(NVC57D, HEAD_SET_CONTROL, SLAVE_LOCKOUT_WINDOW, 2);
++		}
++
++		if (!merge)
++			mode = NVC57D_HEAD_SET_RG_MERGE_MODE_SETUP;
++		else
++			mode = master ? NVC57D_HEAD_SET_RG_MERGE_MODE_MASTER :
++					NVC57D_HEAD_SET_RG_MERGE_MODE_SLAVE;
++	}
++
++	/* Which part of the picture this head has, counted from the left. */
++	if (!merge)
++		PUSH_MTHD(push, NVC57D, HEAD_SET_TILE_POSITION(i),
++			  NVVAL(NVC57D, HEAD_SET_TILE_POSITION, X, dual && !master) |
++			  NVVAL(NVC57D, HEAD_SET_TILE_POSITION, Y, 0));
++
++	PUSH_MTHD(push, NVC57D, HEAD_SET_CONTROL(i), control);
++	PUSH_MTHD(push, NVC57D, HEAD_SET_LOCK_OFFSET(i),
++		  NVVAL(NVC57D, HEAD_SET_LOCK_OFFSET, X, offset),
++				HEAD_SET_LOCK_CHAIN(i), 0);
++	PUSH_MTHD(push, NVC57D, HEAD_SET_RG_MERGE(i),
++		  NVVAL(NVC57D, HEAD_SET_RG_MERGE, MODE, mode));
++	return 0;
++}
++
++/* RM works out the bandwidth to reserve from these. corec57d_init() asks for
++ * 32767 pixels a line on every window, which is a lot to have on two heads.
++ */
++static int
++headc57d_bounds(struct nv50_head *head, struct nv50_head_atom *asyh, u16 pixels)
++{
++	struct nvif_push *push = &nv50_disp(head->base.base.dev)->core->chan.push;
++	const struct nv50_head_mode *m = &asyh->mode;
++	const int i = head->base.index;
++	int ret;
++
++	if ((ret = PUSH_WAIT(push, 2 * 6 + 8)))
++		return ret;
++
++	for (int w = i * 2; w < i * 2 + 2; w++) {
++		/* no overlays on two heads */
++		const bool used = !pixels || !(w & 1);
++
++		PUSH_MTHD(push, NVC57D, WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(w),
++			  NVVAL(NVC57D, WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS, RGB_PACKED1BPP, used) |
++			  NVVAL(NVC57D, WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS, RGB_PACKED2BPP, used) |
++			  NVVAL(NVC57D, WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS, RGB_PACKED4BPP, used) |
++			  NVVAL(NVC57D, WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS, RGB_PACKED8BPP, used));
++
++		/* WINDOW_SET_MAX_INPUT_SCALE_FACTOR, 1.0 both ways */
++		PUSH_NVSQ(push, NVC57D, 0x100c + (w * 0x80), 0x04000400);
++
++		PUSH_MTHD(push, NVC57D, WINDOW_SET_WINDOW_USAGE_BOUNDS(w),
++			  NVVAL(NVC57D, WINDOW_SET_WINDOW_USAGE_BOUNDS, MAX_PIXELS_FETCHED_PER_LINE,
++				!used ? 0 : pixels ?: 0x7fff) |
++			  NVDEF(NVC57D, WINDOW_SET_WINDOW_USAGE_BOUNDS, ILUT_ALLOWED, TRUE) |
++			  NVDEF(NVC57D, WINDOW_SET_WINDOW_USAGE_BOUNDS, INPUT_SCALER_TAPS, TAPS_2) |
++			  NVDEF(NVC57D, WINDOW_SET_WINDOW_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE));
++	}
++
++	if (!pixels) {
++		/* Back to the reset value, nothing else sets it. What two heads
++		 * had can be more than the next mode's blanking, which is an error.
++		 */
++		PUSH_MTHD(push, NVC57D, HEAD_SET_MIN_FRAME_IDLE(i),
++			  NVVAL(NVC57D, HEAD_SET_MIN_FRAME_IDLE, LEADING_RASTER_LINES, 2) |
++			  NVVAL(NVC57D, HEAD_SET_MIN_FRAME_IDLE, TRAILING_RASTER_LINES, 1));
++		return 0;
++	}
++
++	/* HEAD_SET_CONTROL_OUTPUT_SCALER, two taps, and _MAX_OUTPUT_SCALE_FACTOR, 1.0 */
++	PUSH_NVSQ(push, NVC57D, 0x2014 + (i * 0x400), 0x00000011);
++	PUSH_NVSQ(push, NVC57D, 0x202c + (i * 0x400), 0x04000400);
++
++	PUSH_MTHD(push, NVC57D, HEAD_SET_MIN_FRAME_IDLE(i),
++		  NVVAL(NVC57D, HEAD_SET_MIN_FRAME_IDLE, LEADING_RASTER_LINES, m->v.blanke + 1) |
++		  NVVAL(NVC57D, HEAD_SET_MIN_FRAME_IDLE, TRAILING_RASTER_LINES,
++			m->v.active - m->v.blanks - 1));
++
++	PUSH_MTHD(push, NVC57D, HEAD_SET_HEAD_USAGE_BOUNDS(i),
++		  NVDEF(NVC57D, HEAD_SET_HEAD_USAGE_BOUNDS, CURSOR, USAGE_W256_H256) |
++		  NVDEF(NVC57D, HEAD_SET_HEAD_USAGE_BOUNDS, OLUT_ALLOWED, TRUE) |
++		  NVDEF(NVC57D, HEAD_SET_HEAD_USAGE_BOUNDS, OUTPUT_SCALER_TAPS, TAPS_2) |
++		  NVDEF(NVC57D, HEAD_SET_HEAD_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE));
++	return 0;
++}
++
+ static int
+ headc57d_dsc(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -99,7 +211,8 @@ headc57d_dsc(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 
+ 	PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_CONTROL(i),
+ 		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, ENABLE, TRUE) |
+-		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, MODE, SINGLE) |
++		  (dsc->heads == 2 ? NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, MODE, DUAL) :
++				     NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, MODE, SINGLE)) |
+ 		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, AUTO_RESET, DISABLE) |
+ 		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, FULL_ICH_ERR_PRECISION, ENABLE) |
+ 		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, FORCE_ICH_RESET, TRUE) |
+@@ -312,4 +425,6 @@ headc57d = {
+ 	.static_wndw_map = headc37d_static_wndw_map,
+ 	.display_id = headc57d_display_id,
+ 	.dsc = headc57d_dsc,
++	.lock = headc57d_lock,
++	.bounds = headc57d_bounds,
+ };
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/wndw.c b/drivers/gpu/drm/nouveau/dispnv50/wndw.c
+index 066c5df4387f..92037aad5d61 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/wndw.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/wndw.c
+@@ -129,9 +129,24 @@ nv50_wndw_wait_armed(struct nv50_wndw *wndw, struct nv50_wndw_atom *asyw)
+ 	return 0;
+ }
+ 
+-void
+-nv50_wndw_flush_clr(struct nv50_wndw *wndw, u32 *interlock, bool flush,
+-		    struct nv50_wndw_atom *asyw)
++/* The same kind of plane on the partner of this plane's head. */
++struct nv50_wndw *
++nv50_wndw_partner(struct nv50_wndw *wndw)
++{
++	const int id = wndw->plane.type == DRM_PLANE_TYPE_CURSOR ? wndw->id ^ 1 : wndw->id ^ 2;
++	struct drm_plane *plane;
++
++	drm_for_each_plane(plane, wndw->plane.dev) {
++		if (plane->type == wndw->plane.type && nv50_wndw(plane)->id == id)
++			return nv50_wndw(plane);
++	}
++
++	return NULL;
++}
++
++static void
++nv50_wndw_flush_clr_one(struct nv50_wndw *wndw, u32 *interlock, bool flush,
++			struct nv50_wndw_atom *asyw)
+ {
+ 	union nv50_wndw_atom_mask clr = {
+ 		.mask = asyw->clr.mask & ~(flush ? 0 : asyw->set.mask),
+@@ -154,8 +169,17 @@ nv50_wndw_flush_clr(struct nv50_wndw *wndw, u32 *interlock, bool flush,
+ }
+ 
+ void
+-nv50_wndw_flush_set(struct nv50_wndw *wndw, u32 *interlock, bool flush,
++nv50_wndw_flush_clr(struct nv50_wndw *wndw, u32 *interlock, bool flush,
+ 		    struct nv50_wndw_atom *asyw)
++{
++	nv50_wndw_flush_clr_one(wndw, interlock, flush, asyw);
++	if (asyw->was_half)
++		nv50_wndw_flush_clr_one(nv50_wndw_partner(wndw), interlock, flush, asyw);
++}
++
++static void
++nv50_wndw_flush_set_one(struct nv50_wndw *wndw, u32 *interlock, bool flush,
++			struct nv50_wndw_atom *asyw)
+ {
+ 	if (interlock[NV50_DISP_INTERLOCK_CORE]) {
+ 		asyw->image.mode = NV507C_SET_PRESENT_CONTROL_BEGIN_MODE_NON_TEARING;
+@@ -193,6 +217,42 @@ nv50_wndw_flush_set(struct nv50_wndw *wndw, u32 *interlock, bool flush,
+ 	}
+ }
+ 
++void
++nv50_wndw_flush_set(struct nv50_wndw *wndw, u32 *interlock, bool flush,
++		    struct nv50_wndw_atom *asyw)
++{
++	const bool cursor = wndw->plane.type == DRM_PLANE_TYPE_CURSOR;
++	const u16 half = asyw->half;
++	struct nv50_wndw_atom part;
++
++	if (!half) {
++		nv50_wndw_flush_set_one(wndw, interlock, flush, asyw);
++		return;
++	}
++
++	/* The left half, then the right one on the other head. */
++	part = *asyw;
++	if (!cursor) {
++		part.state.src_w = half << 16;
++		part.state.crtc_w = half;
++	}
++	nv50_wndw_flush_set_one(wndw, interlock, flush, &part);
++
++	/* The LUT is loaded, so what's left is to point at it. A later modeset
++	 * needs the address too.
++	 */
++	asyw->xlut = part.xlut;
++	part.set = asyw->set;
++	part.ilut = NULL;
++	part.set.ntfy = false;
++	part.set.sema = false;
++	if (cursor)
++		part.point.x = asyw->point.x - half;
++	else
++		part.state.src_x += half << 16;
++	nv50_wndw_flush_set_one(nv50_wndw_partner(wndw), interlock, flush, &part);
++}
++
+ void
+ nv50_wndw_ntfy_enable(struct nv50_wndw *wndw, struct nv50_wndw_atom *asyw)
+ {
+@@ -497,6 +557,24 @@ nv50_wndw_atomic_check(struct drm_plane *plane,
+ 			return ret;
+ 	}
+ 
++	asyw->half = asyw->visible && nv50_head_dual(asyh) ?
++		     asyh->state.adjusted_mode.hdisplay / 2 : 0;
++	if (asyw->half && plane->type != DRM_PLANE_TYPE_CURSOR) {
++		struct nv50_wndw *pair = nv50_wndw_partner(wndw);
++
++		if (plane->type != DRM_PLANE_TYPE_PRIMARY || asyw->state.crtc_x ||
++		    asyw->state.crtc_w != asyw->half * 2 ||
++		    asyw->state.src_w != asyw->half * 2 << 16 || !pair)
++			return -EINVAL; /* only what's easy to split */
++
++		/* nv50_wndw_prepare_fb() adds to the other plane's list too, and that
++		 * plane can be in another commit at the same time.
++		 */
++		ret = drm_modeset_lock(&pair->plane.mutex, state->acquire_ctx);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Calculate new window state. */
+ 	if (asyw->visible) {
+ 		ret = nv50_wndw_atomic_check_acquire(wndw, modeset,
+@@ -504,6 +582,12 @@ nv50_wndw_atomic_check(struct drm_plane *plane,
+ 		if (ret)
+ 			return ret;
+ 
++		/* The other head's plane has none of the state that's unchanged. */
++		if (asyw->half && (modeset || !armw->visible || armw->half != asyw->half)) {
++			asyw->set.point = wndw->immd != NULL;
++			asyw->set.blend = wndw->func->blend_set != NULL;
++		}
++
+ 		asyh->wndw.mask |= BIT(wndw->id);
+ 	} else
+ 	if (armw->visible) {
+@@ -574,6 +658,17 @@ nv50_wndw_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state)
+ 				return PTR_ERR(ctxdma);
+ 			}
+ 
++			if (asyw->half) {
++				/* Same handle, in the other window's channel. */
++				struct nv50_wndw_ctxdma *pair =
++					nv50_wndw_ctxdma_new(nv50_wndw_partner(wndw), fb);
++
++				if (IS_ERR(pair)) {
++					nouveau_bo_unpin(nvbo);
++					return PTR_ERR(pair);
++				}
++			}
++
+ 			if (asyw->visible)
+ 				asyw->image.handle[0] = ctxdma->object.handle;
+ 		} else {
+@@ -751,6 +846,8 @@ nv50_wndw_atomic_duplicate_state(struct drm_plane *plane)
+ 	asyw->csc  = armw->csc;
+ 	asyw->image = armw->image;
+ 	asyw->point = armw->point;
++	asyw->half = armw->half;
++	asyw->was_half = armw->half;
+ 	asyw->clr.mask = 0;
+ 	asyw->set.mask = 0;
+ 	return &asyw->state;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/wndw.h b/drivers/gpu/drm/nouveau/dispnv50/wndw.h
+index b0b1b10cf782..739b01cdd4bb 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/wndw.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/wndw.h
+@@ -40,6 +40,7 @@ int nv50_wndw_new_(const struct nv50_wndw_func *, struct drm_device *,
+ 		   const u32 *format, u32 heads,
+ 		   enum nv50_disp_interlock_type, u32 interlock_data,
+ 		   struct nv50_wndw **);
++struct nv50_wndw *nv50_wndw_partner(struct nv50_wndw *);
+ void nv50_wndw_flush_set(struct nv50_wndw *wndw, u32 *interlock, bool flush,
+ 			 struct nv50_wndw_atom *asyw);
+ void nv50_wndw_flush_clr(struct nv50_wndw *, u32 *interlock, bool flush,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/wndwc37e.c b/drivers/gpu/drm/nouveau/dispnv50/wndwc37e.c
+index 7ab4d532118e..4bbc966262d1 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/wndwc37e.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/wndwc37e.c
+@@ -280,6 +280,7 @@ wndwc37e_update(struct nv50_wndw *wndw, u32 *interlock)
+ 				SET_WINDOW_INTERLOCK_FLAGS, interlock[NV50_DISP_INTERLOCK_WNDW]);
+ 
+ 	PUSH_MTHD(push, NVC37E, UPDATE, 0x00000001 |
++		  NVVAL(NVC37E, UPDATE, FLIP_LOCK_PIN, interlock[NV50_DISP_INTERLOCK_FLIP]) |
+ 		  NVVAL(NVC37E, UPDATE, INTERLOCK_WITH_WIN_IMM,
+ 			  !!(interlock[NV50_DISP_INTERLOCK_WIMM] & wndw->interlock.data)));
+ 
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc37d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc37d.h
+index 2b8c314c9ed9..e85f71737613 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc37d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc37d.h
+@@ -49,6 +49,9 @@
+ 
+ // class methods
+ #define NVC37D_UPDATE                                                           (0x00000200)
++#define NVC37D_UPDATE_FLIP_LOCK_PIN                                             8:4
++#define NVC37D_UPDATE_FLIP_LOCK_PIN_LOCK_PIN_NONE                               (0x00000000)
++#define NVC37D_UPDATE_FLIP_LOCK_PIN_INTERNAL_FLIP_LOCK_0                        (0x00000014)
+ #define NVC37D_UPDATE_SPECIAL_HANDLING                                          21:20
+ #define NVC37D_UPDATE_SPECIAL_HANDLING_NONE                                     (0x00000000)
+ #define NVC37D_UPDATE_SPECIAL_HANDLING_INTERRUPT_RM                             (0x00000001)
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc37e.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc37e.h
+index 99e5a737b0d1..5e6575568a25 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc37e.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc37e.h
+@@ -26,6 +26,9 @@
+ 
+ // class methods
+ #define NVC37E_UPDATE                                                           (0x00000200)
++#define NVC37E_UPDATE_FLIP_LOCK_PIN                                             8:4
++#define NVC37E_UPDATE_FLIP_LOCK_PIN_LOCK_PIN_NONE                               (0x00000000)
++#define NVC37E_UPDATE_FLIP_LOCK_PIN_INTERNAL_FLIP_LOCK_0                        (0x00000014)
+ #define NVC37E_UPDATE_INTERLOCK_WITH_WIN_IMM                                    12:12
+ #define NVC37E_UPDATE_INTERLOCK_WITH_WIN_IMM_DISABLE                            (0x00000000)
+ #define NVC37E_UPDATE_INTERLOCK_WITH_WIN_IMM_ENABLE                             (0x00000001)
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+index 9086356c129d..098c60cd75c8 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+@@ -388,4 +388,67 @@
+ #define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE2                                      23:16
+ #define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE3                                      31:24
+ #define NVC57D_HEAD_SET_DSC_PPS_DATA0(a)                                        (0x000022E0 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_CONTROL(a)                                              (0x00002008 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_CONTROL_STRUCTURE                                       1:0
++#define NVC57D_HEAD_SET_CONTROL_STRUCTURE_PROGRESSIVE                           (0x00000000)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_MODE                                 11:10
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_MODE_NO_LOCK                         (0x00000000)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_MODE_FRAME_LOCK                      (0x00000001)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_MODE_RASTER_LOCK                     (0x00000003)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN                                  8:4
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_LOCK_PIN_NONE                    (0x00000000)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_LOCK_PIN(i)                      (0x00000001 +(i))
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_FLIP_LOCK_0             (0x00000014)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_FLIP_LOCK_1             (0x00000015)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_FLIP_LOCK_2             (0x00000016)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_FLIP_LOCK_3             (0x00000017)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK(i)            (0x00000018 +(i))
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK__SIZE_1       8
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_0             (0x00000018)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_1             (0x00000019)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_2             (0x0000001A)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_3             (0x0000001B)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_4             (0x0000001C)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_5             (0x0000001D)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_6             (0x0000001E)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCK_PIN_INTERNAL_SCAN_LOCK_7             (0x0000001F)
++#define NVC57D_HEAD_SET_CONTROL_SLAVE_LOCKOUT_WINDOW                            15:12
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_MODE                                23:22
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_MODE_NO_LOCK                        (0x00000000)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_MODE_FRAME_LOCK                     (0x00000001)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_MODE_RASTER_LOCK                    (0x00000003)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN                                 20:16
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_LOCK_PIN_NONE                   (0x00000000)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_LOCK_PIN(i)                     (0x00000001 +(i))
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_FLIP_LOCK_0            (0x00000014)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_FLIP_LOCK_1            (0x00000015)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_FLIP_LOCK_2            (0x00000016)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_FLIP_LOCK_3            (0x00000017)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK(i)           (0x00000018 +(i))
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK__SIZE_1      8
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_0            (0x00000018)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_1            (0x00000019)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_2            (0x0000001A)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_3            (0x0000001B)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_4            (0x0000001C)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_5            (0x0000001D)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_6            (0x0000001E)
++#define NVC57D_HEAD_SET_CONTROL_MASTER_LOCK_PIN_INTERNAL_SCAN_LOCK_7            (0x0000001F)
++#define NVC57D_HEAD_SET_LOCK_CHAIN(a)                                           (0x00002044 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_LOCK_CHAIN_POSITION                                     3:0
++#define NVC57D_HEAD_SET_RG_MERGE(a)                                             (0x00002360 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_RG_MERGE_MODE                                           1:0
++#define NVC57D_HEAD_SET_RG_MERGE_MODE_DISABLE                                   (0x00000000)
++#define NVC57D_HEAD_SET_RG_MERGE_MODE_SETUP                                     (0x00000001)
++#define NVC57D_HEAD_SET_RG_MERGE_MODE_MASTER                                    (0x00000002)
++#define NVC57D_HEAD_SET_RG_MERGE_MODE_SLAVE                                     (0x00000003)
++#define NVC57D_HEAD_SET_LOCK_OFFSET(a)                                          (0x00002040 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_LOCK_OFFSET_X                                           14:0
++#define NVC57D_HEAD_SET_LOCK_OFFSET_Y                                           30:16
++#define NVC57D_HEAD_SET_MIN_FRAME_IDLE(a)                                       (0x00002218 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_MIN_FRAME_IDLE_LEADING_RASTER_LINES                     14:0
++#define NVC57D_HEAD_SET_MIN_FRAME_IDLE_TRAILING_RASTER_LINES                    30:16
++#define NVC57D_HEAD_SET_TILE_POSITION(a)                                        (0x000022D0 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_TILE_POSITION_X                                         2:0
++#define NVC57D_HEAD_SET_TILE_POSITION_Y                                         6:4
+ #endif // _clC57d_h
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/head.h b/drivers/gpu/drm/nouveau/include/nvif/head.h
+index 3ec36999e956..c9011fc5651a 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/head.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/head.h
+@@ -18,6 +18,9 @@ nvif_head_id(struct nvif_head *head)
+ 	return head->object.handle;
+ }
+ 
++int nvif_head_locked(struct nvif_head *);
++struct nvif_head_dual_check_v0;
++int nvif_head_dual_check(struct nvif_head *, struct nvif_head_dual_check_v0 *);
+ int nvif_head_vblank_event_ctor(struct nvif_head *, const char *name, nvif_event_func, bool wait,
+ 				struct nvif_event *);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+index 792d5e1e6f28..a254ded9dc44 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -111,10 +111,12 @@ union nvif_outp_acquire_args {
+ 		__u8 type;
+ 		__u8 or;
+ 		__u8 link;
+-		__u8 pad04[4];
++		__u8 or2; /* second head's OR, with sor.dual */
++		__u8 pad05[3];
+ 		union {
+ 			struct {
+ 				__u8 hda;
++				__u8 dual; /* two heads on one output */
+ 			} sor;
+ 		};
+ 	} v0;
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0013.h b/drivers/gpu/drm/nouveau/include/nvif/if0013.h
+index 6756c7467ae4..0103af8a2e33 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0013.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0013.h
+@@ -16,6 +16,45 @@ union nvif_head_event_args {
+ };
+ 
+ #define NVIF_HEAD_V0_SCANOUTPOS 0x00
++#define NVIF_HEAD_V0_LOCKED     0x01
++#define NVIF_HEAD_V0_DUAL_CHECK 0x02
++
++/* Can this head and the next drive one DSC output? Timings are per head. */
++union nvif_head_dual_check_args {
++	struct nvif_head_dual_check_v0 {
++		__u8  version;
++		__u8  possible;		/* out */
++		__u8  nr;
++		__u8  pad03;
++		__u32 margin;		/* out: available over required, x1024 */
++		__u32 dispclk;		/* out: kHz */
++		__u8  domain[8];	/* out: what margin is for */
++		/* every head that will be on, not just the ones that change */
++		struct nvif_head_dual_check_head {
++			__u8  head;
++			__u8  dual;	/* half of a mode, the other half is another entry */
++			__u8  windows;	/* planes in use */
++			__u8  dsc;
++			__u16 pixels;	/* most pixels fetched per line */
++			__u16 htotal;
++			__u16 hblanke;
++			__u16 hblanks;
++			__u16 vtotal;
++			__u16 vblanke;
++			__u16 vblanks;
++			__u16 pad18;
++			__u32 khz;
++		} head[8];
++	} v0;
++};
++
++union nvif_head_locked_args {
++	struct nvif_head_locked_v0 {
++		__u8 version;
++		__u8 locked; /* raster lock to another head */
++		__u8 pad02[6];
++	} v0;
++};
+ 
+ union nvif_head_scanoutpos_args {
+ 	struct nvif_head_scanoutpos_v0 {
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/outp.h b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+index 5c9d591d507e..3ed5a6a6add9 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/outp.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+@@ -54,6 +54,8 @@ struct nvif_outp {
+ 
+ 	struct {
+ 		int id;
++		int id2; /* -1 unless two heads drive this output */
++		bool dual; /* set before acquiring, to have two heads drive it */
+ 		int link;
+ 	} or;
+ };
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index c23a2013f25c..04659cabecc1 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -847,6 +847,38 @@ static struct moderec scaler_modes[] = {
+ 	{}
+ };
+ 
++/* An eDP panel shows lower resolutions scaled to its native mode. If that one needs two heads,
++ * find the fastest one of its size that doesn't.
++ */
++static void
++nouveau_connector_find_one_head(struct nouveau_connector *nv_connector)
++{
++	struct drm_connector *connector = &nv_connector->base;
++	const struct drm_connector_helper_funcs *helper = connector->helper_private;
++	const struct drm_display_mode *native = nv_connector->native_mode;
++	const struct nouveau_encoder *outp = nv_connector->detected_encoder;
++	struct drm_display_mode *mode, *best = NULL;
++
++	nv_connector->one_head.clock = 0;
++	if (connector->connector_type != DRM_MODE_CONNECTOR_eDP ||
++	    !nouveau_connector_dp_extras(connector) || !native ||
++	    !outp->caps.dsc_dual || native->clock <= outp->caps.dsc_clock_max)
++		return;
++
++	list_for_each_entry(mode, &connector->probed_modes, head) {
++		if (mode->hdisplay != native->hdisplay || mode->vdisplay != native->vdisplay ||
++		    mode->clock > outp->caps.dsc_clock_max ||
++		    (mode->flags & DRM_MODE_FLAG_INTERLACE) ||
++		    helper->mode_valid(connector, mode) != MODE_OK)
++			continue;
++
++		if (!best || drm_mode_vrefresh(mode) > drm_mode_vrefresh(best))
++			best = mode;
++	}
++	if (best)
++		drm_mode_copy(&nv_connector->one_head, best);
++}
++
+ static int
+ nouveau_connector_scaler_modes_add(struct drm_connector *connector)
+ {
+@@ -858,6 +890,8 @@ nouveau_connector_scaler_modes_add(struct drm_connector *connector)
+ 
+ 	if (!native)
+ 		return 0;
++	if (nv_connector->one_head.clock)
++		native = &nv_connector->one_head;
+ 
+ 	while (mode->hdisplay) {
+ 		if (mode->hdisplay <= native->hdisplay &&
+@@ -1002,6 +1036,7 @@ nouveau_connector_get_modes(struct drm_connector *connector)
+ 	 */
+ 	if (!nv_connector->native_mode)
+ 		nv_connector->native_mode = nouveau_conn_native_mode(connector);
++	nouveau_connector_find_one_head(nv_connector);
+ 	if (ret == 0 && nv_connector->native_mode) {
+ 		struct drm_display_mode *mode;
+ 
+@@ -1108,6 +1143,16 @@ nouveau_connector_mode_valid(struct drm_connector *connector,
+ 	case DCB_OUTPUT_TV:
+ 		return get_encoder_i2c_funcs(encoder)->mode_valid(encoder, mode);
+ 	case DCB_OUTPUT_DP:
++		/* Only the list goes by this. The mode that's on keeps its two heads if
++		 * nouveau_dp_link_reset() has to set it again.
++		 */
++		if (nv_encoder->caps.dsc_dual && mode->clock > nv_encoder->caps.dsc_clock_max) {
++			if (!nv50_disp_dual_fits(nv_encoder) ||
++			    nv50_dp_mode_valid(nv_encoder, mode, NULL) != MODE_OK ||
++			    !nv50_head_dual_possible(nv_encoder, mode))
++				return MODE_CLOCK_HIGH;
++			return MODE_OK;
++		}
+ 		return nv50_dp_mode_valid(nv_encoder, mode, NULL);
+ 	default:
+ 		BUG();
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.h b/drivers/gpu/drm/nouveau/nouveau_connector.h
+index 3c3709a315cb..e995dddc8572 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.h
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.h
+@@ -142,6 +142,10 @@ struct nouveau_connector {
+ #ifdef CONFIG_DRM_NOUVEAU_BACKLIGHT
+ 	struct nouveau_backlight *backlight;
+ #endif
++	/* What to scale to if native_mode needs two heads, which can't scale. clock is 0 if
++	 * there's none.
++	 */
++	struct drm_display_mode one_head;
+ 	/*
+ 	 * Our connector property code expects a nouveau_conn_atom struct
+ 	 * even on pre-nv50 where we do not support atomic. This embedded
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index c31ec213d9db..e1b0837c3012 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -44,6 +44,10 @@ MODULE_PARM_DESC(dsc, "DisplayPort DSC (0: off, 1: when a mode needs it (default
+ int nouveau_dsc = NOUVEAU_DSC_AUTO;
+ module_param_named(dsc, nouveau_dsc, int, 0400);
+ 
++MODULE_PARM_DESC(dsc_heads, "Heads a DisplayPort DSC mode may use (1: one, 2: two when one is too slow (default))");
++int nouveau_dsc_heads = 2;
++module_param_named(dsc_heads, nouveau_dsc_heads, int, 0400);
++
+ static bool
+ nouveau_dp_has_sink_count(struct drm_connector *connector,
+ 			  struct nouveau_encoder *outp)
+@@ -144,6 +148,8 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 		.fec = outp->dp.dsc.fec,
+ 	};
+ 
++	u8 heads = 1;
++
+ 	memset(dsc, 0, sizeof(*dsc));
+ 
+ 	if (nouveau_dsc == NOUVEAU_DSC_OFF || !outp->dp.dsc.sink ||
+@@ -152,8 +158,18 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 			    DRM_MODE_FLAG_3D_MASK)))
+ 		return false;
+ 
++	if (outp->caps.dsc_dual && mode->clock > link.head_clock_max) {
++		/* each head gets half of every horizontal timing */
++		if ((mode->hdisplay | mode->hsync_start | mode->hsync_end | mode->htotal) & 1)
++			return false;
++		/* headc57d_bounds() needs lines both before and after the picture. */
++		if (mode->vsync_start <= mode->vdisplay || mode->vtotal <= mode->vsync_start)
++			return false;
++		heads = 2;
++	}
++
+ 	if (nouveau_dp_dsc_calc(&link, mode->clock, mode->hdisplay, mode->htotal,
+-				mode->vdisplay, bpc, dsc))
++				mode->vdisplay, bpc, heads, dsc))
+ 		return false;
+ 
+ 	dsc->link_nr = link.nr;
+@@ -697,6 +713,29 @@ nouveau_dp_irq(struct work_struct *work)
+ 	nouveau_connector_hpd(nv_connector, NVIF_CONN_EVENT_V0_IRQ | hpd);
+ }
+ 
++/* Whether it's a DisplayPort monitor or an eDP panel that may have DSC, before anybody has asked
++ * it what it can do. Some monitors report none while they wake up, so for them, this goes by
++ * their version.
++ */
++bool
++nouveau_dp_may_have_dsc(struct nouveau_encoder *outp)
++{
++	u8 dpcd[DP_RECEIVER_CAP_SIZE] = {}, dsc;
++
++	if (outp->dcb->type != DCB_OUTPUT_DP || !nouveau_connector_dp_extras(&outp->conn->base))
++		return false;
++
++	nvif_outp_dp_aux_pwr(&outp->outp, true);
++	/* An eDP panel that doesn't answer belongs to the laptop's other GPU. */
++	if (drm_dp_read_dpcd_caps(&outp->conn->aux, dpcd) < 0)
++		return outp->conn->base.connector_type != DRM_MODE_CONNECTOR_eDP;
++
++	return nouveau_dp_dsc_version(outp->conn, dpcd) &&
++	       (outp->conn->base.connector_type != DRM_MODE_CONNECTOR_eDP ||
++		(drm_dp_dpcd_readb(&outp->conn->aux, DP_DSC_SUPPORT, &dsc) == 1 &&
++		 (dsc & DP_DSC_DECOMPRESSION_IS_SUPPORTED)));
++}
++
+ /* TODO:
+  * - Validate against the DP caps advertised by the GPU (we don't check these
+  *   yet)
+@@ -722,7 +761,10 @@ nv50_dp_mode_valid(struct nouveau_encoder *outp,
+ 
+ 	max_rate = outp->dp.link_nr * outp->dp.link_bw;
+ 	mode_rate = DIV_ROUND_UP(clock * bpp, 8);
+-	if (mode_rate > max_rate) {
++	/* too fast for one head: nv50_outp_atomic_check() refuses it without DSC */
++	if (mode_rate > max_rate ||
++	    (nouveau_dsc != NOUVEAU_DSC_OFF && outp->caps.dsc_clock_max &&
++	     clock > outp->caps.dsc_clock_max)) {
+ 		struct nouveau_dp_dsc dsc;
+ 
+ 		if (!nouveau_dp_dsc_prepare(outp, mode, 8, &dsc))
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+index 3e07cd406e8d..668c547f1d92 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ /*
+- * DisplayPort DSC on one head, for an 8b/10b single-stream link.
++ * DisplayPort DSC on one or two heads, for an 8b/10b single-stream link.
+  *
+  * The limits, the choice of slices and the watermarks follow NVIDIA's
+  * open-gpu-kernel-modules (nvt_dsc_pps.c, dp_watermark.cpp and
+@@ -52,6 +52,7 @@ nouveau_dp_dsc_watermark(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	const u64 rate = nouveau_dp_dsc_usable(link, peak);
+ 	const s32 slack = !link->fec ? 3 - (s32)(8 / nr) : nr == 1 ? 15 : 10;
+ 	const u32 hblank = htotal - hdisplay;
++	const u32 slices = dsc->heads * 4;
+ 	u32 slice_width, chunk, bits, syms, fec, min_hblank, total;
+ 	s32 hsym, vsym, squeezed;
+ 	u64 ratio, wm;
+@@ -75,17 +76,17 @@ nouveau_dp_dsc_watermark(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 		return -ERANGE;
+ 	dsc->watermark = max_t(u32, wm, minimum);
+ 
+-	/* NVIDIA assumes four slices here, whatever the PPS says. */
+-	slice_width = DIV_ROUND_UP(hdisplay, 4);
++	/* NVIDIA assumes four slices a head here, whatever the PPS says. */
++	slice_width = DIV_ROUND_UP(hdisplay, slices);
+ 	chunk = DIV_ROUND_UP(depth * slice_width, 8 * 16);
+ 	bits = 3 * 8 * 4 + 2 * 8 * nr;
+-	if ((u64)(chunk + 1) * 4 * pclk < rate * nr * hdisplay) {
++	if ((u64)(chunk + 1) * slices * pclk < rate * nr * hdisplay) {
+ 		bits += 8 * nr;
+ 		bits += chunk * 8 - slice_width * depth / 16;
+-		bits += 4 * 8 * (roundup(chunk, nr) - chunk);
++		bits += slices * 8 * (roundup(chunk, nr) - chunk);
+ 	} else {
+-		bits += 4 * 8 * nr;
+-		bits += 4 * (roundup(chunk, nr) * 8 - slice_width * depth / 16);
++		bits += slices * 8 * nr;
++		bits += slices * (roundup(chunk, nr) * 8 - slice_width * depth / 16);
+ 	}
+ 
+ 	syms = DIV_ROUND_UP(bits, 8 * nr) + (link->ef ? 3 : 0);
+@@ -134,12 +135,13 @@ nouveau_dp_dsc_throughput(const struct nouveau_dp_dsc_link *link)
+ 
+ static int
+ nouveau_dp_dsc_slices(const struct nouveau_dp_dsc_link *link, u32 clock,
+-		      u32 hdisplay)
++		      u32 hdisplay, u8 heads)
+ {
+ 	static const struct { u8 nr, cap; } slices[] = {
+ 		{ 1, DP_DSC_1_PER_DP_DSC_SINK },
+ 		{ 2, DP_DSC_2_PER_DP_DSC_SINK },
+ 		{ 4, DP_DSC_4_PER_DP_DSC_SINK },
++		{ 8, DP_DSC_8_PER_DP_DSC_SINK },
+ 	};
+ 	const u32 mhz = nouveau_dp_dsc_throughput(link);
+ 	u32 width = SINK(DP_DSC_MAX_SLICE_WIDTH) * DP_DSC_SLICE_WIDTH_MULTIPLIER;
+@@ -149,7 +151,7 @@ nouveau_dp_dsc_slices(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	for (int i = 0; i < ARRAY_SIZE(slices); i++) {
+ 		const u8 nr = slices[i].nr;
+ 
+-		if (nr <= link->gpu_slices &&
++		if (nr >= heads && nr <= link->gpu_slices * heads &&
+ 		    (SINK(DP_DSC_SLICE_CAP_1) & slices[i].cap) &&
+ 		    DIV_ROUND_UP(hdisplay, nr) <= width &&
+ 		    clock <= mhz * 1000 * nr)
+@@ -276,7 +278,7 @@ nouveau_dp_dsc_padding_fits(const struct nouveau_dp_dsc_link *link, u32 clock,
+ int
+ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 		    u32 hdisplay, u32 htotal, u32 vdisplay, u8 bpc,
+-		    struct nouveau_dp_dsc *dsc)
++		    u8 heads, struct nouveau_dp_dsc *dsc)
+ {
+ 	/* The rates DRM has rate control tables for. */
+ 	static const u8 bpps[] = { 15, 12, 10, 8 };
+@@ -286,16 +288,17 @@ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	int ret;
+ 
+ 	memset(dsc, 0, sizeof(*dsc));
++	dsc->heads = heads;
+ 
+ 	if (!clock || !hdisplay || !vdisplay || htotal <= hdisplay ||
+-	    !link->nr || !link->bw || clock > link->head_clock_max)
++	    !link->nr || !link->bw || clock > link->head_clock_max * heads)
+ 		return -EINVAL;
+ 
+-	/* The largest picture a head can compress. NVIDIA's DSC_GeneratePPS() has the
+-	 * same limits. The helpers for the PPS don't check them, and overflow if it's
+-	 * much higher.
++	/* The widest picture a head can compress, and two of them together, and how
++	 * high it can be. NVIDIA's DSC_GeneratePPS() has the same limits. The helpers
++	 * for the PPS don't check them, and overflow if it's much higher.
+ 	 */
+-	if (hdisplay > 5120 || vdisplay < 8 || vdisplay > 8192)
++	if (hdisplay > (heads == 2 ? 8192 : 5120) || vdisplay < 8 || vdisplay > 8192)
+ 		return -ERANGE;
+ 
+ 	if (!(SINK(DP_DSC_SUPPORT) & DP_DSC_DECOMPRESSION_IS_SUPPORTED) ||
+@@ -309,7 +312,7 @@ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	else
+ 		return -EOPNOTSUPP;
+ 
+-	ret = nouveau_dp_dsc_slices(link, clock, hdisplay);
++	ret = nouveau_dp_dsc_slices(link, clock, hdisplay, heads);
+ 	if (ret < 0)
+ 		return ret;
+ 	dsc->slices = ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+index 646a4e5cf9ea..1b5f8c1184ff 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+@@ -24,6 +24,7 @@ struct nouveau_dp_dsc_link {
+ 
+ struct nouveau_dp_dsc {
+ 	bool enable;
++	u8  heads;		/* 2: each head sends half of every line */
+ 	u8  bpc;
+ 	u8  slices;
+ 	u16 slice_height;
+@@ -41,5 +42,5 @@ struct nouveau_dp_dsc {
+ 
+ int nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *, u32 clock,
+ 			u32 hdisplay, u32 htotal, u32 vdisplay, u8 bpc,
+-			struct nouveau_dp_dsc *);
++			u8 heads, struct nouveau_dp_dsc *);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 193284bc53f5..aaccbb94a8f0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -120,6 +120,7 @@ struct nouveau_encoder {
+ 
+ 	struct {
+ 		bool dp_interlace : 1;
++		bool dsc_dual : 1; /* modes with two heads, see nv50_disp_pairs_heads() */
+ 		u32 dsc_clock_max; /* kHz on one head, 0 if no DSC */
+ 	} caps;
+ 
+@@ -176,6 +177,10 @@ enum nouveau_dsc_mode {
+ 	NOUVEAU_DSC_FORCE = 2,	/* whenever possible, for testing */
+ };
+ extern int nouveau_dsc;
++extern int nouveau_dsc_heads;
++bool nouveau_dp_may_have_dsc(struct nouveau_encoder *);
++bool nv50_head_dual_possible(struct nouveau_encoder *, const struct drm_display_mode *);
++bool nv50_disp_dual_fits(struct nouveau_encoder *);
+ bool nouveau_dp_dsc_prepare(struct nouveau_encoder *, const struct drm_display_mode *,
+ 			    u8 bpc, struct nouveau_dp_dsc *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
+diff --git a/drivers/gpu/drm/nouveau/nvif/head.c b/drivers/gpu/drm/nouveau/nvif/head.c
+index f00e01d232db..4643a0479d70 100644
+--- a/drivers/gpu/drm/nouveau/nvif/head.c
++++ b/drivers/gpu/drm/nouveau/nvif/head.c
+@@ -56,3 +56,27 @@ nvif_head_ctor(struct nvif_disp *disp, const char *name, int id, struct nvif_hea
+ 	NVIF_ERRON(ret, &disp->object, "[NEW head id:%d]", args.id);
+ 	return ret;
+ }
++
++/* 1 if the head's raster is locked to another head's, 0 if not, or an error. */
++int
++nvif_head_locked(struct nvif_head *head)
++{
++	struct nvif_head_locked_v0 args = {};
++	int ret;
++
++	ret = nvif_object_mthd(&head->object, NVIF_HEAD_V0_LOCKED, &args, sizeof(args));
++	NVIF_ERRON(ret, &head->object, "[LOCKED] locked:%d", args.locked);
++	return ret ?: args.locked;
++}
++
++int
++nvif_head_dual_check(struct nvif_head *head, struct nvif_head_dual_check_v0 *args)
++{
++	int ret;
++
++	args->version = 0;
++
++	ret = nvif_object_mthd(&head->object, NVIF_HEAD_V0_DUAL_CHECK, args, sizeof(*args));
++	NVIF_ERRON(ret, &head->object, "[DUAL_CHECK] possible:%d", args->possible);
++	return ret;
++}
+diff --git a/drivers/gpu/drm/nouveau/nvif/outp.c b/drivers/gpu/drm/nouveau/nvif/outp.c
+index beff39a37610..0218b6b415f0 100644
+--- a/drivers/gpu/drm/nouveau/nvif/outp.c
++++ b/drivers/gpu/drm/nouveau/nvif/outp.c
+@@ -312,6 +312,7 @@ nvif_outp_release(struct nvif_outp *outp)
+ 	int ret = nvif_mthd(&outp->object, NVIF_OUTP_V0_RELEASE, NULL, 0);
+ 	NVIF_ERRON(ret, &outp->object, "[RELEASE]");
+ 	outp->or.id = -1;
++	outp->or.id2 = -1;
+ }
+ 
+ static inline int
+@@ -345,13 +346,17 @@ nvif_outp_acquire_pior(struct nvif_outp *outp)
+ int
+ nvif_outp_acquire_sor(struct nvif_outp *outp, bool hda)
+ {
+-	struct nvif_outp_acquire_v0 args;
++	struct nvif_outp_acquire_v0 args = {};
+ 	int ret;
+ 
+ 	args.sor.hda = hda;
++	args.sor.dual = outp->or.dual;
+ 
+ 	ret = nvif_outp_acquire(outp, NVIF_OUTP_ACQUIRE_V0_SOR, &args);
+-	NVIF_ERRON(ret, &outp->object, "[ACQUIRE SOR] or:%d link:%d", args.or, args.link);
++	NVIF_ERRON(ret, &outp->object, "[ACQUIRE SOR dual:%d] or:%d or2:%d link:%d", outp->or.dual,
++		   args.or, args.or2, args.link);
++	if (!ret && outp->or.dual)
++		outp->or.id2 = args.or2;
+ 	return ret;
+ }
+ 
+@@ -571,5 +576,6 @@ nvif_outp_ctor(struct nvif_disp *disp, const char *name, int id, struct nvif_out
+ 	outp->info.conn = args.conn;
+ 
+ 	outp->or.id = -1;
++	outp->or.id2 = -1;
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+index 035cab22fdc5..e37573d4ef6d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+@@ -25,6 +25,8 @@ struct nvkm_outp {
+ #define NVKM_OUTP_USER 2
+ 	u8 acquired:2;
+ 	struct nvkm_ior *ior;
++	bool dual; /* driven by two heads */
++	int ior2;  /* the second head's OR, with dual */
+ 
+ 	union {
+ 		struct {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uhead.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uhead.c
+index f072cec16040..85ea7f4c7c80 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uhead.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uhead.c
+@@ -22,6 +22,8 @@
+ #define nvkm_uhead(p) container_of((p), struct nvkm_head, object)
+ #include "head.h"
+ #include <core/event.h>
++#include <subdev/gsp.h>
++#include <rm/rm.h>
+ 
+ #include <nvif/if0013.h>
+ 
+@@ -71,6 +73,42 @@ nvkm_uhead_mthd_scanoutpos(struct nvkm_head *head, void *argv, u32 argc)
+ 	return 0;
+ }
+ 
++static int
++nvkm_uhead_mthd_locked(struct nvkm_head *head, void *argv, u32 argc)
++{
++	struct nvkm_gsp *gsp = head->disp->engine.subdev.device->gsp;
++	union nvif_head_locked_args *args = argv;
++	int ret;
++
++	if (argc != sizeof(args->v0) || args->v0.version != 0)
++		return -ENOSYS;
++	if (!nvkm_gsp_rm(gsp) || !gsp->rm->api->disp->head_locked)
++		return -ENODEV;
++
++	ret = gsp->rm->api->disp->head_locked(head->disp, head->id);
++	if (ret < 0)
++		return ret;
++
++	args->v0.locked = ret;
++	return 0;
++}
++
++static int
++nvkm_uhead_mthd_dual_check(struct nvkm_head *head, void *argv, u32 argc)
++{
++	struct nvkm_gsp *gsp = head->disp->engine.subdev.device->gsp;
++	union nvif_head_dual_check_args *args = argv;
++
++	if (argc != sizeof(args->v0) || args->v0.version != 0)
++		return -ENOSYS;
++	if (args->v0.nr > ARRAY_SIZE(args->v0.head))
++		return -EINVAL;
++	if (!nvkm_gsp_rm(gsp) || !gsp->rm->api->disp->dual_check)
++		return -ENODEV;
++
++	return gsp->rm->api->disp->dual_check(head->disp, &args->v0);
++}
++
+ static int
+ nvkm_uhead_mthd(struct nvkm_object *object, u32 mthd, void *argv, u32 argc)
+ {
+@@ -78,6 +116,8 @@ nvkm_uhead_mthd(struct nvkm_object *object, u32 mthd, void *argv, u32 argc)
+ 
+ 	switch (mthd) {
+ 	case NVIF_HEAD_V0_SCANOUTPOS: return nvkm_uhead_mthd_scanoutpos(head, argv, argc);
++	case NVIF_HEAD_V0_LOCKED    : return nvkm_uhead_mthd_locked    (head, argv, argc);
++	case NVIF_HEAD_V0_DUAL_CHECK: return nvkm_uhead_mthd_dual_check(head, argv, argc);
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+index ebd23c56fe19..0ff2c3144b93 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -371,7 +371,10 @@ nvkm_uoutp_mthd_acquire(struct nvkm_outp *outp, void *argv, u32 argc)
+ 		ret = outp->func->acquire(outp, false);
+ 		break;
+ 	case NVIF_OUTP_ACQUIRE_V0_SOR:
++		outp->dual = args->v0.sor.dual;
+ 		ret = outp->func->acquire(outp, args->v0.sor.hda);
++		if (ret)
++			outp->dual = false;
+ 		break;
+ 	default:
+ 		ret = -EINVAL;
+@@ -382,6 +385,7 @@ nvkm_uoutp_mthd_acquire(struct nvkm_outp *outp, void *argv, u32 argc)
+ 		return ret;
+ 
+ 	args->v0.or = outp->ior->id;
++	args->v0.or2 = outp->dual ? outp->ior2 : 0;
+ 	args->v0.link = outp->ior->asy.link;
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
+index 6dffd5aebe3d..77b5a04905bf 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
+@@ -12,6 +12,7 @@
+ #define NVKM_RM_DEVICE              0xde1d0000
+ #define NVKM_RM_SUBDEVICE           0x5d1d0000
+ #define NVKM_RM_DISP                0x00730000
++#define NVKM_RM_DISP_SW             0xc3720000
+ #define NVKM_RM_VASPACE             0x90f10000
+ #define NVKM_RM_CHAN(chid)         (0xf1f00000 | (chid))
+ #define NVKM_RM_CGRP(cgid)         (0xa06c0000 | (cgid))
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 75b4fefa925a..cef8f6aad2ce 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -675,6 +675,9 @@ static void
+ r535_outp_release(struct nvkm_outp *outp)
+ {
+ 	outp->disp->rm.assigned_sors &= ~BIT(outp->ior->id);
++	if (outp->dual)
++		outp->disp->rm.assigned_sors &= ~BIT(outp->ior2);
++	outp->dual = false;
+ 	outp->ior->asy.outp = NULL;
+ 	outp->ior = NULL;
+ }
+@@ -685,7 +688,7 @@ r535_outp_acquire(struct nvkm_outp *outp, bool hda)
+ 	struct nvkm_disp *disp = outp->disp;
+ 	struct nvkm_ior *ior;
+ 	NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS *ctrl;
+-	int ret, or;
++	int ret, i, or = -1, or2 = -1;
+ 
+ 	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
+ 				    NV0073_CTRL_CMD_DFP_ASSIGN_SOR, sizeof(*ctrl));
+@@ -695,7 +698,8 @@ r535_outp_acquire(struct nvkm_outp *outp, bool hda)
+ 	ctrl->subDeviceInstance = 0;
+ 	ctrl->displayId = BIT(outp->index);
+ 	ctrl->sorExcludeMask = disp->rm.assigned_sors;
+-	if (hda)
++	ctrl->bIs2Head1Or = outp->dual;
++	if (hda && !outp->dual)
+ 		ctrl->flags |= NVDEF(NV0073_CTRL, DFP_ASSIGN_SOR_FLAGS, AUDIO, OPTIMAL);
+ 
+ 	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
+@@ -704,17 +708,31 @@ r535_outp_acquire(struct nvkm_outp *outp, bool hda)
+ 		return ret;
+ 	}
+ 
+-	for (or = 0; or < ARRAY_SIZE(ctrl->sorAssignListWithTag); or++) {
+-		if (ctrl->sorAssignListWithTag[or].displayMask & BIT(outp->index)) {
+-			disp->rm.assigned_sors |= BIT(or);
+-			break;
+-		}
++	for (i = 0; i < ARRAY_SIZE(ctrl->sorAssignListWithTag); i++) {
++		if (!(ctrl->sorAssignListWithTag[i].displayMask & BIT(outp->index)))
++			continue;
++
++		if (ctrl->sorAssignListWithTag[i].sorType == NV0073_CTRL_DFP_SOR_TYPE_2H1OR_SECONDARY)
++			or2 = i;
++		else if (or < 0)
++			or = i;
+ 	}
+ 
+ 	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+ 
+-	if (WARN_ON(or == ARRAY_SIZE(ctrl->sorAssignListWithTag)))
++	if (WARN_ON(or < 0))
++		return -EINVAL;
++
++	if (outp->dual && or2 < 0) {
++		OUTP_ERR(outp, "no second SOR for two heads");
+ 		return -EINVAL;
++	}
++
++	disp->rm.assigned_sors |= BIT(or);
++	if (outp->dual) {
++		disp->rm.assigned_sors |= BIT(or2);
++		outp->ior2 = or2;
++	}
+ 
+ 	ior = nvkm_ior_find(disp, SOR, or);
+ 	if (WARN_ON(!ior))
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/disp.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/disp.h
+index 7b7539639540..e1b04a48f7ea 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/disp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/disp.h
+@@ -285,6 +285,11 @@ typedef struct NV0073_CTRL_DFP_ASSIGN_SOR_INFO {
+ 
+ #define NV0073_CTRL_CMD_DFP_ASSIGN_SOR_MAX_SORS  4U
+ 
++#define NV0073_CTRL_DFP_SOR_TYPE_NONE            (0x00000000U)
++#define NV0073_CTRL_DFP_SOR_TYPE_SINGLE          (0x00000001U)
++#define NV0073_CTRL_DFP_SOR_TYPE_2H1OR_PRIMARY   (0x00000002U)
++#define NV0073_CTRL_DFP_SOR_TYPE_2H1OR_SECONDARY (0x00000003U)
++
+ #define NV0073_CTRL_CMD_DFP_ASSIGN_SOR           (0x731152U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS_MESSAGE_ID" */
+ typedef struct NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS {
+     NvU32                                 subDeviceInstance;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+index 495e72fa4b83..00519c13ca01 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -9,6 +9,9 @@
+ #include <engine/disp/outp.h>
+ 
+ #include "nvhw/drf.h"
++#include <engine/disp/head.h>
++#include <nvif/if0013.h>
++#include <rm/handles.h>
+ 
+ #include "nvrm/disp.h"
+ 
+@@ -128,7 +131,7 @@ r570_dp_sst(struct nvkm_ior *sor, int head, bool ef,
+ 	ctrl->hBlankSym = hblanksym;
+ 	ctrl->vBlankSym = vblanksym;
+ 	ctrl->colorFormat = 0;
+-	ctrl->bEnableTwoHeadOneOr = 0;
++	ctrl->bEnableTwoHeadOneOr = sor->asy.outp && sor->asy.outp->dual;
+ 	ctrl->SST.bEnhancedFraming = ef;
+ 	ctrl->SST.tuSize = 64;
+ 	ctrl->SST.waterMark = watermark;
+@@ -307,6 +310,217 @@ r570_disp_get_static_info(struct nvkm_disp *disp)
+ 	return 0;
+ }
+ 
++static int
++r570_disp_head_locked(struct nvkm_disp *disp, unsigned head)
++{
++	NV5070_CTRL_CMD_GET_RG_STATUS_PARAMS *ctrl;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.object,
++				    NV5070_CTRL_CMD_GET_RG_STATUS, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->base.subdeviceIndex = 0;
++	ctrl->head = head;
++
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.object, &ctrl, sizeof(*ctrl));
++	if (!ret)
++		ret = ctrl->scanLocked == NV5070_CTRL_CMD_GET_RG_STATUS_SCANLOCKED_YES;
++
++	nvkm_gsp_rm_ctrl_done(&disp->rm.object, ctrl);
++	return ret;
++}
++
++/* Keep a SOR's heads from sending anything while the link is trained. With two
++ * heads on it, the SOR doesn't start until both are let out of this again.
++ */
++static int
++r570_disp_sor_flush(struct nvkm_disp *disp, int sor, bool enable, u32 heads)
++{
++	NV5070_CTRL_SET_SOR_FLUSH_MODE_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.object, NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->sorNumber = sor;
++	ctrl->bEnable = enable;
++	ctrl->headMask = enable ? 0 : heads;
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.object, ctrl);
++}
++
++/* No stereo bits in the MSA, as NVIDIA's driver has it. */
++static int
++r570_disp_dp_msa(struct nvkm_disp *disp, u32 display)
++{
++	NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES_PARAMS *stereo;
++	NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS *msa;
++	int ret;
++
++	stereo = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
++				      NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES,
++				      sizeof(*stereo));
++	if (IS_ERR(stereo))
++		return PTR_ERR(stereo);
++
++	stereo->displayId = display;
++	stereo->bEnableMSA = 1;
++	stereo->featureMask.miscMask[1] = 0x06;
++	ret = nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, stereo);
++	if (ret)
++		return ret;
++
++	msa = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES,
++				   sizeof(*msa));
++	if (IS_ERR(msa))
++		return PTR_ERR(msa);
++
++	msa->displayId = display;
++	msa->bEnableMSA = 1;
++	msa->bCacheMsaOverrideForNextModeset = 1;
++	msa->featureMask.miscMask[1] = 0x06;
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, msa);
++}
++
++/* RM wants to know about mode changes, NVIDIA's driver always tells it. */
++static int
++r570_disp_display_change(struct nvkm_disp *disp, u32 displays, bool start)
++{
++	NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_SPECIFIC_DISPLAY_CHANGE,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->newDevices = displays;
++	ctrl->enable = start ? NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_START :
++			       NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_END;
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
++}
++
++static void
++r570_disp_imp_head(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl,
++		   const struct nvif_head_dual_check_head *args)
++{
++	NVC372_CTRL_IMP_HEAD *h = &ctrl->head[ctrl->numHeads++];
++
++	h->headIndex = args->head;
++	h->maxPixelClkKHz = args->khz;
++	h->rasterSize.width = args->htotal;
++	h->rasterSize.height = args->vtotal;
++	h->rasterBlankStart.X = args->hblanks;
++	h->rasterBlankStart.Y = args->vblanks;
++	h->rasterBlankEnd.X = args->hblanke;
++	h->rasterBlankEnd.Y = args->vblanke;
++	h->control.masterLockMode = NV_DISP_LOCK_MODE_NO_LOCK;
++	h->control.masterLockPin = NV_DISP_LOCK_PIN_UNSPECIFIED;
++	h->control.slaveLockMode = NV_DISP_LOCK_MODE_NO_LOCK;
++	h->control.slaveLockPin = NV_DISP_LOCK_PIN_UNSPECIFIED;
++	h->maxDownscaleFactorH = 1024;
++	h->maxDownscaleFactorV = 1024;
++	h->outputScalerVerticalTaps = 2;
++	h->minFrameIdle.leadingRasterLines = args->vblanke + 1;
++	h->minFrameIdle.trailingRasterLines = args->vtotal - args->vblanks - 1;
++	h->lut = NVC372_CTRL_IMP_LUT_USAGE_1025;
++	h->cursorSize32p = 256 / 32;
++	h->bEnableDsc = args->dsc;
++	h->bIs2Head1Or = args->dual;
++
++	for (int i = 0; i < args->windows; i++) {
++		NVC372_CTRL_IMP_WINDOW *w = &ctrl->window[ctrl->numWindows++];
++
++		w->windowIndex = args->head * 2 + i;
++		w->owningHead = args->head;
++		w->formatUsageBound = NVC372_CTRL_FORMAT_RGB_PACKED_1_BPP |
++				      NVC372_CTRL_FORMAT_RGB_PACKED_2_BPP |
++				      NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP |
++				      NVC372_CTRL_FORMAT_RGB_PACKED_8_BPP;
++		w->maxPixelsFetchedPerLine = args->pixels;
++		w->maxDownscaleFactorH = 1024;
++		w->maxDownscaleFactorV = 1024;
++		w->inputScalerVerticalTaps = 2;
++		w->lut = NVC372_CTRL_IMP_LUT_USAGE_1025;
++		w->tmoLut = NVC372_CTRL_IMP_LUT_USAGE_1025;
++	}
++}
++
++/* The mode of a head that's still on from before the driver loaded is only known to the card. */
++static bool
++r570_disp_imp_armed(struct nvkm_disp *disp, struct nvif_head_dual_check_head *args)
++{
++	struct nvkm_head *head = nvkm_head_find(disp, args->head);
++	struct nvkm_head_state *arm;
++
++	if (!head)
++		return false;
++
++	arm = &head->arm;
++	head->func->state(head, arm);
++	if (arm->hz < 25000000 || !arm->htotal || !arm->vtotal)
++		return false;
++
++	args->khz = arm->hz / 1000;
++	args->htotal = arm->htotal;
++	args->hblanke = arm->hblanke;
++	args->hblanks = arm->hblanks;
++	args->vtotal = arm->vtotal;
++	args->vblanke = arm->vblanke;
++	args->vblanks = arm->vblanks;
++	return true;
++}
++
++/* Only asks, this changes nothing in RM or on the screen. */
++static int
++r570_disp_dual_check(struct nvkm_disp *disp, struct nvif_head_dual_check_v0 *args)
++{
++	NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl;
++	struct nvkm_gsp_object object = {};
++	int ret;
++
++	for (int i = 0; i < args->nr; i++) {
++		if (args->head[i].windows > NVC372_CTRL_MAX_POSSIBLE_WINDOWS / ARRAY_SIZE(args->head))
++			return -EINVAL;
++	}
++
++	/* The object's handle is always the same, and looking for modes can ask at any time. */
++	mutex_lock(&disp->super.mutex);
++	ret = nvkm_gsp_rm_alloc(&disp->rm.device.object, NVKM_RM_DISP_SW, NVC372_DISPLAY_SW, 0,
++				&object);
++	if (ret)
++		goto unlock;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&object, NVC372_CTRL_CMD_IS_MODE_POSSIBLE, sizeof(*ctrl));
++	if (IS_ERR(ctrl)) {
++		ret = PTR_ERR(ctrl);
++		goto done;
++	}
++
++	for (int i = 0; i < args->nr; i++) {
++		if (args->head[i].khz || r570_disp_imp_armed(disp, &args->head[i]))
++			r570_disp_imp_head(ctrl, &args->head[i]);
++	}
++
++	ctrl->options = NVC372_CTRL_IS_MODE_POSSIBLE_OPTIONS_GET_MARGIN;
++
++	ret = nvkm_gsp_rm_ctrl_push(&object, &ctrl, sizeof(*ctrl));
++	if (!ret) {
++		args->possible = ctrl->bIsPossible;
++		args->margin = ctrl->worstCaseMargin;
++		args->dispclk = ctrl->dispClkKHz;
++		memcpy(args->domain, ctrl->worstCaseDomain, sizeof(args->domain));
++	}
++
++	nvkm_gsp_rm_ctrl_done(&object, ctrl);
++done:
++	nvkm_gsp_rm_free(&object);
++unlock:
++	mutex_unlock(&disp->super.mutex);
++	return ret;
++}
++
+ static int
+ r570_dp_fec(struct nvkm_outp *outp, bool enable)
+ {
+@@ -361,6 +575,11 @@ r570_disp = {
+ 	.get_supported = r570_disp_get_supported,
+ 	.get_connect_state = r570_disp_get_connect_state,
+ 	.get_active = r570_disp_get_active,
++	.head_locked = r570_disp_head_locked,
++	.sor_flush = r570_disp_sor_flush,
++	.dp_msa = r570_disp_dp_msa,
++	.display_change = r570_disp_display_change,
++	.dual_check = r570_disp_dual_check,
+ 	.bl_ctrl = r570_bl_ctrl,
+ 	.dp = {
+ 		.get_caps = r570_dp_get_caps,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+index 0b5eaaf06e51..fff3be92be0e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+@@ -256,6 +256,273 @@ typedef struct NV0073_CTRL_DP_CTRL_PARAMS {
+     NvU32 eightLaneDpcdBaseAddr;
+ } NV0073_CTRL_DP_CTRL_PARAMS;
+ 
++#define NV0073_CTRL_CMD_SPECIFIC_DISPLAY_CHANGE                 (0x7302a4U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_SPECIFIC_INTERFACE_ID << 8) | NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_PARAMS_MESSAGE_ID" */
++
++typedef struct NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_PARAMS {
++    NvU32 subDeviceInstance;
++    NvU32 newDevices;
++    NvU32 properties;
++    NvU32 enable;
++} NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_PARAMS;
++
++#define NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_END                 (0x00000000U)
++#define NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_START               (0x00000001U)
++
++#define NVC372_DISPLAY_SW                                          (0x0000C372)
++
++typedef NvU32 NV_DISP_LOCK_PIN;
++#define NV_DISP_LOCK_PIN_UNSPECIFIED 0x10
++
++typedef enum
++{
++    NV_DISP_LOCK_MODE_NO_LOCK,
++    NV_DISP_LOCK_MODE_FRAME_LOCK,
++    NV_DISP_LOCK_MODE_RASTER_LOCK = 3,
++} NV_DISP_LOCK_MODE;
++
++typedef struct NVC372_CTRL_CMD_BASE_PARAMS {
++    NvU32 subdeviceIndex;
++} NVC372_CTRL_CMD_BASE_PARAMS;
++
++#define NVC372_CTRL_MAX_POSSIBLE_HEADS   8
++#define NVC372_CTRL_MAX_POSSIBLE_WINDOWS 32
++#define NVC372_CTRL_MAX_POSSIBLE_TILES   8
++
++#define NVC372_CTRL_IMP_LUT_USAGE_1025   2
++
++#define NVC372_CTRL_CMD_IS_MODE_POSSIBLE (0xc3720101) /* finn: Evaluated from "(FINN_NVC372_DISPLAY_SW_CHNCTL_INTERFACE_ID << 8) | NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS_MESSAGE_ID" */
++
++typedef struct NVC372_CTRL_IMP_HEAD {
++    NvU8  headIndex;
++
++    NvU32 maxPixelClkKHz;
++
++    struct {
++        NvU32 width;
++        NvU32 height;
++    } rasterSize;
++
++    struct {
++        NvU32 X;
++        NvU32 Y;
++    } rasterBlankStart;
++
++    struct {
++        NvU32 X;
++        NvU32 Y;
++    } rasterBlankEnd;
++
++    struct {
++        NvU32 yStart;
++        NvU32 yEnd;
++    } rasterVertBlank2;
++
++    struct {
++        NV_DISP_LOCK_MODE masterLockMode;
++        NV_DISP_LOCK_PIN  masterLockPin;
++        NV_DISP_LOCK_MODE slaveLockMode;
++        NV_DISP_LOCK_PIN  slaveLockPin;
++    } control;
++
++    NvU32  maxDownscaleFactorH;
++    NvU32  maxDownscaleFactorV;
++    NvU8   outputScalerVerticalTaps;
++    NvBool bUpscalingAllowedV;
++    NvBool bOverfetchEnabled;
++    NvBool bLtmAllowed;
++
++    struct {
++        NvU16 leadingRasterLines;
++        NvU16 trailingRasterLines;
++    } minFrameIdle;
++
++    NvU8   lut;
++    NvU8   cursorSize32p;
++
++    NvU8   tileMask;
++
++    NvBool bEnableDsc;
++
++    NvU16  dscTargetBppX16;
++
++    NvU32  possibleDscSliceCountMask;
++
++    NvU32  maxDscSliceWidth;
++
++    NvBool bYUV420Format;
++
++    NvBool bIs2Head1Or;
++
++    NvBool bGetOSLDOutput;
++
++    NvBool bDisableMidFrameAndDWCFWatermark;
++} NVC372_CTRL_IMP_HEAD;
++
++typedef struct NVC372_CTRL_IMP_WINDOW {
++    NvU32  windowIndex;
++    NvU32  owningHead;
++    NvU32  formatUsageBound;
++    NvU32  rotatedFormatUsageBound;
++    NvU32  maxPixelsFetchedPerLine;
++    NvU32  maxDownscaleFactorH;
++    NvU32  maxDownscaleFactorV;
++    NvU8   inputScalerVerticalTaps;
++    NvBool bUpscalingAllowedV;
++    NvBool bOverfetchEnabled;
++    NvU8   lut;
++    NvU8   tmoLut;
++    NvU8   surfaceLayout;
++} NVC372_CTRL_IMP_WINDOW;
++
++typedef struct NVC372_TILING_ASSIGNMENT {
++    NvU8 numTiles;
++} NVC372_TILING_ASSIGNMENT;
++
++typedef struct NVC372_TILE_ENTRY {
++    NvU8 head;
++    NvU8 headDscSlices;
++} NVC372_TILE_ENTRY;
++
++#define NVC372_CTRL_IS_MODE_POSSIBLE_OPTIONS_GET_MARGIN       (0x00000001)
++
++typedef struct NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS {
++    NVC372_CTRL_CMD_BASE_PARAMS base;
++
++    NvU8                        numHeads;
++    NvU8                        numWindows;
++
++    NVC372_CTRL_IMP_HEAD        head[NVC372_CTRL_MAX_POSSIBLE_HEADS];
++
++    // C form: NVC372_CTRL_IMP_WINDOW window[NVC372_CTRL_MAX_POSSIBLE_WINDOWS];
++    NVC372_CTRL_IMP_WINDOW      window[NVC372_CTRL_MAX_POSSIBLE_WINDOWS];
++
++    NvU32                       options;
++
++    NvU32                       testMclkFreqKHz;
++
++    NvBool                      bIsPossible;
++
++    NvBool                      bIsOSLDPossible[NVC372_CTRL_MAX_POSSIBLE_HEADS];
++
++    NvU32                       minImpVPState;
++
++    NvU32                       minPState;
++
++    NvU32                       minRequiredBandwidthKBPS;
++
++    NvU32                       floorBandwidthKBPS;
++
++    NvU32                       minRequiredHubclkKHz;
++
++    NvU32                       vblankIncreaseInLinesForOSLDMode[NVC372_CTRL_MAX_POSSIBLE_HEADS];
++
++    NvU32                       wakeUpRgLineForOSLDMode[NVC372_CTRL_MAX_POSSIBLE_HEADS];
++
++    NvU32                       worstCaseMargin;
++
++    NvU32                       dispClkKHz;
++
++    NvU32                       numTilingAssignments;
++
++    NVC372_TILING_ASSIGNMENT    tilingAssignments[NVC372_CTRL_MAX_POSSIBLE_TILES];
++
++    NVC372_TILE_ENTRY           tileList[NVC372_CTRL_MAX_POSSIBLE_TILES];
++
++    char                        worstCaseDomain[8];
++
++    NvBool                      bUseCachedPerfState;
++} NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS;
++
++#define NVC372_CTRL_FORMAT_RGB_PACKED_1_BPP                           (0x00000001)
++#define NVC372_CTRL_FORMAT_RGB_PACKED_2_BPP                           (0x00000002)
++#define NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP                           (0x00000004)
++#define NVC372_CTRL_FORMAT_RGB_PACKED_8_BPP                           (0x00000008)
++
++#define NV5070_CTRL_CMD_GET_RG_STATUS                (0x50700202) /* finn: Evaluated from "(FINN_NV50_DISPLAY_RG_INTERFACE_ID << 8) | NV5070_CTRL_CMD_GET_RG_STATUS_PARAMS_MESSAGE_ID" */
++
++#define NV5070_CTRL_CMD_GET_RG_STATUS_SCANLOCKED_NO  (0x00000000)
++#define NV5070_CTRL_CMD_GET_RG_STATUS_SCANLOCKED_YES (0x00000001)
++
++typedef struct NV5070_CTRL_CMD_BASE_PARAMS {
++    NvU32 subdeviceIndex;
++} NV5070_CTRL_CMD_BASE_PARAMS;
++
++typedef struct NV5070_CTRL_CMD_GET_RG_STATUS_PARAMS {
++    NV5070_CTRL_CMD_BASE_PARAMS base;
++    NvU32                       head;
++
++    NvU32                       scanLocked;           // [OUT]
++    NvU32                       flipLocked;           // [OUT]
++    NvU32                       rgStalled;
++} NV5070_CTRL_CMD_GET_RG_STATUS_PARAMS;
++
++#define NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE (0x50700457) /* finn: Evaluated from "(FINN_NV50_DISPLAY_OR_INTERFACE_ID << 8) | NV5070_CTRL_SET_SOR_FLUSH_MODE_PARAMS_MESSAGE_ID" */
++
++typedef struct NV5070_CTRL_SET_SOR_FLUSH_MODE_PARAMS {
++    NV5070_CTRL_CMD_BASE_PARAMS base;
++    NvU32                       sorNumber;
++    NvBool                      bEnable;
++    NvBool                      bImmediate;
++    NvU32                       headMask;
++    NvBool                      bForceRgDiv;
++    NvBool                      bUseBFM;
++    NvBool                      bFireAndForget;
++} NV5070_CTRL_SET_SOR_FLUSH_MODE_PARAMS;
++
++#define NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES                                   (0x73136aU) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS_MESSAGE_ID" */
++
++#define NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES (0x731378U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES_PARAMS_MESSAGE_ID" */
++
++typedef struct NV0073_CTRL_DP_MSA_PROPERTIES_MASK {
++    NvU8   miscMask[2];
++    NvBool bRasterTotalHorizontal;
++    NvBool bRasterTotalVertical;
++    NvBool bActiveStartHorizontal;
++    NvBool bActiveStartVertical;
++    NvBool bSurfaceTotalHorizontal;
++    NvBool bSurfaceTotalVertical;
++    NvBool bSyncWidthHorizontal;
++    NvBool bSyncPolarityHorizontal;
++    NvBool bSyncHeightVertical;
++    NvBool bSyncPolarityVertical;
++    NvBool bReservedEnable[3];
++} NV0073_CTRL_DP_MSA_PROPERTIES_MASK;
++
++typedef struct NV0073_CTRL_DP_MSA_PROPERTIES_VALUES {
++    NvU8  misc[2];
++    NvU16 rasterTotalHorizontal;
++    NvU16 rasterTotalVertical;
++    NvU16 activeStartHorizontal;
++    NvU16 activeStartVertical;
++    NvU16 surfaceTotalHorizontal;
++    NvU16 surfaceTotalVertical;
++    NvU16 syncWidthHorizontal;
++    NvU16 syncPolarityHorizontal;
++    NvU16 syncHeightVertical;
++    NvU16 syncPolarityVertical;
++    NvU8  reserved[3];
++} NV0073_CTRL_DP_MSA_PROPERTIES_VALUES;
++
++typedef struct NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS {
++    NvU32                                subDeviceInstance;
++    NvU32                                displayId;
++    NvBool                               bEnableMSA;
++    NvBool                               bStereoPhaseInverse;
++    NvBool                               bCacheMsaOverrideForNextModeset;
++    NV0073_CTRL_DP_MSA_PROPERTIES_MASK   featureMask;
++    NV0073_CTRL_DP_MSA_PROPERTIES_VALUES featureValues;
++    NV0073_CTRL_DP_MSA_PROPERTIES_VALUES *pFeatureDebugValues __aligned(8);
++} NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS;
++
++typedef struct NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES_PARAMS {
++    NvU32                                subDeviceInstance;
++    NvU32                                displayId;
++    NvBool                               bEnableMSA;
++    NvBool                               bStereoPhaseInverse;
++    NV0073_CTRL_DP_MSA_PROPERTIES_MASK   featureMask;
++    NV0073_CTRL_DP_MSA_PROPERTIES_VALUES featureValues;
++} NV0073_CTRL_CMD_DP_SET_STEREO_MSA_PROPERTIES_PARAMS;
++
+ #define NV0073_CTRL_CMD_DP_CONFIGURE_FEC (0x73137aU) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS_MESSAGE_ID" */
+ 
+ typedef struct NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 006c81ded592..aa061b984ac3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -31,6 +31,8 @@ struct nvkm_rm_wpr {
+ 	bool offset_set_by_acr;
+ };
+ 
++struct nvif_head_dual_check_v0;
++
+ struct nvkm_rm_api {
+ 	const struct nvkm_rm_api_gsp {
+ 		void (*set_rmargs)(struct nvkm_gsp *, bool resume);
+@@ -90,6 +92,11 @@ struct nvkm_rm_api {
+ 		int (*get_supported)(struct nvkm_disp *, unsigned long *display_mask);
+ 		int (*get_connect_state)(struct nvkm_disp *, unsigned display_id);
+ 		int (*get_active)(struct nvkm_disp *, unsigned head, u32 *display_id);
++		int (*head_locked)(struct nvkm_disp *, unsigned head); /* optional */
++		int (*sor_flush)(struct nvkm_disp *, int sor, bool enable, u32 heads); /* optional */
++		int (*dp_msa)(struct nvkm_disp *, u32 display); /* optional */
++		int (*display_change)(struct nvkm_disp *, u32 displays, bool start); /* optional */
++		int (*dual_check)(struct nvkm_disp *, struct nvif_head_dual_check_v0 *); /* optional */
+ 
+ 		int (*bl_ctrl)(struct nvkm_disp *, unsigned display_id, bool set, int *val);
+ 

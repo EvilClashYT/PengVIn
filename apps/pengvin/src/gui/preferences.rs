@@ -15,6 +15,9 @@ struct Stored {
     auto_update: bool,
     /// Opt-in: share downloaded signed release bundles over BitTorrent while the launcher stays open.
     seed_releases: bool,
+    seed_limit_kib: u32,
+    seed_resume_at: u64,
+    seed_pause_playing: bool,
     /// The release commit whose last automatic update failed to install or open; skipped until a newer one is offered.
     auto_update_failed: Option<String>,
     update_channel: Channel,
@@ -35,15 +38,17 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
-    priority_dismissed: bool,
     nvidia_preview: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
+    /// Settings lists the developer groups. Kept, so an update's restart doesn't hide them again.
+    dev_options: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
     christmas_splash: bool,
     /// The New Year scene moves.
     fireworks: bool,
     new_year_sound: bool,
+    while_playing: WhilePlaying,
     /// The last year the Christmas theme turned itself on, on December 25.
     christmas_year: i32,
     /// The last year the New Year theme turned itself on for.
@@ -56,12 +61,60 @@ struct Stored {
     favorite_mods: std::collections::BTreeSet<String>,
     /// The Installed list shows the mods that are on first, rather than every mod by name.
     enabled_mods_first: bool,
-    /// The catalog shows what was updated last first, rather than its own order.
-    newest_mods_first: bool,
+    /// How Browse orders the catalog. It was `newest_mods_first`, on for the mods updated last.
+    #[serde(alias = "newest_mods_first", deserialize_with = "catalog_order")]
+    catalog_order: CatalogOrder,
+    /// What the player closed: everything that opens and closes starts open.
+    closed: std::collections::BTreeSet<String>,
 }
 
+/// The new year that December's days lead to and January's belong to.
 pub fn greeted_year((year, month, _): (i32, u32, u32)) -> i32 {
     if month == 12 { year + 1 } else { year }
+}
+
+/// What the launcher does while Play runs the title.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhilePlaying {
+    Open,
+    /// Its window closes, and opens again when the title ends.
+    #[default]
+    Hide,
+    /// As `Hide`, but the launcher quits when the title ends without a failure.
+    Quit,
+}
+
+impl WhilePlaying {
+    /// In the order Settings lists them.
+    pub const ALL: [Self; 3] = [Self::Open, Self::Hide, Self::Quit];
+}
+
+/// How Browse orders the catalog.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogOrder {
+    /// The mods added to it last come first.
+    #[default]
+    Added,
+    /// The mods updated last come first.
+    Updated,
+    /// By name, from A to Z.
+    Name,
+}
+
+fn catalog_order<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<CatalogOrder, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        Order(CatalogOrder),
+        UpdatedFirst(bool),
+    }
+    Ok(match Kept::deserialize(deserializer)? {
+        Kept::Order(order) => order,
+        Kept::UpdatedFirst(true) => CatalogOrder::Updated,
+        Kept::UpdatedFirst(false) => CatalogOrder::default(),
+    })
 }
 
 impl Default for Stored {
@@ -70,6 +123,9 @@ impl Default for Stored {
             notify_updates: true,
             auto_update: true,
             seed_releases: false,
+            seed_limit_kib: pengvin_dist::swarm::DEFAULT_UPLOAD_CAP_BYTES_PER_SEC / 1024,
+            seed_resume_at: 0,
+            seed_pause_playing: false,
             auto_update_failed: None,
             update_channel: Channel::Stable,
             theme: String::new(),
@@ -82,25 +138,27 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
-            priority_dismissed: false,
             nvidia_preview: false,
             snow: true,
+            dev_options: false,
             christmas_splash: true,
             fireworks: true,
             new_year_sound: true,
+            while_playing: WhilePlaying::default(),
             christmas_year: 0,
             new_year: 0,
             new_year_show: 0,
             update_source: UpdateSource::default(),
             favorite_mods: std::collections::BTreeSet::new(),
             enabled_mods_first: false,
-            newest_mods_first: false,
+            catalog_order: CatalogOrder::default(),
+            closed: std::collections::BTreeSet::new(),
         }
     }
 }
 
 pub fn file() -> PathBuf {
-    pengvin_core::paths::config_home().join("gui.json")
+    pengvin_core::updates::preferences()
 }
 
 /// The launcher's own choices, kept apart from config.toml: update notices and the theme.
@@ -187,14 +245,6 @@ impl Preferences {
         self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
-    pub fn priority_dismissed(&self) -> bool {
-        self.stored.priority_dismissed
-    }
-
-    pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
-        self.update(|stored| stored.priority_dismissed = true)
-    }
-
     /// Whether the player read what the NVIDIA preview can do to the computer.
     pub fn nvidia_preview(&self) -> bool {
         self.stored.nvidia_preview
@@ -265,7 +315,7 @@ impl Preferences {
         self.update(|stored| {
             // A different source can supply unsigned builds or run a custom fetch command.
             if stored.update_source != source {
-                stored.auto_update = false;
+                stored.auto_update &= stored.update_source.host.signed() && source.host.signed();
                 stored.auto_update_failed = None;
                 stored.update_source = source;
             }
@@ -300,7 +350,34 @@ impl Preferences {
     }
 
     pub fn set_seed_releases(&mut self, enabled: bool) -> Result<(), Failure> {
-        self.update(|stored| stored.seed_releases = enabled)
+        self.update(|stored| {
+            stored.seed_releases = enabled;
+            if !enabled { stored.seed_resume_at = 0; }
+        })
+    }
+
+    pub fn seed_limit_kib(&self) -> u32 {
+        self.stored.seed_limit_kib
+    }
+
+    pub fn set_seed_limit_kib(&mut self, kib: u32) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_limit_kib = kib)
+    }
+
+    pub fn seed_resume_at(&self) -> u64 {
+        self.stored.seed_resume_at
+    }
+
+    pub fn set_seed_resume_at(&mut self, when: u64) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_resume_at = when)
+    }
+
+    pub fn seed_pause_playing(&self) -> bool {
+        self.stored.seed_pause_playing
+    }
+
+    pub fn set_seed_pause_playing(&mut self, enabled: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_pause_playing = enabled)
     }
 
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), Failure> {
@@ -345,12 +422,32 @@ impl Preferences {
         self.update(|stored| stored.enabled_mods_first = on)
     }
 
-    pub fn newest_mods_first(&self) -> bool {
-        self.stored.newest_mods_first
+    pub fn catalog_order(&self) -> CatalogOrder {
+        self.stored.catalog_order
     }
 
-    pub fn set_newest_mods_first(&mut self, on: bool) -> Result<(), Failure> {
-        self.update(|stored| stored.newest_mods_first = on)
+    pub fn set_catalog_order(&mut self, order: CatalogOrder) -> Result<(), Failure> {
+        self.update(|stored| stored.catalog_order = order)
+    }
+
+    pub fn closed(&self) -> &std::collections::BTreeSet<String> {
+        &self.stored.closed
+    }
+
+    /// Writes nothing when they all are that way already.
+    pub fn set_open(&mut self, keys: &[String], open: bool) -> Result<(), Failure> {
+        if keys.iter().all(|key| self.stored.closed.contains(key) != open) {
+            return Ok(());
+        }
+        self.update(|stored| {
+            for key in keys {
+                if open {
+                    stored.closed.remove(key);
+                } else {
+                    stored.closed.insert(key.clone());
+                }
+            }
+        })
     }
 
     pub fn snow(&self) -> bool {
@@ -377,6 +474,14 @@ impl Preferences {
         self.update(|stored| stored.new_year_sound = on)
     }
 
+    pub fn dev_options(&self) -> bool {
+        self.stored.dev_options
+    }
+
+    pub fn set_dev_options(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.dev_options = on)
+    }
+
     /// Whether the title's splash screen shows the Christmas logo: with the Christmas theme, unless turned off.
     pub fn christmas_splash(&self) -> bool {
         self.theme() == Theme::Christmas && self.stored.christmas_splash
@@ -384,6 +489,14 @@ impl Preferences {
 
     pub fn set_christmas_splash(&mut self, on: bool) -> Result<(), Failure> {
         self.update(|stored| stored.christmas_splash = on)
+    }
+
+    pub fn while_playing(&self) -> WhilePlaying {
+        self.stored.while_playing
+    }
+
+    pub fn set_while_playing(&mut self, choice: WhilePlaying) -> Result<(), Failure> {
+        self.update(|stored| stored.while_playing = choice)
     }
 
     /// On December 25 (`today` as year, month, day), puts on the Christmas theme once that year; the player can change

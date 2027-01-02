@@ -5,9 +5,11 @@ use pengvin_probe::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::bench::Benched;
+use super::benchmark_mod::ModBenchmarked;
 use super::scene::Scened;
 use super::channel::Progress;
 use super::failure::Failure;
+use crate::setup::Step;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +71,7 @@ pub enum Event {
     },
     Bench(Benched),
     Scene(Scened),
+    ModBenchmark(ModBenchmarked),
     Ended {
         code: i32,
         outcome: Outcome,
@@ -105,12 +108,16 @@ impl Event {
 }
 
 pub enum Said {
+    /// Setup turns to this component, which can be one that the component asked for needs first.
+    Step(Step),
     /// A stage in English, with `{name}` standing for the name when there is one.
     Installing { stage: String, name: String },
     /// The running step's text as its progress moves (a download's percent and speed): shown, not logged. `stage` is
     /// English with `{name}` for `name`; `rest` follows it as it is.
     Progress { stage: String, name: String, rest: String },
     Event(Event),
+    /// The title's window has its first picture.
+    FirstFrame,
     Output(Vec<u8>),
 }
 
@@ -173,6 +180,12 @@ impl Reporter {
         matches!(self.sink, Sink::Terminal { .. })
     }
 
+    pub fn step(&self, step: Step) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::Step(step));
+        }
+    }
+
     pub fn installing(&self, stage: &str) {
         self.installing_named(stage, "");
     }
@@ -189,6 +202,12 @@ impl Reporter {
     pub fn progress(&self, stage: &str, name: &str, rest: &str) {
         if let Sink::Listener(listener) = &self.sink {
             listener(Said::Progress { stage: stage.to_owned(), name: name.to_owned(), rest: rest.to_owned() });
+        }
+    }
+
+    pub fn first_frame(&self) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::FirstFrame);
         }
     }
 
@@ -292,6 +311,9 @@ impl Reporter {
             }
             Event::Scene(scened) => {
                 let _ = writeln!(out, "{scened}");
+            }
+            Event::ModBenchmark(benchmarked) => {
+                let _ = writeln!(out, "{benchmarked}");
             }
             Event::Ended { record, xids, cause, .. } => {
                 let _ = writeln!(out, "run record: {}", record.display());

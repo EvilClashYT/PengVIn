@@ -6,10 +6,11 @@ use crate::settings::{
 };
 use pengvin_core::config::shown;
 use pengvin_core::hud::{Corner, Level};
-use pengvin_game::haptics::HapticsStrength;
+use pengvin_game::haptics::{HapticsGain, HapticsStrength, SpeakerGain};
+use pengvin_game::population::{self, Part, Population};
 use pengvin_game::pad_effects::{self, LightBarBrightness, TriggerStrength};
 use pengvin_game::resolution::Upscaler;
-use pengvin_hle::settings::{FsrSharpness, RumbleStrength};
+use pengvin_hle::settings::{ApexSharpness, DlssSharpness, FsrSharpness, RumbleStrength};
 use toml::Value;
 
 type Setter = Box<dyn FnOnce()>;
@@ -40,7 +41,7 @@ macro_rules! bindings {
 bindings! { s;
     SID_WIN_MODE, shared::FULLSCREEN, super::window_mode() == 0 =>
         draft::set_window_mode, i32::from(!s.display.fullscreen);
-    SID_ASPECT_RATIO, shared::ASPECT_RATIO, AspectRatio::ALL[super::aspect_ratio() as usize] =>
+    SID_ASPECT_RATIO, shared::ASPECT_RATIO, AspectRatio::at(super::aspect_ratio()) =>
         super::set_aspect_ratio, s.display.aspect_ratio.row();
     SID_OUT_RES, shared::OUTPUT, super::OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).confirmed =>
         super::pick_output, Some(required(s.display.output)?);
@@ -54,6 +55,8 @@ bindings! { s;
         draft::set_colour_filter, s.display.colour_filter;
     SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
         draft::set_water_filter, s.display.water_filter;
+    SID_STRONGER_WATER_REFLECTIONS, shared::STRONGER_WATER_REFLECTIONS, super::stronger_water_reflections() =>
+        draft::set_stronger_water_reflections, s.display.stronger_water_reflections;
     SID_WINDOW_GLASS, shared::WINDOW_GLASS, super::window_glass() =>
         draft::set_window_glass, s.display.window_glass;
     SID_WINDOW_GLASS_STRENGTH, shared::WINDOW_GLASS_STRENGTH, super::window_glass_strength() =>
@@ -65,9 +68,13 @@ bindings! { s;
     SID_RAY_REGENERATION, shared::RAY_REGENERATION, super::ray_regeneration() =>
         draft::set_ray_regeneration, s.display.ray_regeneration;
     SID_REGENERATION_QUALITY, shared::REGENERATION_QUALITY, shared::quality_of(super::regeneration_quality()) =>
-        draft::set_regeneration_quality, shared::quality_index(s.display.regeneration_quality);
+        draft::set_regeneration_quality, shared::quality_index(s.display.regeneration_quality.named());
     SID_FULL_REFLECTIONS, shared::FULL_REFLECTIONS, super::full_reflections() =>
         draft::set_full_reflections, s.display.full_reflections;
+    SID_FINE_HAIR, shared::FINE_HAIR, super::fine_hair() =>
+        draft::set_fine_hair, s.display.fine_hair;
+    SID_STRAND_WIDTH, shared::STRAND_WIDTH, super::strand_width() =>
+        draft::set_strand_width, step(s.display.strand_width.get(), crate::settings::StrandWidth::STEPS[2])?;
     SID_CAR_PAINT, shared::CAR_PAINT, super::car_paint() =>
         draft::set_car_paint, s.display.car_paint;
     SID_CAR_PAINT_STRENGTH, shared::CAR_PAINT_STRENGTH, super::car_paint_strength() =>
@@ -138,6 +145,12 @@ bindings! { s;
         draft::set_dlss_sr, s.display.dlss_preset;
     SID_DLSS_PRESET, shared::RECONSTRUCTION, super::dlss_selection().1 =>
         draft::set_dlss_rr, s.display.ray_reconstruction;
+    SID_DLSS_SHARPNESS, shared::DLSS_SHARPNESS, super::dlss_sharpness() =>
+        draft::set_dlss_sharpness, step(s.display.dlss_sharpness.get(), DlssSharpness::STEPS[2])?;
+    SID_APEX_RR, shared::APEX_RR, super::apex_rr() =>
+        draft::set_apex_rr, s.display.apex_ray_reconstruction;
+    SID_APEX_SHARPNESS, shared::APEX_SHARPNESS, super::apex_sharpness() =>
+        draft::set_apex_sharpness, step(s.display.apex_sharpness.get(), ApexSharpness::STEPS[2])?;
     SID_SHARPNESS, shared::FSR_SHARPNESS, super::fsr_sharpness() =>
         draft::set_fsr_sharpness, step(s.display.fsr_sharpness.get(), FsrSharpness::STEPS[2])?;
     SID_FG_BACKEND, shared::FRAME_GENERATION, FrameGeneration::at(super::frame_gen_backend()) =>
@@ -182,10 +195,18 @@ bindings! { s;
         draft::set_adaptive_triggers, s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH, shared::TRIGGER_STRENGTH, super::trigger_strength() =>
         draft::set_trigger_strength, step(s.input.trigger_strength.get(), TriggerStrength::STEPS[2])?;
+    SID_THROTTLE_NOTCH, shared::THROTTLE_NOTCH, super::throttle_notch() =>
+        draft::set_throttle_notch, s.input.throttle_notch;
     SID_RUMBLE_STRENGTH, shared::RUMBLE_STRENGTH, super::rumble_strength() =>
         draft::set_rumble_strength, step(s.input.rumble_strength.get(), RumbleStrength::STEPS[2])?;
-    SID_STEAM_HAPTICS, shared::STEAM_HAPTICS, super::steam_haptics() =>
-        draft::set_steam_haptics, s.input.steam_haptics;
+    SID_POPULATION, shared::POPULATION, super::population() =>
+        draft::set_crowds, step(s.title.population.get(), Population::STEPS[2])?;
+    SID_POPULATION_PEOPLE, shared::POPULATION_PEOPLE, population::own(Part::People) =>
+        draft::set_population_people, step(required(s.title.population_people)?.get(), Population::STEPS[2])?;
+    SID_POPULATION_TRAFFIC, shared::POPULATION_TRAFFIC, population::own(Part::Traffic) =>
+        draft::set_population_traffic, step(required(s.title.population_traffic)?.get(), Population::STEPS[2])?;
+    SID_POPULATION_PARKED, shared::POPULATION_PARKED, population::own(Part::Parked) =>
+        draft::set_population_parked, step(required(s.title.population_parked)?.get(), Population::STEPS[2])?;
     SID_HAPTICS_STRENGTH, shared::HAPTICS_STRENGTH, super::haptics_strength() =>
         draft::set_haptics_strength, step(s.input.haptics_strength.get(), HapticsStrength::STEPS[2])?;
     SID_MOUSE_SENSITIVITY, SENSITIVITY_KEYS[0], super::mouse_sensitivity() =>
@@ -193,13 +214,27 @@ bindings! { s;
     SID_AIM_SENSITIVITY, SENSITIVITY_KEYS[1], super::aim_sensitivity() =>
         draft::set_aim_sensitivity, slider(s.input.mouse_aim_sensitivity.get(), super::SENSITIVITY_STEPS)?;
     SID_LIGHT_BAR_COLOR, shared::LIGHT_BAR_COLOR, pad_effects::light_bar_color() =>
-        draft::set_light_bar_color, s.input.light_bar_color as i32;
+        draft::set_light_bar_color, s.input.light_bar_color.row();
     SID_LIGHT_BAR_LEVEL, shared::LIGHT_BAR_LEVEL, pad_effects::light_bar_level() =>
         draft::set_light_bar_level, s.input.light_bar_level as i32;
     SID_LIGHT_BAR_BRIGHTNESS, shared::LIGHT_BAR_BRIGHTNESS, super::light_bar_brightness() =>
         draft::set_light_bar_brightness, step(s.input.light_bar_brightness.get(), LightBarBrightness::STEPS[2])?;
     SID_CONTROLLER_SPEAKER, shared::CONTROLLER_SPEAKER, super::controller_speaker() =>
         draft::set_controller_speaker, s.audio.controller_speaker;
+    SID_SPEAKER_GAIN_DB, shared::SPEAKER_GAIN_DB, super::speaker_gain_db() =>
+        draft::set_speaker_gain_db, step(s.audio.speaker_gain_db.get(), SpeakerGain::STEPS[2])?;
+    SID_POLICE_RADIO, shared::POLICE_RADIO, super::police_radio() =>
+        draft::set_police_radio, s.audio.police_radio;
+    SID_POLICE_SCANNER, shared::POLICE_SCANNER, super::police_scanner() =>
+        draft::set_police_scanner, s.audio.police_scanner;
+    SID_CONTROLLER_HAPTICS, shared::CONTROLLER_HAPTICS, super::controller_haptics() =>
+        draft::set_controller_haptics, s.audio.controller_haptics;
+    SID_QUIET_HAPTICS, shared::QUIET_HAPTICS, super::quiet_haptics() =>
+        draft::set_quiet_haptics, s.audio.quiet_haptics;
+    SID_MIX_RUMBLE, shared::MIX_RUMBLE, super::mix_rumble() =>
+        draft::set_mix_rumble, s.audio.mix_rumble;
+    SID_HAPTICS_GAIN_DB, shared::HAPTICS_GAIN_DB, super::haptics_gain_db() =>
+        draft::set_haptics_gain_db, step(s.audio.haptics_gain_db.get(), HapticsGain::STEPS[2])?;
     SID_VERBOSE, shared::MENU_VERBOSE, super::verbose_logging() =>
         draft::set_verbose_logging, s.dev.menu_verbose;
     SID_VIGNETTE, shared::VIGNETTE, super::vignette() =>
@@ -210,8 +245,6 @@ bindings! { s;
         draft::set_heat_haze, s.display.heat_haze;
     SID_TREE_LOD, shared::TREE_LOD, super::tree_lod_distance() as i32 =>
         draft::set_tree_lod_distance, s.display.tree_lod_distance.get() as f32;
-    SID_SHOW_ADVANCED, shared::ADVANCED_GRAPHICS, super::advanced_graphics() =>
-        draft::set_advanced_graphics, s.display.advanced_graphics;
 }
 
 pub fn keys() -> impl Iterator<Item = (u32, &'static str)> {
@@ -271,11 +304,20 @@ fn slider(value: f32, [min, max, increment]: [f32; 3]) -> Result<f32, String> {
 }
 
 fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
-    use Upscaler::{Dlss, Fsr3, Fsr4, Off};
+    use Upscaler::{ApexNr, Dlss, Fsr3, Fsr4, Off};
 
     let display = &settings.display;
     let backend = display.upscaler;
     match sid {
+        // The title keeps the names of each ratio's resolutions, so a new one waits for the next launch.
+        SID_ASPECT_RATIO
+            if matches!(display.aspect_ratio, AspectRatio::Custom(..))
+                && [crate::settings::get(), super::inherited_settings()]
+                    .iter()
+                    .all(|known| known.display.aspect_ratio != display.aspect_ratio) =>
+        {
+            return Err("Set a new custom ratio in the launcher.".into());
+        }
         SID_UPS_ACTIVE => {
             let verdict = gpu_caps::backend_verdict(backend);
             if !verdict.supported {
@@ -284,8 +326,7 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
         }
         SID_UPS_QUAL
             if backend == Off
-                || shared::quality_index(display.upscaler_quality)
-                    > super::quality_limit(backend as i32) =>
+                || !display.upscaler_quality.runs_on(backend) =>
         {
             return Err("The selected upscaler cannot use this quality.".into());
         }
@@ -293,7 +334,7 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             use shared::NeuralIssue;
             if let Some(issue) = gpu_caps::neural_issue() {
                 let reason = match issue {
-                    NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
+                    NeuralIssue::Gpu => "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV.",
                     NeuralIssue::Model => "Install the DLSSNR-AMD model and restart.",
                 };
                 return Err(reason.into());
@@ -304,6 +345,8 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             return Err("Choose FSR to change sharpness.".into());
         }
         SID_DLSS_PRESET if backend != Dlss => return Err("Choose DLSS to change its model.".into()),
+        SID_DLSS_SHARPNESS if backend != Dlss => return Err("Choose DLSS to change its sharpness.".into()),
+        SID_APEX_SHARPNESS if backend != ApexNr => return Err("Choose Apex NR to change its sharpness.".into()),
         SID_FG_BACKEND | SID_FG_MODE => {
             let fg = display.frame_generation as i32;
             if fg != 0 && !super::supports_generation(backend as i32) {

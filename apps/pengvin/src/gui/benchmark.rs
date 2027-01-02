@@ -2,14 +2,16 @@
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
+use pengvin_game::frame_rate::{Interval, title_rate};
 use pengvin_gui::locale::en;
 use serde::Deserialize;
 
 use super::{details, said};
+use crate::run::benchmark_mod::{self, Kept};
 
 /// A shareable benchmark export in the data folder, named by its run ID.
 pub(super) struct Export {
@@ -236,11 +238,13 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
 }
 
 /// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`. Only a performance
-/// run keeps frame generation (`allow_fg`): a recorded frame is the title's own work.
-pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, allow_fg: bool, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+/// run keeps frame generation (`allow_fg`) and the Frame Rate Limit (`keep_limit`): a recorded frame is the title's own
+/// work.
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, allow_fg: bool, keep_limit: bool, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
     let mut cli = crate::benchmark::cli::from_gui(config, profile)?;
     cli.mode = mode;
     cli.allow_fg = allow_fg && mode == crate::benchmark::cli::Mode::Performance;
+    cli.keep_frame_limit = keep_limit && mode == crate::benchmark::cli::Mode::Performance;
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -252,8 +256,8 @@ pub(super) fn when(modified: SystemTime) -> String {
 /// The newest finished run, and the best average at its output and upscaler, as (fps, low, when, setup) and
 /// (fps, when).
 pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
-    let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
-    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated;
+    let latest = rows.iter().find(|row| !row.instrumented && !row.stopped && row.fps.is_some())?;
+    let same = |row: &&Row| !row.instrumented && !row.stopped && row.route == latest.route && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated && row.limit == latest.limit;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
     let preset = latest.setup();
     let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -272,6 +276,8 @@ pub(super) struct Row {
     /// Whether frame generation ran. Part of the setup: the real frames are slower, so such a run is never the best
     /// of the runs without it.
     pub generated: bool,
+    /// The Frame Rate Limit a launcher run kept on. Part of the setup: the average can't go above it.
+    pub limit: Option<Interval>,
     /// The average with the generated frames counted, for a run that kept frame generation on.
     pub shown: Option<f64>,
     pub delta: Option<f64>,
@@ -279,14 +285,34 @@ pub(super) struct Row {
     pub problem: String,
     pub instrumented: bool,
     pub replay: bool,
+    /// What a mod's benchmark ran; empty for PengVIn's own, which has one route.
+    pub route: String,
+    /// The page a mod wrote for the run.
+    pub report: Option<PathBuf>,
+    /// The route stopped before its end: its figures cover only part of it, so it is compared with nothing.
+    pub stopped: bool,
 }
 
 impl Row {
-    /// The upscaler and whether frame generation ran, in the window's language.
-    pub fn setup(&self) -> String {
-        let generated = if self.generated { said(en("Frame gen"), &[]) } else { String::new() };
-        [details::upscaler(&self.preset), generated].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+    /// The upscaler and what the run kept on, in the window's language.
+    fn setup(&self) -> String {
+        joined([details::upscaler(&self.preset), self.kept()])
     }
+
+    /// The Frame Rate Limit and frame generation, when the run kept them on.
+    pub fn kept(&self) -> String {
+        let limit = match self.limit {
+            Some(Interval::Ms(ms)) => said(en("{fps} FPS limit"), &[("fps", &title_rate(ms).to_string())]),
+            Some(Interval::Title) => said(en("Frame Rate Limit"), &[]),
+            None => String::new(),
+        };
+        let generated = if self.generated { said(en("Frame gen"), &[]) } else { String::new() };
+        joined([limit, generated])
+    }
+}
+
+fn joined<const N: usize>(parts: [String; N]) -> String {
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 #[derive(Deserialize)]
@@ -302,6 +328,14 @@ struct Evidence {
     route_hash: Option<String>,
     provenance: Display,
     launch_snapshot: Option<Snapshot>,
+    #[serde(default)]
+    events: Vec<Named>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    event: String,
 }
 
 #[derive(Deserialize)]
@@ -316,6 +350,11 @@ struct Setting {
 }
 
 impl Snapshot {
+    /// The Frame Rate Limit, when the run kept it on.
+    fn limit(&self) -> Option<Interval> {
+        details::kept_limit(&self.settings.get("dev.benchmark_frame_limit")?.value, &self.settings.get("display.frame_interval")?.value)
+    }
+
     fn graphics(self) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
         let menu = self.menu?;
         // The public snapshot records presence, never the settings XML or a local path.
@@ -383,9 +422,14 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
         let header = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
         if let Some(header) = header.filter(|h| h.evidence.run_id == row.id) {
             row.replay = crate::frame_work::folder(&row.id).is_dir();
+            row.stopped = header.evidence.events.iter().any(|event| event.event == "route_aborted");
+            if row.stopped {
+                row.problem = en("Stopped early").into();
+            }
             row.instrumented = row.replay || header.evidence.launch_snapshot.as_ref()
                 .and_then(|snapshot| snapshot.settings.get("dev.frame_work"))
                 .is_some_and(|setting| setting.value == "set");
+            row.limit = header.evidence.launch_snapshot.as_ref().and_then(Snapshot::limit);
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
             if let Some(upscaler) = &p.upscaler { row.preset = upscaler.clone(); }
@@ -399,7 +443,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.fps = measured.mean_fps.filter(|fps| *fps > 0.0);
                 row.low = measured.low_1_percent_fps;
             }
-            if !row.instrumented && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
+            if !row.instrumented && !row.stopped && p.cpu.is_some() && p.title_build_id.is_some() && p.gpu.is_some() && p.output_extent_px.is_some() && p.render_extent_px.is_some()
                 && p.upscaler.is_some() && p.frame_generation.is_some()
                 && let (Some(route), Some(fps)) = (header.evidence.route_hash, row.fps)
                 && let Some(graphics) = header.evidence.launch_snapshot.and_then(Snapshot::graphics)
@@ -412,6 +456,63 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
             row.problem = en("Unreadable report").into();
         }
         rows.push(row);
+    }
+    rows.reverse();
+    rows
+}
+
+/// The runs of the mod `id`'s benchmark, newest first. `data` is the mod's own folder: a run whose page
+/// is gone from there was deleted by the player.
+pub(super) fn mod_history(id: &str, data: &Path) -> Vec<Row> {
+    let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(benchmark_mod::folder(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    files.sort();
+    let mut previous = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    for (modified, file) in files {
+        let Some(kept) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok()) else {
+            rows.push(Row { when: when(modified), problem: en("Unreadable report").into(), ..Row::default() });
+            continue;
+        };
+        let settings = kept.settings.to_string();
+        let (output, preset, generated) = kept.display.map_or_else(Default::default, |display| {
+            let [w, h] = display.output;
+            (format!("{w} × {h}"), display.upscaler, display.frame_generation)
+        });
+        for score in kept.results {
+            let report = score.report.filter(|page| Path::new(page).components().all(|part| matches!(part, Component::Normal(_))));
+            let report = report.map(|page| data.join(page));
+            if report.as_ref().is_some_and(|page| !page.is_file()) {
+                continue;
+            }
+            let mut row = Row {
+                name: score.name.clone(),
+                route: score.name,
+                when: when(modified),
+                output: output.clone(),
+                preset: preset.clone(),
+                generated,
+                fps: score.average_fps,
+                low: score.low_1_percent_fps,
+                report,
+                stopped: !score.valid,
+                problem: if score.valid { String::new() } else { en("Not valid").into() },
+                ..Row::default()
+            };
+            if score.valid
+                && let Some(fps) = row.fps
+                && let Some((base, when)) = previous.insert((row.route.clone(), settings.clone()), (fps, row.when.clone()))
+            {
+                row.delta = Some((fps / base - 1.0) * 100.0);
+                row.baseline = format!("{when}: {base:.1} FPS");
+            }
+            rows.push(row);
+        }
     }
     rows.reverse();
     rows

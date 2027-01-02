@@ -20,17 +20,18 @@ pub fn collect_signal() -> c_int {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Order {
-    Far = 0,
-    Guarded = 1,
-    Dirty = 2,
-    Instructions = 3,
-    Watches = 4,
-    ModGuard = 5,
-    Title = 6,
-    Crash = 7,
+    Moving = 0,
+    Far = 1,
+    Guarded = 2,
+    Dirty = 3,
+    Instructions = 4,
+    Watches = 5,
+    ModGuard = 6,
+    Title = 7,
+    Crash = 8,
 }
 
-const PLACES: usize = 8;
+const PLACES: usize = 9;
 
 /// Runs in a synchronous signal handler: must be async-signal-safe, lock-free, and allocation-free.
 pub type Consumer = unsafe fn(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool;
@@ -126,6 +127,7 @@ thread_local! {
 }
 
 const PLACE_NAMES: [&str; PLACES] = [
+    "Moving",
     "Far",
     "Guarded",
     "Dirty",
@@ -148,6 +150,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         let (info, uc_ref) = (&*info, &mut *(uc as *mut ucontext_t));
         let running = RUNNING.with(Cell::get);
         if running != 0 {
+            if running != Order::Moving as usize + 1 && offer_at(Order::Moving as usize, sig, info, uc_ref) {
+                *libc::__errno_location() = errno;
+                return;
+            }
             if running != Order::Far as usize + 1 && offer_at(Order::Far as usize, sig, info, uc_ref) {
                 *libc::__errno_location() = errno;
                 return;

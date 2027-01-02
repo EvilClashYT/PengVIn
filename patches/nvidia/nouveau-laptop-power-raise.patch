@@ -1,0 +1,1587 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+index 2547606..c758bc7 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+@@ -6,6 +6,7 @@
+ #include <core/firmware.h>
+ 
+ #include <linux/debugfs.h>
++#include <linux/notifier.h>
+ 
+ #define GSP_PAGE_SHIFT 12
+ #define GSP_PAGE_SIZE  BIT(GSP_PAGE_SHIFT)
+@@ -27,7 +28,8 @@ struct nvkm_gsp_power_card {
+ 	u32 rated_mw;
+ 	u32 most_mw;
+ 	u32 bound_mw;	/* the most that a laptop may ask for, as the card gives it */
+-	u32 ctgp_mw;	/* the same, or the rated power if the card names nothing usable */
++	u32 ctgp_mw;	/* the same, or most_mw if the card names none */
++	u32 top_mw;	/* the most with Dynamic Boost on top of that */
+ 	u32 asked_mw;
+ 	u32 enforced_mw;
+ 	bool mains;
+@@ -38,7 +40,10 @@ struct nvkm_gsp_power_card {
+ struct nvkm_gsp_power_table {
+ 	u8 version;
+ 	s32 offset_mw;
+-	s32 boost_mw;	/* of Dynamic Boost, which nothing here uses */
++	/* Dynamic Boost: how far the card may go from there, and the watts for processor and card together. */
++	s32 boost_mw;
++	s32 least_mw;
++	s32 total_mw;	/* from the card's rated power plus offset_mw, too */
+ };
+ 
+ struct nvkm_gsp_power_state {
+@@ -255,6 +260,58 @@ struct nvkm_gsp {
+ 		bool known;	/* the firmware is one whose power commands were checked */
+ 		bool mobile;	/* the card is one for laptops */
+ 		u8 policy;	/* the one that the card has answered for, if any */
++		struct mutex mutex;
++		struct delayed_work work;
++		struct delayed_work meter;
++		struct notifier_block supply;
++		struct nvkm_gsp_power_card card;
++		u32 initial_mw;
++		bool ready;
++		bool supported;
++		bool listening;
++		bool on;
++		bool touched;	/* the card was told something, so it has to hear of every change */
++		bool synced;
++		bool stale;	/* the laptop's table may have changed */
++		bool event;	/* the charger or the battery may have */
++		bool unread;	/* the laptop's table could not be read last time */
++		bool verified;	/* the card has shown that it took what it was told last */
++		bool weak;	/* the charger could not keep up */
++		u32 drops;	/* how often it went while the card was above its rated power */
++		int mains;
++		int battery;
++		u32 retries;	/* what the card did not do, in a row */
++		u32 refused;	/* raises that the card refused */
++		u32 excess;	/* how often it held more than it was told, although it had taken that */
++		bool low;	/* only telling it of the battery keeps it down */
++		u32 late;	/* answers that did not come in time, in a row */
++		u32 doubt;	/* how many more times the card has to show the same after that */
++		unsigned long next;	/* the next try after that */
++		unsigned long sent;
++		unsigned long checked;
++		unsigned long seen;	/* the last look at charger and battery */
++		unsigned long drained;	/* how much longer the battery drained than not, with the charger in */
++		unsigned long until;	/* the raise ends by itself then */
++		u32 limit_mw;	/* what the card was told last */
++		bool told_mains;
++		struct nvkm_gsp_power_table table;
++		u32 most_mw;	/* the most right now, with what the processor leaves */
++		const void *asker;	/* the open file that asked for the raise, only ever compared */
++		int ended;	/* why the driver ended the raise, until that file turns it off or is closed */
++		bool heard;	/* it was told so */
++		u32 drawn_mw;
++		s32 temp_mc;
++		unsigned long read;	/* the last time that these two were new */
++		u32 laptop_mw;	/* the most that the laptop has for the card */
++		u32 over;	/* new readings clearly above that, in a row */
++		unsigned long within;	/* the last one that was not */
++		bool blind;	/* they have not been for a while */
++		bool hot;
++		u32 cpu_mw;	/* what the processor uses, 0 if that is not known */
++		u32 cpu_count;
++		u64 cpu_time;
++		s32 share_mw;	/* what the card has of Dynamic Boost */
++		bool aggressive;	/* the card has all of it, whatever the processor uses */
+ 	} power;
+ 
+ 	/* Internal GSP-RM control handles. */
+@@ -571,6 +628,9 @@ bool nvkm_gsp_perf_present(struct nvkm_gsp *gsp);
+ int nvkm_gsp_perf_read(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample);
+ int nvkm_gsp_perf_boost(struct nvkm_gsp *gsp);
+ int nvkm_gsp_power_get(struct nvkm_gsp *gsp, struct nvkm_gsp_power_state *state);
++int nvkm_gsp_power_raise(struct nvkm_gsp *gsp, const void *asker, bool on, bool aggressive, u32 *limit_mw);
++void nvkm_gsp_power_leave(struct nvkm_gsp *gsp, const void *asker);
++u32 nvkm_gsp_power_raised(struct nvkm_gsp *gsp);
+ int nvkm_gsp_intr_stall(struct nvkm_gsp *, enum nvkm_subdev_type, int);
+ int nvkm_gsp_intr_nonstall(struct nvkm_gsp *, enum nvkm_subdev_type, int);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index f96968d..36633d7 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1309,6 +1309,7 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
+ 		return;
+ 
+ 	pm_runtime_get_sync(dev->dev);
++	nouveau_card_power_leave(cli);
+ 
+ 	mutex_lock(&cli->mutex);
+ 	if (cli->abi16)
+@@ -1343,6 +1344,7 @@ nouveau_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_PREP, nouveau_gem_ioctl_cpu_prep, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_FINI, nouveau_gem_ioctl_cpu_fini, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PLACE, nouveau_gem_ioctl_place, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(NOUVEAU_CARD_POWER, nouveau_card_power_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_INFO, nouveau_gem_ioctl_info, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_INIT, nouveau_uvmm_ioctl_vm_init, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_BIND, nouveau_uvmm_ioctl_vm_bind, DRM_RENDER_ALLOW),
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 6d5783f..5cf91fa 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -345,15 +345,42 @@ gpu_power_limit_mw_show(struct device *d, struct device_attribute *a, char *buf)
+ }
+ static DEVICE_ATTR_ADMIN_RO(gpu_power_limit_mw);
+ 
++/* What a laptop's card was told while its power limit is raised, or 0. DRM_NOUVEAU_CARD_POWER raises it. */
++static ssize_t
++gpu_power_raised_mw_show(struct device *d, struct device_attribute *a, char *buf)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(d);
++
++	return sysfs_emit(buf, "%u\n", nvkm_gsp_power_raised(nvxx_device(drm)->gsp));
++}
++static DEVICE_ATTR_RO(gpu_power_raised_mw);
++
+ static struct attribute *nouveau_device_perf_attrs[] = {
+ 	&sensor_dev_attr_gpu_busy_percent.dev_attr.attr,
+ 	&sensor_dev_attr_gpu_throttle_reasons.dev_attr.attr,
+ 	&sensor_dev_attr_gpu_pstate.dev_attr.attr,
+ 	&dev_attr_gpu_power_limit_mw.attr,
++	&dev_attr_gpu_power_raised_mw.attr,
+ 	NULL
+ };
++
++/* Only a laptop's own card can be raised. */
++static umode_t
++nouveau_device_perf_visible(struct kobject *kobj, struct attribute *attr, int index)
++{
++	struct device *d = kobj_to_dev(kobj);
++	struct nouveau_drm *drm = dev_get_drvdata(d);
++	const struct nvkm_gsp *gsp = nvxx_device(drm)->gsp;
++
++	if (attr == &dev_attr_gpu_power_raised_mw.attr &&
++	    (!gsp->power.known || !gsp->power.mobile || dev_is_removable(d)))
++		return 0;
++	return attr->mode;
++}
++
+ static const struct attribute_group nouveau_device_perf_group = {
+ 	.attrs = nouveau_device_perf_attrs,
++	.is_visible = nouveau_device_perf_visible,
+ };
+ 
+ #define N_ATTR_GROUPS   4
+@@ -879,3 +906,32 @@ nouveau_hwmon_fini(struct drm_device *dev)
+ 	kfree(hwmon);
+ #endif
+ }
++
++int
++nouveau_card_power_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
++{
++	struct drm_nouveau_card_power *req = data;
++	struct nvkm_gsp *gsp;
++	int ret = -ENODEV, idx;
++
++	if (req->mode > NOUVEAU_CARD_POWER_AGGRESSIVE)
++		return -EINVAL;
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
++	gsp = nvxx_device(nouveau_drm(dev))->gsp;
++	req->limit_mw = 0;
++	if (gsp)
++		ret = nvkm_gsp_power_raise(gsp, nouveau_cli(file_priv), req->mode != NOUVEAU_CARD_POWER_USUAL,
++					   req->mode == NOUVEAU_CARD_POWER_AGGRESSIVE, &req->limit_mw);
++	drm_dev_exit(idx);
++	return ret;
++}
++
++void
++nouveau_card_power_leave(struct nouveau_cli *cli)
++{
++	struct nvkm_gsp *gsp = nvxx_device(cli->drm)->gsp;
++
++	if (gsp)
++		nvkm_gsp_power_leave(gsp, cli);
++}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.h b/drivers/gpu/drm/nouveau/nouveau_hwmon.h
+index 6c63b8d..1a6f130 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.h
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.h
+@@ -40,5 +40,7 @@ nouveau_hwmon(struct drm_device *dev)
+ /* nouveau_hwmon.c */
+ int  nouveau_hwmon_init(struct drm_device *dev);
+ void nouveau_hwmon_fini(struct drm_device *dev);
++int  nouveau_card_power_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv);
++void nouveau_card_power_leave(struct nouveau_cli *cli);
+ 
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
+index 9c459c6..5dd1fb8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
+@@ -180,25 +180,34 @@ static int
+ nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+ {
+ 	struct nvkm_gsp *gsp = nvkm_gsp(subdev);
++	int ret;
+ 
+ 	if (!gsp->func->fini || !gsp->running)
+ 		return 0;
+ 
++	nvkm_gsp_power_fini(gsp, suspend);
+ 	nvkm_gsp_perf_fini(gsp, suspend);
+ 
+-	return gsp->func->fini(gsp, suspend);
++	ret = gsp->func->fini(gsp, suspend);
++	if (ret)
++		nvkm_gsp_power_init(gsp);
++	return ret;
+ }
+ 
+ static int
+ nvkm_gsp_init(struct nvkm_subdev *subdev)
+ {
+ 	struct nvkm_gsp *gsp = nvkm_gsp(subdev);
++	int ret;
+ 
+ 	if (!gsp->func->init)
+ 		return 0;
+ 
+ 	gsp->perf.off = false;
+-	return gsp->func->init(gsp);
++	ret = gsp->func->init(gsp);
++	if (!ret)
++		nvkm_gsp_power_init(gsp);
++	return ret;
+ }
+ 
+ static int
+@@ -232,6 +241,8 @@ nvkm_gsp_dtor(struct nvkm_subdev *subdev)
+ {
+ 	struct nvkm_gsp *gsp = nvkm_gsp(subdev);
+ 
++	nvkm_gsp_power_dtor(gsp);
++
+ 	if (gsp->func && gsp->func->dtor)
+ 		gsp->func->dtor(gsp);
+ 
+@@ -272,6 +283,7 @@ nvkm_gsp_new_(const struct nvkm_gsp_fwif *fwif, struct nvkm_device *device,
+ 	mutex_init(&gsp->perf.mutex);
+ 	INIT_DELAYED_WORK(&gsp->perf.idle, nvkm_gsp_perf_idle);
+ 	INIT_WORK(&gsp->perf.boost, nvkm_gsp_perf_boost_work);
++	nvkm_gsp_power_ctor(gsp);
+ 
+ 	fwif = nvkm_firmware_load(&gsp->subdev, fwif, "Gsp", gsp);
+ 	if (IS_ERR(fwif)) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/power.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/power.c
+index 82163e4..5fe5677 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/power.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/power.c
+@@ -2,29 +2,88 @@
+ /*
+  * Power limits of laptops. The laptop's firmware says how far from its rated power the card may go, and changes that
+  * with the fan profile and the charger. The card itself starts as if it ran on battery, and stays at its rated power
+- * until a driver tells it about the charger and asks for more. This only reads both sides and changes neither.
++ * until the driver tells it about the charger and asks for more. That only happens while a program asks for it.
++ * Dynamic Boost, the last watts above that, are for the card as long as the processor leaves them.
+  */
+ #include "priv.h"
+ 
+ #include <linux/acpi.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
+ #include <linux/power_supply.h>
+ #include <linux/unaligned.h>
+ 
++#ifdef CONFIG_X86
++#include <asm/msr.h>
++#include <asm/processor.h>
++#include <asm/topology.h>
++#endif
++
++#define NVKM_GSP_POWER_RETRIES 10U
++#define NVKM_GSP_POWER_FAILURES 3U
++#define NVKM_GSP_POWER_DOUBT 2U
++#define NVKM_GSP_POWER_LATE 4U
++#define NVKM_GSP_POWER_CHECK (15 * HZ)
++#define NVKM_GSP_POWER_DRAIN (30UL * HZ)
++#define NVKM_GSP_POWER_SEEN (2UL * HZ)
++#define NVKM_GSP_POWER_DROPS 3U
++#define NVKM_GSP_POWER_SLACK_MW 1000
++
++/* The processor's power is read over at least half a second. What cannot be true counts as not known. */
++#define NVKM_GSP_POWER_CPU_LEAST_NS (500 * NSEC_PER_MSEC)
++#define NVKM_GSP_POWER_CPU_MOST_NS (5 * NSEC_PER_SEC)
++#define NVKM_GSP_POWER_CPU_LEAST_MW 1000
++#define NVKM_GSP_POWER_CPU_MOST_MW 400000
++/* The card's share of Dynamic Boost falls at once and grows step by step. Smaller changes are not worth a command. */
++#define NVKM_GSP_POWER_SHARE_STEP_MW 5000
++#define NVKM_GSP_POWER_SHARE_MORE_MW 2000
++#define NVKM_GSP_POWER_SHARE_LESS_MW 1000
++
++/*
++ * A raise ends at the first reading above 175 W, the most that any laptop card is made for. It also ends where the card
++ * stays above what its own laptop has for it: by a tenth or 10 W, for a second and three new readings. A card goes
++ * somewhat beyond its limit for moments, so it is never told 175 W either.
++ */
++#define NVKM_GSP_POWER_STOP_MW 175000U
++#define NVKM_GSP_POWER_MOST_MW 160000U
++#define NVKM_GSP_POWER_OVER_MW 10000U
++#define NVKM_GSP_POWER_OVER_READINGS 3U
++/* The card and what it says about its power take a moment to follow a laptop that has less for it than before. */
++#define NVKM_GSP_POWER_OVER_LATE (2UL * HZ)
++#define NVKM_GSP_POWER_METER (HZ / 10)
++#define NVKM_GSP_POWER_BLIND (5UL * HZ)
++#define NVKM_GSP_POWER_HOT_MC 83000
++#define NVKM_GSP_POWER_COOL_MC 75000
++/* Whoever asked for the raise has to ask again within that time, or it ends. */
++#define NVKM_GSP_POWER_LEASE (30UL * HZ)
++
+ struct nvkm_gsp_power_supplies {
+ 	int mains;
+ 	int battery;
+ };
+ 
++/* The charger, the battery or the laptop's power table may have changed. */
++static void
++nvkm_gsp_power_event(struct nvkm_gsp *gsp)
++{
++	if (READ_ONCE(gsp->power.on) || READ_ONCE(gsp->power.touched)) {
++		WRITE_ONCE(gsp->power.event, true);
++		mod_delayed_work(system_percpu_wq, &gsp->power.work, 0);
++	}
++}
++
+ #ifdef CONFIG_ACPI
+ #define NPCF_PATH "\\_SB.NPCF"
+ #define NPCF_REVISION 0x0200
+ #define NPCF_STATIC 1
+ #define NPCF_DYNAMIC 2
++#define NPCF_CHANGED 0xc0
+ #define NPCF_UNIT_MW 125
+ #define NPCF_HEADER 5
+ #define NPCF_COMMON 16
+ #define NPCF_ENTRY 28
+ #define NPCF_ENTRIES 8
++#define NPCF_NO_BOOST BIT(8)
+ 
+ static const guid_t npcf_guid =
+ 	GUID_INIT(0x36b49710, 0x2483, 0x11e7, 0x95, 0x98, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66);
+@@ -48,7 +107,7 @@ nvkm_gsp_power_npcf_version(acpi_handle handle)
+ 	u8 in[255] = {}, sum = 0;
+ 	union acpi_object *obj;
+ 	const u8 *data;
+-	int ret = -EINVAL;
++	int ret = -ENODATA;
+ 
+ 	obj = nvkm_gsp_power_npcf(handle, NPCF_STATIC, in, sizeof(in));
+ 	if (!obj)
+@@ -93,18 +152,74 @@ nvkm_gsp_power_table(struct nvkm_gsp_power_table *table)
+ 	data = obj->buffer.pointer;
+ 	if (obj->buffer.length < NPCF_HEADER + NPCF_COMMON || memcmp(data, in, 4) || !data[4] ||
+ 	    obj->buffer.length < NPCF_HEADER + NPCF_COMMON + data[4] * NPCF_ENTRY) {
+-		ret = -EINVAL;
++		ret = -ENODATA;
+ 	} else {
++		const u8 controllers = data[4];
++
+ 		table->version = data[0];
+ 		table->offset_mw = (s16)get_unaligned_le16(data + NPCF_HEADER) * NPCF_UNIT_MW;
+ 		data += NPCF_HEADER + NPCF_COMMON;
++		table->total_mw = (s16)get_unaligned_le16(data + 4) * NPCF_UNIT_MW;
+ 		table->boost_mw = (s16)get_unaligned_le16(data + 8) * NPCF_UNIT_MW;
++		table->least_mw = (s16)get_unaligned_le16(data + 12) * NPCF_UNIT_MW;
++		if (controllers != 1 || get_unaligned_le32(data) & NPCF_NO_BOOST)
++			table->total_mw = table->boost_mw = table->least_mw = 0;
+ 		ret = 0;
+ 	}
+ 	ACPI_FREE(obj);
+ 	return ret;
+ }
+ 
++static void
++nvkm_gsp_power_notify(acpi_handle handle, u32 event, void *data)
++{
++	struct nvkm_gsp *gsp = data;
++
++	if (event == NPCF_CHANGED) {
++		WRITE_ONCE(gsp->power.stale, true);
++		nvkm_gsp_power_event(gsp);
++	}
++}
++
++/* Also tells of a charger that the kernel only finds after this driver has started. */
++static int
++nvkm_gsp_power_supply(struct notifier_block *nb, unsigned long event, void *data)
++{
++	nvkm_gsp_power_event(container_of(nb, struct nvkm_gsp, power.supply));
++	return NOTIFY_OK;
++}
++
++static int
++nvkm_gsp_power_listen(struct nvkm_gsp *gsp)
++{
++	acpi_handle handle;
++
++	if (gsp->power.listening)
++		return 0;
++	if (ACPI_FAILURE(acpi_get_handle(NULL, NPCF_PATH, &handle)) ||
++	    ACPI_FAILURE(acpi_install_notify_handler(handle, ACPI_DEVICE_NOTIFY, nvkm_gsp_power_notify, gsp)))
++		return -ENODEV;
++
++	gsp->power.supply.notifier_call = nvkm_gsp_power_supply;
++	power_supply_reg_notifier(&gsp->power.supply);
++	gsp->power.listening = true;
++	return 0;
++}
++
++static void
++nvkm_gsp_power_unlisten(struct nvkm_gsp *gsp)
++{
++	acpi_handle handle;
++
++	if (!gsp->power.listening)
++		return;
++
++	power_supply_unreg_notifier(&gsp->power.supply);
++	if (ACPI_SUCCESS(acpi_get_handle(NULL, NPCF_PATH, &handle)))
++		acpi_remove_notify_handler(handle, ACPI_DEVICE_NOTIFY, nvkm_gsp_power_notify);
++	gsp->power.listening = false;
++}
++
+ static int
+ nvkm_gsp_power_supply_look(struct power_supply *psy, void *data)
+ {
+@@ -135,6 +250,8 @@ nvkm_gsp_power_look(struct nvkm_gsp_power_supplies *found)
+ }
+ #else
+ static int nvkm_gsp_power_table(struct nvkm_gsp_power_table *table) { return -ENODEV; }
++static int nvkm_gsp_power_listen(struct nvkm_gsp *gsp) { return -ENODEV; }
++static void nvkm_gsp_power_unlisten(struct nvkm_gsp *gsp) {}
+ 
+ static void
+ nvkm_gsp_power_look(struct nvkm_gsp_power_supplies *found)
+@@ -143,13 +260,610 @@ nvkm_gsp_power_look(struct nvkm_gsp_power_supplies *found)
+ }
+ #endif
+ 
+-/* The most that the laptop lets the card hold. Going above the rated power takes a charger. */
++/*
++ * The rated power and what the laptop adds to it. The card's bound is for these two alone: NVIDIA's driver adds Dynamic
++ * Boost on top of it, so 55 + 45 + 15 W on an RTX 5060 Laptop bound to 100 W, and 60 + 90 + 25 W on an RTX 4080 Laptop
++ * bound to 150 W.
++ */
++static s32
++nvkm_gsp_power_base(const struct nvkm_gsp_power_card *card, s32 offset_mw)
++{
++	return min((s32)card->rated_mw + offset_mw, (s32)card->ctgp_mw);
++}
++
++/*
++ * The most that the laptop lets the card hold, with @share_mw of Dynamic Boost. That never takes the card below its rated
++ * power, and going above it takes a charger.
++ */
+ static u32
+-nvkm_gsp_power_allowed(const struct nvkm_gsp_power_card *card, s32 offset_mw, bool mains)
++nvkm_gsp_power_allowed(const struct nvkm_gsp_power_card *card, s32 offset_mw, s32 share_mw, bool mains)
++{
++	const s32 base_mw = nvkm_gsp_power_base(card, offset_mw), rated_mw = card->rated_mw;
++	const s32 top_mw = min(card->top_mw, max(NVKM_GSP_POWER_MOST_MW, card->rated_mw));
++	const s32 limit_mw = clamp(max(base_mw + share_mw, min(base_mw, rated_mw)), (s32)card->min_mw, top_mw);
++
++	return mains ? limit_mw : min(limit_mw, rated_mw);
++}
++
++/* The processor's own count of the energy it has used, in joules divided by a power of two. Laptops have one processor. */
++static int
++nvkm_gsp_power_cpu_count(u32 *count, u32 *shift)
++{
++#ifdef CONFIG_X86
++	const int cpu = raw_smp_processor_id();
++	u32 unit_msr, count_msr;
++	u64 unit, energy;
++	int ret;
++
++	if (topology_max_packages() != 1)
++		return -ENODEV;
++
++	switch (boot_cpu_data.x86_vendor) {
++	case X86_VENDOR_INTEL:
++		unit_msr = MSR_RAPL_POWER_UNIT;
++		count_msr = MSR_PKG_ENERGY_STATUS;
++		break;
++	case X86_VENDOR_AMD:
++		unit_msr = MSR_AMD_RAPL_POWER_UNIT;
++		count_msr = MSR_AMD_PKG_ENERGY_STATUS;
++		break;
++	default:
++		return -ENODEV;
++	}
++
++	ret = rdmsrq_safe_on_cpu(cpu, unit_msr, &unit);
++	if (!ret)
++		ret = rdmsrq_safe_on_cpu(cpu, count_msr, &energy);
++	if (ret)
++		return ret;
++
++	*count = lower_32_bits(energy);
++	*shift = (unit >> 8) & 0x1f;
++	/* Every processor with one of these cards counts in 1/16384 or 1/65536 J. Others may mean something else by it. */
++	return *shift >= 13 && *shift <= 17 ? 0 : -EINVAL;
++#else
++	return -ENODEV;
++#endif
++}
++
++/* The next share starts from nothing. The processor's count means nothing after a sleep. */
++static void
++nvkm_gsp_power_forget(struct nvkm_gsp_power *power)
++{
++	power->share_mw = 0;
++	power->cpu_mw = 0;
++	power->cpu_time = 0;
++}
++
++/* What the processor used since the last look, or 0 if that is not known. Returns false if it is too early for another. */
++static bool
++nvkm_gsp_power_cpu(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const u64 now = ktime_get_ns(), time = now - power->cpu_time;
++	u32 count, shift;
++	u64 used_mw;
++
++	if (power->cpu_time && time < NVKM_GSP_POWER_CPU_LEAST_NS)
++		return false;
++	if (nvkm_gsp_power_cpu_count(&count, &shift)) {
++		power->cpu_mw = 0;
++		power->cpu_time = 0;
++		return true;
++	}
++
++	used_mw = div64_u64((((u64)(count - power->cpu_count) * USEC_PER_SEC) >> shift) * NSEC_PER_USEC,
++			    div_u64(time, NSEC_PER_USEC) ?: 1);
++	if (!power->cpu_time || time > NVKM_GSP_POWER_CPU_MOST_NS || used_mw < NVKM_GSP_POWER_CPU_LEAST_MW ||
++	    used_mw > NVKM_GSP_POWER_CPU_MOST_MW)
++		used_mw = 0;
++	power->cpu_mw = used_mw;
++	power->cpu_count = count;
++	power->cpu_time = now;
++	return true;
++}
++
++/*
++ * How far the processor may push the card down. That is up to the laptop, but it never goes below the card's rated power:
++ * a card that is left alone holds that, too, so asking for more must not end up with less.
++ */
++static s32
++nvkm_gsp_power_least(const struct nvkm_gsp_power_table *table)
++{
++	return clamp(table->least_mw, -max(table->offset_mw, 0), 0);
++}
++
++/* Whether the card may go above its rated power at all right now. */
++static bool
++nvkm_gsp_power_free(const struct nvkm_gsp_power *power)
++{
++	return power->mains > 0 && !power->weak && !power->hot && !power->blind;
++}
++
++/* Whether the laptop wants the watts shared between processor and card. One that asks for less than rated power does not. */
++static bool
++nvkm_gsp_power_shares(const struct nvkm_gsp_power *power)
++{
++	return nvkm_gsp_power_free(power) && power->table.offset_mw >= 0 &&
++	       (power->table.boost_mw > 0 || nvkm_gsp_power_least(&power->table) < 0);
++}
++
++/*
++ * Dynamic Boost: the card gets what the processor leaves of the watts that the laptop has for both. The laptop counts
++ * them from the card's rated power plus the offset, so 60 + 0 + 45 W on an RTX 4080 Laptop, where both use 105 W on
++ * NVIDIA's driver, and 55 + 60 + 85 W on an RTX 4070 Laptop, where they use up to 200 W. The least of the share is all
++ * that the card gets where the processor's power is not known. An aggressive raise gives the card all of it at any time:
++ * no more than the laptop has for the card, but more than it has for both once the processor is busy.
++ */
++static void
++nvkm_gsp_power_share(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const struct nvkm_gsp_power_table *table = &power->table;
++	const s32 most_mw = max(table->boost_mw, 0), least_mw = nvkm_gsp_power_least(table);
++	s32 share_mw = least_mw, grown_mw;
++	bool counted;
++
++	if (!nvkm_gsp_power_shares(power)) {
++		nvkm_gsp_power_forget(power);
++		return;
++	}
++	if (power->aggressive) {
++		power->share_mw = most_mw;
++		return;
++	}
++
++	counted = nvkm_gsp_power_cpu(gsp);
++	if (power->cpu_mw)
++		share_mw = clamp(table->total_mw - (s32)power->cpu_mw, least_mw, most_mw);
++	power->share_mw = clamp(power->share_mw, least_mw, most_mw);
++	grown_mw = share_mw - power->share_mw;
++	/* It takes one step for each count, and none before the card has shown that it holds what it was told last. */
++	if (grown_mw > 0 && (!counted || (power->touched && !power->verified)))
++		return;
++	if (grown_mw > -NVKM_GSP_POWER_SHARE_LESS_MW && grown_mw < NVKM_GSP_POWER_SHARE_MORE_MW &&
++	    share_mw > least_mw && share_mw < most_mw)
++		return;
++	power->share_mw += min(grown_mw, NVKM_GSP_POWER_SHARE_STEP_MW);
++}
++
++/* The most that the card may hold right now. */
++static void
++nvkm_gsp_power_most(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const s32 offset_mw = power->table.offset_mw;
++
++	nvkm_gsp_power_share(gsp);
++	if (nvkm_gsp_power_free(power))
++		power->most_mw = nvkm_gsp_power_allowed(&power->card, offset_mw, power->share_mw, true);
++	else
++		power->most_mw = min(nvkm_gsp_power_allowed(&power->card, offset_mw, 0, false), power->initial_mw);
++}
++
++/*
++ * Looks at the charger and the battery, and returns whether the charger was plugged in or out. One that cannot keep up
++ * is no leave to go above the rated power: where the battery drains with the charger in, for half a minute longer than
++ * it does not, the card goes back to its rated power until the charger was out once, or the next raise. Only the time
++ * above the rated power counts. A charger that went three times while the card was above its rated power may have
++ * switched itself off because of that, so it is no leave either until the next raise.
++ */
++static bool
++nvkm_gsp_power_charger(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const unsigned long passed = min(jiffies - power->seen, NVKM_GSP_POWER_SEEN);
++	struct nvkm_gsp_power_supplies found;
++	bool moved;
++
++	nvkm_gsp_power_look(&found);
++	moved = found.mains != power->mains;
++	power->mains = found.mains;
++	power->battery = found.battery;
++	power->seen = jiffies;
++	if (moved) {
++		if (power->on && found.mains <= 0 && power->limit_mw > power->card.rated_mw &&
++		    power->drops < NVKM_GSP_POWER_DROPS && ++power->drops == NVKM_GSP_POWER_DROPS)
++			nvkm_warn(&gsp->subdev, "power: the charger went too often, no more than rated power\n");
++		power->weak = power->drops >= NVKM_GSP_POWER_DROPS;
++		power->synced = false;
++	}
++	if (moved || found.mains <= 0 || power->weak) {
++		power->drained = 0;
++	} else if (found.battery != POWER_SUPPLY_STATUS_DISCHARGING) {
++		power->drained -= min(power->drained, passed);
++	} else if (power->limit_mw > power->card.rated_mw) {
++		power->drained += max(passed, 1UL);
++		if (power->drained >= NVKM_GSP_POWER_DRAIN) {
++			power->weak = true;
++			nvkm_warn(&gsp->subdev, "power: the battery drains with the charger in, back to rated power\n");
++		}
++	}
++	return moved;
++}
++
++/* Reads what the laptop says. Whatever it does not say never counts as leave to go above the rated power. */
++static int
++nvkm_gsp_power_refresh(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const u32 most_mw = power->most_mw;
++	struct nvkm_gsp_power_table table;
++	int ret;
++
++	lockdep_assert_held(&power->mutex);
++
++	nvkm_gsp_power_charger(gsp);
++	ret = nvkm_gsp_power_table(&table);
++	if (power->on) {
++		if (ret && !power->unread)
++			nvkm_warn(&gsp->subdev, "power: the laptop's power table cannot be read\n");
++		power->unread = ret;
++		power->checked = jiffies;
++	}
++	if (ret)
++		power->table = (struct nvkm_gsp_power_table) { .version = power->table.version,
++							       .offset_mw = min(power->table.offset_mw, 0) };
++	else
++		power->table = table;
++	nvkm_gsp_power_most(gsp);
++	if (power->most_mw != most_mw)
++		power->synced = false;
++	return ret;
++}
++
++static int
++nvkm_gsp_power_probe(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	int ret;
++
++	lockdep_assert_held(&power->mutex);
++
++	/* A desktop card in an external case does not follow the table of the laptop that it is plugged into. */
++	if (!power->ready || !power->mobile || dev_is_removable(gsp->subdev.device->dev))
++		return -ENODEV;
++	if (!power->supported) {
++		ret = gsp->rm->api->perf->power_card(gsp, &power->card);
++		if (ret)
++			return ret;
++		/* More than the rated power is never the card's own limit, but one that something else left behind. */
++		power->initial_mw = min(power->card.asked_mw, power->card.rated_mw);
++		power->limit_mw = power->initial_mw;
++	}
++
++	ret = nvkm_gsp_power_refresh(gsp);
++	if (!ret)
++		power->supported = true;
++	return power->supported ? 0 : ret;
++}
++
++/*
++ * A higher limit only comes once the card knows about the charger, and a lower one before it hears of the battery. A
++ * card that has shown that it knows about the charger is not told again. One that heard of the battery before gets its
++ * limit once more after it hears of the charger, as that is the order in which cards were seen to follow.
++ *
++ * A card that holds more than it should, and refuses a lower limit or does not follow it, is told that it runs on
++ * battery, as it holds less by itself then. That stays so until it takes the limit, or until the next raise.
++ */
++static int
++nvkm_gsp_power_send(struct nvkm_gsp *gsp, u32 limit_mw, bool mains)
++{
++	const struct nvkm_rm_api_perf *perf = gsp->rm->api->perf;
++	struct nvkm_gsp_power *power = &gsp->power;
++	const struct nvkm_gsp_power_card *card = &power->card;
++	const bool knows = power->synced && power->verified && power->told_mains;
++	int ret, err = 0;
++	u32 now_mw;
++
++	if (limit_mw > max(power->limit_mw, card->rated_mw)) {
++		ret = !mains ? -EPERM : knows ? 0 : perf->power_set_mains(gsp, true);
++		return ret ?: perf->power_set_limit(gsp, card->policy, limit_mw);
++	}
++
++	ret = perf->power_set_limit(gsp, card->policy, limit_mw);
++	if (ret == -ETIMEDOUT)
++		return ret;
++	if (!ret) {
++		power->low = power->excess >= NVKM_GSP_POWER_FAILURES;
++	} else if (!power->low) {
++		err = perf->power_enforced(gsp, card->policy, &now_mw);
++		if (err == -ETIMEDOUT)
++			return err;
++		power->low = err || now_mw > limit_mw + NVKM_GSP_POWER_SLACK_MW;
++	}
++	if (ret || !mains || !knows || power->low) {
++		err = perf->power_set_mains(gsp, mains && !power->low);
++		if (err == -ETIMEDOUT)
++			return err;
++		if (!ret && !err && mains && !power->low)
++			ret = perf->power_set_limit(gsp, card->policy, limit_mw);
++	}
++	return ret ?: err ?: mains && power->low ? -ERANGE : 0;
++}
++
++/* Whether the card shows what it was told: it holds no more than @limit_mw, and knows about the charger. */
++static int
++nvkm_gsp_power_shows(struct nvkm_gsp *gsp, u32 limit_mw, bool mains)
++{
++	const struct nvkm_rm_api_perf *perf = gsp->rm->api->perf;
++	bool now_mains;
++	u32 now_mw;
++	int ret;
++
++	ret = perf->power_enforced(gsp, gsp->power.card.policy, &now_mw);
++	if (ret)
++		return ret;
++	if (now_mw > limit_mw + NVKM_GSP_POWER_SLACK_MW)
++		return -ERANGE;
++	ret = perf->power_mains(gsp, &now_mains);
++	if (ret)
++		return ret;
++	return now_mains == mains ? 0 : -EAGAIN;
++}
++
++/* Gives the card a second to take what it is told and to show that. It is told again only where it refused. */
++static int
++nvkm_gsp_power_hold(struct nvkm_gsp *gsp, u32 limit_mw, bool mains, bool taken)
++{
++	const unsigned long end = jiffies + HZ;
++	int ret;
++
++	for (;;) {
++		ret = taken ? 0 : nvkm_gsp_power_send(gsp, limit_mw, mains);
++		if (!ret) {
++			taken = true;
++			ret = nvkm_gsp_power_shows(gsp, limit_mw, mains);
++		}
++		if (!ret || ret == -ETIMEDOUT || time_after(jiffies, end))
++			return ret;
++		msleep(50);
++	}
++}
++
++/* What the card should hear about the charger. Where that cannot be read for once, it stays with what it was told. */
++static bool
++nvkm_gsp_power_tell(const struct nvkm_gsp_power *power, int mains)
++{
++	return mains < 0 ? power->told_mains : mains > 0;
++}
++
++/*
++ * No raise any more. The card gets its own limit back with the next nvkm_gsp_power_apply(), and until it shows that. With
++ * an error in @why, nothing starts another raise until this one was turned off or the file that asked for it is closed.
++ */
++static void
++nvkm_gsp_power_end(struct nvkm_gsp_power *power, int why)
++{
++	if (why) {
++		power->ended = why;
++		power->heard = false;
++	}
++	power->synced = false;
++	power->verified = false;
++	WRITE_ONCE(power->on, false);
++}
++
++/*
++ * A raise ends once the card has not done three times in a row what it was told, and at once where an answer does not
++ * come in time. The card may have done what it was told all the same then, and the answer may still come in place of a
++ * later one, so what it shows only counts once it was the same several times. Every command to firmware that has stopped
++ * takes seconds to fail, so the tries become rarer, but they never end: nothing else brings the limit back.
++ */
++static void
++nvkm_gsp_power_failed(struct nvkm_gsp *gsp, int ret)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++
++	power->verified = false;
++	if (ret == -ETIMEDOUT) {
++		if (!power->late)
++			nvkm_error(&gsp->subdev, "power: the card's firmware does not answer, no raise any more\n");
++		power->late = min(power->late + 1, NVKM_GSP_POWER_LATE);
++		power->next = jiffies + (HZ << (2 * (power->late - 1)));
++		power->doubt = NVKM_GSP_POWER_DOUBT;
++		nvkm_gsp_power_end(power, power->on ? ret : 0);
++		return;
++	}
++
++	if (ret == -ERANGE && power->excess < NVKM_GSP_POWER_FAILURES)
++		power->excess++;
++	if (power->retries < NVKM_GSP_POWER_RETRIES && ++power->retries == NVKM_GSP_POWER_RETRIES)
++		nvkm_warn(&gsp->subdev, "power: the card does not follow what it is told (%d)\n", ret);
++	if (power->on && power->retries >= NVKM_GSP_POWER_FAILURES) {
++		nvkm_error(&gsp->subdev, "power: the card does not follow (%d), giving it its own limit back\n", ret);
++		nvkm_gsp_power_end(power, -EIO);
++	}
++}
++
++/*
++ * Gives the card back the limit it started with, and tells it the truth about the charger. A card that has only started
++ * says that it runs on battery, but holds its rated power. Once it is told of the battery, it holds less than that, so
++ * it must not be told so with the charger in. It is done once the card shows both. Until then nothing raises the limit
++ * again, and nvkm_gsp_power_work() goes on trying, also after the resume: the firmware keeps its memory while the
++ * computer sleeps. A card that was told once also hears of every later change of the charger.
++ */
++static int
++nvkm_gsp_power_restore(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	struct nvkm_gsp_power_supplies found;
++	bool mains;
++	int ret;
++
++	lockdep_assert_held(&power->mutex);
++
++	nvkm_gsp_power_look(&found);
++	mains = nvkm_gsp_power_tell(power, found.mains);
++	power->synced = false;
++	nvkm_gsp_power_forget(power);
++	ret = nvkm_gsp_power_hold(gsp, power->initial_mw, mains, false);
++	power->mains = found.mains;
++	power->limit_mw = power->initial_mw;
++	power->told_mains = mains;
++	power->sent = jiffies;
++	power->synced = !ret;
++	power->verified = !ret && !power->doubt;
++	WRITE_ONCE(power->touched, true);
++	if (ret) {
++		nvkm_error(&gsp->subdev, "power: the card did not take its own limit and charger state back (%d)\n",
++			   ret);
++		nvkm_gsp_power_end(power, 0);
++		nvkm_gsp_power_failed(gsp, ret);
++	}
++	return ret;
++}
++
++/* The card must never hold more than it was asked to, whatever it answered. It has a second to follow. */
++static int
++nvkm_gsp_power_verify(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	int ret;
++
++	if (!power->synced || !time_after_eq(jiffies, power->sent + HZ))
++		return 0;
++
++	ret = nvkm_gsp_power_shows(gsp, power->limit_mw, power->told_mains);
++	if (ret) {
++		if (ret == -EAGAIN || ret == -ERANGE)
++			power->synced = false;
++		if (ret == -ERANGE && power->on) {
++			nvkm_error(&gsp->subdev, "power: more than %u mW in force, giving the card its own limit back\n",
++				   power->limit_mw);
++			nvkm_gsp_power_end(power, -EIO);
++		}
++		nvkm_gsp_power_failed(gsp, ret);
++	} else if (power->doubt) {
++		power->doubt--;
++		power->sent = jiffies;
++	} else {
++		power->retries = 0;
++		power->excess = 0;
++		power->late = 0;
++		power->verified = true;
++	}
++	return ret;
++}
++
++/* Nothing relies on an event alone while the card is above its rated power, or has not shown that it follows. */
++static void
++nvkm_gsp_power_watch(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const bool settled = power->synced && power->verified;
++	unsigned long delay = HZ;
++
++	if (!power->ready || !power->touched ||
++	    (settled && !power->on && power->mains >= 0 && power->limit_mw <= power->card.rated_mw))
++		return;
++	if (power->late && !power->synced && time_before(jiffies, power->next))
++		delay = power->next - jiffies;
++	else if (power->retries >= NVKM_GSP_POWER_RETRIES)
++		delay = NVKM_GSP_POWER_CHECK;
++	else if (settled && !power->on && time_before(jiffies, power->checked + NVKM_GSP_POWER_CHECK))
++		delay = power->checked + NVKM_GSP_POWER_CHECK - jiffies;
++	schedule_delayed_work(&power->work, delay);
++}
++
++/*
++ * Brings the card to what was asked for, and tries again later where it refuses. The laptop's table is
++ * only read with @look, as asking the laptop takes far longer than asking processor, charger and card.
++ */
++static int
++nvkm_gsp_power_apply(struct nvkm_gsp *gsp, bool look)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	struct nvkm_gsp_power_supplies found;
++	u32 limit_mw = power->initial_mw;
++	bool mains;
++	int ret;
++
++	lockdep_assert_held(&power->mutex);
++
++	if (!power->ready)
++		return -ENODEV;
++	if (power->on && time_after_eq(jiffies, power->until)) {
++		nvkm_info(&gsp->subdev, "power: nobody asks for the raise any more, back to the card's own limit\n");
++		nvkm_gsp_power_end(power, 0);
++	}
++	if (power->on || power->touched) {
++		ret = nvkm_gsp_power_verify(gsp);
++		if (ret == -ETIMEDOUT) {
++			nvkm_gsp_power_watch(gsp);
++			return ret;
++		}
++		/* A card that shows something else may have noticed the charger first. */
++		if (ret)
++			look = true;
++	}
++	if (power->on) {
++		if (!look)
++			look = nvkm_gsp_power_charger(gsp);
++		if (look)
++			nvkm_gsp_power_refresh(gsp);
++		else
++			nvkm_gsp_power_most(gsp);
++		limit_mw = max(power->most_mw, power->card.min_mw);
++		/* No more than before while the card does not do what it is told. */
++		if (power->retries)
++			limit_mw = min(limit_mw, power->limit_mw);
++		mains = nvkm_gsp_power_tell(power, power->mains);
++	} else if (power->touched) {
++		nvkm_gsp_power_look(&found);
++		power->mains = found.mains;
++		power->checked = jiffies;
++		mains = nvkm_gsp_power_tell(power, found.mains);
++	} else {
++		return 0;
++	}
++
++	ret = 0;
++	if (!power->synced || limit_mw != power->limit_mw || mains != power->told_mains) {
++		WRITE_ONCE(power->touched, true);
++		ret = nvkm_gsp_power_send(gsp, limit_mw, mains);
++		power->sent = jiffies;
++		power->synced = !ret;
++		power->verified = false;
++		if (ret) {
++			if (limit_mw > power->limit_mw && ++power->refused >= NVKM_GSP_POWER_FAILURES)
++				power->retries = max(power->retries, NVKM_GSP_POWER_FAILURES);
++			nvkm_gsp_power_failed(gsp, ret);
++		} else {
++			power->limit_mw = limit_mw;
++			power->told_mains = mains;
++			nvkm_debug(&gsp->subdev, "power: limit %u mW, mains %d, offset %d mW, share %d mW, processor %u mW\n",
++				   limit_mw, mains, power->table.offset_mw, power->share_mw, power->cpu_mw);
++		}
++	}
++	nvkm_gsp_power_watch(gsp);
++	return ret;
++}
++
++static void
++nvkm_gsp_power_work(struct work_struct *work)
+ {
+-	const u32 limit_mw = clamp((s32)card->rated_mw + offset_mw, (s32)card->min_mw, (s32)card->ctgp_mw);
++	struct nvkm_gsp *gsp = container_of(to_delayed_work(work), typeof(*gsp), power.work);
++	struct nvkm_gsp_power *power = &gsp->power;
++	struct nvkm_gsp_power_supplies found;
++	bool look, moved = false;
+ 
+-	return mains ? limit_mw : min(limit_mw, card->rated_mw);
++	mutex_lock(&power->mutex);
++	if (power->ready && (power->on || power->touched)) {
++		look = xchg(&power->stale, false) || time_after_eq(jiffies, power->checked + NVKM_GSP_POWER_CHECK);
++		if (xchg(&power->event, false)) {
++			nvkm_gsp_power_look(&found);
++			moved = found.mains != power->mains;
++		}
++		look |= moved || (power->on && time_after_eq(jiffies, power->until));
++		if (power->late && !power->synced && !moved && time_before(jiffies, power->next))
++			nvkm_gsp_power_watch(gsp);
++		else if (look || !power->synced || !power->verified || power->on)
++			nvkm_gsp_power_apply(gsp, look || !power->synced);
++		else
++			nvkm_gsp_power_watch(gsp);
++	}
++	mutex_unlock(&power->mutex);
+ }
+ 
+ int
+@@ -172,6 +886,301 @@ nvkm_gsp_power_get(struct nvkm_gsp *gsp, struct nvkm_gsp_power_state *state)
+ 	nvkm_gsp_power_look(&found);
+ 	state->mains = found.mains;
+ 	state->battery = found.battery;
+-	state->allowed_mw = nvkm_gsp_power_allowed(&state->card, state->table.offset_mw, found.mains > 0);
++	state->allowed_mw = nvkm_gsp_power_allowed(&state->card, state->table.offset_mw, 0, found.mains > 0);
+ 	return 0;
+ }
++
++/* The most that the laptop has for the card at any time: with the charger in, and with all of Dynamic Boost. */
++static u32
++nvkm_gsp_power_laptop(const struct nvkm_gsp_power *power)
++{
++	const struct nvkm_gsp_power_card *card = &power->card;
++	const s32 most_mw = nvkm_gsp_power_base(card, power->table.offset_mw) + max(power->table.boost_mw, 0);
++
++	return clamp(most_mw, (s32)card->rated_mw, (s32)card->top_mw);
++}
++
++/* Whether the card stays clearly above that. */
++static bool
++nvkm_gsp_power_over(struct nvkm_gsp_power *power, u32 drawn_mw, bool new)
++{
++	const u32 laptop_mw = nvkm_gsp_power_laptop(power);
++
++	if (laptop_mw < power->laptop_mw)
++		power->within = jiffies + NVKM_GSP_POWER_OVER_LATE;
++	power->laptop_mw = laptop_mw;
++	if (!new)
++		return false;
++	if (drawn_mw <= laptop_mw + max(laptop_mw / 10, NVKM_GSP_POWER_OVER_MW)) {
++		power->over = 0;
++		power->within = jiffies;
++		return false;
++	}
++	return ++power->over >= NVKM_GSP_POWER_OVER_READINGS && time_after_eq(jiffies, power->within + HZ);
++}
++
++/*
++ * What the card says about its power and heat. One that does not say it any more, or is hot, gets no more than its own
++ * limit until that is over. There is an error if it draws too much.
++ */
++static int
++nvkm_gsp_power_judge(struct nvkm_gsp *gsp, const struct nvkm_gsp_perf_sample *sample)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	const bool new = sample->power_mw && sample->temp_mc > 0 &&
++			 (sample->power_mw != power->drawn_mw || sample->temp_mc != power->temp_mc);
++
++	if (sample->power_mw > NVKM_GSP_POWER_STOP_MW) {
++		nvkm_error(&gsp->subdev, "power: the card draws %u mW, no raise any more\n", sample->power_mw);
++		return -EOVERFLOW;
++	}
++
++	if (nvkm_gsp_power_over(power, sample->power_mw, new)) {
++		nvkm_error(&gsp->subdev, "power: the card keeps drawing %u mW, the laptop has %u mW for it, no raise any more\n",
++			   sample->power_mw, power->laptop_mw);
++		return -EOVERFLOW;
++	}
++
++	/* One that could not be read says nothing new, not that the card is cool. */
++	if (new) {
++		power->read = jiffies;
++		power->drawn_mw = sample->power_mw;
++		power->temp_mc = sample->temp_mc;
++	}
++	power->blind = time_after(jiffies, power->read + NVKM_GSP_POWER_BLIND);
++	power->hot = power->temp_mc >= (power->hot ? NVKM_GSP_POWER_COOL_MC : NVKM_GSP_POWER_HOT_MC);
++	return 0;
++}
++
++/* Looks at the card ten times a second for as long as the raise lasts. */
++static void
++nvkm_gsp_power_meter(struct work_struct *work)
++{
++	struct nvkm_gsp *gsp = container_of(to_delayed_work(work), typeof(*gsp), power.meter);
++	struct nvkm_gsp_power *power = &gsp->power;
++	struct nvkm_gsp_perf_sample sample = {};
++	bool was;
++
++	nvkm_gsp_perf_read(gsp, &sample);
++
++	mutex_lock(&power->mutex);
++	if (power->on) {
++		was = nvkm_gsp_power_free(power);
++		if (nvkm_gsp_power_judge(gsp, &sample)) {
++			nvkm_gsp_power_end(power, -EOVERFLOW);
++			nvkm_gsp_power_restore(gsp);
++			nvkm_gsp_power_watch(gsp);
++		} else {
++			if (nvkm_gsp_power_free(power) != was)
++				nvkm_gsp_power_apply(gsp, false);
++			schedule_delayed_work(&power->meter, NVKM_GSP_POWER_METER);
++		}
++	}
++	mutex_unlock(&power->mutex);
++}
++
++/* Starts from what the card says now, so that none is raised that does not say what it draws. */
++static int
++nvkm_gsp_power_first(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	struct nvkm_gsp_perf_sample sample;
++	int ret;
++
++	ret = nvkm_gsp_perf_read(gsp, &sample);
++	if (ret)
++		return ret;
++	if (!sample.power_mw || sample.temp_mc <= 0)
++		return -ENODATA;
++	power->drawn_mw = 0;
++	power->temp_mc = 0;
++	power->hot = false;
++	power->laptop_mw = 0;
++	power->over = 0;
++	power->within = jiffies;
++	return nvkm_gsp_power_judge(gsp, &sample);
++}
++
++/* The raise is anybody's again. That the card drew too much waits for the next one who asks, if this one never heard. */
++static void
++nvkm_gsp_power_release(struct nvkm_gsp_power *power)
++{
++	WRITE_ONCE(power->asker, NULL);
++	if (power->ended != -EOVERFLOW || power->heard)
++		power->ended = 0;
++}
++
++/*
++ * Starts a raise for the open file @asker, or goes on with it: it ends by itself where nobody asks for that long enough,
++ * and nobody else can ask until then. The card gets its own limit back if @on is false. There is an error unless the
++ * card shows what was asked for, and it is back at its own limit then, or will be as soon as it takes that. A raise that
++ * the driver had to end only starts again after it was turned off, and so does one that is to be aggressive from now on,
++ * or not any more. Turning it off is an error too if the card drew too much and @asker has not heard of that. @limit_mw
++ * is what the card was told, or 0 without a raise.
++ */
++int
++nvkm_gsp_power_raise(struct nvkm_gsp *gsp, const void *asker, bool on, bool aggressive, u32 *limit_mw)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	bool unheard = false;
++	int ret = 0, back;
++
++	mutex_lock(&power->mutex);
++	/* After a sleep, or once the driver ended the raise, whoever had it may never ask again and keep the file open. */
++	if (on && power->asker != asker && !power->on && time_after_eq(jiffies, power->until))
++		nvkm_gsp_power_release(power);
++	if (power->asker != asker && (power->asker || !on)) {
++		mutex_unlock(&power->mutex);
++		return on ? -EBUSY : 0;
++	}
++	if (on && power->on && power->aggressive != aggressive) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	power->until = jiffies + NVKM_GSP_POWER_LEASE;
++	if (on && (power->on || power->ended)) {
++		ret = power->ended;
++		power->heard = true;
++		goto unlock;
++	}
++	unheard = power->ended == -EOVERFLOW && !power->heard;
++	power->aggressive = aggressive;
++	power->ended = 0;
++	power->retries = 0;
++	power->refused = 0;
++	power->excess = 0;
++	power->low = false;
++	if (on) {
++		power->weak = false;
++		power->drained = 0;
++		power->drops = 0;
++		ret = nvkm_gsp_power_probe(gsp);
++		/* Where the laptop does not tell, the card would have to hear of the battery and get less than before. */
++		if (!ret && power->mains < 0)
++			ret = -EOPNOTSUPP;
++		if (!ret)
++			ret = nvkm_gsp_power_first(gsp);
++		if (!ret)
++			ret = nvkm_gsp_power_listen(gsp);
++		/* A card that still has to give an earlier limit back gets no new one. */
++		if (!ret && power->touched && !(power->synced && power->verified))
++			ret = nvkm_gsp_power_restore(gsp) ?: power->verified ? 0 : -EBUSY;
++		if (ret)
++			goto unlock;
++
++		power->retries = 0;
++		power->synced = false;
++		nvkm_gsp_power_forget(power);
++		WRITE_ONCE(power->on, true);
++		schedule_delayed_work(&power->meter, NVKM_GSP_POWER_METER);
++		ret = nvkm_gsp_power_apply(gsp, true);
++		if (!ret)
++			ret = nvkm_gsp_power_hold(gsp, power->limit_mw, power->told_mains, true);
++	}
++	if ((ret || !on) && power->touched) {
++		nvkm_gsp_power_end(power, 0);
++		back = nvkm_gsp_power_restore(gsp);
++		ret = ret ?: back;
++	}
++	if (unheard)
++		ret = -EOVERFLOW;
++unlock:
++	WRITE_ONCE(power->asker, power->on || power->ended ? asker : NULL);
++	*limit_mw = power->on ? power->limit_mw : 0;
++	if (power->touched && (!power->synced || !power->verified))
++		nvkm_gsp_power_event(gsp);
++	mutex_unlock(&power->mutex);
++	/* Some programs would try -EAGAIN for ever. */
++	return ret == -EAGAIN || ret == -ERANGE ? -EIO : ret;
++}
++
++/*
++ * The file that asked is closed, so its raise ends. nvkm_gsp_power_work() gives the card its own limit back, so that
++ * nothing here waits for the card.
++ */
++void
++nvkm_gsp_power_leave(struct nvkm_gsp *gsp, const void *asker)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++
++	/* Nearly every file that is closed never asked. */
++	if (READ_ONCE(power->asker) != asker)
++		return;
++
++	mutex_lock(&power->mutex);
++	if (power->asker == asker) {
++		nvkm_gsp_power_release(power);
++		if (power->on) {
++			nvkm_gsp_power_end(power, 0);
++			nvkm_gsp_power_event(gsp);
++		}
++	}
++	mutex_unlock(&power->mutex);
++}
++
++/* What the card was told last, or 0 without a raise. */
++u32
++nvkm_gsp_power_raised(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++	u32 limit_mw;
++
++	mutex_lock(&power->mutex);
++	limit_mw = power->on ? power->limit_mw : 0;
++	mutex_unlock(&power->mutex);
++	return limit_mw;
++}
++
++void
++nvkm_gsp_power_init(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++
++	mutex_lock(&power->mutex);
++	power->ready = power->known && gsp->running && gsp->rm->api->perf && gsp->rm->api->perf->power_card;
++	power->synced = false;
++	power->drained = 0;
++	power->retries = 0;
++	power->refused = 0;
++	power->excess = 0;
++	power->low = false;
++	power->late = 0;
++	power->doubt = 0;
++	mutex_unlock(&power->mutex);
++	nvkm_gsp_power_event(gsp);
++}
++
++void
++nvkm_gsp_power_fini(struct nvkm_gsp *gsp, bool suspend)
++{
++	struct nvkm_gsp_power *power = &gsp->power;
++
++	mutex_lock(&power->mutex);
++	WRITE_ONCE(power->on, false);
++	nvkm_gsp_power_forget(power);
++	/* A refusal does not stop the suspend: the card is off then, and a laptop must not stay awake in a bag. */
++	if (power->ready && power->touched)
++		nvkm_gsp_power_restore(gsp);
++	power->ready = false;
++	mutex_unlock(&power->mutex);
++	if (!suspend)
++		nvkm_gsp_power_unlisten(gsp);
++	cancel_delayed_work_sync(&power->meter);
++	cancel_delayed_work_sync(&power->work);
++}
++
++void
++nvkm_gsp_power_dtor(struct nvkm_gsp *gsp)
++{
++	nvkm_gsp_power_unlisten(gsp);
++	cancel_delayed_work_sync(&gsp->power.meter);
++	cancel_delayed_work_sync(&gsp->power.work);
++}
++
++void
++nvkm_gsp_power_ctor(struct nvkm_gsp *gsp)
++{
++	mutex_init(&gsp->power.mutex);
++	INIT_DELAYED_WORK(&gsp->power.meter, nvkm_gsp_power_meter);
++	INIT_DELAYED_WORK(&gsp->power.work, nvkm_gsp_power_work);
++}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/priv.h
+index b077978..95cb223 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/priv.h
+@@ -22,6 +22,11 @@ int nvkm_gsp_load_fw(struct nvkm_gsp *, const char *name, const char *ver,
+ 		     const struct firmware **);
+ void nvkm_gsp_dtor_fws(struct nvkm_gsp *);
+ 
++void nvkm_gsp_power_ctor(struct nvkm_gsp *);
++void nvkm_gsp_power_dtor(struct nvkm_gsp *);
++void nvkm_gsp_power_init(struct nvkm_gsp *);
++void nvkm_gsp_power_fini(struct nvkm_gsp *, bool suspend);
++
+ int gv100_gsp_nofw(struct nvkm_gsp *, int, const struct nvkm_gsp_fwif *);
+ 
+ int tu102_gsp_load(struct nvkm_gsp *, int, const struct nvkm_gsp_fwif *);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h
+index 4ba4674..a6a2ef2 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h
+@@ -260,4 +260,10 @@ typedef struct NV2080_CTRL_PERF_POWERSTATE_PARAMS {
+ typedef struct NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS {
+     NV2080_CTRL_PERF_POWERSTATE_PARAMS powerStateInfo;
+ } NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS;
++
++#define NV2080_CTRL_CMD_PERF_SET_POWERSTATE (0x2080205b)
++
++typedef struct NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS {
++    NV2080_CTRL_PERF_POWERSTATE_PARAMS powerStateInfo;
++} NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS;
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
+index 8323bd2..5c58357 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
+@@ -2,6 +2,7 @@
+ #include <rm/rm.h>
+ 
+ #include "nvrm/perf.h"
++#include "../r535/nvrm/ctrl.h"
+ 
+ #include <nvhw/drf.h>
+ 
+@@ -183,6 +184,7 @@ r570_perf_boost(struct nvkm_gsp *gsp, u32 seconds)
+  * are those that nvidia-powerd and libnvidia-ml use. Firmware with other sizes refuses them.
+  */
+ #define R570_PMGR_LIMIT_INPUT_GET  0x2080a61d
++#define R570_PMGR_LIMIT_INPUT_SET  0x2080e61e
+ #define R570_PMGR_LIMIT_OUTPUT_GET 0x2080a61f
+ #define R570_PMGR_CLIENT_POLICIES  0x2080a630
+ 
+@@ -221,18 +223,23 @@ struct r570_pmgr_client_policies {
+ };
+ static_assert(sizeof(struct r570_pmgr_client_policies) == 1160);
+ 
+-/* Sends @params and returns the reply, or an error with nothing left to free. */
++/*
++ * Sends @params and returns the reply, or an error with nothing left to free. The reply to an earlier command may come
++ * after that one was given up, and would be taken for this one's.
++ */
+ static void *
+ r570_power_read(struct nvkm_gsp *gsp, void *params, u32 size)
+ {
+ 	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	u32 cmd;
+ 	int ret;
+ 
+ 	if (IS_ERR(params))
+ 		return params;
+ 
++	cmd = container_of(params, rpc_gsp_rm_control_v03_00, params)->cmd;
+ 	ret = nvkm_gsp_rm_ctrl_push(subdevice, &params, size);
+-	if (!ret && !params)
++	if (!ret && (!params || container_of(params, rpc_gsp_rm_control_v03_00, params)->cmd != cmd))
+ 		ret = -EIO;
+ 	if (ret) {
+ 		nvkm_gsp_rm_ctrl_done(subdevice, params);
+@@ -334,12 +341,16 @@ r570_power_card(struct nvkm_gsp *gsp, struct nvkm_gsp_power_card *card)
+ 		return -ENODEV;
+ 
+ 	/*
+-	 * nvidia-powerd takes the card's maximum where the card names no bound for what the laptop may ask for. That
+-	 * maximum is not meant to be held for long, so such a card counts as bound to its rated power here.
++	 * nvidia-powerd takes the card's maximum where the card names no bound for what the laptop may ask for. The
++	 * laptop's own table is the limit then, as it is on an RTX 4070 Laptop that holds 115 of 140 W.
+ 	 */
+ 	found.ctgp_mw = found.bound_mw;
++	if (!found.bound_mw || found.bound_mw == U32_MAX)
++		found.ctgp_mw = found.most_mw;
++	found.top_mw = found.most_mw;
++	/* A bound that makes no sense is no leave for more. */
+ 	if (found.ctgp_mw < found.rated_mw || found.ctgp_mw > found.most_mw)
+-		found.ctgp_mw = found.rated_mw;
++		found.ctgp_mw = found.top_mw = found.rated_mw;
+ 
+ 	for (u32 i = 0; i < ARRAY_SIZE(policies) && !found.policy; i++) {
+ 		if (!policies[i])
+@@ -367,6 +378,49 @@ r570_power_card(struct nvkm_gsp *gsp, struct nvkm_gsp_power_card *card)
+ 	return 0;
+ }
+ 
++/* nvkm_gsp_rm_ctrl_wr() does not look at the answer. This one returns an error if the card refuses. */
++static int
++r570_power_write(struct nvkm_gsp *gsp, void *params, u32 size)
++{
++	params = r570_power_read(gsp, params, size);
++	if (IS_ERR(params))
++		return PTR_ERR(params);
++
++	nvkm_gsp_rm_ctrl_done(&gsp->internal.device.subdevice, params);
++	return 0;
++}
++
++static int
++r570_power_set_limit(struct nvkm_gsp *gsp, u8 policy, u32 limit_mw)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	struct r570_pmgr_limit_input *input;
++
++	input = nvkm_gsp_rm_ctrl_get(subdevice, R570_PMGR_LIMIT_INPUT_SET, sizeof(*input));
++	if (IS_ERR(input))
++		return PTR_ERR(input);
++
++	input->policy = policy;
++	input->client = R570_PMGR_CLIENT_DEFAULT;
++	input->limit_mw = limit_mw;
++	return r570_power_write(gsp, input, sizeof(*input));
++}
++
++static int
++r570_power_set_mains(struct nvkm_gsp *gsp, bool mains)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice, NV2080_CTRL_CMD_PERF_SET_POWERSTATE, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->powerStateInfo.powerState = mains ? NV2080_CTRL_PERF_POWER_SOURCE_AC :
++						  NV2080_CTRL_PERF_POWER_SOURCE_BATTERY;
++	return r570_power_write(gsp, ctrl, sizeof(*ctrl));
++}
++
+ const struct nvkm_rm_api_perf
+ r570_perf = {
+ 	.start = r570_perf_start,
+@@ -375,4 +429,8 @@ r570_perf = {
+ 	.read = r570_perf_read,
+ 	.boost = r570_perf_boost,
+ 	.power_card = r570_power_card,
++	.power_enforced = r570_power_enforced,
++	.power_mains = r570_power_mains,
++	.power_set_limit = r570_power_set_limit,
++	.power_set_mains = r570_power_set_mains,
+ };
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 1f8f20f..1100f84 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -163,6 +163,10 @@ struct nvkm_rm_api {
+ 		void (*read)(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample);
+ 		int (*boost)(struct nvkm_gsp *gsp, u32 seconds);
+ 		int (*power_card)(struct nvkm_gsp *gsp, struct nvkm_gsp_power_card *card);
++		int (*power_enforced)(struct nvkm_gsp *gsp, u8 policy, u32 *limit_mw);
++		int (*power_mains)(struct nvkm_gsp *gsp, bool *mains);
++		int (*power_set_limit)(struct nvkm_gsp *gsp, u8 policy, u32 limit_mw);
++		int (*power_set_mains)(struct nvkm_gsp *gsp, bool mains);
+ 	} *perf;
+ };
+ 
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 4a3febd..fa1305c 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -545,8 +545,24 @@ struct drm_nouveau_get_zcull_info {
+ #define DRM_NOUVEAU_GEM_CPU_PREP       0x42
+ #define DRM_NOUVEAU_GEM_CPU_FINI       0x43
+ #define DRM_NOUVEAU_GEM_INFO           0x44
++#define DRM_NOUVEAU_CARD_POWER         0x5e
+ #define DRM_NOUVEAU_GEM_PLACE          0x5f
+ 
++/*
++ * PengVIn: a laptop's card may go above its rated power, as far as the laptop allows, while the file that asked for it
++ * stays open and asks again at least every 30 seconds. An aggressive raise leaves nothing of Dynamic Boost to the
++ * processor. It fails with EBUSY while another file has asked or the raise is on in the other mode, and with EOVERFLOW
++ * once the card drew too much, until it was turned off. Turning it off says so too if the file had not heard of that.
++ */
++#define NOUVEAU_CARD_POWER_USUAL       0
++#define NOUVEAU_CARD_POWER_RAISED      1
++#define NOUVEAU_CARD_POWER_AGGRESSIVE  2
++
++struct drm_nouveau_card_power {
++	__u32 mode;	/* in */
++	__u32 limit_mw;	/* out: what the card holds, 0 without a raise */
++};
++
+ struct drm_nouveau_svm_init {
+ 	__u64 unmanaged_addr;
+ 	__u64 unmanaged_size;
+@@ -604,6 +620,7 @@ struct drm_nouveau_svm_bind {
+ #define DRM_IOCTL_NOUVEAU_GEM_PUSHBUF        DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PUSHBUF, struct drm_nouveau_gem_pushbuf)
+ #define DRM_IOCTL_NOUVEAU_GEM_CPU_PREP       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_PREP, struct drm_nouveau_gem_cpu_prep)
+ #define DRM_IOCTL_NOUVEAU_GEM_CPU_FINI       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_FINI, struct drm_nouveau_gem_cpu_fini)
++#define DRM_IOCTL_NOUVEAU_CARD_POWER         DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_CARD_POWER, struct drm_nouveau_card_power)
+ #define DRM_IOCTL_NOUVEAU_GEM_PLACE          DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PLACE, struct drm_nouveau_gem_place)
+ #define DRM_IOCTL_NOUVEAU_GEM_INFO           DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_INFO, struct drm_nouveau_gem_info)
+ 

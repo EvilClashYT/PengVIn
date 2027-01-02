@@ -106,8 +106,8 @@ void main() {
     uint surfaces = tableImage(pass, 0xc0u), incidents = tableImage(pass, 0x1e0u), normals = tableImage(pass, 0x40u), masks = tableImage(pass, 0x100u);
     uint pastDepth = tableImage(pass, 0x20u), pastMarks = tableImage(pass, 0x80u), pastLight = tableImage(pass, 0x120u), pastNormals = tableImage(pass, 0x1c0u);
     uint trust = tableImage(pass, 0xe0u), depths = tableImage(pass, 0x200u), codes = tableImage(pass, 0x240u), marks = tableImage(pass, 0x220u);
-    uint lights = compressed ? tableImage(pass, 0x2e0u) : tableImage(pass, 0x2c0u), others = squeezed ? tableImage(pass, 0x280u) : tableImage(pass, 0x2a0u);
-    uint extras = compressed ? tableImage(pass, 0x280u) : tableImage(pass, 0x2a0u);
+    uint lights = tableImage(pass, compressed ? 0x2e0u : 0x2c0u), others = tableImage(pass, squeezed ? 0x280u : 0x2a0u);
+    uint extras = tableImage(pass, compressed ? 0x280u : 0x2a0u);
     uint device = tableImage(scene, 0xac0u), tile = tableImage(scene, 0x700u);
     uvec2 tiles = constant2(block(scene, 0xf60u), 0x9d8u);
     if (any(lessThan(last, vec2(pixel)))) return;
@@ -161,7 +161,6 @@ void main() {
         float still = uintBitsToFloat(constant1(s, 0x7cu));
         vec4 z = abs(gathered(0u, pastDepth, center, NEAREST));
         uvec4 previous = floatBitsToUint(gathered(0u, pastMarks, center, NEAREST));
-        Lights past = lightsAt(pastLight, center);
         farthest = -max(max(z.x, z.y), max(z.z, z.w));
 
         Constants camera = block(pass, 0x360u);
@@ -215,6 +214,8 @@ void main() {
         vec4 share = vec4(near.x, next.x, near.x, next.x) * vec4(near.yy, next.yy);
         w = mix(vec4(0.0), fma(-share, clamp(error * reject, 0.0, 1.0), share), counts);
         float mass = w.x + w.y + w.z + w.w;
+        // Issue the RGB gathers together once the normal rejection taps are dead.
+        Lights past = lightsAt(pastLight, center);
         float quality = 1.0;
         int most = 1;
         if (mass > 0.0) {
@@ -282,7 +283,7 @@ void main() {
         if (caustics) {
             vec3 radiance = fetch2F(tableImage(pass, 0x160u), pixel).xyz * scale.x;
             radiance = resolveLight(radiance, tableImage(pass, 0xa0u), center, w, blend, weight, exposure, oldExposure, false) * scale.y;
-            writeLight(pixel, radiance, squeezed, squeezed ? tableImage(pass, 0x260u) : tableImage(pass, 0x320u));
+            writeLight(pixel, radiance, squeezed, tableImage(pass, squeezed ? 0x260u : 0x320u));
             write3(tableImage(pass, 0x300u), pixel, radiance);
         }
         if (auxiliary) {

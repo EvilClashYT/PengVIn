@@ -15,7 +15,7 @@ pub fn pause(paused: bool) {
     PAUSED.store(paused, Ordering::Release);
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 

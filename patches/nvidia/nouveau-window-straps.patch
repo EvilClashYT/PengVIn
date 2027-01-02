@@ -1,0 +1,181 @@
+drm/nouveau: keep the wide memory window of a Turing card that was off
+
+The VBIOS of an RTX 20 or GTX 16 card offers 256 MiB as the only size for the memory window. The driver switch changes
+the card's straps, so that the card offers a window for all of its memory (Its-J, #1083).
+
+A card forgets these straps when it loses power: a laptop's card does after five seconds without work, every card in a
+system sleep. pci_restore_state() then writes the size of the window again, but not the straps, so the card offers
+256 MiB while Linux keeps 8 GiB mapped. What is written behind the first 256 MiB then doesn't arrive.
+
+Read the straps before the card goes to sleep. Once its firmware has started again, write them back, then the size and
+the address of the window. Cards with other chips, and windows of 256 MiB, are left alone.
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index f96968d..739726b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include <linux/aperture.h>
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
+@@ -958,6 +959,116 @@ nouveau_drm_remove(struct pci_dev *pdev)
+ 	pci_disable_device(pdev);
+ }
+ 
++/*
++ * A Turing card offers 256 MiB as the only size for its memory window, unless software changes the straps these
++ * registers override. The card forgets that when it loses power, while Linux keeps the wide window mapped: the
++ * card then answers for its first 256 MiB only, and whatever is written behind them is lost.
++ */
++static const u32 nouveau_window_strap[2] = { 0x101000, 0x10100c };
++
++static void
++nouveau_window_save(struct nouveau_drm *drm)
++{
++	struct nvif_device *device = &drm->client.device;
++	int i;
++
++	drm->window.wide = false;
++	if (device->info.family != NV_DEVICE_INFO_V0_TURING || !dev_is_pci(drm->dev->dev) ||
++	    pci_resource_len(to_pci_dev(drm->dev->dev), 1) <= SZ_256M)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(drm->window.strap); i++) {
++		drm->window.strap[i] = nvif_rd32(&device->object, nouveau_window_strap[i]);
++		if (PCI_POSSIBLE_ERROR(drm->window.strap[i]))
++			return;
++	}
++	drm->window.wide = true;
++}
++
++/* Returns the position of the resizable BAR registers of the memory window, or 0. */
++static int
++nouveau_window_rebar(struct pci_dev *pdev)
++{
++	int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR);
++	u32 ctrl, bars, i;
++
++	if (!pos)
++		return 0;
++
++	pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl);
++	if (PCI_POSSIBLE_ERROR(ctrl))
++		return 0;
++
++	bars = FIELD_GET(PCI_REBAR_CTRL_NBAR_MASK, ctrl);
++	for (i = 0; i < bars; i++, pos += 8) {
++		pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl);
++		if (FIELD_GET(PCI_REBAR_CTRL_BAR_IDX, ctrl) == 1)
++			return pos;
++	}
++	return 0;
++}
++
++static void
++nouveau_window_restore(struct nouveau_drm *drm)
++{
++	struct nvif_object *object = &drm->client.device.object;
++	struct pci_bus_region region;
++	struct pci_dev *pdev;
++	u32 cap = 0, ctrl;
++	int size, pos, i;
++	u16 cmd;
++
++	if (!drm->window.wide)
++		return;
++	pdev = to_pci_dev(drm->dev->dev);
++
++	/* The card's own firmware sets the straps while it starts, see tu102_devinit_wait(). */
++	for (i = 0; i < 2000; i++) {
++		if ((nvif_rd32(object, 0x118128) & 0x00000001) &&
++		    (nvif_rd32(object, 0x118234) & 0x000000ff) == 0xff)
++			break;
++		usleep_range(1000, 2000);
++	}
++	if (i == 2000) {
++		NV_ERROR(drm, "the card did not start in time to widen its memory window\n");
++		return;
++	}
++
++	if (nvif_rd32(object, nouveau_window_strap[0]) == drm->window.strap[0] &&
++	    nvif_rd32(object, nouveau_window_strap[1]) == drm->window.strap[1])
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(drm->window.strap); i++)
++		nvif_wr32(object, nouveau_window_strap[i], drm->window.strap[i]);
++	/* The writes have to reach the card before it is asked for its sizes. */
++	nvif_rd32(object, nouveau_window_strap[1]);
++
++	size = ilog2(pci_resource_len(pdev, 1)) - ilog2(SZ_1M);
++	pos = nouveau_window_rebar(pdev);
++	if (pos)
++		pci_read_config_dword(pdev, pos + PCI_REBAR_CAP, &cap);
++	if (PCI_POSSIBLE_ERROR(cap) || !(FIELD_GET(PCI_REBAR_CAP_SIZES, cap) & BIT(size))) {
++		NV_ERROR(drm, "the card does not offer its memory window of %d MiB again\n", 1 << size);
++		return;
++	}
++
++	/* Linux has written size and address before, when the card did not offer this size yet. */
++	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
++	pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
++
++	pci_read_config_dword(pdev, pos + PCI_REBAR_CTRL, &ctrl);
++	ctrl &= ~PCI_REBAR_CTRL_BAR_SIZE;
++	ctrl |= FIELD_PREP(PCI_REBAR_CTRL_BAR_SIZE, size);
++	pci_write_config_dword(pdev, pos + PCI_REBAR_CTRL, ctrl);
++
++	pcibios_resource_to_bus(pdev->bus, &region, &pdev->resource[1]);
++	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_1, lower_32_bits(region.start));
++	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_2, upper_32_bits(region.start));
++
++	pci_write_config_word(pdev, PCI_COMMAND, cmd);
++	NV_DEBUG(drm, "the memory window is back at %d MiB\n", 1 << size);
++}
++
+ static int
+ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ {
+@@ -965,6 +1076,7 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 	struct ttm_resource_manager *man;
+ 	int ret;
+ 
++	nouveau_window_save(drm);
+ 	nouveau_svm_suspend(drm);
+ 	nouveau_dmem_suspend(drm);
+ 	nouveau_led_suspend(dev);
+@@ -1092,6 +1204,7 @@ nouveau_pmops_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 	pci_set_master(pdev);
++	nouveau_window_restore(drm);
+ 
+ 	ret = nouveau_do_resume(drm, false);
+ 
+@@ -1218,6 +1331,7 @@ nouveau_pmops_runtime_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 	pci_set_master(pdev);
++	nouveau_window_restore(drm);
+ 
+ 	ret = nouveau_do_resume(drm, true);
+ 	if (ret) {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 185672a..2d7b477 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -219,6 +219,12 @@ struct nouveau_drm {
+ 	struct nouveau_cli client;
+ 	struct drm_device *dev;
+ 
++	/* What a Turing card needs to show a wide memory window again after it had no power. */
++	struct {
++		u32 strap[2];
++		bool wide;
++	} window;
++
+ 	struct list_head clients;
+ 
+ 	/**

@@ -134,8 +134,8 @@ fn tables(binary: &[u8], known: &HashSet<u32>) -> Vec<HashMap<u32, Vec<InputElem
             // A technique's name just before the run, past a word that is none: the run is the
             // end of a longer array, cut by a name the archive does not have. The words after it
             // are then the numbers of the array's start, not the run's.
-            let cut = words[at.saturating_sub(FEWEST)..at].iter().any(|w| known.contains(&u32::from_le_bytes(*w)));
-            if run >= FEWEST && !cut && let Some(numbers) = words.get(at + run..at + 2 * run) {
+            let cut = || words[at.saturating_sub(FEWEST)..at].iter().any(|w| known.contains(&u32::from_le_bytes(*w)));
+            if run >= FEWEST && !cut() && let Some(numbers) = words.get(at + run..at + 2 * run) {
                 tables.extend(table(&image, &words[at..at + run], numbers));
             }
             at += run + 1;

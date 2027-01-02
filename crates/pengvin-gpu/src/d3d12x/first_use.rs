@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -10,7 +11,8 @@ use crate::vk::host::Descriptors;
 use super::object_store;
 use super::objects::warm;
 use super::pipeline::{self, CompactCompute, Targets};
-use super::precompile::hex;
+use super::precompile::{EMBEDDED, hex};
+use super::shipped;
 
 const USES: &str = "first-use.bin";
 const MASKED: &str = "first-use-masked.bin";
@@ -24,10 +26,18 @@ const ORIGINS_MAGIC: &[u8; 8] = b"PVORIG01";
 const STAGES_MAGIC: &[u8; 8] = b"PVSTAG01";
 const PRECOMPILED: &str = "first-uses-precompiled.bin";
 const PRECOMPILED_MAGIC: &[u8; 8] = b"PVPREC01";
-const SHIPPED_USES: &[u8] = include_bytes!("../../../../first-uses/first-use.bin");
-const SHIPPED_MASKED: &[u8] = include_bytes!("../../../../first-uses/first-use-masked.bin");
-const SHIPPED_ROOTS: &[u8] = include_bytes!("../../../../first-uses/native-roots.bin");
-const SHIPPED_ORIGINS: &[u8] = include_bytes!("../../../../first-uses/origins.bin");
+fn shipped_uses() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/first-use.bin")
+}
+fn shipped_masked() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/first-use-masked.bin")
+}
+fn shipped_roots() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/native-roots.bin")
+}
+fn shipped_origins() -> &'static [u8] {
+    crate::embedded_assets::get("first-uses/origins.bin")
+}
 const TARGETS: usize = 1 + 4 * 12;
 const USE_RECORD: usize = 1 + 32 + 32 + TARGETS;
 const ROOT_RECORD: usize = 37;
@@ -44,6 +54,8 @@ pub(crate) const STREAM: u8 = 1;
 pub(crate) const DERIVED: u8 = 2;
 pub(crate) const PLAIN_GRAPHICS: u8 = 3;
 pub(crate) const PLAIN_COMPUTE: u8 = 4;
+/// Set in the kind of a shipped record that names the title's shader files instead of holding them.
+const NAMES_FILES: u8 = 0x80;
 
 pub(crate) struct Use {
     pub kind: u8,
@@ -54,7 +66,7 @@ pub(crate) struct Use {
 
 pub(super) type Request = [u8; 34 + TARGETS];
 
-fn request(origin: [u8; 32], kind: u8, targets: &Targets) -> Request {
+pub(super) fn request(origin: [u8; 32], kind: u8, targets: &Targets) -> Request {
     let mut out = [0; 34 + TARGETS];
     out[..32].copy_from_slice(&origin);
     out[32] = kind;
@@ -92,7 +104,7 @@ pub(super) struct Visit {
 pub(super) type Playback = [HashMap<Request, usize>; 3];
 
 pub(super) fn bundled_requests(playback: &Playback) -> HashMap<Request, usize> {
-    let mut uses: Vec<_> = both_uses(SHIPPED_USES, SHIPPED_MASKED).collect();
+    let mut uses: Vec<_> = both_uses(shipped_uses(), shipped_masked()).collect();
     to_host(&mut uses);
     let seen: HashSet<_> = playback.iter().flat_map(|run| run.keys().map(|id| &id[..34])).collect();
     let mut order = HashMap::with_capacity(uses.len());
@@ -335,6 +347,17 @@ pub(super) fn locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io
     Ok(f())
 }
 
+fn try_locked<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK))?;
+    lock.try_lock()?;
+    Ok(f())
+}
+
 fn records(name: &str, magic: &[u8; 8], whole: impl Fn(&[u8]) -> usize) -> (Vec<u8>, bool) {
     records_in(&super::object_store::shaders_dir(), name, magic, whole)
 }
@@ -375,6 +398,15 @@ pub(super) fn records_in(
 
 pub(super) fn append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
     locked(dir, || {
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header).ok()?;
+        (&header == magic).then(|| append_whole(&mut file, header.len(), stride, bytes).ok()).flatten()
+    }).ok().flatten().is_some()
+}
+
+pub(super) fn try_append_fixed(dir: &Path, name: &str, magic: &[u8; 8], stride: usize, bytes: &[u8]) -> bool {
+    try_locked(dir, || {
         let mut file = std::fs::OpenOptions::new().read(true).append(true).open(dir.join(name)).ok()?;
         let mut header = [0; 8];
         file.read_exact(&mut header).ok()?;
@@ -723,7 +755,7 @@ pub(super) fn by_origin() -> HashMap<[u8; 32], Vec<(u8, Targets)>> {
 }
 
 pub(crate) fn uses() -> (Vec<Use>, usize, UsesSnapshot) {
-    uses_in(&super::object_store::shaders_dir(), [SHIPPED_USES, SHIPPED_MASKED])
+    uses_in(&super::object_store::shaders_dir(), [shipped_uses(), shipped_masked()])
 }
 
 fn uses_in(dir: &Path, [shipped_plain, shipped_masked]: [&[u8]; 2]) -> (Vec<Use>, usize, UsesSnapshot) {
@@ -869,14 +901,19 @@ pub(super) fn keep_stamp(
     object_store::catalog::keep(cache, name, stamp, mode == Descriptors::Indexed, &snapshot)
 }
 
+/// The console's DXGI formats of 16-bit depth with stencil.
+const D16_S8_DXGI: std::ops::RangeInclusive<u32> = 118..=120;
+
 // Console 16-bit depth+stencil (DXGI 118..=120) maps to D16_UNORM_S8_UINT where supported and falls back
-// otherwise; reverse mapping is ambiguous with true 32-bit targets, so shipped journals record where D16_S8 exists.
+// otherwise; reverse mapping is ambiguous with true 32-bit targets, so shipped journals record D16_S8.
 pub(crate) fn to_host(uses: &mut [Use]) -> usize {
-    const D16_S8: u32 = 118;
     let recorded = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
-    let here = crate::vk::image::dxgi_to_vk_format_for(D16_S8, crate::vk::image::format_support()).map_or(recorded, |f| f as u32);
+    let here = crate::vk::image::dxgi_to_vk_format_for(*D16_S8_DXGI.start(), crate::vk::image::format_support()).map_or(recorded, |f| f as u32);
+    let rects_on_card = super::backend::get().is_some_and(|vk| !vk.rects_through_our_stage());
     let mut moved = 0;
     for u in uses {
+        // Where the card draws rect lists itself, a use through our rect stage is the plain one.
+        u.targets.rect &= !rects_on_card;
         let recorded_as = u.targets;
         for format in [&mut u.targets.depth, &mut u.targets.stencil] {
             if *format == recorded {
@@ -1001,69 +1038,140 @@ pub struct MergeCount {
     pub same: usize,
     pub title_code: usize,
     pub unresolved: usize,
+    /// Left out because there was no room for more.
+    pub beyond: usize,
     pub origins_added: usize,
     pub roots_added: usize,
 }
 
 enum Resolved {
-    Archive(Vec<[u8; 32]>),
-    TitleCode,
+    /// The records from the archive's pipeline to the use, and that pipeline.
+    Archive(Vec<[u8; 32]>, [u8; 32]),
+    /// The records from one the title made at run time to the use, and that one.
+    Made(Vec<[u8; 32]>, [u8; 32]),
     Unresolved,
 }
 
 fn resolve(
     origin: Option<[u8; 32]>,
-    graphics: &HashSet<[u8; 32]>,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
     compute: &HashSet<[u8; 32]>,
     roots: &HashMap<[u8; 32], Option<u32>>,
     origins: &HashMap<[u8; 32], (u8, &[u8])>,
 ) -> Resolved {
     let Some(o) = origin else { return Resolved::Unresolved };
     if compute.contains(&o) {
-        return if roots.contains_key(&o) { Resolved::Archive(Vec::new()) } else { Resolved::Unresolved };
+        return if roots.contains_key(&o) { Resolved::Archive(Vec::new(), o) } else { Resolved::Unresolved };
     }
     let mut chain = Vec::new();
-    let walked = walk(o, origins, |at| graphics.contains(at).then_some(()), |at, _| chain.insert(0, at));
+    let walked = walk(o, origins, |at| graphics.contains_key(at).then_some(*at), |at, _| chain.insert(0, at));
     match walked {
-        Walked::Found(()) => Resolved::Archive(chain),
-        Walked::Recorded(..) => Resolved::TitleCode,
+        Walked::Found(pipeline) => Resolved::Archive(chain, pipeline),
+        Walked::Recorded(made, ..) => Resolved::Made(chain, made),
+        Walked::Lost(at) if origins.get(&at).is_some_and(|(kind, _)| kind & NAMES_FILES != 0) => Resolved::Made(chain, at),
         Walked::Lost(_) => Resolved::Unresolved,
     }
 }
 
+/// The contents of `USES`, `MASKED`, `ROOTS`, `ORIGINS` and `STAGES`.
+type Files<'a> = [Cow<'a, [u8]>; 5];
+
+fn read_journal(dir: &Path) -> Result<Files<'static>, String> {
+    let read = |name: &str| {
+        read_or_missing(&dir.join(name)).map(|data| Cow::Owned(data.unwrap_or_default())).map_err(|e| format!("{}: {e}", dir.join(name).display()))
+    };
+    let files: Files<'static> = [read(USES)?, read(MASKED)?, read(ROOTS)?, read(ORIGINS)?, read(STAGES)?];
+    if !files[0].starts_with(USES_MAGIC) {
+        return Err(format!("{}: no {USES} with its magic", dir.display()));
+    }
+    Ok(files)
+}
+
+/// `graphics` holds the depth format each of the archive's pipelines declares.
 pub(crate) fn merge_journals(
+    game: &Path,
     inputs: &[&Path],
-    graphics: &HashSet<[u8; 32]>,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
     compute: &HashSet<[u8; 32]>,
     out: &Path,
 ) -> Result<Vec<MergeCount>, String> {
-    let read = |dir: &Path, name: &str| {
-        read_or_missing(&dir.join(name)).map(Option::unwrap_or_default).map_err(|e| format!("{}: {e}", dir.join(name).display()))
-    };
-    let mut files = Vec::with_capacity(inputs.len());
-    for dir in inputs {
-        let plain = read(dir, USES)?;
-        if !plain.starts_with(USES_MAGIC) {
-            return Err(format!("{}: no {USES} with its magic", dir.display()));
+    let files = inputs.iter().map(|dir| read_journal(dir)).collect::<Result<Vec<_>, _>>()?;
+    let (counts, [plain, masked, roots, origins, stages], _) = merge(game, inputs, &files, usize::MAX, graphics, compute)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if stages.len() == STAGES_MAGIC.len() {
+        match std::fs::remove_file(out.join(STAGES)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", out.join(STAGES).display()));
+            }
+            _ => {}
         }
-        files.push([plain, read(dir, MASKED)?, read(dir, ROOTS)?, read(dir, ORIGINS)?, read(dir, STAGES)?]);
+    } else {
+        replace(out, STAGES, &stages).map_err(|e| format!("{}: {e}", out.join(STAGES).display()))?;
     }
+    for (name, bytes) in [(ORIGINS, &origins), (ROOTS, &roots), (MASKED, &masked), (USES, &plain)] {
+        replace(out, name, bytes).map_err(|e| format!("{}: {e}", out.join(name).display()))?;
+    }
+    Ok(counts)
+}
 
-    let d16_s8 = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
+/// The uses in one upload. With their origins they stay under a megabyte.
+const MOST_UNSHIPPED: usize = 700;
+
+/// What runs used that the shipped lists lack, as journal files that name the title's shader files and never hold them.
+pub struct Unshipped {
+    pub found: usize,
+    /// Uses that no list can name, or that didn't fit.
+    pub left_out: usize,
+    pub files: Vec<(&'static str, Vec<u8>)>,
+}
+
+pub(crate) fn unshipped(
+    game: &Path,
+    dirs: &[&Path],
+    graphics: &HashMap<[u8; 32], Option<u32>>,
+    compute: &HashSet<[u8; 32]>,
+) -> Result<Unshipped, String> {
+    let files = dirs.iter().map(|dir| read_journal(dir)).collect::<Result<Vec<_>, _>>()?;
+    let shipped: Files<'static> =
+        [shipped_uses().into(), shipped_masked().into(), shipped_roots().into(), shipped_origins().into(), Cow::Borrowed(&[])];
+    let dirs: Vec<_> = std::iter::once(Path::new("the shipped lists")).chain(dirs.iter().copied()).collect();
+    let files: Vec<_> = std::iter::once(shipped).chain(files).collect();
+    let (counts, [plain, masked, roots, origins, _], first) = merge(game, &dirs, &files, MOST_UNSHIPPED, graphics, compute)?;
+    let after = |bytes: Vec<u8>, magic: &[u8; 8], first: usize| [magic, &bytes[first..]].concat();
+    let (plain, masked) = (after(plain, USES_MAGIC, first[0]), after(masked, MASKED_MAGIC, first[1]));
+    // The journal also has the roots of what the player used before.
+    let wanted: HashSet<_> = both_uses(&plain, &masked).filter_map(|u| u.origin).collect();
+    let mut wanted_roots = ROOTS_MAGIC.to_vec();
+    for (source, flags) in parse_roots(&roots[first[2]..]).filter(|(source, _)| wanted.contains(source)) {
+        root_bytes(&mut wanted_roots, &source, flags);
+    }
+    Ok(Unshipped {
+        found: counts[1..].iter().map(|c| c.kept).sum(),
+        left_out: counts[1..].iter().map(|c| c.title_code + c.unresolved + c.beyond).sum(),
+        files: vec![
+            (USES, plain),
+            (MASKED, masked),
+            (ROOTS, wanted_roots),
+            (ORIGINS, after(origins, ORIGINS_MAGIC, first[3])),
+        ],
+    })
+}
+
+/// The merged files, and how much of the first four came from the first input.
+#[allow(clippy::type_complexity)]
+fn merge(
+    game: &Path,
+    inputs: &[&Path],
+    files: &[Files<'_>],
+    most: usize,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
+    compute: &HashSet<[u8; 32]>,
+) -> Result<(Vec<MergeCount>, [Vec<u8>; 5], [usize; 4]), String> {
+    let [d16_s8, d32_s8] = [crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT, crate::vk::ffi::VK_FORMAT_D32_SFLOAT_S8_UINT];
     let mut roots: HashMap<[u8; 32], Option<u32>> = HashMap::new();
     let mut root_order = Vec::new();
     let mut roots_added = vec![0; inputs.len()];
-    for (i, [plain, masked, recorded, _, _]) in files.iter().enumerate() {
-        let graphics_uses = both_uses(plain, masked)
-            .filter(|u| u.kind == GRAPHICS)
-            .map(|u| u.targets.depth)
-            .collect::<Vec<_>>();
-        if !graphics_uses.is_empty() && !graphics_uses.contains(&d16_s8) {
-            return Err(format!(
-                "{}: no graphics use names D16_UNORM_S8_UINT ({d16_s8}): recorded where the format does not exist, not a journal to merge",
-                inputs[i].display()
-            ));
-        }
+    for (i, [_, _, recorded, _, _]) in files.iter().enumerate() {
         for (source, flags) in parse_roots(use_body(recorded, ROOTS_MAGIC)) {
             match roots.get(&source) {
                 Some(&had) if had != flags => {
@@ -1104,30 +1212,48 @@ pub(crate) fn merge_journals(
         }
     }
 
+    let made = files.iter().flat_map(|[_, _, _, recorded, _]| parse_origins(use_body(recorded, ORIGINS_MAGIC)));
+    let held = made.filter(|(_, kind, _)| *kind != DERIVED).flat_map(|(_, _, payload)| pipeline::origin_files(payload)).collect();
+    let places = shipped::file_places(game, &EMBEDDED, &held)?;
     let mut seen = HashSet::new();
     let mut origin_out: HashMap<[u8; 32], (u8, Vec<u8>)> = HashMap::new();
     let (mut plain_out, mut masked_out, mut origins_bytes) =
         (USES_MAGIC.to_vec(), MASKED_MAGIC.to_vec(), ORIGINS_MAGIC.to_vec());
     let mut counts = Vec::with_capacity(inputs.len());
+    let (mut first, mut added) = ([0; 4], 0);
+    let mut origins: HashMap<[u8; 32], (u8, &[u8])> = HashMap::new();
     for (i, [plain, masked, _, recorded, _]) in files.iter().enumerate() {
-        let origins: HashMap<[u8; 32], (u8, &[u8])> = parse_origins(use_body(recorded, ORIGINS_MAGIC))
-            .map(|(id, kind, payload)| (id, (kind, payload)))
-            .collect();
+        // A journal leaves out the origins its release shipped: those are an earlier input's.
+        origins.extend(parse_origins(use_body(recorded, ORIGINS_MAGIC)).map(|(id, kind, payload)| (id, (kind, payload))));
         let mut c = MergeCount { roots_added: roots_added[i], ..MergeCount::default() };
-        for u in both_uses(plain, masked) {
+        // NVIDIA's cards have no D16_UNORM_S8_UINT, so a journal from one names D32_SFLOAT_S8_UINT for both.
+        let without_d16_s8 = both_uses(plain, masked).all(|u| u.targets.depth != d16_s8);
+        for mut u in both_uses(plain, masked) {
             c.uses += 1;
+            let mut records = Vec::new();
             let chain = match resolve(u.origin, graphics, compute, &roots, &origins) {
-                Resolved::Archive(chain) => chain,
-                Resolved::TitleCode => {
-                    c.title_code += 1;
-                    continue;
+                Resolved::Archive(chain, pipeline) => {
+                    let declared = graphics.get(&pipeline).copied().flatten();
+                    if without_d16_s8 && u.targets.depth == d32_s8 && declared.is_some_and(|dxgi| D16_S8_DXGI.contains(&dxgi)) {
+                        u.targets.depth = d16_s8;
+                        u.targets.stencil = d16_s8;
+                    }
+                    chain
+                }
+                Resolved::Made(chain, id) => {
+                    let (kind, payload) = origins[&id];
+                    let Some(named) = pipeline::origin_naming_files(payload, &places) else {
+                        c.title_code += 1;
+                        continue;
+                    };
+                    records.push((id, kind | NAMES_FILES, named));
+                    chain
                 }
                 Resolved::Unresolved => {
                     c.unresolved += 1;
                     continue;
                 }
             };
-            let mut records = Vec::with_capacity(chain.len());
             let mut base: Option<[u8; 32]> = None;
             for id in &chain {
                 let (kind, payload) = origins[id];
@@ -1145,6 +1271,11 @@ pub(crate) fn merge_journals(
                 c.same += 1;
                 continue;
             }
+            if i > 0 && added >= most {
+                c.beyond += 1;
+                continue;
+            }
+            added += usize::from(i > 0);
             for (id, kind, payload) in records {
                 let payload = payload.as_slice();
                 match origin_out.get(&id) {
@@ -1168,36 +1299,25 @@ pub(crate) fn merge_journals(
             c.kept += 1;
         }
         counts.push(c);
+        if i == 0 {
+            first = [plain_out.len(), masked_out.len(), ROOTS_MAGIC.len() + ROOT_RECORD * roots_added[0], origins_bytes.len()];
+        }
     }
 
     let mut roots_bytes = ROOTS_MAGIC.to_vec();
     for source in root_order {
         root_bytes(&mut roots_bytes, &source, roots[&source]);
     }
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    if stages.is_empty() {
-        match std::fs::remove_file(out.join(STAGES)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", out.join(STAGES).display()));
-            }
-            _ => {}
-        }
-    } else {
-        replace(out, STAGES, &stages_bytes).map_err(|e| format!("{}: {e}", out.join(STAGES).display()))?;
-    }
-    for (name, bytes) in [(ORIGINS, &origins_bytes), (ROOTS, &roots_bytes), (MASKED, &masked_out), (USES, &plain_out)] {
-        replace(out, name, bytes).map_err(|e| format!("{}: {e}", out.join(name).display()))?;
-    }
-    Ok(counts)
+    Ok((counts, [plain_out, masked_out, roots_bytes, origins_bytes, stages_bytes], first))
 }
 
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {
     let kept = read_only(ROOTS, ROOTS_MAGIC);
-    parse_roots(use_body(SHIPPED_ROOTS, ROOTS_MAGIC)).chain(parse_roots(&kept)).collect()
+    parse_roots(use_body(shipped_roots(), ROOTS_MAGIC)).chain(parse_roots(&kept)).collect()
 }
 
 pub(crate) fn roots_stamp(local: &[u8]) -> Option<blake3::Hash> {
-    roots_stamp_with(local, SHIPPED_ROOTS)
+    roots_stamp_with(local, shipped_roots())
 }
 
 fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
@@ -1213,11 +1333,31 @@ fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
     Some(blake3::hash(local))
 }
 
-pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
+/// The recorded origins. Those that name shader files and that `uses` need hold them.
+pub(crate) fn origins(game: &Path, uses: &[Use]) -> HashMap<[u8; 32], (u8, Vec<u8>)> {
     let kept = read_only(ORIGINS, ORIGINS_MAGIC);
-    let shipped = parse_origins(use_body(SHIPPED_ORIGINS, ORIGINS_MAGIC));
-    shipped
+    let shipped = parse_origins(use_body(shipped_origins(), ORIGINS_MAGIC));
+    let mut origins: HashMap<_, _> = shipped
         .chain(parse_origins(&kept))
         .map(|(id, kind, payload)| (id, (kind, payload.to_vec())))
-        .collect()
+        .collect();
+    let ends = uses.iter().filter_map(|u| match walk(u.origin?, &origins, |_| None::<()>, |_, _| {}) {
+        Walked::Lost(at) => origins.get_key_value(&at),
+        _ => None,
+    });
+    let named: HashMap<_, _> = ends.map(|(id, (kind, payload))| (*id, (kind & !NAMES_FILES, payload.clone()))).collect();
+    let files = named.values().flat_map(|(_, payload)| pipeline::origin_named_files(payload)).collect();
+    let files = shipped::files_at(game, &EMBEDDED, &files);
+    let recorded = named.len();
+    let mut whole = 0;
+    for (id, (kind, payload)) in named {
+        if let Some(payload) = pipeline::origin_with_files(&payload, &files).filter(|payload| origin_id(kind, payload) == id) {
+            origins.insert(id, (kind, payload));
+            whole += 1;
+        }
+    }
+    if whole != recorded {
+        tracing::warn!(whole, recorded, "the title's files don't have every shader file the recorded pipelines name");
+    }
+    origins
 }

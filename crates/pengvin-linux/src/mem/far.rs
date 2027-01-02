@@ -597,7 +597,7 @@ fn send_back(at: usize, end: usize, wanted: impl Fn(usize, u64) -> bool) -> usiz
             // The title goes on with the units themselves, which it only reads slower.
             if move_units(spot, at, back) != back {
                 tracing::error!(%why, "title memory: a page cannot be shown again, stopping");
-                crate::sys::exit_now(1);
+                crate::sys::stop(&format!("title memory: a page cannot be shown again: {why}"));
             }
             static TOLD: Once = Once::new();
             TOLD.call_once(|| tracing::warn!(%why, "title memory: a page cannot be read through RAM, it stays on the card"));

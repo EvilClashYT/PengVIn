@@ -1,0 +1,1827 @@
+drm/nouveau/dp: DisplayPort compression (DSC) on RTX 50 cards
+
+Without DSC, 4K120 and 4K144 fit through DisplayPort 1.4 only in 6 bits per
+colour, and 4K165 not at all. This adds it on Blackwell (GB202 to GB207), for
+one stream at DisplayPort 1.4 speeds. Builds on Venican's nouveau-dp-*.patch,
+which find out what the monitor can do, train the link with FEC and make the
+picture parameter set (PPS). Needs all five of them.
+
+What is different on these cards, from NVIDIA's open-gpu-kernel-modules:
+
+- The core channel has the bits of the PPS control in other places
+  (clca7d.h, EvoSetDpDscParamsC9() in nvkms-evo4.c).
+- A head is made of tiles instead of joining two heads. A tile does four
+  slices at most. Each head has one, and a mode that needs more gets the tile
+  of a head that's off. A tile has to be taken from its head in one update and
+  given to the other in the next (EvoSetMultiTileConfigCA()).
+- Only GSP-RM knows what a tile can do, so it's asked about every mode with
+  DSC, and it picks the number of slices (EvoIsModePossibleCA()). If it says
+  no, the mode is set without DSC as before, or not at all if it doesn't fit.
+- The planes get the limits RM was told about, not the most there is.
+- The watermark and the symbols per blank are calculated in another way
+  (kdispComputeDpModeSettings_v05_01(), as fixed in NVIDIA 620.85.02). The least
+  symbols per blank are those of 570.144. 620.85.02 has higher ones for sound
+  with eight channels, and nobody has tried that.
+
+What both kinds of cards need is shared, so this also moves some of the code of those
+patches and of coreca7d_init() into functions of its own, without changing what it does.
+
+If a mode with two tiles keeps failing, one tile is tried before giving up on DSC. If the
+PC's own firmware starts a head with more than one tile, coreca7d_init() doesn't know.
+
+With three or more monitors there aren't enough tiles for two each. So a mode only
+gets two if that leaves one for every connected monitor, and modes that can't do
+without them are left out of the list. If there are still too few, or RM refuses the
+monitors together, DSC is left out of the modes that are being set, and it's checked
+again. That has only run with made-up monitors. DSC and underscan don't go together.
+
+Pixel clocks above 2147 MHz, such as 4K240's, need nouveau-dp-rtx50-240.patch. No 4K480 or
+8K165, they need DisplayPort 2.1 speeds. Firmware 570.144 only.
+Tested on an RTX 5070 Ti (Linux 7.3, GNOME): 4K120 with one tile, 4K144, 4K160 and 4K165
+with two, HDR10 at 4K120 and 4K144, and going back and forth between one tile and two.
+The monitor reports a good link and no DSC or FEC errors. Also ran with DSC on an RTX
+5080, and without it on another one and on an RTX 5070.
+---
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index 3adc2b976b9b..84a9afc15a87 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -134,6 +134,7 @@ struct nv50_head_atom {
+ 
+ 	struct nouveau_dp_dsc dsc;
+ 	bool was_dual; /* two heads before this commit */
++	u8 tiles; /* RTX 50: mask of the tiles it has */
+ 
+ 	union nv50_head_atom_mask {
+ 		struct {
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/core.h b/drivers/gpu/drm/nouveau/dispnv50/core.h
+index aa07a3ad5dfd..6bf229415a5a 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/core.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/core.h
+@@ -25,6 +25,7 @@ struct nv50_core_func {
+ 	int (*ntfy_wait_done)(struct nouveau_bo *, u32 offset,
+ 			      struct nvif_device *);
+ 	int (*update)(struct nv50_core *, u32 *interlock, bool ntfy);
++	int (*tiles)(struct nv50_core *, int head, u8 tiles);
+ 
+ 	struct {
+ 		int (*owner)(struct nv50_core *);
+@@ -76,4 +77,6 @@ extern const struct nv50_outp_func sorc37d;
+ int corec57d_new(struct nouveau_drm *, s32, struct nv50_core **);
+ 
+ int coreca7d_new(struct nouveau_drm *, s32, struct nv50_core **);
++u32 coreca7d_window_bounds(u32 pixels);
++int coreca7d_tiles(struct nv50_core *, int head, u8 tiles);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+index 171727be400e..13117376551d 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+@@ -54,6 +54,43 @@ coreca7d_update(struct nv50_core *core, u32 *interlock, bool ntfy)
+ 	return PUSH_KICK(push);
+ }
+ 
++/* WINDOW_SET_WINDOW_USAGE_BOUNDS, with the most pixels a line that the window fetches */
++u32
++coreca7d_window_bounds(u32 pixels)
++{
++	return NVVAL(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, MAX_PIXELS_FETCHED_PER_LINE, pixels) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, ILUT_ALLOWED, TRUE) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, INPUT_SCALER_TAPS, TAPS_2) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE);
++}
++
++/* Which tiles make up a head, and the physical windows for its two planes. */
++int
++coreca7d_tiles(struct nv50_core *core, int head, u8 tiles)
++{
++	struct nvif_push *push = &core->chan.push;
++	int ret;
++
++	ret = PUSH_WAIT(push, 2 + 2 * 2);
++	if (ret)
++		return ret;
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_TILE_MASK(head), tiles);
++
++	for (int w = 0; w < 2; w++) {
++		u32 windows = 0;
++
++		for (int t = 0; t < ARRAY_SIZE(core->disp->tile.head); t++) {
++			if (tiles & BIT(t))
++				windows |= BIT(t * 2 + w);
++		}
++		PUSH_MTHD(push, NVCA7D, WINDOW_SET_PHYSICAL(head * 2 + w), windows);
++	}
++
++	core->disp->tile.head[head] = tiles;
++	return 0;
++}
++
+ static int
+ coreca7d_init(struct nv50_core *core)
+ {
+@@ -61,7 +98,7 @@ coreca7d_init(struct nv50_core *core)
+ 	const u32 windows = 8, heads = 4;
+ 	int ret, i;
+ 
+-	ret = PUSH_WAIT(push, windows * 6 + heads * 6);
++	ret = PUSH_WAIT(push, windows * 5 + heads * 4);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -75,12 +112,7 @@ coreca7d_init(struct nv50_core *core)
+ 					WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS(i), 0x00000000);
+ 
+ 		PUSH_MTHD(push, NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS(i),
+-			  NVVAL(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, MAX_PIXELS_FETCHED_PER_LINE, 0x7fff) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, ILUT_ALLOWED, TRUE) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, INPUT_SCALER_TAPS, TAPS_2) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE),
+-
+-					WINDOW_SET_PHYSICAL(i), BIT(i));
++			  coreca7d_window_bounds(0x7fff));
+ 	}
+ 
+ 	for (i = 0; i < heads; i++) {
+@@ -90,23 +122,64 @@ coreca7d_init(struct nv50_core *core)
+ 			  NVDEF(NVCA7D, HEAD_SET_HEAD_USAGE_BOUNDS, OUTPUT_SCALER_TAPS, TAPS_2) |
+ 			  NVDEF(NVCA7D, HEAD_SET_HEAD_USAGE_BOUNDS, UPSCALING_ALLOWED, TRUE));
+ 
+-		PUSH_MTHD(push, NVCA7D, HEAD_SET_TILE_MASK(i), BIT(i));
+-
+ 		PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(i), 0);
+ 	}
+ 
++	for (i = 0; i < heads; i++) {
++		ret = coreca7d_tiles(core, i, BIT(i));
++		if (ret)
++			return ret;
++	}
++
+ 	core->assign_windows = true;
+ 	return PUSH_KICK(push);
+ }
+ 
++/* What the tiles of the heads can do. Tile n goes with physical windows 2n and 2n + 1. */
++static int
++coreca7d_caps_init(struct nouveau_drm *drm, struct nv50_disp *disp)
++{
++	u32 tiles, windows;
++	int ret;
++
++	ret = corec37d_caps_init(drm, disp);
++	if (ret)
++		return ret;
++
++	if (WARN_ON(fls(disp->disp->head_mask) > ARRAY_SIZE(disp->tile.head)))
++		return -EINVAL;
++
++	tiles = nvif_rd32(&disp->caps, 0x000020); /* NVCA73_SYS_CAPC */
++	windows = nvif_rd32(&disp->caps, 0x000028); /* NVCA73_IHUB_COMMON_CAPF */
++	for (int i = 0; i < ARRAY_SIZE(disp->tile.head); i++) {
++		/* NVCA73_POSTCOMP_HDR_CAPA, SCLR_PRESENT and VFILTER_PRESENT */
++		const u32 scaler = BIT(18) | BIT(23);
++
++		if (!(disp->disp->head_mask & BIT(i)) || !(tiles & BIT(i)))
++			continue;
++		if ((nvif_rd32(&disp->caps, 0x000680 + i * 32) & scaler) != scaler)
++			continue;
++		disp->tile.scaler |= BIT(i);
++		/* coreca7d_init() lets every head scale, so all of its tiles have to */
++		if ((tiles & BIT(8 + i)) && (windows >> (i * 2) & 3) == 3)
++			disp->tile.multi |= BIT(i);
++	}
++
++	if (nouveau_dsc != NOUVEAU_DSC_OFF)
++		NV_INFO(drm, "tiles %04x, physical windows %08x: %02x can share a head, %02x can scale\n",
++			tiles, windows, disp->tile.multi, disp->tile.scaler);
++	return 0;
++}
++
+ static const struct nv50_core_func
+ coreca7d = {
+ 	.init = coreca7d_init,
+ 	.ntfy_init = corec37d_ntfy_init,
+-	.caps_init = corec37d_caps_init,
++	.caps_init = coreca7d_caps_init,
+ 	.caps_class = GB202_DISP_CAPS,
+ 	.ntfy_wait_done = corec37d_ntfy_wait_done,
+ 	.update = coreca7d_update,
++	.tiles = coreca7d_tiles,
+ 	.wndw.owner = corec37d_wndw_owner,
+ 	.head = &headca7d,
+ 	.sor = &sorc37d,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 48d3ebfac74c..3fb60292a418 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -389,6 +389,13 @@ nv50_outp_atomic_check_view(struct drm_encoder *encoder,
+ 	return 0;
+ }
+ 
++/* From RTX 50 on, a head is made of tiles, and only RM knows what they can do. */
++bool
++nv50_disp_tiled(struct drm_device *dev)
++{
++	return nv50_disp(dev)->disp->object.oclass >= GB202_DISP;
++}
++
+ static void
+ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *crtc_state)
+ {
+@@ -420,7 +427,8 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 		if ((mode_rate > max_rate || nouveau_dsc == NOUVEAU_DSC_FORCE ||
+ 		     (nv_encoder->caps.dsc_dual &&
+ 		      mode->clock > nv_encoder->caps.dsc_clock_max)) &&
+-		    nouveau_dp_dsc_prepare(nv_encoder, mode, asyh->or.bpc, &asyh->dsc)) {
++		    nouveau_dp_dsc_prepare(nv_encoder, mode, nv50_head(crtc_state->crtc)->base.index,
++					   asyh->or.bpc, &asyh->dsc)) {
+ 			asyh->or.bpc = asyh->dsc.bpc;
+ 			break;
+ 		}
+@@ -472,6 +480,14 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 	    crtc_state->adjusted_mode.clock > nouveau_encoder(encoder)->caps.dsc_clock_max)
+ 		return -EINVAL;
+ 
++	/* RM may say no by now too. Then the mode has to fit in 6 bpc without DSC. If it's
++	 * the link that got slower, leave it to nouveau_dp_link_failed() to try again.
++	 */
++	if (crtc_state->active && asyh->dsc.refused &&
++	    DIV_ROUND_UP(crtc_state->adjusted_mode.clock * 6 * 3, 8) >
++	    nouveau_encoder(encoder)->dp.link_nr * nouveau_encoder(encoder)->dp.link_bw)
++		return -EINVAL;
++
+ 	return 0;
+ }
+ 
+@@ -2011,24 +2027,32 @@ nv50_sor_func = {
+ };
+ 
+ /* The highest clock every head can do, or 0 if they can't do DSC. */
+-static u32
+-nv50_sor_dsc_clock_max(struct nv50_disp *disp, struct nouveau_encoder *outp)
++static void
++nv50_sor_dsc_caps(struct nv50_disp *disp, struct nouveau_encoder *outp)
+ {
+ 	u32 max = 0;
+ 
+ 	if (!disp->core->func->head->dsc)
+-		return 0;
++		return;
+ 
+ 	for (int i = 0; i < 8; i++) {
+ 		if (outp->dcb->heads & BIT(i)) {
+ 			/* NVC573_HEAD_CLK_CAP_PCLK_MAX, in units of 10 MHz */
+-			u32 khz = (nvif_rd32(&disp->caps, 0x0005e8 + i * 4) & 0xff) * 10000;
++			u32 cap = nvif_rd32(&disp->caps, 0x0005e8 + i * 4);
++			u32 khz = (cap & 0xff) * 10000;
+ 
+ 			max = max ? min(max, khz) : khz;
++			/* NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MIN, only there with tiles */
++			outp->caps.dsc_pclk_min = max(outp->caps.dsc_pclk_min, cap >> 8 & 0xff);
+ 		}
+ 	}
+ 
+-	return max;
++	outp->caps.dsc_tiled = nv50_disp_tiled(outp->base.base.dev);
++	outp->caps.dsc_tiles = hweight8(disp->tile.multi) > 1 ? 2 : 1;
++	/* The clock is for up to four pixels at once there, so that's no limit for modes.
++	 * What the head's method takes is, 31 bits of Hz.
++	 */
++	outp->caps.dsc_clock_max = outp->caps.dsc_tiled ? S32_MAX / 1000 : max;
+ }
+ 
+ /* Whether two heads can share a picture, an even one and the odd one after it. */
+@@ -2113,6 +2137,21 @@ nv50_disp_dual_fits(struct nouveau_encoder *outp)
+ 	return monitors <= dev->mode_config.num_crtc;
+ }
+ 
++/* The same for tiles on an RTX 50: whether there are two for every monitor. */
++bool
++nv50_disp_tiles_for_all(struct drm_device *dev)
++{
++	return nv50_disp_monitors(dev) <= hweight8(nv50_disp(dev)->tile.multi) / 2;
++}
++
++/* Whether there are modes that need RM's word that the display engine can do them. */
++static bool
++nv50_disp_asks_rm(struct drm_device *dev)
++{
++	return nv50_disp_pairs_heads(dev) ||
++	       (nouveau_dsc != NOUVEAU_DSC_OFF && nv50_disp_tiled(dev));
++}
++
+ static int
+ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ {
+@@ -2147,7 +2186,7 @@ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ 	nv50_outp_dump_caps(drm, nv_encoder);
+ 
+ 	if (dcbe->type == DCB_OUTPUT_DP) {
+-		nv_encoder->caps.dsc_clock_max = nv50_sor_dsc_clock_max(disp, nv_encoder);
++		nv50_sor_dsc_caps(disp, nv_encoder);
+ 		nv_encoder->caps.dsc_dual = nv_encoder->caps.dsc_clock_max &&
+ 					    nv50_disp_pairs_heads(connector->dev);
+ 		mutex_init(&nv_encoder->dp.hpd_irq_lock);
+@@ -2830,7 +2869,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct nv50_outp_atom *outp, *outt;
+ 	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
+ 	int i;
+-	bool flushed = false, modeset = false, pairs = false;
++	bool flushed = false, modeset = false, pairs = false, tiles;
+ 
+ 	NV_ATOMIC(drm, "commit %d %d\n", atom->lock_core, atom->flush_disable);
+ 	nv50_crc_atomic_stop_reporting(state);
+@@ -2857,6 +2896,10 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	if (pairs)
+ 		nv50_disp_display_change(drm, true);
+ 
++	tiles = modeset && nouveau_dsc != NOUVEAU_DSC_OFF && nv50_disp_tiled(dev);
++	if (tiles)
++		nv50_head_tiles_release(state, true);
++
+ 	/* Disable head(s). */
+ 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+ 		struct nv50_head_atom *asyh = nv50_head_atom(new_crtc_state);
+@@ -2926,6 +2969,9 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		nv50_crc_atomic_release_notifier_contexts(state);
+ 	nv50_crc_atomic_init_notifier_contexts(state);
+ 
++	if (tiles)
++		nv50_head_tiles_release(state, false);
++
+ 	/* Update output path(s). */
+ 	list_for_each_entry(outp, &atom->outp, head) {
+ 		const struct drm_encoder_helper_funcs *help;
+@@ -3165,7 +3211,7 @@ nv50_disp_atomic_commit(struct drm_device *dev,
+ 			goto err_cleanup;
+ 	}
+ 
+-	if (nv50_disp_pairs_heads(dev)) {
++	if (nv50_disp_asks_rm(dev)) {
+ 		ret = nv50_head_dual_wait(state);
+ 		if (ret)
+ 			goto err_cleanup;
+@@ -3204,6 +3250,19 @@ done:
+ 	return ret;
+ }
+ 
++/* Whether the card can show everything that will be on, together. */
++static int
++nv50_disp_atomic_check_heads(struct drm_atomic_commit *state)
++{
++	int ret;
++
++	ret = nv50_head_tiles_check(state);
++	if (ret)
++		return ret;
++
++	return nv50_head_dual_check(state);
++}
++
+ static struct nv50_outp_atom *
+ nv50_disp_outp_atomic_add(struct nv50_atom *atom, struct drm_encoder *encoder)
+ {
+@@ -3350,8 +3409,10 @@ nv50_disp_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (nv50_disp_pairs_heads(dev)) {
+-		ret = nv50_head_dual_check(state);
++	if (nv50_disp_asks_rm(dev)) {
++		ret = nv50_disp_atomic_check_heads(state);
++		if (ret == -EINVAL && nv50_head_without_dsc(state))
++			ret = nv50_disp_atomic_check_heads(state);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -3777,7 +3838,7 @@ nv50_display_create(struct drm_device *dev)
+ 	/* nv50_disp_monitors() has to know before everybody was asked. A DisplayPort
+ 	 * connector has a second encoder, for HDMI adapters.
+ 	 */
+-	if (nv50_disp_pairs_heads(dev)) {
++	if (nv50_disp_asks_rm(dev)) {
+ 		struct drm_encoder *encoder;
+ 
+ 		drm_for_each_encoder(encoder, dev) {
+@@ -3786,7 +3847,7 @@ nv50_display_create(struct drm_device *dev)
+ 			if (nvif_outp_detect(&outp->outp) != PRESENT)
+ 				continue;
+ 			disp->present |= drm_connector_mask(&outp->conn->base);
+-			if (nouveau_dp_may_have_dsc(outp))
++			if (nv50_disp_pairs_heads(dev) && nouveau_dp_may_have_dsc(outp))
+ 				disp->even_first = true;
+ 		}
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.h b/drivers/gpu/drm/nouveau/dispnv50/disp.h
+index 6c3c3dbc2f7a..1864d71d7468 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.h
+@@ -32,6 +32,13 @@ struct nv50_disp {
+ 	bool even_first; /* the heads that can have a second one are the first crtcs */
+ 	u8 pairs; /* heads that have a second one now, protected by mutex */
+ 	u32 present; /* connectors with a monitor when the driver loaded */
++
++	/* RTX 50, see nv50_head_tiles_check() */
++	struct {
++		u8 multi;	/* mask of tiles that can share a head, 0 for none */
++		u8 scaler;	/* that can scale the picture */
++		u8 head[4];	/* the ones each head has now, protected by mutex */
++	} tile;
+ };
+ 
+ static inline struct nv50_disp *
+@@ -40,6 +47,8 @@ nv50_disp(struct drm_device *dev)
+ 	return nouveau_display(dev)->priv;
+ }
+ 
++bool nv50_disp_tiled(struct drm_device *);
++
+ struct nv50_disp_interlock {
+ 	enum nv50_disp_interlock_type {
+ 		NV50_DISP_INTERLOCK_CORE = 0,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 6a7b194a4b3b..df6fe74895b0 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -45,10 +45,39 @@ nv50_head_dual_pixels(const struct nv50_head_atom *asyh)
+ 	return asyh->state.adjusted_mode.hdisplay / 2 + 14 + 8;
+ }
+ 
++/* The one with its number, unless nv50_head_tiles_check() gave it others. That hasn't seen
++ * a head that's still on from before the driver loaded.
++ */
++static u8
++nv50_head_tiles(const struct nv50_head *head, const struct nv50_head_atom *asyh)
++{
++	return asyh->tiles ?: BIT(head->base.index);
++}
++
++/* What the question needs on top for RTX 50. coreca7d_init() lets each head enlarge the
++ * picture. With DSC, headca7d_bounds() keeps the planes from being wider than the mode,
++ * and all of vblank free.
++ */
++static void
++nv50_head_dual_check_tile(struct nvif_head_dual_check_head *args, u8 tiles,
++			  const struct nouveau_dp_dsc *dsc, u16 hdisplay, u8 slice_mask)
++{
++	args->tile = tiles;
++	args->upscale = 1;
++	args->short_idle = !dsc->enable;
++
++	if (dsc->enable) {
++		args->pixels = hdisplay + 14 + 8;
++		args->bpp_x16 = dsc->bpp_x16;
++		args->slice_mask = slice_mask;
++		args->slice_width = DIV_ROUND_UP(hdisplay, ffs(slice_mask));
++	}
++}
++
+ /* What a head has to read and send, or each half of a mode with two heads. */
+ static void
+ nv50_head_dual_check_add(struct nvif_head_dual_check_v0 *args, const struct nv50_head *head,
+-			 const struct nv50_head_atom *asyh)
++			 const struct nv50_head_atom *asyh, bool tiled)
+ {
+ 	const struct nv50_head_mode *m = &asyh->mode;
+ 	const bool dual = nv50_head_dual(asyh);
+@@ -68,6 +97,12 @@ nv50_head_dual_check_add(struct nvif_head_dual_check_v0 *args, const struct nv50
+ 			.vblanke = m->v.blanke,
+ 			.vblanks = m->v.blanks,
+ 		};
++		if (tiled)
++			nv50_head_dual_check_tile(&args->head[args->nr - 1],
++						  nv50_head_tiles(head, asyh),
++						  &asyh->dsc,
++						  m->h.blanks - m->h.blanke,
++						  BIT(asyh->dsc.slices) >> 1);
+ 	}
+ }
+ 
+@@ -128,11 +163,86 @@ nv50_head_ask_rm(struct nouveau_drm *drm, struct nv50_head *head,
+ 	ret = nvif_head_dual_check(&head->base.head, args);
+ 	pm_runtime_mark_last_busy(drm->dev->dev);
+ 	pm_runtime_put_autosuspend(drm->dev->dev);
+-	NV_ATOMIC(drm, "%d heads: ret %d possible %d margin %d/1024 (%.8s)\n",
+-		  args->nr, ret, args->possible, args->margin, (char *)args->domain);
++	NV_ATOMIC(drm, "%d heads: ret %d possible %d margin %d/1024 (%.8s) tiles %d\n",
++		  args->nr, ret, args->possible, args->margin, (char *)args->domain, args->tiles);
++	return ret;
++}
++
++/* Ask RM whether a head of an RTX 50 can do a mode with DSC while the others are off,
++ * so that there's still time to do without DSC. Returns how many slices to use, or 0.
++ */
++int
++nv50_head_dsc_check(struct nouveau_encoder *outp, const struct drm_display_mode *mode,
++		    int index, const struct nouveau_dp_dsc *dsc)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	const u32 hback = mode->htotal - mode->hsync_start;
++	const u32 vback = mode->vtotal - mode->vsync_start;
++	struct nvif_head_dual_check_v0 args = {
++		.nr = 1,
++		.head[0] = {
++			.head = index,
++			.windows = 2,
++			.dsc = 1,
++			.khz = mode->clock,
++			.htotal = mode->htotal,
++			.hblanke = hback - 1,
++			.hblanks = hback - 1 + mode->hdisplay,
++			.vtotal = mode->vtotal,
++			.vblanke = vback - 1,
++			.vblanks = vback - 1 + mode->vdisplay,
++		},
++	};
++	struct drm_crtc *crtc;
++	int ret = -ENODEV;
++	u8 tiles = BIT(args.head[0].head);
++
++	/* Any other one will do. nv50_head_tiles_check() sees which one is free. */
++	if (dsc->tiles > 1) {
++		const u8 multi = nv50_disp(drm->dev)->tile.multi;
++
++		if (!(multi & tiles) || !(multi & ~tiles))
++			return -ENODEV;
++		tiles |= BIT(fls(multi & ~tiles) - 1);
++	}
++
++	nv50_head_dual_check_tile(&args.head[0], tiles, dsc, mode->hdisplay, dsc->slice_mask);
++
++	drm_for_each_crtc(crtc, drm->dev) {
++		if (nv50_head(crtc)->base.index == args.head[0].head) {
++			ret = nv50_head_ask_rm(drm, nv50_head(crtc), &args);
++			break;
++		}
++	}
++	if (!ret)
++		ret = args.possible ? args.head[0].slices : 0;
++
++	if (outp->dp.dsc.asked_clock != mode->clock || outp->dp.dsc.asked_slices != ret) {
++		outp->dp.dsc.asked_clock = mode->clock;
++		outp->dp.dsc.asked_slices = ret;
++		NV_INFO(drm, "%s: DSC %dx%d@%d kHz to %d bpp on head %d: RM says %d of slices %02x with tiles %02x, needs %d, margin %d/1024 (%.8s), dispclk %d kHz\n",
++			outp->conn->base.name, mode->hdisplay, mode->vdisplay, mode->clock,
++			dsc->bpp_x16 / 16, args.head[0].head, ret, dsc->slice_mask, tiles, args.tiles,
++			args.margin, (char *)args.domain, args.dispclk);
++	}
++
+ 	return ret;
+ }
+ 
++/* What a head will do after the commit, also if that doesn't change it. */
++static struct drm_crtc_state *
++nv50_head_new_state(struct drm_atomic_commit *state, struct drm_crtc *crtc)
++{
++	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	int ret;
++
++	if (crtc_state)
++		return crtc_state;
++
++	ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
++	return ret ? ERR_PTR(ret) : crtc->state;
++}
++
+ /* Whether a screen that stays off gets another mode. It needs its heads when it wakes up. */
+ static bool
+ nv50_head_dual_asleep(struct drm_atomic_commit *state)
+@@ -151,12 +261,14 @@ nv50_head_dual_asleep(struct drm_atomic_commit *state)
+ }
+ 
+ /* A mode that takes more bandwidth than there is can hang GSP-RM, so ask it. All heads
+- * share it, so that goes for everything that will be on if one of them has two heads.
++ * share it, so that goes for everything that will be on if one of them has two heads, or
++ * DSC on RTX 50.
+  */
+ int
+ nv50_head_dual_check(struct drm_atomic_commit *state)
+ {
+ 	struct nouveau_drm *drm = nouveau_drm(state->dev);
++	const bool tiled = nv50_disp_tiled(state->dev);
+ 	struct nvif_head_dual_check_v0 args = {};
+ 	struct drm_crtc_state *crtc_state;
+ 	const bool modeset = nv50_head_dual_modeset(state);
+@@ -169,13 +281,9 @@ nv50_head_dual_check(struct drm_atomic_commit *state)
+ 		return 0;
+ 
+ 	drm_for_each_crtc(crtc, state->dev) {
+-		crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+-		if (!crtc_state) {
+-			ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
+-			if (ret)
+-				return ret;
+-			crtc_state = crtc->state;
+-		}
++		crtc_state = nv50_head_new_state(state, crtc);
++		if (IS_ERR(crtc_state))
++			return PTR_ERR(crtc_state);
+ 
+ 		/* Also with the screen asleep, or its second head may be gone when it wakes up. */
+ 		if (!crtc_state->enable)
+@@ -185,6 +293,9 @@ nv50_head_dual_check(struct drm_atomic_commit *state)
+ 			if (crtc_state->active)
+ 				head = nv50_head(crtc);
+ 			mask |= mask << 1;
++		} else if (tiled && crtc_state->active &&
++			   nv50_head_atom(crtc_state)->dsc.enable) {
++			head = nv50_head(crtc);
+ 		}
+ 
+ 		/* The second one can still have a monitor from before the driver loaded. */
+@@ -193,7 +304,7 @@ nv50_head_dual_check(struct drm_atomic_commit *state)
+ 		heads |= mask;
+ 		if (!crtc_state->active)
+ 			continue;
+-		nv50_head_dual_check_add(&args, nv50_head(crtc), nv50_head_atom(crtc_state));
++		nv50_head_dual_check_add(&args, nv50_head(crtc), nv50_head_atom(crtc_state), tiled);
+ 	}
+ 
+ 	if (!head || !modeset)
+@@ -206,6 +317,168 @@ nv50_head_dual_check(struct drm_atomic_commit *state)
+ 	return args.possible ? 0 : -EINVAL;
+ }
+ 
++static u8
++nv50_head_tiles_needed(const struct nv50_head_atom *asyh)
++{
++	return asyh->dsc.enable ? asyh->dsc.tiles : 1;
++}
++
++static bool
++nv50_head_scales(const struct nv50_head_atom *asyh)
++{
++	return asyh->view.iW != asyh->view.oW || asyh->view.iH != asyh->view.oH;
++}
++
++/* On RTX 50, a head is made of tiles. It normally has the one with its number, and gets
++ * one of a head that's off if the mode needs two. Heads that go on without a new mode
++ * keep theirs, as changing them would interrupt the picture.
++ */
++int
++nv50_head_tiles_check(struct drm_atomic_commit *state)
++{
++	struct nv50_disp *disp = nv50_disp(state->dev);
++	struct nv50_head_atom *armh, *asyh;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	u8 used = 0, all = 0;
++	bool modeset = false;
++	int i;
++
++	if (!nv50_disp_tiled(state->dev))
++		return 0;
++
++	/* Also with the screen asleep, or there may be no tile when it wakes up. */
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++		modeset |= crtc_state->enable && drm_atomic_crtc_needs_modeset(crtc_state);
++	if (!modeset)
++		return 0;
++
++	drm_for_each_crtc(crtc, state->dev) {
++		all |= BIT(nv50_head(crtc)->base.index);
++		crtc_state = nv50_head_new_state(state, crtc);
++		if (IS_ERR(crtc_state))
++			return PTR_ERR(crtc_state);
++
++		/* The current state still has the flags of the last mode set. */
++		if (crtc_state != crtc->state && drm_atomic_crtc_needs_modeset(crtc_state))
++			continue;
++
++		if (crtc_state->enable)
++			used |= nv50_head_tiles(nv50_head(crtc), nv50_head_atom(crtc_state));
++	}
++
++	/* First their own one, so that nobody else gets it. */
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		const u8 own = BIT(nv50_head(crtc)->base.index);
++
++		if (!crtc_state->enable || !drm_atomic_crtc_needs_modeset(crtc_state))
++			continue;
++
++		asyh = nv50_head_atom(crtc_state);
++		asyh->tiles = 0;
++		if (!(used & own) &&
++		    (nv50_head_tiles_needed(asyh) == 1 || (disp->tile.multi & own)) &&
++		    (!nv50_head_scales(asyh) || (disp->tile.scaler & own)))
++			asyh->tiles = own;
++		used |= asyh->tiles;
++	}
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		const u8 own = BIT(nv50_head(crtc)->base.index);
++		u8 fit = all;
++
++		if (!drm_atomic_crtc_needs_modeset(crtc_state))
++			continue;
++
++		asyh = nv50_head_atom(crtc_state);
++		if (crtc_state->enable) {
++			if (nv50_head_tiles_needed(asyh) > 1)
++				fit &= disp->tile.multi;
++			if (nv50_head_scales(asyh))
++				fit &= disp->tile.scaler;
++			while (hweight8(asyh->tiles) < nv50_head_tiles_needed(asyh)) {
++				if (!(fit & ~used)) {
++					NV_ATOMIC(nouveau_drm(state->dev),
++						  "%s: no tile left\n", crtc->name);
++					return -EINVAL;
++				}
++				asyh->tiles |= BIT(fls(fit & ~used) - 1);
++				used |= asyh->tiles;
++			}
++		} else {
++			asyh->tiles = 0;
++		}
++
++		/* Whoever has a tile now has to be off before another head gets it. */
++		armh = nv50_head_atom(drm_atomic_get_old_crtc_state(state, crtc));
++		if ((asyh->tiles | armh->tiles) & ~own)
++			nv50_atom(state)->flush_disable = true;
++	}
++
++	return 0;
++}
++
++/* An update of its own for what the core channel has so far, done when this returns. */
++static int
++nv50_head_update_core(struct nv50_core *core)
++{
++	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
++
++	core->func->ntfy_init(core->disp->sync, NV50_DISP_CORE_NTFY);
++	core->func->update(core, interlock, true);
++	return core->func->ntfy_wait_done(core->disp->sync, NV50_DISP_CORE_NTFY,
++					  core->chan.base.device);
++}
++
++/* The hardware doesn't let a tile go from one head to another in one update, that's an
++ * error or a hang. So first take them from the head that had it, all of them, as those
++ * that are left can't do its old mode. First from the heads that were off already,
++ * before there's anything else of this commit in the channel, then from the others.
++ */
++void
++nv50_head_tiles_release(struct drm_atomic_commit *state, bool off)
++{
++	struct nv50_disp *disp = nv50_disp(state->dev);
++	struct drm_crtc_state *crtc_state;
++	struct nv50_core *core = disp->core;
++	u8 tiles[ARRAY_SIZE(disp->tile.head)] = {};
++	bool release = false;
++	struct drm_crtc *crtc;
++	u8 all = 0;
++	int i;
++
++	lockdep_assert_held(&disp->mutex);
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		if (crtc_state->active && drm_atomic_crtc_needs_modeset(crtc_state)) {
++			tiles[nv50_head(crtc)->base.index] = nv50_head_atom(crtc_state)->tiles;
++			all |= nv50_head_atom(crtc_state)->tiles;
++		}
++	}
++
++	drm_for_each_crtc(crtc, state->dev) {
++		struct nv50_head *head = nv50_head(crtc);
++		const u8 has = disp->tile.head[head->base.index];
++		const u8 gets = tiles[head->base.index];
++
++		/* One that isn't in the commit is off, or its tiles would be taken. */
++		crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
++		if (off != (!crtc_state || !crtc_state->active))
++			continue;
++
++		if (gets ? has & ~gets : has & all) {
++			core->func->tiles(core, head->base.index, 0);
++			release = true;
++		}
++	}
++
++	if (!release)
++		return;
++
++	if (nv50_head_update_core(core))
++		NV_ERROR(nouveau_drm(state->dev), "releasing tiles timed out\n");
++}
++
+ /* The hardware can only pair heads 0 and 1, or 2 and 3. */
+ struct nv50_head *
+ nv50_head_partner(struct nv50_head *head)
+@@ -325,8 +598,6 @@ nv50_head_merge(struct nv50_head *head)
+ {
+ 	struct nouveau_drm *drm = nouveau_drm(head->base.base.dev);
+ 	struct nv50_head *pair = nv50_head_partner(head);
+-	struct nv50_core *core = head->disp->core;
+-	u32 interlock[NV50_DISP_INTERLOCK__SIZE] = {};
+ 	int a = 0, b = 0;
+ 
+ 	lockdep_assert_held(&head->disp->mutex);
+@@ -349,10 +620,7 @@ nv50_head_merge(struct nv50_head *head)
+ 	head->func->lock(head, true, true);
+ 	pair->func->lock(pair, true, true);
+ 
+-	core->func->ntfy_init(head->disp->sync, NV50_DISP_CORE_NTFY);
+-	core->func->update(core, interlock, true);
+-	if (core->func->ntfy_wait_done(head->disp->sync, NV50_DISP_CORE_NTFY,
+-				       core->chan.base.device)) {
++	if (nv50_head_update_core(head->disp->core)) {
+ 		NV_ERROR(drm, "%s: merge timed out\n", head->base.base.name);
+ 		head->pair_vrr = pair->pair_vrr = false;
+ 		return false;
+@@ -402,6 +670,54 @@ nv50_head_atomic_check_dither(struct nv50_head_atom *armh,
+ 	asyh->set.dither = true;
+ }
+ 
++/* With several monitors, an RTX 50 may have too few tiles, or RM may refuse them together
++ * although each of them is fine. Without DSC there's nothing to refuse, so leave it out of
++ * the modes in this commit that fit the link in fewer bits. False if there are none.
++ */
++bool
++nv50_head_without_dsc(struct drm_atomic_commit *state)
++{
++	struct drm_connector_state *conns;
++	struct drm_connector *connector;
++	bool changed = false;
++	int i;
++
++	if (!nv50_disp_tiled(state->dev))
++		return false;
++
++	for_each_new_connector_in_state(state, connector, conns, i) {
++		struct drm_crtc_state *crtc_state;
++		struct nouveau_encoder *outp;
++		struct nv50_head_atom *asyh;
++		u32 clock, rate;
++
++		if (!conns->crtc || !conns->best_encoder)
++			continue;
++
++		crtc_state = drm_atomic_get_new_crtc_state(state, conns->crtc);
++		if (!crtc_state || !drm_atomic_crtc_needs_modeset(crtc_state) ||
++		    !nv50_head_atom(crtc_state)->dsc.enable)
++			continue;
++
++		asyh = nv50_head_atom(crtc_state);
++		outp = nouveau_encoder(conns->best_encoder);
++		clock = crtc_state->adjusted_mode.clock;
++		rate = outp->dp.link_nr * outp->dp.link_bw;
++		if (DIV_ROUND_UP(clock * 6 * 3, 8) > rate)
++			continue;
++
++		memset(&asyh->dsc, 0, sizeof(asyh->dsc));
++		while (DIV_ROUND_UP(clock * asyh->or.bpc * 3, 8) > rate)
++			asyh->or.bpc -= 2;
++		nv50_head_atomic_check_dither(asyh, asyh, nouveau_conn_atom(conns));
++		changed = true;
++		NV_ATOMIC(nouveau_drm(state->dev), "%s: %d bpc without DSC, for all monitors to fit\n",
++			  connector->name, asyh->or.bpc);
++	}
++
++	return changed;
++}
++
+ static void
+ nv50_head_atomic_check_view(struct nv50_head_atom *armh,
+ 			    struct nv50_head_atom *asyh,
+@@ -650,7 +966,7 @@ nv50_head_dual_possible(struct nouveau_encoder *outp, const struct drm_display_m
+ 			continue;
+ 
+ 		nv50_head_atomic_check_mode(head, asyh);
+-		nv50_head_dual_check_add(&args, head, asyh);
++		nv50_head_dual_check_add(&args, head, asyh, false);
+ 		ret = nv50_head_ask_rm(drm, head, &args);
+ 		break;
+ 	}
+@@ -726,6 +1042,10 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 		if (asyc) {
+ 			if (asyc->set.scaler)
+ 				nv50_head_atomic_check_view(armh, asyh, asyc);
++			/* headca7d_bounds() leaves no room to make it smaller */
++			if (nv50_disp_tiled(crtc->dev) && asyh->dsc.enable &&
++			    (asyh->view.iW > asyh->view.oW || asyh->view.iH > asyh->view.oH))
++				return -EINVAL;
+ 			/* no scaling or borders across two heads */
+ 			if (nv50_head_dual(asyh) &&
+ 			    (asyh->view.iW != asyh->view.oW || asyh->view.iH != asyh->view.oH ||
+@@ -836,6 +1156,7 @@ nv50_head_atomic_duplicate_state(struct drm_crtc *crtc)
+ 	asyh->dp = armh->dp;
+ 	asyh->dsc = armh->dsc;
+ 	asyh->was_dual = nv50_head_dual(armh);
++	asyh->tiles = armh->tiles;
+ 	asyh->clr.mask = 0;
+ 	asyh->set.mask = 0;
+ 	return &asyh->state;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.h b/drivers/gpu/drm/nouveau/dispnv50/head.h
+index 76f8d9d47728..cd32545dbcc3 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.h
+@@ -14,6 +14,7 @@
+ struct nv50_head {
+ 	bool merged; /* sends one picture together with its partner */
+ 	bool pair_vrr; /* set up with its partner so that both can use VRR */
++	bool bounded; /* has the limits of a mode with DSC, on RTX 50 */
+ 	const struct nv50_head_func *func;
+ 	struct nv50_disp *disp;
+ 
+@@ -43,6 +44,9 @@ u32 nv50_head_vrr_us(struct nv50_head_atom *);
+ bool nv50_head_merge(struct nv50_head *);
+ int nv50_head_dual_check(struct drm_atomic_commit *);
+ int nv50_head_dual_wait(struct drm_atomic_commit *);
++int nv50_head_tiles_check(struct drm_atomic_commit *);
++bool nv50_head_without_dsc(struct drm_atomic_commit *);
++void nv50_head_tiles_release(struct drm_atomic_commit *, bool off);
+ struct nv50_head *nv50_head_create(struct drm_device *, int index);
+ void nv50_head_flush_set(struct nv50_head *head, struct nv50_head_atom *asyh);
+ void nv50_head_flush_set_wndw(struct nv50_head *head, struct nv50_head_atom *asyh);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index ee0a6dc15a63..81b2763f9b3f 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -61,6 +61,143 @@ headca7d_vsc(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+ 
++/* What nv50_head_dual_check_tile() and r570_disp_imp_head() tell RM about the head and
++ * its two planes, or back to how coreca7d_init() leaves it.
++ */
++static int
++headca7d_bounds(struct nv50_head *head, struct nv50_head_atom *asyh, bool dsc)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const struct nv50_head_mode *m = &asyh->mode;
++	const u32 width = m->h.blanks - m->h.blanke;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, 2 * 4 + 4);
++	if (ret)
++		return ret;
++
++	for (int w = i * 2; w < i * 2 + 2; w++) {
++		PUSH_MTHD(push, NVCA7D, WINDOW_SET_MAX_INPUT_SCALE_FACTOR(w),
++			  NVVAL(NVCA7D, WINDOW_SET_MAX_INPUT_SCALE_FACTOR, HORIZONTAL, 0x400) |
++			  NVVAL(NVCA7D, WINDOW_SET_MAX_INPUT_SCALE_FACTOR, VERTICAL, 0x400));
++
++		PUSH_MTHD(push, NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS(w),
++			  coreca7d_window_bounds(dsc ? width + 14 + 8 : 0x7fff));
++	}
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_MAX_OUTPUT_SCALE_FACTOR(i),
++		  NVVAL(NVCA7D, HEAD_SET_MAX_OUTPUT_SCALE_FACTOR, HORIZONTAL, 0x400) |
++		  NVVAL(NVCA7D, HEAD_SET_MAX_OUTPUT_SCALE_FACTOR, VERTICAL, 0x400));
++
++	/* 2 and 1 are the defaults. More than the next mode's blanking is an error. */
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_MIN_FRAME_IDLE(i),
++		  NVVAL(NVCA7D, HEAD_SET_MIN_FRAME_IDLE, LEADING_RASTER_LINES,
++			dsc ? m->v.blanke + 1 : 2) |
++		  NVVAL(NVCA7D, HEAD_SET_MIN_FRAME_IDLE, TRAILING_RASTER_LINES,
++			dsc ? m->v.active - m->v.blanks - 1 : 1));
++
++	head->bounded = dsc;
++	return 0;
++}
++
++/* Each tile does the same number of slices, and has to know which part of the picture
++ * that is. Without DSC there's only one, and 0 is for all of it.
++ */
++static int
++headca7d_tile_sizes(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const struct nv50_head_mode *m = &asyh->mode;
++	const struct nouveau_dp_dsc *dsc = &asyh->dsc;
++	const u32 width = m->h.blanks - m->h.blanke;
++	u32 start = 0, part = 0, left = hweight8(asyh->tiles);
++	int ret;
++
++	ret = PUSH_WAIT(push, 2 * left);
++	if (ret)
++		return ret;
++
++	if (dsc->enable && left)
++		part = DIV_ROUND_UP(width, dsc->slices) * (dsc->slices / left);
++
++	for (int t = 0; t < ARRAY_SIZE(head->disp->tile.head); t++) {
++		if (!(asyh->tiles & BIT(t)))
++			continue;
++		if (dsc->enable && !--left)
++			part = width - start;
++		PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(t),
++			  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, START, start) |
++			  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, WIDTH, part));
++		start += part;
++	}
++
++	return 0;
++}
++
++static int
++headca7d_dsc(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	struct nouveau_dp_dsc *dsc = &asyh->dsc;
++	const int i = head->base.index;
++	int ret;
++
++	if (nouveau_dsc == NOUVEAU_DSC_OFF)
++		return 0;
++
++	/* The others were taken from their head in an earlier update. */
++	if (head->disp->tile.head[i] != asyh->tiles) {
++		ret = coreca7d_tiles(head->disp->core, i, asyh->tiles);
++		if (ret)
++			return ret;
++	}
++	ret = headca7d_tile_sizes(head, asyh);
++	if (ret)
++		return ret;
++
++	if (dsc->enable || head->bounded) {
++		ret = headca7d_bounds(head, asyh, dsc->enable);
++		if (ret)
++			return ret;
++	}
++
++	ret = PUSH_WAIT(push, 2 + 2 + 2 + 1 + ARRAY_SIZE(dsc->pps));
++	if (ret)
++		return ret;
++
++	if (!dsc->enable) {
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_DSC_CONTROL(i),
++			  NVDEF(NVCA7D, HEAD_SET_DSC_CONTROL, ENABLE, FALSE));
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_DSC_PPS_CONTROL(i),
++			  NVDEF(NVCA7D, HEAD_SET_DSC_PPS_CONTROL, ENABLE, FALSE));
++		return 0;
++	}
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_DSC_CONTROL(i),
++		  NVDEF(NVCA7D, HEAD_SET_DSC_CONTROL, ENABLE, TRUE) |
++		  NVDEF(NVCA7D, HEAD_SET_DSC_CONTROL, AUTO_RESET, DISABLE) |
++		  NVDEF(NVCA7D, HEAD_SET_DSC_CONTROL, FULL_ICH_ERR_PRECISION, ENABLE) |
++		  NVDEF(NVCA7D, HEAD_SET_DSC_CONTROL, FORCE_ICH_RESET, TRUE) |
++		  NVVAL(NVCA7D, HEAD_SET_DSC_CONTROL, FLATNESS_DET_THRESH, 2 << (dsc->bpc - 8)));
++
++	/* As in headc57d_dsc(), but the bits are in other places. */
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_DSC_PPS_CONTROL(i),
++		  NVDEF(NVCA7D, HEAD_SET_DSC_PPS_CONTROL, ENABLE, TRUE) |
++		  NVDEF(NVCA7D, HEAD_SET_DSC_PPS_CONTROL, LOCATION, VSYNC) |
++		  NVVAL(NVCA7D, HEAD_SET_DSC_PPS_CONTROL, SIZE, ARRAY_SIZE(dsc->pps) - 1) |
++		  NVDEF(NVCA7D, HEAD_SET_DSC_PPS_CONTROL, FREQUENCY, EVERY_FRAME),
++
++				HEAD_SET_DSC_PPS_HEAD(i),
++		  NVVAL(NVCA7D, HEAD_SET_DSC_PPS_HEAD, BYTE0, 0x00) |
++		  NVVAL(NVCA7D, HEAD_SET_DSC_PPS_HEAD, BYTE1, DP_SDP_PPS) |
++		  NVVAL(NVCA7D, HEAD_SET_DSC_PPS_HEAD, BYTE2, sizeof(dsc->pps) - 1) |
++		  NVVAL(NVCA7D, HEAD_SET_DSC_PPS_HEAD, BYTE3, 0x00));
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_DSC_PPS_DATA0(i), dsc->pps, ARRAY_SIZE(dsc->pps));
++	return 0;
++}
++
+ static int
+ headca7d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -400,4 +537,5 @@ headca7d = {
+ 	.or = headca7d_or,
+ 	.static_wndw_map = headc37d_static_wndw_map,
+ 	.display_id = headca7d_display_id,
++	.dsc = headca7d_dsc,
+ };
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/wndw.c b/drivers/gpu/drm/nouveau/dispnv50/wndw.c
+index 92037aad5d61..f23a505b70e7 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/wndw.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/wndw.c
+@@ -575,6 +575,11 @@ nv50_wndw_atomic_check(struct drm_plane *plane,
+ 			return ret;
+ 	}
+ 
++	/* headca7d_bounds() lets it read no more than a line of the mode. */
++	if (asyw->visible && asyh->dsc.enable && nv50_disp_tiled(plane->dev) &&
++	    asyw->state.src_w >> 16 > asyh->state.adjusted_mode.hdisplay)
++		return -EINVAL;
++
+ 	/* Calculate new window state. */
+ 	if (asyw->visible) {
+ 		ret = nv50_wndw_atomic_check_acquire(wndw, modeset,
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+index 99597360e800..537cab2dbd2c 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -362,6 +362,9 @@
+ #define NVCA7D_WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS_EXT_YUV_SEMI_PLANAR444 16:16
+ #define NVCA7D_WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS_EXT_YUV_SEMI_PLANAR444_FALSE (0x00000000)
+ #define NVCA7D_WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS_EXT_YUV_SEMI_PLANAR444_TRUE (0x00000001)
++#define NVCA7D_WINDOW_SET_MAX_INPUT_SCALE_FACTOR(a)                             (0x0000100C + (a)*0x00000080)
++#define NVCA7D_WINDOW_SET_MAX_INPUT_SCALE_FACTOR_HORIZONTAL                     15:0
++#define NVCA7D_WINDOW_SET_MAX_INPUT_SCALE_FACTOR_VERTICAL                       31:16
+ #define NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS(a)                                (0x00001010 + (a)*0x00000080)
+ #define NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS_MAX_PIXELS_FETCHED_PER_LINE       14:0
+ #define NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS_ILUT_ALLOWED                      16:16
+@@ -673,6 +676,9 @@
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001                31:31
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_FALSE          (0x00000000)
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_TRUE           (0x00000001)
++#define NVCA7D_HEAD_SET_MAX_OUTPUT_SCALE_FACTOR(a)                              (0x0000202C + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_MAX_OUTPUT_SCALE_FACTOR_HORIZONTAL                      15:0
++#define NVCA7D_HEAD_SET_MAX_OUTPUT_SCALE_FACTOR_VERTICAL                        31:16
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS(a)                                    (0x00002030 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS_CURSOR                                2:0
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS_CURSOR_USAGE_NONE                     (0x00000000)
+@@ -859,6 +865,9 @@
+ #define NVCA7D_HEAD_SET_CRC_CONTROL_SECONDARY_CRC_SOR7                          (0x00000057)
+ #define NVCA7D_HEAD_SET_CRC_CONTROL_CRC_DURING_SNOOZE                           9:9
+ #define NVCA7D_HEAD_SET_CRC_CONTROL_CRC_DURING_SNOOZE_DISABLE                   (0x00000000)
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE(a)                                       (0x00002218 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE_LEADING_RASTER_LINES                     14:0
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE_TRAILING_RASTER_LINES                    30:16
+ #define NVCA7D_HEAD_SET_OLUT_CONTROL(a)                                         (0x00002280 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_OLUT_CONTROL_INTERPOLATE                                0:0
+ #define NVCA7D_HEAD_SET_OLUT_CONTROL_INTERPOLATE_DISABLE                        (0x00000000)
+@@ -880,6 +889,42 @@
+ #define NVCA7D_HEAD_SET_OLUT_CONTROL_SEGMENT_SIZE_BITS_SIZE_4BITS               (0x00000001)
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE(a)                                   (0x00002284 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE_VALUE                                31:0
++#define NVCA7D_HEAD_SET_DSC_CONTROL(a)                                          (0x000022D4 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_ENABLE                                      0:0
++#define NVCA7D_HEAD_SET_DSC_CONTROL_ENABLE_FALSE                                (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_ENABLE_TRUE                                 (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_AUTO_RESET                                  3:3
++#define NVCA7D_HEAD_SET_DSC_CONTROL_AUTO_RESET_DISABLE                          (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_AUTO_RESET_ENABLE                           (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION                      4:4
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION_DISABLE              (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION_ENABLE               (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET                             5:5
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET_FALSE                       (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET_TRUE                        (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_CONTROL_FLATNESS_DET_THRESH                         15:6
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL(a)                                      (0x000022D8 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_ENABLE                                  0:0
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_ENABLE_FALSE                            (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_ENABLE_TRUE                             (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LOCATION                                2:1
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LOCATION_VBLANK                         (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LOCATION_VSYNC                          (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LOCATION_LINE                           (0x00000002)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_SIZE                                    10:3
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY                               11:11
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY_EVERY_FRAME                   (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY_ONCE                          (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LINE_ID                                 26:12
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LINE_ID_REVERSED                        27:27
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LINE_ID_REVERSED_DISABLE                (0x00000000)
++#define NVCA7D_HEAD_SET_DSC_PPS_CONTROL_LINE_ID_REVERSED_ENABLE                 (0x00000001)
++#define NVCA7D_HEAD_SET_DSC_PPS_HEAD(a)                                         (0x000022DC + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_DSC_PPS_HEAD_BYTE0                                      7:0
++#define NVCA7D_HEAD_SET_DSC_PPS_HEAD_BYTE1                                      15:8
++#define NVCA7D_HEAD_SET_DSC_PPS_HEAD_BYTE2                                      23:16
++#define NVCA7D_HEAD_SET_DSC_PPS_HEAD_BYTE3                                      31:24
++#define NVCA7D_HEAD_SET_DSC_PPS_DATA0(a)                                        (0x000022E0 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_VSC_SDP_CTRL(a)                                         (0x00002448 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_VSC_SDP_CTRL_ENABLE                                     0:0
+ #define NVCA7D_HEAD_SET_VSC_SDP_CTRL_ENABLE_DISABLE                             (0x00000000)
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0013.h b/drivers/gpu/drm/nouveau/include/nvif/if0013.h
+index 0103af8a2e33..0118a355b8e4 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0013.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0013.h
+@@ -19,13 +19,13 @@ union nvif_head_event_args {
+ #define NVIF_HEAD_V0_LOCKED     0x01
+ #define NVIF_HEAD_V0_DUAL_CHECK 0x02
+ 
+-/* Can this head and the next drive one DSC output? Timings are per head. */
++/* Can the display engine do these modes all at once? Timings are per head. */
+ union nvif_head_dual_check_args {
+ 	struct nvif_head_dual_check_v0 {
+ 		__u8  version;
+ 		__u8  possible;		/* out */
+ 		__u8  nr;
+-		__u8  pad03;
++		__u8  tiles;		/* out: if not, how many would do, 0 for none */
+ 		__u32 margin;		/* out: available over required, x1024 */
+ 		__u32 dispclk;		/* out: kHz */
+ 		__u8  domain[8];	/* out: what margin is for */
+@@ -42,8 +42,15 @@ union nvif_head_dual_check_args {
+ 			__u16 vtotal;
+ 			__u16 vblanke;
+ 			__u16 vblanks;
+-			__u16 pad18;
++			__u16 bpp_x16;	/* the rest is for RTX 50, and 0 before */
+ 			__u32 khz;
++			__u16 slice_width; /* the widest */
++			__u8  slice_mask;  /* bit n for n + 1 slices */
++			__u8  slices;	/* out: which of them to use */
++			__u8  tile;	/* mask of the tiles it has, 0 for any */
++			__u8  upscale;	/* the head may enlarge the picture */
++			__u8  short_idle; /* has the default MIN_FRAME_IDLE, not all of vblank */
++			__u8  pad31;
+ 		} head[8];
+ 	} v0;
+ };
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index 0e7498de2eee..83acd88c76a9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -196,25 +196,81 @@ done:
+ 	outp->dp.dsc.sink = sink;
+ }
+ 
+-/* Find DSC settings for a mode, for the fastest link the sink can do. */
++static int
++nouveau_dp_dsc_calc_mode(const struct nouveau_dp_dsc_link *link,
++			 const struct drm_display_mode *mode, u8 bpc, u8 heads,
++			 struct nouveau_dp_dsc *dsc)
++{
++	return nouveau_dp_dsc_calc(link, mode->clock, mode->hdisplay, mode->htotal,
++				   mode->vdisplay, bpc, heads, dsc);
++}
++
++/* Use as few tiles as RM is fine with, there may be none left for another monitor. */
++static int
++nouveau_dp_dsc_prepare_tiled(struct nouveau_encoder *outp, struct nouveau_dp_dsc_link *link,
++			     const struct drm_display_mode *mode, int head, u8 bpc,
++			     struct nouveau_dp_dsc *dsc)
++{
++	/* There may be none left for another monitor, so with many of them, a mode that needs
++	 * two isn't on offer. One that's on already keeps them if it can't do without.
++	 */
++	const bool two = outp->dp.dsc.limit == NOUVEAU_DSC_LIMIT_NONE &&
++			 (nv50_disp_tiles_for_all(outp->base.base.dev) ||
++			  (head >= 0 && DIV_ROUND_UP(mode->clock * 6 * 3, 8) > link->nr * link->bw));
++	bool refused = false;
++
++	if (head < 0)
++		head = ffs(outp->dcb->heads) - 1;
++	/* headca7d_bounds() needs lines both before and after the picture. */
++	if (head < 0 || mode->vsync_start <= mode->vdisplay || mode->vtotal <= mode->vsync_start)
++		return -EINVAL;
++
++	for (link->tiles = 1; link->tiles <= outp->caps.dsc_tiles; link->tiles++) {
++		int slices;
++
++		if (link->tiles > 1 && !two)
++			break;
++
++		link->slices = 0;
++		if (nouveau_dp_dsc_calc_mode(link, mode, bpc, 1, dsc))
++			continue;
++
++		slices = nv50_head_dsc_check(outp, mode, head, dsc);
++		link->slices = max(slices, 0);
++		if (slices > 0 && (slices == dsc->slices ||
++				   !nouveau_dp_dsc_calc_mode(link, mode, bpc, 1, dsc)))
++			return 0;
++		refused = true;
++	}
++
++	memset(dsc, 0, sizeof(*dsc));
++	dsc->refused = refused;
++	return -EINVAL;
++}
++
++/* Find DSC settings for a mode, for the fastest link the sink can do. The head is
++ * the one that would show it, or -1 if that's not known yet.
++ */
+ bool
+ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mode *mode,
+-		       u8 bpc, struct nouveau_dp_dsc *dsc)
++		       int head, u8 bpc, struct nouveau_dp_dsc *dsc)
+ {
+-	const struct nouveau_dp_dsc_link link = {
++	struct nouveau_dp_dsc_link link = {
+ 		.gpu_slices = outp->outp.info.dp.dsc_slices,
+ 		.gpu_line_depth = outp->outp.info.dp.dsc_line_depth,
+ 		.gpu_line_width = outp->outp.info.dp.dsc_line_kb * 1024,
+ 		.head_clock_max = outp->caps.dsc_clock_max,
+ 		.increased_wm = outp->outp.info.dp.increased_wm,
++		.tiled = outp->caps.dsc_tiled,
++		.pclk_min = outp->caps.dsc_pclk_min,
+ 		.dpcd = outp->dp.dsc.dpcd,
+ 		.nr = outp->dp.link_nr,
+ 		.bw = outp->dp.link_bw,
+ 		.ef = outp->dp.dpcd[DP_MAX_LANE_COUNT] & DP_ENHANCED_FRAME_CAP,
+ 		.fec = outp->dp.dsc.fec,
+ 	};
+-
+ 	u8 heads = 1;
++	int ret;
+ 
+ 	memset(dsc, 0, sizeof(*dsc));
+ 
+@@ -240,8 +296,9 @@ nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mo
+ 		heads = 2;
+ 	}
+ 
+-	if (nouveau_dp_dsc_calc(&link, mode->clock, mode->hdisplay, mode->htotal,
+-				mode->vdisplay, bpc, heads, dsc))
++	ret = link.tiled ? nouveau_dp_dsc_prepare_tiled(outp, &link, mode, head, bpc, dsc) :
++			   nouveau_dp_dsc_calc_mode(&link, mode, bpc, heads, dsc);
++	if (ret)
+ 		return false;
+ 
+ 	dsc->link_nr = link.nr;
+@@ -855,7 +912,7 @@ nouveau_dp_link_work(struct work_struct *work)
+  * A mode was set, but the link could not be trained or the heads could not be
+  * merged, so the screen is black. Some monitors do this while they wake up, and are
+  * fine a moment later: try again at once, then after 1, 2, 4 and 8 seconds. If that
+- * doesn't help, stop offering modes with two heads, then modes with DSC, with two
++ * doesn't help, stop offering modes with two heads or tiles, then modes with DSC, with two
+  * attempts for whatever userspace picks then. Without DSC there's nothing left to
+  * leave out. A bad cable would keep this going for good, so give up there, and leave it
+  * to nouveau_dp_link_lost().
+@@ -890,11 +947,13 @@ nouveau_dp_link_failed(struct nouveau_encoder *outp, const struct nouveau_dp_dsc
+ 		NV_WARN(drm, "%s: no link, waiting for the monitor\n", name);
+ 		goto done;
+ 	} else if (dsc->enable) {
+-		outp->dp.dsc.limit = dsc->heads == 2 ? NOUVEAU_DSC_LIMIT_ONE_HEAD :
+-						       NOUVEAU_DSC_LIMIT_NO_DSC;
++		const bool two = dsc->heads == 2 || dsc->tiles == 2;
++
++		outp->dp.dsc.limit = two ? NOUVEAU_DSC_LIMIT_ONE_HEAD : NOUVEAU_DSC_LIMIT_NO_DSC;
+ 		outp->dp.link_fails = 1;
+ 		NV_WARN(drm, "%s: mode keeps failing, no more %s until %s\n", name,
+-			dsc->heads == 2 ? "modes with two heads" : "DSC", until);
++			!two ? "DSC" : dsc->heads == 2 ? "modes with two heads" : "modes with two tiles",
++			until);
+ 	} else {
+ 		NV_ERROR(drm, "%s: mode keeps failing\n", name);
+ 		goto done;
+@@ -1087,7 +1146,7 @@ nv50_dp_mode_valid(struct nouveau_encoder *outp,
+ 	     clock > outp->caps.dsc_clock_max)) {
+ 		struct nouveau_dp_dsc dsc;
+ 
+-		if (!nouveau_dp_dsc_prepare(outp, mode, 8, &dsc))
++		if (!nouveau_dp_dsc_prepare(outp, mode, -1, 8, &dsc))
+ 			return MODE_CLOCK_HIGH;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+index 668c547f1d92..0f91be06dd35 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+@@ -26,17 +26,45 @@ nouveau_dp_dsc_usable(const struct nouveau_dp_dsc_link *link, u64 rate)
+ 	return rate - div_u64((link->fec ? 30 : 6) * rate, 1000);
+ }
+ 
+-/* FEC parity symbols in x link clocks, at most. */
++/* FEC parity symbols in x link clocks, at most. NVIDIA counts fewer for RTX 50. */
+ static u32
+ fec_parity(const struct nouveau_dp_dsc_link *link, u8 nr, u32 x)
+ {
+ 	const u32 block = nr == 1 ? 512 : 256;
+ 	const u32 parity = nr == 1 ? 12 : 6;
+ 
+-	if (!link->fec)
++	if (!link->fec || (link->tiled && !x))
+ 		return 0;
++	if (link->tiled)
++		x--;
++	return min(x % block, parity) + x / block * parity + (link->tiled ? 0 : parity) + 1;
++}
++
++/* Does the link take that many bits, and do they fill enough of it? Both are per second,
++ * in 16ths.
++ */
++static int
++nouveau_dp_dsc_rate(u64 bits, u64 most)
++{
++	if (bits >= most)
++		return -ENOSPC;
+ 
+-	return min(x % block, parity) + x / block * parity + parity + 1;
++	/* A TU with no active symbols may hang the hardware. */
++	if (bits < div_u64(most, 64))
++		return -ERANGE;
++	return 0;
++}
++
++static int
++nouveau_dp_dsc_vblank(struct nouveau_dp_dsc *dsc, u8 nr, s64 vsym)
++{
++	vsym -= 3;
++
++	/* The PPS has to fit in the first line of vblank. */
++	if (vsym < (nr == 1 ? 183 : nr == 2 ? 89 : 47))
++		return -ERANGE;
++	dsc->vblanksym = vsym;
++	return 0;
+ }
+ 
+ /* Port of isModePossibleSSTWithFEC(), with DSC on. */
+@@ -56,13 +84,11 @@ nouveau_dp_dsc_watermark(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	u32 slice_width, chunk, bits, syms, fec, min_hblank, total;
+ 	s32 hsym, vsym, squeezed;
+ 	u64 ratio, wm;
++	int ret;
+ 
+-	if (pclk * depth >= 8 * rate * nr * 16)
+-		return -ENOSPC;
+-
+-	/* A TU with no active symbols may hang the hardware. */
+-	if (pclk * depth < div_u64(8 * rate * nr * 16, 64))
+-		return -ERANGE;
++	ret = nouveau_dp_dsc_rate(pclk * depth, 8 * rate * nr * 16);
++	if (ret)
++		return ret;
+ 
+ 	ratio = div64_u64(div_u64(pclk * depth * prec, 16), 8 * rate * nr);
+ 	if (ratio > prec)
+@@ -110,12 +136,74 @@ nouveau_dp_dsc_watermark(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	if (vsym <= 0)
+ 		return -ERANGE;
+ 	vsym -= fec_parity(link, nr, vsym);
+-	vsym -= 3;
++	return nouveau_dp_dsc_vblank(dsc, nr, vsym);
++}
+ 
+-	/* The PPS has to fit in the first line of vblank. */
+-	if (vsym < (nr == 1 ? 183 : nr == 2 ? 89 : 47))
++/* Port of kdispComputeDpModeSettings_v05_01() from NVIDIA 620.85.02, for one stream
++ * with DSC. 570.144 still has a lower watermark there, and takes too much off the hblank.
++ * The limits are those of dispcmnCtrlCmdCalculateDpImp().
++ */
++static int
++nouveau_dp_dsc_watermark_tiled(const struct nouveau_dp_dsc_link *link, u32 clock,
++			       u32 hdisplay, u32 htotal, struct nouveau_dp_dsc *dsc)
++{
++	const u32 nr = link->nr, depth = dsc->bpp_x16, hblank = htotal - hdisplay;
++	const u64 pclk = (u64)clock * 1000;
++	const u64 peak = (u64)link->bw * 1000;
++	const u64 rate = nouveau_dp_dsc_usable(link, peak);
++	const s32 slack = !link->fec ? 3 - (s32)(8 / nr) : nr == 1 ? 18 : 13;
++	/* from the whole line, NVIDIA does that too */
++	const u32 slice_width = DIV_ROUND_UP(htotal, dsc->slices);
++	const u32 chunk = DIV_ROUND_UP(depth * slice_width, 8 * 16);
++	u32 bits, min_hblank, total, factor = 1, ratio;
++	s64 hsym, vsym;
++	int ret, wm;
++
++	ret = nouveau_dp_dsc_rate(pclk * depth, 8 * rate * nr * 16);
++	if (ret)
++		return ret;
++
++	/* The head sends two or four pixels per clock if the line allows it. */
++	if (!(htotal % 4) && clock > link->pclk_min * 4 * 1000)
++		factor = 4;
++	else if (!(htotal % 2) && clock > link->pclk_min * 2 * 1000)
++		factor = 2;
++
++	bits = 3 * 4 * 8 + 8 * 8 * nr + 8 * nr;
++	bits += dsc->slices * (chunk * 8 - slice_width * depth / 16);
++	bits += (roundup(chunk, nr) - chunk) * 8;
++
++	min_hblank = DIV64_U64_ROUND_UP(bits * pclk * 1006, 8 * nr * peak * 1000);
++	if (min_hblank > hblank || hdisplay <= 60)
+ 		return -ERANGE;
+-	dsc->vblanksym = vsym;
++
++	hsym = ((s64)hblank - min_hblank - 3 * factor) * 64;
++	hsym -= factor * 32 * 16 * 64 / depth;
++	hsym = div64_u64(max(hsym, 0) * peak * 994, 64 * pclk * 1000);
++	total = DIV64_U64_ROUND_UP(hblank * peak * 994, pclk * 1000);
++	hsym -= fec_parity(link, nr, total);
++	hsym -= 1 + 3 + 3;
++	dsc->hblanksym = max(hsym, nr == 4 ? 12 : nr == 2 ? 19 : 43);
++
++	/* In symbols, like hblanksym. NVIDIA multiplies by the bits per second here and
++	 * so gets ten times as many, which is no limit at all.
++	 */
++	vsym = div64_u64((hdisplay - 3 * factor) * peak * 994, pclk * 1000);
++	vsym -= 36 / nr + 3;
++	vsym -= fec_parity(link, 4, max(vsym, 0));
++	ret = nouveau_dp_dsc_vblank(dsc, nr, vsym);
++	if (ret)
++		return ret;
++
++	ratio = div64_u64((u64)clock * depth * (link->fec ? 1024 : 1000), (u64)link->bw * nr * 128);
++	if (ratio > 1000)
++		return -ENOSPC;
++
++	/* 15625 is 1000 * 1000 / 64, for the size of a TU */
++	wm = DIV_ROUND_UP(3 * 15625 * depth, 8 * 16 * nr) + ratio * (1000 - ratio);
++	/* without FEC, this can be below 0 */
++	wm = (wm * 1000 + (s32)ratio * slack * 15625 + 15625 * 1000 - 1) / (15625 * 1000);
++	dsc->watermark = wm + 8 / nr + 3;
+ 	return 0;
+ }
+ 
+@@ -133,7 +221,8 @@ nouveau_dp_dsc_throughput(const struct nouveau_dp_dsc_link *link)
+ 	}
+ }
+ 
+-static int
++/* The slice counts that would do, bit n for n + 1 slices. */
++static u8
+ nouveau_dp_dsc_slices(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 		      u32 hdisplay, u8 heads)
+ {
+@@ -144,21 +233,27 @@ nouveau_dp_dsc_slices(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 		{ 8, DP_DSC_8_PER_DP_DSC_SINK },
+ 	};
+ 	const u32 mhz = nouveau_dp_dsc_throughput(link);
++	/* A tile does one to four slices. */
++	const u8 least = link->tiled ? link->tiles : heads;
++	const u8 most = link->tiled ? min(link->gpu_slices, link->tiles * 4) :
++				      link->gpu_slices * heads;
+ 	u32 width = SINK(DP_DSC_MAX_SLICE_WIDTH) * DP_DSC_SLICE_WIDTH_MULTIPLIER;
++	u8 mask = 0;
+ 
+ 	width = min(width ?: DP_DSC_MIN_SLICE_WIDTH_VALUE, link->gpu_line_width);
+ 
+ 	for (int i = 0; i < ARRAY_SIZE(slices); i++) {
+ 		const u8 nr = slices[i].nr;
+ 
+-		if (nr >= heads && nr <= link->gpu_slices * heads &&
++		if (nr >= least && nr <= most &&
+ 		    (SINK(DP_DSC_SLICE_CAP_1) & slices[i].cap) &&
+ 		    DIV_ROUND_UP(hdisplay, nr) <= width &&
+-		    clock <= mhz * 1000 * nr)
+-			return nr;
++		    clock <= mhz * 1000 * nr &&
++		    (!link->slices || link->slices == nr))
++			mask |= BIT(nr - 1);
+ 	}
+ 
+-	return -ERANGE;
++	return mask;
+ }
+ 
+ /* The helper stores this in 16 bits without checking that it fits. */
+@@ -289,6 +384,7 @@ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 
+ 	memset(dsc, 0, sizeof(*dsc));
+ 	dsc->heads = heads;
++	dsc->tiles = link->tiles;
+ 
+ 	if (!clock || !hdisplay || !vdisplay || htotal <= hdisplay ||
+ 	    !link->nr || !link->bw || clock > link->head_clock_max * heads)
+@@ -312,10 +408,10 @@ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 	else
+ 		return -EOPNOTSUPP;
+ 
+-	ret = nouveau_dp_dsc_slices(link, clock, hdisplay, heads);
+-	if (ret < 0)
+-		return ret;
+-	dsc->slices = ret;
++	dsc->slice_mask = nouveau_dp_dsc_slices(link, clock, hdisplay, heads);
++	if (!dsc->slice_mask)
++		return -ERANGE;
++	dsc->slices = ffs(dsc->slice_mask);
+ 
+ 	/* Stay 1/8 bpp below what the link can take, as going too close to it hangs the
+ 	 * hardware.
+@@ -342,7 +438,9 @@ nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
+ 						 htotal - hdisplay, dsc->bpp_x16))
+ 			continue;
+ 
+-		ret = nouveau_dp_dsc_watermark(link, clock, hdisplay, htotal, dsc);
++		ret = link->tiled ?
++		      nouveau_dp_dsc_watermark_tiled(link, clock, hdisplay, htotal, dsc) :
++		      nouveau_dp_dsc_watermark(link, clock, hdisplay, htotal, dsc);
+ 		if (!ret)
+ 			ret = nouveau_dp_dsc_pps(link, hdisplay, vdisplay, dsc);
+ 		if (!ret) {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+index 1b5f8c1184ff..03afe7883d0e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+@@ -11,6 +11,10 @@ struct nouveau_dp_dsc_link {
+ 	u32 gpu_line_width;	/* line buffer width, pixels */
+ 	u32 head_clock_max;	/* kHz */
+ 	bool increased_wm;
++	bool tiled;		/* RTX 50: RM picks the slices, other watermarks */
++	u8  tiles;		/* with tiled: how many the head has */
++	u8  pclk_min;		/* with tiled: slowest head clock, MHz */
++	u8  slices;		/* only use this many, 0 for any */
+ 
+ 	/* sink, DPCD 0x60 to 0x6f */
+ 	const u8 *dpcd;
+@@ -27,6 +31,9 @@ struct nouveau_dp_dsc {
+ 	u8  heads;		/* 2: each head sends half of every line */
+ 	u8  bpc;
+ 	u8  slices;
++	u8  tiles;		/* RTX 50: how many the head needs, 1 or 2 */
++	u8  slice_mask;		/* what else would do, bit n for n + 1 slices */
++	bool refused;		/* it would fit the link, but RM said no */
+ 	u16 slice_height;
+ 	u16 bpp_x16;
+ 	u32 watermark;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index ff86079ebe90..72143275f1b0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -109,10 +109,13 @@ struct nouveau_encoder {
+ 				/* what kept failing, until one is plugged in: for good with eDP */
+ 				enum nouveau_dsc_limit {
+ 					NOUVEAU_DSC_LIMIT_NONE = 0,
+-					NOUVEAU_DSC_LIMIT_ONE_HEAD,
++					NOUVEAU_DSC_LIMIT_ONE_HEAD, /* and one tile */
+ 					NOUVEAU_DSC_LIMIT_NO_DSC,
+ 				} limit;
+ 				u8   dpcd[DP_DSC_RECEIVER_CAP_SIZE];
++				/* what RM last said, so that the log has it only once */
++				u32  asked_clock;
++				int  asked_slices;
+ 			} dsc;
+ 
+ 			/* Protects DP state that needs to be accessed outside
+@@ -141,6 +144,9 @@ struct nouveau_encoder {
+ 	struct {
+ 		bool dp_interlace : 1;
+ 		bool dsc_dual : 1; /* modes with two heads, see nv50_disp_pairs_heads() */
++		bool dsc_tiled : 1; /* RTX 50, see struct nouveau_dp_dsc_link */
++		u8  dsc_pclk_min; /* with that, MHz */
++		u8  dsc_tiles; /* with that, most tiles for one head */
+ 		u32 dsc_clock_max; /* kHz on one head, 0 if no DSC */
+ 	} caps;
+ 
+@@ -206,8 +212,11 @@ extern int nouveau_dp_vrr_heads;
+ bool nouveau_dp_may_have_dsc(struct nouveau_encoder *);
+ bool nv50_head_dual_possible(struct nouveau_encoder *, const struct drm_display_mode *);
+ bool nv50_disp_dual_fits(struct nouveau_encoder *);
++bool nv50_disp_tiles_for_all(struct drm_device *);
+ bool nouveau_dp_dsc_prepare(struct nouveau_encoder *, const struct drm_display_mode *,
+-			    u8 bpc, struct nouveau_dp_dsc *);
++			    int head, u8 bpc, struct nouveau_dp_dsc *);
++int nv50_head_dsc_check(struct nouveau_encoder *, const struct drm_display_mode *,
++			int head, const struct nouveau_dp_dsc *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
+ int nouveau_dp_vsc_sdp(u8 bpc, struct dp_sdp *);
+ bool nouveau_dp_hdr_wanted(const struct drm_connector_state *);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index cf73f6efdd1b..bf2a63090689 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1441,10 +1441,10 @@ r535_outp_new(struct nvkm_disp *disp, u32 id)
+ 		outp->dp.mst = mst;
+ 		outp->dp.increased_wm = wm;
+ 
+-		/* No DSC on GB202 and newer yet, see headca7d. Firmware 580 on
+-		 * GB206 and GB207 also has other caps than r570 reads here.
++		/* Firmware 580 on GB206 and GB207 has other caps than r570 reads here,
++		 * so its patch can't be used together with DSC on those.
+ 		 */
+-		if (rmapi->disp->dp.get_dsc_caps && disp->engine.subdev.device->card_type < GB20x) {
++		if (rmapi->disp->dp.get_dsc_caps) {
+ 			ret = rmapi->disp->dp.get_dsc_caps(outp);
+ 			if (ret)
+ 				OUTP_ERR(outp, "no DSC caps: %d", ret);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+index 00519c13ca01..90d1efaa0f1e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -424,10 +424,19 @@ r570_disp_imp_head(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl,
+ 	h->outputScalerVerticalTaps = 2;
+ 	h->minFrameIdle.leadingRasterLines = args->vblanke + 1;
+ 	h->minFrameIdle.trailingRasterLines = args->vtotal - args->vblanks - 1;
++	if (args->short_idle) {
++		h->minFrameIdle.leadingRasterLines = 2;
++		h->minFrameIdle.trailingRasterLines = 1;
++	}
+ 	h->lut = NVC372_CTRL_IMP_LUT_USAGE_1025;
+ 	h->cursorSize32p = 256 / 32;
+ 	h->bEnableDsc = args->dsc;
+ 	h->bIs2Head1Or = args->dual;
++	h->bUpscalingAllowedV = args->upscale;
++	h->tileMask = args->tile;
++	h->dscTargetBppX16 = args->bpp_x16;
++	h->possibleDscSliceCountMask = args->slice_mask;
++	h->maxDscSliceWidth = args->slice_width;
+ 
+ 	for (int i = 0; i < args->windows; i++) {
+ 		NVC372_CTRL_IMP_WINDOW *w = &ctrl->window[ctrl->numWindows++];
+@@ -472,12 +481,87 @@ r570_disp_imp_armed(struct nvkm_disp *disp, struct nvif_head_dual_check_head *ar
+ 	return true;
+ }
+ 
++/* The first assignment has the tiles the modes need at least, and the slices for them.
++ * It lists the heads by where they are in the question.
++ */
++static bool
++r570_disp_imp_tiles(const NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl, const u8 *map, u8 nr,
++		    struct nvif_head_dual_check_v0 *args)
++{
++	bool possible = true;
++	u32 seen = 0;
++
++	args->tiles = ctrl->numTilingAssignments ? ctrl->tilingAssignments[0].numTiles : 0;
++	if (args->tiles > ARRAY_SIZE(ctrl->tileList))
++		return false;
++
++	for (int i = 0; i < args->tiles; i++) {
++		const NVC372_TILE_ENTRY *tile = &ctrl->tileList[i];
++
++		if (tile->head >= nr)
++			return false;
++		if (!(seen & BIT(tile->head)))
++			args->head[map[tile->head]].slices = tile->headDscSlices;
++		seen |= BIT(tile->head);
++	}
++
++	for (int i = 0; i < args->nr; i++) {
++		const struct nvif_head_dual_check_head *head = &args->head[i];
++
++		if (head->slice_mask && (!head->slices || head->slices > 8 ||
++					 !(head->slice_mask & BIT(head->slices - 1))))
++			possible = false;
++	}
++
++	return possible;
++}
++
++static int
++r570_disp_imp_ask(struct nvkm_disp *disp, struct nvkm_gsp_object *object,
++		  struct nvif_head_dual_check_v0 *args)
++{
++	NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl;
++	u8 map[NVC372_CTRL_MAX_POSSIBLE_HEADS] = {};
++	bool tiled = false;
++	u8 nr;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(object, NVC372_CTRL_CMD_IS_MODE_POSSIBLE, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	for (int i = 0; i < args->nr; i++) {
++		if (args->head[i].khz || r570_disp_imp_armed(disp, &args->head[i])) {
++			map[ctrl->numHeads] = i;
++			r570_disp_imp_head(ctrl, &args->head[i]);
++		}
++		tiled |= args->head[i].slice_mask != 0;
++	}
++
++	ctrl->options = NVC372_CTRL_IS_MODE_POSSIBLE_OPTIONS_GET_MARGIN;
++	nr = ctrl->numHeads;
++
++	ret = nvkm_gsp_rm_ctrl_push(object, &ctrl, sizeof(*ctrl));
++	if (!ret) {
++		args->possible = ctrl->bIsPossible;
++		if (args->possible && tiled)
++			args->possible = r570_disp_imp_tiles(ctrl, map, nr, args);
++		args->margin = ctrl->worstCaseMargin;
++		args->dispclk = ctrl->dispClkKHz;
++		memcpy(args->domain, ctrl->worstCaseDomain, sizeof(args->domain));
++	}
++
++	nvkm_gsp_rm_ctrl_done(object, ctrl);
++	return ret;
++}
++
+ /* Only asks, this changes nothing in RM or on the screen. */
+ static int
+ r570_disp_dual_check(struct nvkm_disp *disp, struct nvif_head_dual_check_v0 *args)
+ {
+-	NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *ctrl;
++	struct nvif_head_dual_check_v0 any = *args;
+ 	struct nvkm_gsp_object object = {};
++	bool forced = false;
+ 	int ret;
+ 
+ 	for (int i = 0; i < args->nr; i++) {
+@@ -490,33 +574,23 @@ r570_disp_dual_check(struct nvkm_disp *disp, struct nvif_head_dual_check_v0 *arg
+ 	ret = nvkm_gsp_rm_alloc(&disp->rm.device.object, NVKM_RM_DISP_SW, NVC372_DISPLAY_SW, 0,
+ 				&object);
+ 	if (ret)
+-		goto unlock;
+-
+-	ctrl = nvkm_gsp_rm_ctrl_get(&object, NVC372_CTRL_CMD_IS_MODE_POSSIBLE, sizeof(*ctrl));
+-	if (IS_ERR(ctrl)) {
+-		ret = PTR_ERR(ctrl);
+ 		goto done;
+-	}
+ 
+-	for (int i = 0; i < args->nr; i++) {
+-		if (args->head[i].khz || r570_disp_imp_armed(disp, &args->head[i]))
+-			r570_disp_imp_head(ctrl, &args->head[i]);
+-	}
++	ret = r570_disp_imp_ask(disp, &object, args);
+ 
+-	ctrl->options = NVC372_CTRL_IS_MODE_POSSIBLE_OPTIONS_GET_MARGIN;
+-
+-	ret = nvkm_gsp_rm_ctrl_push(&object, &ctrl, sizeof(*ctrl));
+-	if (!ret) {
+-		args->possible = ctrl->bIsPossible;
+-		args->margin = ctrl->worstCaseMargin;
+-		args->dispclk = ctrl->dispClkKHz;
+-		memcpy(args->domain, ctrl->worstCaseDomain, sizeof(args->domain));
++	/* Not with the tiles it has. Only for the log: would more of them do? */
++	for (int i = 0; i < any.nr; i++) {
++		forced |= any.head[i].tile != 0;
++		any.head[i].tile = 0;
++	}
++	if (!ret && !args->possible) {
++		args->tiles = 0;
++		if (forced && !r570_disp_imp_ask(disp, &object, &any) && any.possible)
++			args->tiles = any.tiles;
+ 	}
+ 
+-	nvkm_gsp_rm_ctrl_done(&object, ctrl);
+-done:
+ 	nvkm_gsp_rm_free(&object);
+-unlock:
++done:
+ 	mutex_unlock(&disp->super.mutex);
+ 	return ret;
+ }

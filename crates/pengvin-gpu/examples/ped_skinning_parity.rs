@@ -1,5 +1,5 @@
 // Offline S09 replay adapted from #2542; all fixture inputs are generated here.
-use pengvin_gpu::d3d12x::shipped;
+use pengvin_gpu::d3d12x::{IsaStats, shipped};
 #[path = "support/card.rs"]
 mod card;
 #[path = "support/spirv.rs"]
@@ -1680,15 +1680,6 @@ fn verify_suite(pipes: Pipes, label: &str, scene: &Scene, ftz: bool) -> Result<(
     Ok(())
 }
 
-struct IsaStats {
-    code_bytes: u32,
-    vgprs: u32,
-    sgprs: u32,
-    spilled_vgprs: u32,
-    spilled_sgprs: u32,
-    scratch_per_wave: u32,
-}
-
 fn inspect_radv_isa(
     ctx: &'static VkContext,
     words: &[u32],
@@ -1735,26 +1726,17 @@ fn inspect_radv_isa(
         return None;
     }
     let mut size = 0usize;
-    let r1 = unsafe { get_bin(ctx.device, shader, &mut size, std::ptr::null_mut()) };
-    let mut blob = vec![0u8; size];
-    let r2 = if r1 == VK_SUCCESS && size > 68 {
-        unsafe { get_bin(ctx.device, shader, &mut size, blob.as_mut_ptr().cast()) }
-    } else {
-        r1
-    };
+    let mut blob = Vec::new();
+    let mut result = unsafe { get_bin(ctx.device, shader, &mut size, std::ptr::null_mut()) };
+    if result == VK_SUCCESS && size > 0 {
+        blob.resize(size.div_ceil(16), 0u128);
+        result = unsafe { get_bin(ctx.device, shader, &mut size, blob.as_mut_ptr().cast()) };
+    }
     unsafe { destroy(ctx.device, shader, std::ptr::null()) };
-    if r2 != VK_SUCCESS || size < 704 || word(&blob, 20) != 1 {
+    if result != VK_SUCCESS {
         return None;
     }
-    let at = |o: usize| word(&blob, 60 + o);
-    Some(IsaStats {
-        sgprs: at(4),
-        vgprs: at(8),
-        spilled_sgprs: at(16),
-        spilled_vgprs: at(20),
-        scratch_per_wave: at(40),
-        code_bytes: at(640),
-    })
+    IsaStats::of_radv_blob(bytemuck::cast_slice(&blob).get(..size)?)
 }
 
 fn populate_skin_tables(arena: &Arena) {

@@ -1,0 +1,117 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 1024) in;
+
+#include "indexed_images.glsl"
+
+const uint SCENE = 4u;
+const uint PASS = 5u;
+
+const uint CLASSES = 25u;
+const uint WAVES = 32u;
+
+shared uint tally[CLASSES * WAVES];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint v; };
+
+struct Records {
+    uint64_t base;
+    uint stride;
+    uint count;
+};
+
+Records records(uint slot, uint offset) {
+    uvec4 d = descriptor(slot, offset);
+    return Records(uint64_t(d.x) | uint64_t(d.y & 0xffffu) << 32, bitfieldExtract(d.y, 16, 14), d.z);
+}
+
+uvec2 classes(uint word, uint flags) {
+    if ((word & 1u) == 0u) return uvec2(CLASSES);
+    bool b10 = (word & 0x400u) != 0u;
+    bool a = (word & 0x200u) == 0u && ((word & 16u) | (flags >> 8u & 1u)) != 0u;
+    uint c = (word & 2u) == 0u ? (b10 ? 6u : a ? 3u : 1u) : (a ? 2u : 0u) + (b10 ? (a ? 3u : 4u) : 0u);
+    c += (word & 0x800u) != 0u ? 9u : 0u;
+    uint second = (word & 0x2004u) != 0u ? 18u + (word >> 6u & 1u) + ((word & 0x2000u) != 0u ? 2u : 0u) : CLASSES;
+    return uvec2(c, second);
+}
+
+uint64_t wordOf(Records r, uint at) {
+    uint size = r.count * max(r.stride, 1u);
+    uint64_t address = r.base + at;
+    return size >= 4u && at <= size - 4u && address <= TITLE_BYTES - 4ul ? address : 0ul;
+}
+
+uint64_t entryOf(Records r, uint index) {
+    uint64_t address = r.base + uint64_t(index) * r.stride;
+    return r.stride >= 4u && index < r.count && address <= TITLE_BYTES - 4ul ? address : 0ul;
+}
+
+uint read(uint64_t at) { return at != 0ul ? Word(at).v : 0u; }
+void write(uint64_t at, uint value) { if (at != 0ul) Out(at).v = value; }
+
+bool shown(uint tile, uvec3 shape, uvec2 edge, out uvec2 at) {
+    uint row = tile / max(shape.z, 1u);
+    at = uvec2(tile - row * shape.z, row);
+    return all(greaterThan(uintBitsToFloat(edge), vec2(at << 4u))) && tile < shape.y;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint first = gl_WorkGroupID.x << 10u;
+    uvec3 shape = floatBitsToUint(rowAt(constants(PASS, 0x60u, 16u), 0u).xyz);
+    uint64_t camera = constants(PASS, 0u, 0x4cu);
+    uvec2 edge = uvec2(wordAt(camera, 0x44u), wordAt(camera, 0x48u));
+    uvec2 at;
+    if (!shown(first, shape, edge, at)) return;
+
+    uint tile = first + wave * WAVES + lane;
+    bool live = shown(tile, shape, edge, at);
+    Records list = records(SCENE, 0x780u);
+    uint word = live ? read(entryOf(list, 2u * shape.y + tile)) : 0u;
+    uvec2 mine = classes(word, shape.x);
+
+    uint total = 0u;
+    uvec2 below = uvec2(0u);
+    uint left = subgroupOr((mine.x < CLASSES ? 1u << mine.x : 0u) | (mine.y < CLASSES ? 1u << mine.y : 0u));
+    for (; left != 0u; left &= left - 1u) {
+        uint c = findLSB(left);
+        bvec2 is = equal(mine, uvec2(c));
+        uint with = subgroupBallot(any(is)).x;
+        if (lane == c) total = bitCount(with);
+        uint rank = bitCount(with & gl_SubgroupLtMask.x);
+        below = mix(below, uvec2(rank), is);
+    }
+    if (lane < CLASSES) tally[lane * WAVES + wave] = total;
+    barrier();
+
+    Records counts = records(PASS, 0x40u);
+    if (wave < CLASSES) {
+        uint n = tally[wave * WAVES + lane];
+#ifdef WRITE
+        uint base = read(wordOf(counts, gl_WorkGroupID.x * 100u + 4u * wave));
+        tally[wave * WAVES + lane] = base + subgroupExclusiveAdd(n);
+#else
+        uint sum = subgroupAdd(n);
+        if (subgroupElect()) write(wordOf(counts, gl_WorkGroupID.x * 100u + 4u * wave), sum);
+#endif
+    }
+#ifdef WRITE
+    barrier();
+    if ((word & 1u) == 0u) return;
+    uint64_t starts = constants(PASS, 0x20u, 200u);
+    uint value = word << 16u | at.y << 8u | at.x;
+    for (uint k = 0u; k < 2u; ++k) {
+        uint c = mine[k];
+        if (c >= CLASSES) break;
+        write(entryOf(list, wordAt(starts, 8u * c) + tally[c * WAVES + wave] + below[k]), value);
+    }
+#endif
+}

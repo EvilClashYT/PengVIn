@@ -500,6 +500,10 @@ pub fn title_weight() -> Option<u32> {
     )
 }
 
+pub fn threads() -> usize {
+    host().1.all().len().max(1)
+}
+
 pub fn host() -> &'static (Topology, Placement) {
     static HOST: std::sync::OnceLock<(Topology, Placement)> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {

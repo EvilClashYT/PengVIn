@@ -134,6 +134,22 @@ pub enum Region {
     Dispatch(Vec<Region>),
 }
 
+impl Region {
+    /// The instructions this tree makes of `cfg`'s blocks, one that stands in several arms counted in each.
+    pub(super) fn instructions(&self, cfg: &Cfg) -> usize {
+        let of = |b: &usize| cfg.blocks[*b].insts.len();
+        match self {
+            Region::Block(b) | Region::End(b) => of(b),
+            Region::Seq(items) | Region::Dispatch(items) => items.iter().map(|item| item.instructions(cfg)).sum(),
+            Region::If { header, then_body, else_body, .. } => {
+                of(header) + then_body.instructions(cfg) + else_body.as_ref().map_or(0, |body| body.instructions(cfg))
+            }
+            Region::Loop(body) => body.instructions(cfg),
+            Region::Break | Region::Continue | Region::Return | Region::Exit(_) => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SmRegion {
     pub blocks: Vec<usize>,

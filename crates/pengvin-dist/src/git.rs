@@ -59,6 +59,10 @@ fn git_cmd(repo: &Path) -> Command {
 }
 
 pub fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(repo, args)?).into_owned())
+}
+
+pub(crate) fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = git_cmd(repo)
         .args(args)
         .output()
@@ -67,7 +71,7 @@ pub fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         bail!("git {:?} failed: {stderr}", args);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub fn git_status(repo: &Path, args: &[&str]) -> bool {
@@ -109,8 +113,8 @@ pub fn migrate_local_objects(store: &Path) -> Result<()> {
         return Ok(());
     }
     let candidates = [
-        paths::legacy_https_store(),
-        paths::legacy_radicle_store(),
+        paths::radicle_mirror(),
+        paths::radicle_store(),
         paths::src_dir(),
     ];
     for candidate in candidates {
@@ -305,29 +309,33 @@ pub fn apply_bundles_and_verify(
             }
         }
 
-        let mut child = git_cmd(store)
-            .args(["update-ref", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("running git update-ref --stdin")?;
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(stdin_cmds.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
-        ensure!(
-            out.status.success(),
-            "atomic ref promotion failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        Ok(())
+        update_refs(store, &stdin_cmds)
     })();
 
     if res.is_err() {
         clear_prefix(store, &stage);
     }
     res
+}
+
+pub(crate) fn update_refs(store: &Path, stdin_cmds: &str) -> Result<()> {
+    let mut child = git_cmd(store)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git update-ref --stdin")?;
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(stdin_cmds.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "atomic ref promotion failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
 fn clear_prefix(store: &Path, prefix: &str) {

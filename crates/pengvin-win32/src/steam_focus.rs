@@ -12,7 +12,7 @@
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use crate::x11;
@@ -62,6 +62,25 @@ pub(crate) fn keyboard_focus(focused: bool) {
 /// Ticks in a row the compositor took the focus straight back before this stops retaking it
 /// until the surface gains the keyboard again (wlroots compositors such as Labwc).
 const GIVE_UP_AFTER: u32 = 10;
+
+enum PendingFocus {
+    None,
+    Changed(bool),
+    Disconnected,
+}
+
+fn drain_focus(rx: &Receiver<bool>) -> PendingFocus {
+    match rx.try_recv() {
+        Ok(mut latest) => {
+            while let Ok(later) = rx.try_recv() {
+                latest = later;
+            }
+            PendingFocus::Changed(latest)
+        }
+        Err(TryRecvError::Empty) => PendingFocus::None,
+        Err(TryRecvError::Disconnected) => PendingFocus::Disconnected,
+    }
+}
 
 fn run(rx: Receiver<bool>) {
     let display = match x11::Display::connect() {
@@ -114,27 +133,48 @@ fn run(rx: Receiver<bool>) {
         if !focused {
             continue;
         }
-        let Some(current) = display.focus() else {
-            if display.has_error() {
-                tracing::warn!("Steam Input focus window: lost the X server");
-                return;
-            }
-            continue;
-        };
-        if current == target {
-            (took, lost) = (false, 0);
-        } else if !display.focus_is_on_app(current) {
-            if took {
-                lost += 1;
-                if lost == GIVE_UP_AFTER {
-                    tracing::info!(
-                        "Steam Input focus window: the compositor keeps taking the X11 focus back; \
-                         Steam Input stays on Desktop's configuration until the window is focused again"
-                    );
-                    continue;
+        'lookup: loop {
+            let Some(current) = display.focus() else {
+                if display.has_error() {
+                    tracing::warn!("Steam Input focus window: lost the X server");
+                    return;
                 }
+                break;
+            };
+            if current == target {
+                (took, lost) = (false, 0);
+                break;
             }
-            took = display.set_focus(target);
+            if !display.focus_is_on_app(current) {
+                // Re-check for Wayland focus changes queued while X11 answered, so a stale
+                // lookup never steals focus from a newly active app on leave, and a fresh enter
+                // re-validates against current X11 state before writing.
+                match drain_focus(&rx) {
+                    PendingFocus::None => {}
+                    PendingFocus::Changed(false) => {
+                        focused = false;
+                        (took, lost) = (false, 0);
+                        break;
+                    }
+                    PendingFocus::Changed(true) => {
+                        (took, lost) = (false, 0);
+                        continue 'lookup;
+                    }
+                    PendingFocus::Disconnected => return,
+                }
+                if took {
+                    lost += 1;
+                    if lost == GIVE_UP_AFTER {
+                        tracing::info!(
+                            "Steam Input focus window: the compositor keeps taking the X11 focus back; \
+                             Steam Input stays on Desktop's configuration until the window is focused again"
+                        );
+                        break;
+                    }
+                }
+                took = display.set_focus(target);
+            }
+            break;
         }
     }
 }

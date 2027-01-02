@@ -390,7 +390,7 @@ pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
             for (i, word) in dst.iter_mut().enumerate() {
                 let offset = offset as u32 / 4 + (i & !7) as u32;
                 *word = match (slots.get(&(ud, offset)), anonymous.get(&inst.offset)) {
-                    (Some(&slot), _) if opts.table_views[slot as usize].dwords == 8 => Tag::View { slot, word: (i % 8) as u8 },
+                    (Some(&slot), _) if opts.table_views[slot as usize].dwords == 8 || opts.asks_kinds() && i % 8 < 4 => Tag::View { slot, word: (i % 8) as u8 },
                     (None, Some(&slot)) => Tag::View { slot: slot + (i / 8) as u16, word: (i % 8) as u8 },
                     _ => Tag::Unknown,
                 };

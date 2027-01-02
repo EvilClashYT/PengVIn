@@ -481,6 +481,86 @@ fn buffer_format_stores_follow(target: Target) {
     });
 }
 
+/// Accesses in a format only the descriptor holds, with the descriptor in user registers, on a host that reads zero at an
+/// unbound address: every format, in and out of range, aligned or not.
+#[test]
+fn accesses_in_a_descriptors_format_follow_the_interpreter() {
+    let inputs = &load_inputs();
+    let target = Target {
+        gfx: HostGfx::Gfx10_3,
+        descriptors: crate::spirv::Descriptors::Indexed,
+        addresses: crate::spirv::Addresses::Identity,
+        reads_ahead: true,
+        bytes_left: true,
+        arc: true,
+        format_arms: true,
+        ..Target::default()
+    };
+    let shown = [4, 5, 6, 7, 8];
+    let value = &words_of(2);
+    std::thread::scope(|s| {
+        for op in (0..8).chain(0x80..0x88) {
+            s.spawn(move || {
+                let unaligned = [1, 2, 3, 6].map(|voffset| Case {
+                    idxen: false,
+                    offen: true,
+                    voffset,
+                    ..case("OOB_SELECT 3, an offset between words", 3, |e| e, |_| 64, 0)
+                });
+                for (c, case) in typed_cases().into_iter().chain(unaligned).enumerate() {
+                    let stores = op & 4 != 0;
+                    let data: [u32; 4] = std::array::from_fn(|k| value(13 * c + k, c % ROUNDS));
+                    let mut vgprs = case.registers(0, 0).1;
+                    vgprs.extend(shown.into_iter().map(|r| (r, if stores && r < 8 { data[usize::from(r) - 4] } else { held(r) })));
+                    let code = around(&[], &vgprs, case.exec, &mubuf(op, &case), &shown, false);
+                    let [arms, short] = [false, true].map(|short_formats| {
+                        let opts = ShaderOptions {
+                            user_sgpr_count: 16,
+                            full_buffers: true,
+                            target: Target { short_formats, ..target },
+                            ..super::single_wave32()
+                        };
+                        checked(&code, &opts).words
+                    });
+                    assert!(short.len() < arms.len(), "op {op:#x}, {}: not shorter", case.what);
+                    let program = Program::new(&code, false).unwrap().with_vgprs(32);
+                    for (format, round) in (0..80).flat_map(|format| (0..ROUNDS).map(move |round| (format, round))) {
+                        let mut push = [0; 16];
+                        for (r, x) in case.registers(format, format).0 {
+                            push[usize::from(r)] = x;
+                        }
+                        let input = &inputs[round];
+                        let run = |module: &[u32]| {
+                            let mut mem: HashMap<u64, u32> = (0..64).map(|k| (4 * k, 0)).chain(input.memory.clone()).collect();
+                            let undefined = simt::lane_zero(module, &push, 0, &mut mem).undefined;
+                            (mem, undefined)
+                        };
+                        let (want, got) = (run(&arms), run(&short));
+                        let what = format!("op {op:#x} format {format}, {} sel={:?}, round {round}", case.what, case.sel);
+                        let differ: Vec<_> = want.0.iter().filter(|&(at, word)| got.0.get(at) != Some(word)).collect();
+                        assert!(differ.is_empty() && want.0.len() == got.0.len(), "{what}: the arms give {differ:x?}");
+                        assert!(got.1.is_subset(&want.1), "{what}: undefined");
+                        if op >= 0x80 || stores || case.what.contains("between words") {
+                            continue;
+                        }
+                        let mut wave = Wave::new(0);
+                        wave.s[126] = 1;
+                        wave.s[..16].copy_from_slice(&push);
+                        let mut host = Regions(&input.bytes);
+                        let mut cpu = Machine::new(&program, wave, &mut host);
+                        cpu.run().unwrap_or_else(|e| panic!("interpreter: {e}"));
+                        for (k, &reg) in shown.iter().enumerate() {
+                            let at = OUT + 4 * k as u64;
+                            let is = (got.0[&at], (at..at + 4).any(|b| got.1.contains(&b)));
+                            check((cpu.wave.v[usize::from(reg)][0], cpu.wave.vt[usize::from(reg)][0]), is, || format!("{what}: v{reg}"));
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// `s_load_dword` with a negative offset: from a base nearer zero than the offset the address wraps to the
 /// top of the address space, which on RDNA 2 and 3 the driver's scalar-load alias faults on (#2996), so the
 /// load reads zero; a base past the title's memory reads inside it.

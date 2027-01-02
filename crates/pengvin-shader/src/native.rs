@@ -220,6 +220,105 @@ impl NativeProgram {
     }
 }
 
+/// The endings a container's pixel program has for each format its targets can have, of which one is
+/// written into the code for the targets it draws into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportEndings {
+    /// What each patched export can end with, by target.
+    sites: Vec<ExportPatch>,
+    /// The target each export writes ([`ExportFormats::slots`]).
+    routes: [u8; MRTS],
+    /// Exports without endings of their own, bit k for `exp mrt<k>`: full width, and compressed.
+    full: u8,
+    compressed: u8,
+    /// The channels written to each target, where the program's stage data numbers them.
+    mask: u32,
+    routed: bool,
+}
+
+impl ExportEndings {
+    /// None for a program whose code already fits its targets.
+    pub fn of(program: &NativeProgram) -> Option<Self> {
+        let StageIo::Ps { cb_shader_mask, patches, formats, .. } = &program.io else {
+            return None;
+        };
+        if patches.is_empty() {
+            return None;
+        }
+        let patched = patches.iter().fold(0u8, |m, p| m | 1 << p.mrt);
+        let (mut full, mut compressed) = (0u8, 0u8);
+        if let Some(f) = formats {
+            full = enabled_targets(f.col) & !patched;
+        } else {
+            for i in crate::gfx10::decode(&program.code).ok()? {
+                if i.encoding == crate::gfx10::Encoding::Exp
+                    && let crate::gfx10::Fields::Exp { target: t @ 0..=7, src, compr, .. } = i.fields(program.wave64)
+                    && src.iter().any(Option::is_some)
+                    && patched & (1 << t) == 0
+                {
+                    let (to, other) = if compr { (&mut compressed, &mut full) } else { (&mut full, &mut compressed) };
+                    *to |= 1 << t;
+                    *other &= !(1 << t);
+                }
+            }
+        }
+        Some(Self {
+            sites: patches.clone(),
+            routes: std::array::from_fn(|k| formats.and_then(|f| f.slots[k]).unwrap_or(k as u8)),
+            full,
+            compressed,
+            mask: *cb_shader_mask,
+            routed: formats.is_some(),
+        })
+    }
+
+    /// The `(SPI_SHADER_COL_FORMAT, CB_SHADER_MASK)` for targets that want `target_formats` (0 for a
+    /// slot without a target). What is exported to no target is dropped, whatever its format: it
+    /// ends in FP16, as for the title's material targets, so that a program drawn into the first of
+    /// them alone is the one drawn into all six.
+    pub fn formats(&self, target_formats: &[u32; MRTS], dual_source: bool) -> (u32, u32) {
+        let wanted = |export: usize| {
+            let target = if dual_source && export < 2 { 0 } else { usize::from(self.routes[export]) };
+            match target_formats[target] {
+                0 => COL_FP16_ABGR,
+                format => format,
+            }
+        };
+        let mut col = 0;
+        for site in &self.sites {
+            let k = usize::from(site.mrt);
+            let has = |format: u32| site.variants.get(format as usize).is_some_and(|v| v.iter().any(|&w| w != 0));
+            col |= Some(wanted(k)).filter(|&f| has(f)).unwrap_or(COL_32_ABGR) << (4 * k);
+        }
+        for k in 0..MRTS {
+            if self.full & (1 << k) != 0 {
+                col |= COL_32_ABGR << (4 * k);
+            } else if self.compressed & (1 << k) != 0 {
+                col |= Some(wanted(k)).filter(|f| (4..=8).contains(f)).unwrap_or(COL_FP16_ABGR) << (4 * k);
+            }
+        }
+        if self.routed && !dual_source {
+            return (col, self.mask);
+        }
+        let mask = (0..MRTS).filter(|k| col >> (4 * k) & 0xf != 0).fold(0, |mask, k| {
+            let channels = self.mask >> (4 * k) & 0xf;
+            mask | (if dual_source || channels == 0 { 0xf } else { channels }) << (4 * k)
+        });
+        (col, mask)
+    }
+
+    /// Writes the endings `col` ([`Self::formats`]) names into the program's code.
+    pub fn write(&self, code: &mut [u8], col: u32) {
+        for site in &self.sites {
+            let ending = &site.variants[(col >> (4 * u32::from(site.mrt)) & 0xf) as usize];
+            let start = site.offset as usize * 4;
+            for (to, word) in code[start..start + 4 * ending.len()].as_chunks_mut::<4>().0.iter_mut().zip(ending) {
+                *to = word.to_le_bytes();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Usage {
     Generic,
@@ -277,6 +376,7 @@ pub struct ExportPatch {
     pub mrt: u8,
     pub offset: u32,
     pub code: Vec<u32>,
+    pub variants: [Vec<u32>; 10],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -328,6 +428,8 @@ pub struct ExportFormats {
 
 /// `SPI_SHADER_COL_FORMAT` `32_ABGR`: the full-width variant FSSM export patches are taken at.
 const COL_32_ABGR: u32 = 9;
+/// `FP16_ABGR`: what the title's material targets are written in.
+const COL_FP16_ABGR: u32 = 4;
 
 /// The colour targets `mask` (`CB_SHADER_MASK`) enables, bit k for target k.
 pub fn enabled_targets(mask: u32) -> u8 {
@@ -1075,8 +1177,10 @@ pub struct PrimitiveStage {
 }
 
 pub fn primitive_stage(header: &[u8], piece: GraphicsPieces) -> Result<PrimitiveStage, ShaderError> {
-    let h = |at: usize| u32_at(header, at);
-    let (code, _) = graphics_code(piece)?;
+    primitive_stage_showing(header, piece, waves_shown)
+}
+
+pub fn waves_shown(code: &[u8]) -> Result<[bool; 2], ShaderError> {
     let insts = crate::gfx10::decode(code)
         .ok().ok_or(Malformed("0x1c8 primitive shader code that does not decode"))?;
     let (mut w32, mut w64) = (false, false);
@@ -1087,6 +1191,17 @@ pub fn primitive_stage(header: &[u8], piece: GraphicsPieces) -> Result<Primitive
             _ => {}
         }
     }
+    Ok([w32, w64])
+}
+
+pub fn primitive_stage_showing(
+    header: &[u8],
+    piece: GraphicsPieces,
+    waves: impl FnOnce(&[u8]) -> Result<[bool; 2], ShaderError>,
+) -> Result<PrimitiveStage, ShaderError> {
+    let h = |at: usize| u32_at(header, at);
+    let (code, _) = graphics_code(piece)?;
+    let [w32, w64] = waves(code)?;
     let wave64 = h(primitive_header::STAGES_EN)? >> 22 & 1 == 0;
     if (w32, w64) == (wave64, !wave64) {
         return Err(refused("a 0x1c8 primitive shader whose code shows a wave size other than its GS_W32_EN"));
@@ -2065,14 +2180,19 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         if (offset as usize + size) * 4 > code_len {
             return Err(Malformed("export patch outside the code"));
         }
-        let full = at + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
-        let code = (0..size)
-            .map(|i| u32_at(data, full + 4 * i))
-            .collect::<Result<_, _>>()?;
+        let mut variants: [Vec<u32>; 10] = std::array::from_fn(|_| Vec::new());
+        for (slot, dst) in variants.iter_mut().enumerate() {
+            let base = at + 4 + slot * PATCH_SLOT_DWORDS * 4;
+            *dst = (0..size)
+                .map(|i| u32_at(data, base + 4 * i))
+                .collect::<Result<_, _>>()?;
+        }
+        let code = variants[PATCH_FULL].clone();
         patches.push(ExportPatch {
             mrt: mrt as u8,
             offset,
             code,
+            variants,
         });
     }
     Ok(StageIo::Ps {

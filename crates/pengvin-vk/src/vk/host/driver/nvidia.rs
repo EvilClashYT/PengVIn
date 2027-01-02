@@ -5,6 +5,7 @@ use crate::vk::host::{
 
 pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
     lists_swapchain_images_by_use: false,
+    orders_presents_with_overlay: false,
     // Keep 1/16 of VRAM (clamped to 768 MiB–1 GiB, capped at half the heap) free to avoid driver
     // PCIe migrations and `vkQueueSubmit2` stalls (#13, #259).
     headroom: HeadroomRule {
@@ -67,6 +68,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
     compute_queues: [0, 1],
     probes_f32_flush: true,
     neural_reconstruction: false,
+    copies_into_ram: false,
     shader: ShaderRules {
         pack_half_not_rtz: true,
         uniform_mesh_outputs: true,

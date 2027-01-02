@@ -121,16 +121,22 @@ component Trials inherits Card {
 component Measures inherits Card {
     in property <RunResult> entry;
     property <bool> compare: root.entry.variants > 1;
+    property <length> reading-width: root.entry.draws ? 144px : 110px;
+    // Too narrow for the name, the setup, a bar and the reading in one line: the name goes above the setups, which
+    // drop the bar. The page decides, from the room it gives the card.
+    in property <bool> stacked;
     VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
         SectionTitle { text: root.compare ? Locale.t("Compare setups") : Locale.t("Measurements"); }
         for metric in root.entry.metrics: VerticalLayout { spacing: Ink.space-2;
             if root.compare && metric.label != "": Rule {}
+            if root.stacked && metric.label != "": BodyText { text: Locale.t(metric.label); font-size: Ink.label-size; }
             HorizontalLayout { spacing: Ink.space-3; min-height: 22px;
-                BodyText { text: Locale.t(metric.label); width: 146px; wrap: word-wrap; font-size: Ink.label-size; color: root.compare ? Ink.text : Ink.muted; vertical-alignment: center; }
-                if root.compare: Caption { text: metric.variant; vertical-alignment: center; width: 122px; wrap: word-wrap; }
-                if root.compare: VerticalLayout { horizontal-stretch: 1; alignment: center; if metric.level >= 0: Meter { level: metric.level; fill: Ink.muted; } }
+                if !root.stacked: BodyText { text: Locale.t(metric.label); width: 146px; wrap: word-wrap; font-size: Ink.label-size; color: root.compare ? Ink.text : Ink.muted; vertical-alignment: center; }
+                if root.compare && !root.stacked: Caption { text: metric.variant; vertical-alignment: center; width: 122px; wrap: word-wrap; }
+                if root.compare && !root.stacked: VerticalLayout { horizontal-stretch: 1; alignment: center; if metric.level >= 0: Meter { level: metric.level; fill: Ink.muted; } }
+                if root.stacked: Caption { text: metric.variant; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
                 if !root.compare: Rectangle { horizontal-stretch: 1; }
-                MonoText { text: metric.reading; width: root.entry.draws ? 144px : 110px; horizontal-alignment: right; vertical-alignment: center; }
+                MonoText { text: metric.reading; width: root.reading-width; horizontal-alignment: right; vertical-alignment: center; }
             }
         }
     }
@@ -172,6 +178,9 @@ export component RunDetails inherits VerticalLayout {
     changed record => { root.current = 0; }
     property <bool> inline-metrics: root.entry.shader-study && !root.compare && root.entry.highlights.length > 0 && root.entry.metrics.length <= 2;
     property <bool> side-by-side: !root.inline-metrics && root.entry.metrics.length > 0 && root.width >= (root.compare ? 1110px : 745px);
+    // The width Compare setups needs for a setup's name, its bar and its reading in one line: the card's padding, the
+    // gaps, the name, the setup, the reading and a bar long enough to compare.
+    property <length> measures-room: Ink.space-4 * 2 + Ink.space-3 * 3 + 146px + 122px + (root.entry.draws ? 144px : 110px) + 160px;
     property <bool> from-machine: root.admin && root.origin.machine;
     property <bool> by-machine: root.admin && !root.from-machine;
     property <bool> narrow: root.width < 790px;
@@ -240,10 +249,10 @@ export component RunDetails inherits VerticalLayout {
                 short: root.short-chart; show-pass: root.entry.trials.length > root.row-limit; }
             if !root.entry.review && root.entry.shots.length > 0: Shots { entry: root.entry; }
             if root.side-by-side: HorizontalLayout { spacing: Ink.space-4;
-                VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px; Measures { entry: root.entry; } }
+                VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px; Measures { entry: root.entry; stacked: root.compare && (root.width - Ink.space-4) / 2 < root.measures-room; } }
                 Conditions { entry: root.entry; horizontal-stretch: 1; min-width: 0px; }
             }
-            if !root.inline-metrics && !root.side-by-side && root.entry.metrics.length > 0: Measures { entry: root.entry; }
+            if !root.inline-metrics && !root.side-by-side && root.entry.metrics.length > 0: Measures { entry: root.entry; stacked: root.compare && root.width < root.measures-room; }
             if !root.side-by-side: Conditions { entry: root.entry; }
         }
     }

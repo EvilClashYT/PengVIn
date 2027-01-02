@@ -25,8 +25,13 @@ pub enum GameError {
 }
 
 pub trait Game {
-    /// Asks the title to load a piece's files. Safe to repeat.
+    /// Asks the title to load a piece's files. Safe to repeat. The title keeps every call it takes until `release`
+    /// gives that call back.
     fn request(&mut self, piece: Piece) -> Result<(), GameError>;
+    /// Gives the title back, each once, the requests made for pieces that are not in `keep`; for a kept piece one
+    /// request stays. Answers how many went back and how many stay. Requests made before a save load are forgotten
+    /// instead: the title has dropped those itself.
+    fn release(&mut self, keep: &[Piece]) -> Result<(usize, usize), GameError>;
     /// Whether the piece's files are loaded.
     fn resident(&mut self, piece: Piece) -> Result<bool, GameError>;
     /// Puts a loaded piece on, next to what is worn (the title queues the change as a job).
@@ -78,6 +83,8 @@ pub const DEFAULT_PACK: u32 = 0x44E2_1C90;
 pub const FN_LOOKUP: usize = 0x0006_5fb0;
 pub const FN_BUILD_KEY: usize = 0x01a6_7930;
 pub const FN_REQUEST: usize = 0x007a_0e80;
+/// What the title's release command for a request calls (handler of 0x73D9CF64D8561193).
+pub const FN_RELEASE: usize = 0x00c3_c670;
 pub const FN_RESIDENT: usize = 0x019e_4dd0;
 pub const FN_EQUIP: usize = 0x019e_4e60;
 pub const FN_REMOVE: usize = 0x019e_50c0;
@@ -115,10 +122,11 @@ pub struct Prologue {
     pub force_only: bool,
 }
 
-pub const PROLOGUES: [Prologue; 12] = [
+pub const PROLOGUES: [Prologue; 13] = [
     Prologue { name: "metaped_lookup_item", rva: FN_LOOKUP, bytes: &[0x0f, 0xb6, 0xc1, 0x48, 0x8d, 0x0c, 0x40, 0xc1, 0xe1, 0x04], force_only: false },
     Prologue { name: "BuildItemKey", rva: FN_BUILD_KEY, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc0], force_only: false },
     Prologue { name: "RequestAsset", rva: FN_REQUEST, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x78, 0x4c, 0x89, 0xc8], force_only: false },
+    Prologue { name: "ReleaseAsset", rva: FN_RELEASE, bytes: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x83, 0x39, 0x00], force_only: false },
     Prologue { name: "IsResident", rva: FN_RESIDENT, bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce], force_only: false },
     Prologue { name: "DirectEquipItem", rva: FN_EQUIP, bytes: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00], force_only: false },
     Prologue { name: "RemoveMetaPedItem", rva: FN_REMOVE, bytes: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc3], force_only: false },
@@ -4519,6 +4527,11 @@ impl Takeover {
         matches!(self.phase, TPhase::Stopped(_))
     }
 
+    /// Stopped because a call into the title faulted: nothing more is called there.
+    pub fn faulted(&self) -> bool {
+        matches!(self.phase, TPhase::Stopped("fault"))
+    }
+
     /// The shown pick's one colour re-apply is due (fur or DK black-prone item, worn, ~1 s on, not yet done).
     fn colour_due(&self, item: u32, gone: bool, shown_ms: u64) -> bool {
         cac_core::fur::colour_reapply_due(item, is_fur(item), gone, shown_ms, self.colour_redone == Some((item, self.preview_no)))
@@ -5112,6 +5125,31 @@ impl Takeover {
         self.coll_job = Some(CollJob { seq, item, look, vars, since: now, single, redress });
     }
 
+    /// Gives the title back what `single_step` and the piece-by-piece path asked of it for pieces that are not in
+    /// `keep` (`Game::release`): the pieces a change took off the copy, or all of them when the copy is left. False:
+    /// the call faulted (the takeover stops).
+    fn give_back(
+        &mut self,
+        keep: &[Piece],
+        game: &mut dyn Game,
+        log: &mut dyn FnMut(&str, &[(&str, String)]),
+    ) -> bool {
+        match game.release(keep) {
+            Ok((0, _)) => true,
+            Ok((back, held)) => {
+                log(
+                    "takeover_released",
+                    &[("requests", back.to_string()), ("held", held.to_string())],
+                );
+                true
+            }
+            Err(_) => {
+                self.stop("fault", log);
+                false
+            }
+        }
+    }
+
     /// One tick of a change dressed piece by piece (`SingleWork`): the added pieces' assets are asked for, and once all
     /// are resident the lacking pieces come off and the added ones go on, one DirectEquipItem each. The answer is the
     /// script's would be: Applied when done, Failed (the change then goes whole-outfit) when a piece is refused or does
@@ -5352,6 +5390,13 @@ impl Takeover {
                             self.single_swap.clear();
                         }
                     }
+                    // what was asked of the title for pieces this look no longer has goes back
+                    if let Some(pairs) = self.coll_pairs.clone() {
+                        let keep: Vec<Piece> = pairs.into_iter().map(pair_piece).collect();
+                        if !self.give_back(&keep, game, log) {
+                            return;
+                        }
+                    }
                     // every look once more after it settles, whole: some go on black the first time (owner 12-16). Not a
                     // character's own outfits: rebuilt from the list, the title refuses some of their pieces (owner 12-16
                     // video: a police officer dressed whole, then bare after the second dress)
@@ -5553,6 +5598,8 @@ impl Takeover {
                 log("takeover_lost", &[("ped", format!("0x{ped:x}"))]);
                 // an unanswered look belongs to that copy; the next one starts from its base look again
                 self.leave_target();
+                // and nothing is asked of the title for it any longer
+                self.give_back(&[], game, log);
             }
             return;
         };
@@ -5577,6 +5624,9 @@ impl Takeover {
             log("takeover_target", &[("ped", format!("0x{:x}", s.ped)), ("ent", s.ent.to_string()), ("mtype", s.mtype.to_string()), ("worn", s.worn.as_ref().map_or("unreadable".into(), |w| w.len().to_string()))]);
             self.target = Some(who);
             self.leave_target();
+            if !self.give_back(&[], game, log) {
+                return;
+            }
             if self.worn_by_us.is_some_and(|(_, on)| on != who) {
                 self.worn_by_us = None; // another copy: ours went with the old one
             }

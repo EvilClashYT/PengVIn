@@ -45,7 +45,61 @@ impl State {
 
 static STATE: State = State::new();
 
+/// The title's 32 detail distance scales (`LodScale_InitDefaultTable`, +0x5EFEEE0), from which it makes each frame's
+/// two live copies behind them. Entry 0 is 1.0 once they are filled.
+const TABLE: usize = 0xA15_E080;
+/// People (5) and the sets by model level of the main view (11 to 17) and of another view (25 to 31). Left out are
+/// grass (4) and cars (8), which lose detail right in front of the player, and 18 to 24, which save nothing.
+const OBJECTS: u32 = 1 << 5 | 0x7F << 11 | 0x7F << 25;
+
+/// The bits `scale_objects` last wrote to each entry. 0 is none, as it never writes 0.
+static SCALED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+
+/// Brings the objects' entries to `share` of the title's own, and again once the title has filled its table anew. An
+/// entry that still holds what this wrote is left alone, so none is scaled twice.
+///
+/// # Safety
+/// `table` is the title's table, 32 aligned `f32` in its writable data.
+unsafe fn scale_objects(table: *mut f32, share: f32, scaled: &[AtomicU32; 32]) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if share >= 1.0 {
+        return;
+    }
+    // SAFETY: the caller's.
+    let own: [f32; 32] = std::array::from_fn(|i| unsafe { table.add(i).read_volatile() });
+    let theirs = (0..32)
+        .filter(|&i| OBJECTS >> i & 1 != 0 && own[i].to_bits() != scaled[i].load(Ordering::Relaxed));
+    if own[0] != 1.0 || theirs.clone().next().is_none() {
+        return;
+    }
+    if theirs.clone().any(|i| !(0.01..=4.0).contains(&own[i])) {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "object_detail: the title's detail table is not as expected, waiting: {own:?}"
+            );
+        }
+        return;
+    }
+    for i in theirs {
+        let value = own[i] * share;
+        // SAFETY: the caller's.
+        unsafe { table.add(i).write_volatile(value) };
+        scaled[i].store(value.to_bits(), Ordering::Relaxed);
+    }
+    let times = LOGGED.load(Ordering::Relaxed);
+    if times < WORLD_SCALE_LOG_LIMIT {
+        LOGGED.store(times + 1, Ordering::Relaxed);
+        tracing::info!(
+            again = times != 0,
+            "object_detail: objects and people keep their detail to {share} of the title's own distance"
+        );
+    }
+}
+
 pub(super) fn apply(t: &At) {
+    // SAFETY: the title's own table, on the one thread that runs the streaming tick.
+    unsafe { scale_objects(t.addr(TABLE) as *mut f32, t.object_detail, &SCALED) };
     // SAFETY: the title's holder, its manager, settings copies, and runtime world LOD scale global.
     unsafe {
         apply_to(

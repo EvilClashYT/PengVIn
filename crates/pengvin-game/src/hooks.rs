@@ -8,6 +8,7 @@ mod pieces;
 mod place_count;
 mod render_phases;
 mod slot2;
+mod start_heaps;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,7 @@ pub use pieces::*;
 pub use place_count::*;
 pub use render_phases::*;
 pub use slot2::*;
+pub use start_heaps::*;
 pub use title_writes::*;
 
 pub(crate) use table::HOOKS;
@@ -97,6 +99,7 @@ pub struct Hooks {
     pub depth_of_field: Option<DepthOfField>,
     pub glass_scene: Option<GlassScene>,
     pub slot2: Option<Slot2>,
+    pub start_heaps: Option<StartHeaps>,
     pub place_count: Option<PlaceCount>,
     pub title_writes: Option<TitleWrites>,
     pub frame_trace: Option<FrameTrace>,
@@ -324,7 +327,7 @@ impl Hooks {
                 site.entries(group, entry, &mut out);
             }
         }
-        groups!(shadows, tree_lod, depth_of_field, glass_scene, slot2, place_count, title_writes, frame_trace);
+        groups!(shadows, tree_lod, depth_of_field, glass_scene, slot2, start_heaps, place_count, title_writes, frame_trace);
         out
     }
 

@@ -249,14 +249,15 @@ fn validate(evidence: &super::Evidence, full: bool) -> anyhow::Result<()> {
             .is_some_and(|h| h.0 == expected),
         "The benchmark route changed."
     );
-    let duration = if full {
-        pengvin_core::measurement::rush_hour::DURATION as u64
-    } else {
-        30
+    let whole = |ns: u64| {
+        if full {
+            pengvin_core::measurement::rush_hour::lasted(std::time::Duration::from_nanos(ns))
+        } else {
+            ns.abs_diff(30_000_000_000) < 1_000_000_000
+        }
     };
     ensure!(
-        stats::measured_window(evidence)
-            .is_some_and(|w| w.duration_ns().abs_diff(duration * 1_000_000_000) < 1_000_000_000)
+        stats::measured_window(evidence).is_some_and(|w| whole(w.duration_ns()))
             && evidence.events.iter().any(|e| matches!(
                 e.kind,
                 EventKind::RunEnded {

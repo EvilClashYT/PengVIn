@@ -2,7 +2,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use pengvin_probe::Mutex;
-use pengvin_shader::spirv::{LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap};
+use pengvin_shader::HwStage;
+use pengvin_shader::spirv::{LOOP_CAP_BLOCK, LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap};
 
 pengvin_core::switch!(LOOP_CAP = "dev.gpu.loop_cap", Nvidia, Launch, "Ends a shader loop that runs away and logs its program, instead of letting the card hang.", guard);
 
@@ -28,13 +29,16 @@ pub fn on_ended(tell: fn(&Ended)) {
     let _ = ON_ENDED.set(tell);
 }
 
-pub(crate) fn of(target: &pengvin_shader::Target, program: u32) -> Option<LoopCap> {
-    (LOOP_CAP.on() && target.indexed_nvidia() && !target.lane_ir).then_some(LoopCap { ring: RING, program })
+/// The lane translator counts the turns of compute shaders only.
+pub(crate) fn of(target: &pengvin_shader::Target, stage: HwStage, program: u32) -> Option<LoopCap> {
+    let covered = !target.lane_ir || target.nvk_ir && stage == HwStage::Cs;
+    let translated = target.indexed_nvidia() || target.nir && target.native_lanes() && !target.recodes();
+    (LOOP_CAP.on() && translated && covered).then_some(LoopCap { ring: RING, program })
 }
 
 pub(crate) fn start() {
     MADE.get_or_init(|| {
-        if of(&super::backend::shader_target(), 0).is_none() {
+        if of(&super::backend::shader_target(), HwStage::Cs, 0).is_none() {
             return false;
         }
         let made = crate::um::own_at(RING as usize, BYTES).is_some();
@@ -83,6 +87,9 @@ pub(crate) fn report() {
 }
 
 fn line([program, at, pace, x, y, z, left, right]: [u32; LOOP_CAP_WORDS]) -> String {
+    if pace == LOOP_CAP_BLOCK {
+        return format!("shader loop ended by dev.gpu.loop_cap: program {program:08x}, the loop of block {at}, one lane, group {x},{y},{z}");
+    }
     let place = if at == u32::MAX { "a ray query".to_owned() } else { format!("the loop at {at:#x}") };
     let pace = PACES.get(pace as usize).copied().unwrap_or("?");
     format!(

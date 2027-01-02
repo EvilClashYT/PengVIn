@@ -50,7 +50,8 @@ impl Apps<'_> {
         }
     }
 
-    /// The title's apps stay first on the home, then come the player's folders, then PengVIn's.
+    /// The title's apps stay first on the home, then come the player's folders, then PengVIn's. Without
+    /// the extras no folder shows, and the places keep them for when there are.
     pub(super) fn lay(&self, places: &Places) -> Layout {
         let mut own: Vec<&(u32, String)> = self.own.iter().collect();
         own.sort_by_key(|(_, key)| places.rank(key));
@@ -63,7 +64,7 @@ impl Apps<'_> {
             .map(|(id, key)| (key.clone(), Tile::App(*id)))
             .collect();
         let mut folders = Vec::new();
-        for folder in &places.folders {
+        for folder in places.folders.iter().filter(|_| super::extras()) {
             let mut inside = Vec::new();
             for key in &folder.apps {
                 for left in [&mut title, &mut own] {

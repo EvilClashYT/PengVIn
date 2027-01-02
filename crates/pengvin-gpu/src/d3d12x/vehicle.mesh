@@ -103,6 +103,8 @@ uint uniformWord(Constants b, uint off) { return constant1(b, off); }
 vec4 uniformRow(Bytes b, uint off) { return uintBitsToFloat(load4(b, off, 0u, 4u)); }
 vec4 uniformRow(Rows b, uint off) { return uintBitsToFloat(load4(b.bytes, off, 0u, 16u)); }
 vec4 uniformRow(Constants b, uint off) { return uintBitsToFloat(constantRow(b, off)); }
+// A load that runs past the end of its buffer gives 0 for all of its words.
+vec3 mappingRow(Bytes b, uint off) { return uintBitsToFloat(load3(b, off, 0u, 4u)); }
 vec4 colorAt(Bytes b, uint off) { return unpackUnorm4x8(word(b, off)); }
 #else
 #define Span uvec4
@@ -110,6 +112,7 @@ vec4 colorAt(Bytes b, uint off) { return unpackUnorm4x8(word(b, off)); }
 #define Uniforms uvec4
 #define tableRows table
 #define tableUniforms table
+#define mappingRow(b, off) uniformRow(b, off).xyz
 #ifdef PENGVIN_GFX103
 const uint raw32 = 0x31016facu, unorm8x4 = 0x31038facu, snorm16x2 = 0x31018facu, unorm1010102 = 0x31032facu,
            oobBase = 0x31000000u;
@@ -602,8 +605,8 @@ void vertex(uint lane, uint index, uint header) {
     FLAT if (mapping.y >= 0.) {
         Span transforms = table(sceneTable, 1536);
         uint offset = transform * 96 + saturateToUint(mapping.y) * 12;
-        a = uniformRow(transforms, offset).xyz;
-        b = uniformRow(transforms, offset + 48).xyz;
+        a = mappingRow(transforms, offset);
+        b = mappingRow(transforms, offset + 48);
     }
     maps01[lane] = vec4(mapUV(u, a, b, mapping.zw), mapUV(v, a, b, mapping.zw));
     maps23[lane] = vec4(mapUV(w, a, b, mapping.zw), uv(data, 60, index, scale));

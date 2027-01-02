@@ -83,8 +83,6 @@ const BEHIND: f32 = 6.5;
 const NEAR: f32 = 2.3;
 /// The team is made ready when the player is this near.
 const READY: f32 = 12.0;
-/// How loud he jingles while he waits, next to the sleigh: just so that one can notice.
-const JINGLES: f32 = 0.3;
 
 /// Pairs of penguins, how far the first is behind lobo claus, how far apart they are, and how far to each side.
 const PAIRS: usize = 4;
@@ -278,6 +276,8 @@ pub struct Arrival {
     /// What has been asked for, and what is there.
     asked: Vec<u64>,
     snowman: Option<Animal>,
+    /// He was set down at his place.
+    stands: bool,
     /// The pieces of the team, until all are there.
     pieces: Vec<(u64, Animal)>,
     lobo: Option<Figure>,
@@ -315,6 +315,7 @@ impl Arrival {
             place: None,
             asked: Vec::new(),
             snowman: None,
+            stands: false,
             pieces: Vec::new(),
             lobo: None,
             team: Vec::new(),
@@ -594,18 +595,11 @@ impl Arrival {
         let Some(snowman) = self.snowman else {
             return orders;
         };
-        if self.rings == 0.0 {
-            self.rings = time;
+        if !self.stands {
+            self.stands = true;
             set_down(self.host, snowman, place, here);
         }
         let chest = Vec3::new(place.snowman.x, place.snowman.y, place.snowman.z + 0.9);
-        if time > self.rings {
-            // a jingle now and then, so that he is found
-            self.rings = time + 7.0;
-            if let Some(voice) = &mut self.voice {
-                voice.far_noise(Sound::Bells, chest, 60.0, JINGLES);
-            }
-        }
         if far < READY && self.pieces.is_empty() && self.asked.is_empty() {
             orders = vec![COOKIE, SLEIGH];
             for (dictionary, _) in [TAKES_OUT, HOLDS_OUT, EAT] {
@@ -700,7 +694,6 @@ impl Arrival {
                 self.cookie = None;
                 cookie.remove_thing();
                 stop_clip(self.host, me.cells(), HOLDS_OUT.0, HOLDS_OUT.1);
-                self.rings = 0.0;
                 self.step = Step::Comes(time, None);
             }
         }

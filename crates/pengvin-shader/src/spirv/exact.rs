@@ -669,6 +669,8 @@ fn vertices(
 pub(crate) enum Counts {
     Exact([Operand; 3]),
     Shared([u8; 2]),
+    /// The first wave's counts, read back from the exchange by every lane.
+    Sent([Operand; 3]),
 }
 
 fn shared_counts(
@@ -709,6 +711,36 @@ fn shared_counts(
     defined.then_some(Counts::Shared([v as u8, p as u8]))
 }
 
+/// The first wave asks for the outputs and the second reads its counts, so what each wave computed itself does not
+/// matter. Needs: the sender is wave 0, the exchange is the only use of LDS, and no way around it.
+fn sent(cfg: &Cfg, start: usize, transfer: &Exchange, mask: Operand) -> bool {
+    let Some(wave) = scalar(transfer.wave, 1) else { return false };
+    let Some(blocks) = cfg.blocks.get(start..transfer.header) else { return false };
+    let mut defined = 0;
+    for (id, block) in (start..).zip(blocks) {
+        let inside = |to| start < to && to <= transfer.header;
+        match block.term {
+            Terminator::Jump(to) if inside(to) => (),
+            Terminator::Branch { taken, not_taken, .. } if inside(taken) && inside(not_taken) => (),
+            _ => return false,
+        }
+        for i in &block.insts {
+            let Some(w) = i.name().and_then(|name| writes(i, name, &i.fields(true), mask)) else { return false };
+            if w.has(3) {
+                return false;
+            }
+            if w.has(wave) {
+                let first = id == start && result(i, "s_bfe_u32", &[sg(3), Operand::Literal(0x40018)]) == Some(transfer.wave);
+                if !first {
+                    return false;
+                }
+                defined += 1;
+            }
+        }
+    }
+    defined == 1
+}
+
 pub(crate) fn counts(
     cfg: &Cfg,
     items: &[Region],
@@ -745,6 +777,9 @@ pub(crate) fn counts(
     vertices(opts, vs.body, transfer.temps, counts, triangle)?;
     if prove_exchange(cfg, *start, &transfer, entry, counts, opts).is_some() {
         return Some(Counts::Exact(triangle));
+    }
+    if opts.target.sent_mesh_counts {
+        return sent(cfg, *start, &transfer, mask).then_some(Counts::Sent(triangle));
     }
     if vs.body.len() != 1
         || !opts.compact_buffer_ops()

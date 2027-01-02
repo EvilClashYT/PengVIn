@@ -435,7 +435,7 @@ fn opened(recording: &Recording) -> Vec<String> {
     let mut out: Vec<String> = context::context(recording)
         .into_iter()
         .filter_map(|(key, value)| {
-            let read_once = key.starts_with("experiments.") || ["title.console", "title.affinity", "title.fast_simulation", "title.fast_lighting"].contains(&key.as_str());
+            let read_once = key.starts_with("experiments.") || ["title.console", "title.affinity", "title.fast_simulation", "title.object_detail", "title.fast_lighting"].contains(&key.as_str());
             read_once.then(|| format!("{}={value}", key.split_once('.').map_or(key.as_str(), |(_, name)| name)))
         })
         .collect();

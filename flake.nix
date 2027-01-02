@@ -41,9 +41,10 @@
         '';
       };
 
-      # What `pengvin setup` builds patched RADV against (apps/pengvin/src/setup/mesa.rs).
+      # What `pengvin setup` builds patched RADV and NVK against (apps/pengvin/src/setup/mesa.rs).
       # libxrender is here for its header: Xrandr.h includes it and xrandr.pc does not name it.
       mesaLibs = with pkgs; [
+        elfutils
         expat
         libdrm
         libx11
@@ -63,10 +64,37 @@
         zstd
       ];
 
+      # What only the build of NVK's shader compiler needs, on top of mesaLibs. NVK itself loads none of it.
+      nvkLibs = with pkgs; [
+        llvmPackages.libclang
+        llvmPackages.llvm
+        spirv-llvm-translator
+        spirv-tools
+      ];
+
       # What `pengvin setup` builds AMD Ray Regeneration's denoiser against (apps/pengvin/src/setup/rr.rs).
       rrLibs = with pkgs; [
         vulkan-headers
         vulkan-loader
+      ];
+
+      # Mesa looks for Clang in the library directory llvm-config names. nixpkgs keeps the two apart.
+      llvmAndClang = pkgs.symlinkJoin {
+        name = "llvm-and-clang";
+        paths = map lib.getLib [
+          pkgs.llvmPackages.llvm
+          pkgs.llvmPackages.libclang
+        ];
+      };
+      llvmConfig = pkgs.writeShellScriptBin "llvm-config" ''
+        [ "$*" = --libdir ] && exec echo ${llvmAndClang}/lib
+        exec ${lib.getDev pkgs.llvmPackages.llvm}/bin/llvm-config "$@"
+      '';
+
+      nvkTools = [
+        llvmConfig
+        pkgs.rust-bindgen
+        pkgs.rust-cbindgen
       ];
 
       # DLSS setup needs NumPy even when the host already has python3 on PATH.
@@ -104,6 +132,7 @@
         dbus
         fontconfig
         libglvnd
+        libopus
         libpulseaudio
         libx11
         libxcb
@@ -116,15 +145,15 @@
         wayland
       ];
 
-      # A RADV built by `pengvin setup` gets this runpath, so it loads without LD_LIBRARY_PATH.
+      # A driver built by `pengvin setup` gets this runpath, so it loads without LD_LIBRARY_PATH.
       mesaRunpath = "-Wl,-rpath,${lib.makeLibraryPath mesaLibs}";
 
       pkgConfigPath =
-        lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir (mesaLibs ++ rrLibs))
-          [
-            "lib/pkgconfig"
-            "share/pkgconfig"
-          ];
+        libs:
+        lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir libs) [
+          "lib/pkgconfig"
+          "share/pkgconfig"
+        ];
 
       # pengvin-kernel's build.rs runs `clang -target bpf`, which nixpkgs' wrapped clang cannot do.
       bpfClang = pkgs.writeShellScriptBin "clang" ''
@@ -140,6 +169,9 @@
         version = (lib.importTOML ./Cargo.toml).workspace.package.version;
         src = self;
         inherit cargoDeps;
+
+        # A flake's source has no .git to read the commit from.
+        postPatch = lib.optionalString (self ? rev) "printf %s ${self.rev} > .snapshot";
 
         cargoBuildFlags = [
           "-p"
@@ -170,7 +202,7 @@
           wrapProgram $out/bin/pengvin \
             --prefix PATH : ${pythonWithNumpy}/bin \
             --suffix PATH : ${lib.makeBinPath runtimeTools} \
-            --suffix PKG_CONFIG_PATH : ${pkgConfigPath} \
+            --suffix PKG_CONFIG_PATH : ${pkgConfigPath (mesaLibs ++ rrLibs)} \
             --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" (mesaLibs ++ rrLibs)} \
             --suffix LIBRARY_PATH : ${lib.makeLibraryPath (mesaLibs ++ rrLibs)} \
             --suffix CMAKE_PREFIX_PATH : ${lib.concatMapStringsSep ":" toString rrLibs} \
@@ -185,11 +217,27 @@
           platforms = [ system ];
         };
       };
+
+      # NVK's build tools would nearly double the package, so they are only here.
+      nvk =
+        pkgs.runCommand "pengvin-nvk-${pengvin.version}"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta = pengvin.meta // {
+              description = "PengVIn runner for NVIDIA cards";
+            };
+          }
+          ''
+            makeWrapper ${lib.getExe pengvin} $out/bin/pengvin \
+              --prefix PATH : ${lib.makeBinPath nvkTools} \
+              --suffix PKG_CONFIG_PATH : ${pkgConfigPath nvkLibs} \
+              --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" nvkLibs}
+          '';
     in
     {
       packages.${system} = {
         default = pengvin;
-        inherit pengvin;
+        inherit pengvin nvk;
         appimage = import ./nix/appimage.nix {
           inherit pkgs cargoDeps rustPlatform;
           source = self;
@@ -202,8 +250,9 @@
           pythonWithNumpy
         ]
         ++ runtimeTools
+        ++ nvkTools
         ++ [ pkgs.spirv-tools ];
-        buildInputs = mesaLibs ++ rrLibs ++ [ pkgs.libbpf ];
+        buildInputs = mesaLibs ++ nvkLibs ++ rrLibs ++ [ pkgs.libbpf ];
 
         shellHook = ''
           export LDFLAGS="${mesaRunpath}''${LDFLAGS:+ $LDFLAGS}"

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use super::native::NativeDescriptors;
@@ -76,6 +77,8 @@ const LITERAL_SAMPLERS: u32 = 1024;
 /// Where the programs' own `S#` are kept, in [`object_store::shaders_dir`]: [`LITERALS_MAGIC`], then each `S#`
 /// as four little-endian words followed by a comparison byte, in slot order starting at 2.
 const LITERALS_FILE: &str = "literal-samplers.bin";
+/// A run that cannot lock the file builds every shader again, so one that is still ending gets time to let go.
+const LITERALS_WAIT: Duration = Duration::from_secs(10);
 const LITERALS_MAGIC: &[u8; 8] = b"VLITSMP3";
 const LITERAL_RECORD_SIZE: usize = 17;
 const WANTED: &str = "wanted";
@@ -121,7 +124,9 @@ fn globals(memory: TitleMemory) -> RuntimeGlobals {
     }
 }
 
-pengvin_core::switch!(JOINED_IMAGES = "dev.gpu.joined_images", Never, Launch, "Finds images of every number type in one table.");
+pengvin_core::switch!(WIDE_ATOMICS = "dev.gpu.wide_image_atomics", Intel, Launch, "Programs write both words of a texel at once, as distant hair needs.");
+
+pengvin_core::switch!(JOINED_IMAGES = "dev.gpu.joined_images", Intel, Launch, "Finds images of every number type in one table.");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Room {
@@ -781,7 +786,8 @@ impl IndexedDescriptors {
             }
             return Ok(descriptors);
         }
-        let joined = official && !small && (JOINED_IMAGES.on() || LANE.on()) && unsupported(&ctx.descriptor_indexing, whole).is_none();
+        let asked = official && (JOINED_IMAGES.on() || LANE.on()) || ctx.host().intel() && JOINED_IMAGES.on();
+        let joined = asked && !small && unsupported(&ctx.descriptor_indexing, whole).is_none();
         let room = Room { joined, ..whole };
         let cells = official
             && (cells::CARD_CELLS.on() || LANE.on())
@@ -839,6 +845,7 @@ impl IndexedDescriptors {
         let heap = if given.flat { Some(heap::start(ctx, words)?) } else { None };
         let globals = ctx.create_fed_buffer(size_of_val(&words) as u64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true)?;
         unsafe { globals.mapped.cast::<Globals>().write(words) };
+        crate::vk::image::set_word_pairs(ctx.host().intel() && ctx.extensions.image_atomic_int64 && heap.is_none() && WIDE_ATOMICS.on());
         let mut set_0 = Self {
             ctx,
             globals,
@@ -874,7 +881,7 @@ impl IndexedDescriptors {
             set_0.sets[index] = allocate_set(ctx, set_0.pool, set_0.owned[index])?;
         }
         set_0.populate()?;
-        tracing::info!(bindings = TOTAL_BINDINGS, small_sets = small, joined_images = given.joined, heap = given.flat, "indexed descriptors: set 0 made");
+        tracing::info!(bindings = TOTAL_BINDINGS, small_sets = small, joined_images = given.joined, wide_image_atomics = crate::vk::image::word_pairs(), heap = given.flat, "indexed descriptors: set 0 made");
         if let Some(literals) = literals {
             set_0.keep_literals(literals);
         }
@@ -967,6 +974,10 @@ impl IndexedDescriptors {
             bytes.extend_from_slice(b"descriptor-heap-v1");
         }
         bytes
+    }
+
+    pub(crate) fn wide_atomics(&self) -> bool {
+        crate::vk::image::word_pairs()
     }
 
     pub(crate) fn joined_images(&self) -> bool {
@@ -1103,14 +1114,14 @@ impl IndexedDescriptors {
         let udim = sdim_to_udim(dim);
         let (class, family) = storage_class(key, vk_format);
         let slot = self.image_slot(view, storage_binding(family, udim))?;
-        let atomic_family = if class == NUM_I32 {
+        let wide = matches!(key.dxgi_format, 15..=18);
+        let atomic_family = if class == NUM_I32 && !wide {
             UFAM_R32I
         } else {
             UFAM_R32UI
         };
-        let wide = matches!(key.dxgi_format, 15..=18);
         let atomic = atomic_view
-            .filter(|_| !wide)
+            .filter(|_| !wide || crate::vk::image::word_pairs())
             .and_then(|atomic| self.image_slot(atomic, storage_binding(atomic_family, udim)))
             .unwrap_or(0);
         let mut words = storage_handle(dim, class, slot, atomic, extent, key.base_mip);
@@ -1340,6 +1351,10 @@ pub(crate) fn atomic_uav_key(key: ImageViewKey) -> Option<ImageViewKey> {
         42 | 43 => Some(key),
         39 | 41 => Some(ImageViewKey {
             dxgi_format: 42,
+            ..key
+        }),
+        15..=18 if crate::vk::image::word_pairs() => Some(ImageViewKey {
+            dxgi_format: crate::vk::image::WORD_PAIR,
             ..key
         }),
         17 | 18 if numbers::wide_atomics() => Some(key),
@@ -1648,10 +1663,19 @@ fn open_literals(
         held_elsewhere();
         return (Vec::new(), None);
     };
-    match file.try_lock() {
+    let deadline = Instant::now() + LITERALS_WAIT;
+    let mut locked = file.try_lock();
+    if matches!(locked, Err(std::fs::TryLockError::WouldBlock)) {
+        tracing::warn!("another PengVIn process holds the saved shaders: waiting for it");
+    }
+    while matches!(locked, Err(std::fs::TryLockError::WouldBlock)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        locked = file.try_lock();
+    }
+    match locked {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            tracing::warn!("indexed descriptors: literal samplers held by another run");
+            tracing::warn!("another PengVIn process still holds the saved shaders: this run builds its own and saves none");
             held_elsewhere();
             return (Vec::new(), None);
         }
@@ -2047,6 +2071,12 @@ impl IndexedDescriptors {
         ] {
             for (image_type, layers, samples, flags) in shapes {
                 let (layers, flags) = if r32 { (1, 0) } else { (layers, flags) };
+                // ANV has no multisampled storage images.
+                let usage = if samples > 1 && ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA {
+                    (usage & !VK_IMAGE_USAGE_STORAGE_BIT) | VK_IMAGE_USAGE_SAMPLED_BIT
+                } else {
+                    usage
+                };
                 images.push(DedicatedImage::placeholder(ctx, image_type, layers, samples, format, flags, usage)?);
             }
         }

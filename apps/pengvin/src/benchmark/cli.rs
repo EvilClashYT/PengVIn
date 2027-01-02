@@ -8,6 +8,7 @@ use clap::Parser as _;
 use pengvin_runtime::flight_check;
 use serde::Serialize;
 
+use super::track;
 use super::{
     Event, EventKind, Evidence, FlushOutcome, MonotonicNs, Report, RunId, RunOutcome,
     SCHEMA_VERSION, Segment, export, stats,
@@ -20,12 +21,13 @@ use crate::run::precompile::{self, Passed};
 use crate::run::recording::{self, Recording, Sampling};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
-    ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
+    Asked, ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
 };
-use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
+use crate::settings::{Flag, FrameGeneration, Precompile, PrecompileCpu, Settings, SettingsLayer};
 
 const DEFAULT_STARTUP: u32 = 180;
 
+use pengvin_core::config::Source;
 use pengvin_core::measurement::{self, Task};
 #[cfg(feature = "launcher")]
 use pengvin_core::mesa::Driver as Mesa;
@@ -56,6 +58,21 @@ pub(crate) struct Cli {
     /// Run an authored camera route instead of the embedded one.
     #[arg(long, value_name = "FILE")]
     pub(super) route: Option<PathBuf>,
+    /// With a VIrage track: a title data folder (`<data>/<title id>`) whose `storage/settings`
+    /// and profile settings the run starts with; no save is taken.
+    #[arg(long, value_name = "FOLDER")]
+    title_settings: Option<PathBuf>,
+    /// With a VIrage track: highest total CPU % from other programs [default: 15].
+    #[arg(long, value_name = "PERCENT", value_parser = percentage)]
+    max_background_cpu: Option<f64>,
+    /// With a VIrage track: highest busiest-GPU-engine % from other programs [default: 20].
+    #[arg(long, value_name = "PERCENT", value_parser = percentage)]
+    max_background_gpu: Option<f64>,
+    /// With a VIrage track: seconds to wait for the PC to be idle before the launch [default: 30].
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..))]
+    idle_timeout: Option<u32>,
+    #[arg(long, hide = true)]
+    wpr: bool,
     /// Which shaders compile before the title starts.
     #[arg(long, value_enum)]
     precompile: Option<Precompile>,
@@ -65,6 +82,9 @@ pub(crate) struct Cli {
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
     pub(crate) allow_fg: bool,
+    /// Keep the Frame Rate Limit on during the benchmark.
+    #[arg(long)]
+    pub(crate) keep_frame_limit: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,
@@ -146,9 +166,10 @@ pub(crate) fn switches() -> Result<Vec<Flag>, Failure> {
 
 pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
     if INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
+        use crate::settings::measurement::{MOST_ENTRIES, applied, fitting};
         run::emit(measurement::Event::Readings {
             data: measurement::Readings {
-                configuration: crate::settings::measurement::applied(settings, decided),
+                configuration: fitting(applied(settings, decided), MOST_ENTRIES),
                 ..Default::default()
             },
         });
@@ -226,6 +247,7 @@ pub(crate) fn from_gui(config: Option<&std::path::Path>, profile: Option<&str>) 
 pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode> {
     let result = match &cli.command {
         Some(Command::CheckRoute { route, geometry }) => {
+            let route = route.as_deref().map(route_of);
             let (passes, bytes) = route_report(route.as_deref(), geometry.as_deref())?;
             std::io::Write::write_all(&mut std::io::stdout().lock(), &bytes)?;
             return Ok(if passes {
@@ -248,8 +270,36 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
 }
 
+/// Refuses a run whose command line asks for frame generation without `--allow-fg`, which would measure without it,
+/// and says so when the frame generation it turns off comes from the saved settings.
+fn dropped_frame_generation(asked: &Asked, own_command: bool, reporter: &Reporter) -> Result<(), Failure> {
+    // A config that doesn't resolve fails when the session opens, with its own message.
+    let Ok(resolved) = asked.resolve() else { return Ok(()) };
+    let wanted = resolved.settings.display.frame_generation;
+    if wanted == FrameGeneration::Off {
+        return Ok(());
+    }
+    match resolved.origins.of(FrameGeneration::KEY) {
+        Source::Flag(flag) if own_command => Err(Failure::Config(format!(
+            "{flag} asks for frame generation ({}), which the benchmark only keeps with --allow-fg: add --allow-fg to measure with it",
+            wanted.label()
+        ))),
+        from if super::provenance::frame_generation(&resolved.settings) => {
+            reporter.note(&format!(
+                "Frame generation ({}, from {from}) is off for this benchmark; --allow-fg keeps it on.",
+                wanted.label()
+            ));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result<(bool, Vec<u8>)> {
-    let (passes, mut bytes) = if let Some(route) = route {
+    let (passes, mut bytes) = if let Some(track) = route.filter(|route| pengvin_core::virage::is_track(route)) {
+        anyhow::ensure!(geometry.is_none(), "geometry evidence is for route files, not tracks");
+        (true, serde_json::to_vec(&load_track(track).map_err(anyhow::Error::msg)?)?)
+    } else if let Some(route) = route {
         let report = flight_check::check_route(route, geometry)?;
         (report.passes(), serde_json::to_vec(&report)?)
     } else {
@@ -260,15 +310,76 @@ fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result
     Ok((passes, bytes))
 }
 
+fn percentage(text: &str) -> Result<f64, String> {
+    text.parse()
+        .ok()
+        .filter(|v| (0.0..=100.0).contains(v))
+        .ok_or_else(|| "a percentage in [0, 100]".to_owned())
+}
+
+/// What only a VIrage track takes, and what no run here can do.
+fn check_track_options(cli: &Cli, track: bool) -> Result<(), String> {
+    if cli.wpr {
+        return Err("--wpr records a Windows ETW trace; PengVIn runs on Linux and has none".into());
+    }
+    if track && cli.profiling {
+        return Err("--profiling slows parts of the run, and a VIrage track counts every frame; fly it without".into());
+    }
+    let uncounted = [
+        ("--results", cli.results),
+        ("--allow-fg", cli.allow_fg),
+        ("--capture-fg", cli.capture_fg.is_some()),
+    ];
+    if let Some((name, _)) = uncounted.iter().find(|(_, given)| *given && track) {
+        return Err(format!("{name} would count the loading between a VIrage track's passes; fly it without"));
+    }
+    let given = [
+        ("--title-settings", cli.title_settings.is_some()),
+        ("--max-background-cpu", cli.max_background_cpu.is_some()),
+        ("--max-background-gpu", cli.max_background_gpu.is_some()),
+        ("--idle-timeout", cli.idle_timeout.is_some()),
+    ];
+    match given.iter().find(|(_, given)| *given && !track) {
+        Some((name, _)) => Err(format!("{name} applies to a VIrage track (--route NAME or FILE.toml)")),
+        None => Ok(()),
+    }
+}
+
+/// `--route` as given, or the shipped VIrage track of that name.
+fn route_of(route: &Path) -> PathBuf {
+    pengvin_core::virage::built_in(route).unwrap_or_else(|| route.to_owned())
+}
+
+/// A VIrage track this build can fly exactly, or why not.
+fn load_track(path: &Path) -> Result<Vec<pengvin_core::virage::Pass>, String> {
+    let passes = pengvin_core::virage::load(path)?;
+    pengvin_core::virage::unsupported(&passes)?;
+    Ok(passes)
+}
+
 pub(super) fn launch(
     cli: &Cli,
     reporter: &Reporter,
     trial: Option<&super::tuning::Trial>,
 ) -> Result<ExitCode, Failure> {
+    let manual = cli.route.as_deref().map(route_of).map(pengvin_core::paths::Place::new);
+    let track = manual
+        .as_deref()
+        .filter(|path| pengvin_core::virage::is_track(path))
+        .map(load_track)
+        .transpose()
+        .map_err(Failure::Config)?;
+    check_track_options(cli, track.is_some()).map_err(Failure::Config)?;
     if cli.profiling {
         recording::probed()?;
     }
-    let manual = cli.route.as_ref().map(pengvin_core::paths::Place::new);
+    // A track loads a new game and flies for minutes: VIrage's own startup limit, and the passes'
+    // time with a minute each to get there.
+    let (startup_timeout, timeout) = track.as_ref().map_or((cli.startup_timeout, cli.timeout), |passes| {
+        let flown: u32 = passes.iter().map(|pass| pass.seconds + 60).sum();
+        let startup = if cli.startup_timeout == DEFAULT_STARTUP { 300 } else { cli.startup_timeout };
+        (startup, cli.timeout.max(startup + flown))
+    });
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
@@ -289,16 +400,20 @@ pub(super) fn launch(
             trial.dir.path().join("session.json"),
         )));
     }
-    if manual.is_none() || trial.is_some() {
+    if manual.is_none() || trial.is_some() || track.is_some() {
         if cli.task.is_none() {
-            layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
+            layer.dev.benchmark_frame_limit = Some(cli.keep_frame_limit);
+            if !cli.keep_frame_limit {
+                layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
+            }
         }
         layer.title.mods = Some(None);
     }
     let keep_fg = cli.allow_fg || cli.capture_fg.is_some();
     layer.dev.benchmark_allow_fg = Some(keep_fg);
     if !keep_fg {
-        layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
+        dropped_frame_generation(&asked, cli.task.is_none(), reporter)?;
+        layer.display.frame_generation = Some(FrameGeneration::Off);
     }
     if let Some(capture_path) = &cli.capture_fg {
         layer.dev.fg_capture = Some(Some(pengvin_core::paths::Place::new(capture_path)));
@@ -356,6 +471,7 @@ pub(super) fn launch(
     };
     configuration(&session.plan.settings, &session.plan.decided);
     let mut steps = session.plan.steps();
+    steps.settings.run.precompile_cpu = PrecompileCpu::Full;
     if preparing {
         steps.memory_mib = session.plan.compile_memory_max_mib;
     }
@@ -365,15 +481,28 @@ pub(super) fn launch(
             Some(format!("pengvin-probe-{}", std::process::id())),
             precompile::Work::Probe { compute: *compute },
         );
-        if let Some(ran) = child::run(&spec, reporter, None)? {
-            for message in ran.said {
-                if let Message::Probed { hash, micros, peak_ram, cached } = message {
+        let Some(ran) = child::run(&spec, reporter, None)? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        for message in ran.said {
+            match message {
+                Message::Probed { hash, micros, peak_ram, cached } => {
                     run::emit(measurement::Event::Probe { hash, micros, peak_ram, cached });
                     return Ok(ran.exit.into());
                 }
+                Message::Failed { why } => {
+                    let code = ran.exit.code().clamp(1, 255) as u8;
+                    run::emit(measurement::Event::Refused {
+                        kind: if compute.is_some() { "shader_probe" } else { "device_probe" }.into(),
+                        code,
+                        message: why,
+                    });
+                    return Ok(ExitCode::from(code));
+                }
+                _ => {}
             }
         }
-        return Ok(ExitCode::FAILURE);
+        return Ok(if ran.exit == Exit::Code(0) { ExitCode::FAILURE } else { ran.exit.into() });
     }
     let wanted = steps.settings.run.precompile;
     if matches!(cli.task, Some(Task::Identify)) {
@@ -415,7 +544,12 @@ pub(super) fn launch(
         precompile::pass(&steps, wanted, Some(&unit), reporter, Some(&log), !preparing)
     };
     if preparing {
-        let done = passed? == Passed::Done;
+        let failure = match passed? {
+            Passed::Done => None,
+            Passed::Failed(why) => Some(why),
+            Passed::Interrupted => Some("shader preparation interrupted".into()),
+        };
+        let done = failure.is_none();
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
         let peak = if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } == 0 {
             (unsafe { usage.assume_init() }.ru_maxrss as u64).saturating_mul(1024)
@@ -426,7 +560,15 @@ pub(super) fn launch(
             ready: done && (wanted == Precompile::Off || precompile::ready(&steps, wanted)),
             reused, peak_ram: peak,
         });
-        return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        if let Some(message) = failure {
+            run::emit(measurement::Event::Refused {
+                kind: "shader_preparation".into(),
+                code: 1,
+                message,
+            });
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     let mut host = session.arm(session_id.clone(), route, cli.export.as_deref(), reporter)?;
     if let Some(trial) = trial {
@@ -438,6 +580,32 @@ pub(super) fn launch(
     } else {
         ResultsPresentation::Silent
     });
+    let limits = track::Limits {
+        cpu: cli.max_background_cpu.unwrap_or(track::MAX_BACKGROUND_CPU),
+        gpu: cli.max_background_gpu.unwrap_or(track::MAX_BACKGROUND_GPU),
+    };
+    host.limits = limits;
+    let mut monitor = track::Monitor::default();
+    let mut busy = false;
+    let passed = match (passed, &track) {
+        (Ok(Passed::Done), Some(passes)) => {
+            host.track.lock().unwrap_or_else(|e| e.into_inner()).watch.seconds =
+                passes.iter().map(|pass| pass.seconds).collect();
+            let origin = host.origin_ns();
+            let timeout = Duration::from_secs(cli.idle_timeout.unwrap_or(track::IDLE_TIMEOUT).into());
+            let now = || now_ns().saturating_sub(origin);
+            match track::wait_for_idle(&mut monitor, &host.track, limits, timeout, now) {
+                Ok(()) => Ok(Passed::Done),
+                Err(_) if child::stopped() => Ok(Passed::Interrupted),
+                Err(why) => {
+                    reporter.note(&why);
+                    busy = true;
+                    Ok(Passed::Failed(why))
+                }
+            }
+        }
+        (passed, _) => passed,
+    };
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
             let recording = Recording::start(
@@ -450,14 +618,26 @@ pub(super) fn launch(
             );
             let mut title = run::title_spec(&session.plan, &session.resolved, &[], recording.probes());
             title.handoff.lap = cli.profiling.then(|| pengvin_core::cuts::lap::Lap { pieces: cli.pieces.clone() });
-            let _saves = ((manual.is_none() || trial.is_some()) && cli.task.is_none())
-                .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
-                .transpose()?;
+            // A track starts a new game: a profile and no story.
+            let _saves = if track.is_some() {
+                let saves = run::storyless_profile(&session.plan, &mut title.handoff)?;
+                if let Some(source) = &cli.title_settings {
+                    let copied = pengvin_hle::modules::copy_title_settings(session.plan.game.path(), saves.path(), source)
+                        .map_err(|e| Failure::Config(format!("--title-settings {}: {e}", source.display())))?;
+                    let digest = track::title_settings_sha256(&copied).at("--title-settings")?;
+                    host.track.lock().unwrap_or_else(|e| e.into_inner()).title_settings_sha256 = Some(digest);
+                }
+                Some(saves)
+            } else {
+                ((manual.is_none() || trial.is_some()) && cli.task.is_none())
+                    .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
+                    .transpose()?
+            };
             title.handoff.allocations = diagnostics;
             title.handoff.measurement = host.stream_samples;
             host.wire(&mut title);
-            if cli.startup_timeout > DEFAULT_STARTUP && let Some(benchmark) = &mut title.handoff.benchmark {
-                benchmark.boot_limit = Some(Duration::from_secs(u64::from(cli.startup_timeout.min(cli.timeout))));
+            if startup_timeout > DEFAULT_STARTUP && let Some(benchmark) = &mut title.handoff.benchmark {
+                benchmark.boot_limit = Some(Duration::from_secs(u64::from(startup_timeout.min(timeout))));
             }
             reporter.event(Lifecycle::Phase {
                 phase: LifecyclePhase::Title,
@@ -465,17 +645,27 @@ pub(super) fn launch(
                 code: None,
             });
             let started = now_ns();
+            let sampling = track.is_some().then(|| {
+                track::Sampling::start(monitor, host.track.clone(), limits, host.origin_ns(), now_ns)
+            });
             let stop = || {
                 // One snapshot: the phase and both clocks describe the same attempt.
                 let times = host.stop_times(started, now_ns());
+                let limit = host
+                    .track
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .watch
+                    .check(std::time::Instant::now());
                 deadline(
                     child::stopped(),
                     times.attempt,
                     times.startup,
                     times.phase,
-                    cli.startup_timeout,
-                    cli.timeout,
+                    startup_timeout,
+                    timeout,
                 )
+                .or_else(|| limit.map(|_| Stop::Timeout))
             };
             let ran = child::supervised(
                 &title,
@@ -496,6 +686,7 @@ pub(super) fn launch(
                     stop: &stop,
                 },
             );
+            drop(sampling);
             let ended = ran.as_ref().ok().and_then(Option::as_ref);
             let code = ended.map_or(1, |ran| ran.exit.code());
             let outcome = match ended {
@@ -507,7 +698,8 @@ pub(super) fn launch(
             (ran, None)
         }
         Ok(Passed::Interrupted) => (Ok(None), Some(Status::Cancelled)),
-        Ok(Passed::Failed) => (Ok(None), Some(Status::PrecompileFailed)),
+        Ok(Passed::Failed(_)) if busy => (Ok(None), Some(Status::HostBusy)),
+        Ok(Passed::Failed(_)) => (Ok(None), Some(Status::PrecompileFailed)),
         Err(failure) => {
             reporter.note(failure.message());
             (Ok(None), Some(Status::PrecompileFailed))
@@ -611,6 +803,8 @@ pub(crate) enum Status {
     Completed,
     Cancelled,
     TimedOut,
+    /// A VIrage track's wait for an idle PC ran out.
+    HostBusy,
     NoGameplay,
     WarmupTimeout,
     WarmupIncomplete,
@@ -826,6 +1020,7 @@ pub(crate) fn services(config: Option<PathBuf>, cards: Vec<(u32, u32)>) -> pengv
     let turn = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let next = turn.clone();
     pengvin_experiments::Services {
+        cards: cards.len(),
         profile: std::sync::Arc::new(move |profile| {
             let card = (!cards.is_empty()).then(|| cards[turn.load(std::sync::atomic::Ordering::Relaxed) % cards.len()]);
             experiment_profile(config.as_deref(), profile, card)
@@ -856,6 +1051,10 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     }
     let cards = run::driver::gpus();
     let driver = run::driver::Driver::choose(settings, &cards);
+    let nvk_rm = driver.nvk_on_nvidia(settings, &cards);
+    if nvk_rm && let Some(problem) = driver.problem(settings) {
+        anyhow::bail!("{problem}");
+    }
     let gpu = settings
         .driver
         .gpu
@@ -883,11 +1082,14 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         "The title is not installed."
     );
     let mesa = driver.mesa(settings);
+    let builds = if mesa == Some(Mesa::Nvk) { builds_nvk(driver.selected_gpu(settings, &cards)) } else { Ok(()) };
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
+        nvk_rm,
         gpu,
         mesa,
-        builds_mesa: mesa != Some(Mesa::Nvk) || builds_nvk(driver.selected_gpu(settings, &cards)),
+        builds_mesa: builds.is_ok(),
+        mesa_needs: builds.err().flatten(),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),
@@ -896,13 +1098,35 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         swap_max: settings.run.swap_max.mib(),
         config,
         check_graphics: crate::settings::Settings::check_graphics,
+        regenerates: crate::settings::Settings::regenerates,
+        unshipped_shaders,
     })
 }
 #[cfg(feature = "launcher")]
-/// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
-fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
-    gpu.is_some_and(|gpu| matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older))
-        && crate::setup::mesa::missing(Mesa::Nvk).is_none()
+fn unshipped_shaders(
+    game: &std::path::Path,
+    runs: &[std::path::PathBuf],
+) -> anyhow::Result<Option<pengvin_experiments::ShaderLists>> {
+    let runs: Vec<_> = runs.iter().map(|run| run.as_path()).collect();
+    pengvin_gpu::d3d12x::precompile::first_use_unshipped(game, &runs)
+        .map_err(anyhow::Error::msg)?
+        .map(|lists| pengvin_experiments::ShaderLists::new(lists.found, lists.left_out, lists.files))
+        .transpose()
+}
+#[cfg(feature = "launcher")]
+/// The selected NVIDIA module has already passed the driver's version and open-module checks.
+fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> Result<(), Option<String>> {
+    let loaded = gpu.is_some_and(|gpu| {
+        run::driver::kernel_driver(gpu).as_deref() == Some("nvidia")
+            || matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older)
+    });
+    if !loaded {
+        return Err(None);
+    }
+    if let Some(missing) = crate::setup::mesa::missing(Mesa::Nvk) {
+        return Err(Some(missing));
+    }
+    pengvin_experiments::nvk_llvm().map_err(Some)
 }
 #[cfg(feature = "launcher")]
 fn experiment_blocker(settings: &Settings) -> Option<&'static str> {

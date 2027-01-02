@@ -1,6 +1,7 @@
 use std::ops::Range;
 use pengvin_probe::{Condvar, MutexGuard};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use super::{Access, Refused, Source, State, Table, pages, table};
 
@@ -63,6 +64,10 @@ impl Table {
         Ok(())
     }
 
+    pub(super) fn pinned_to_write(&self, range: &Range<usize>) -> bool {
+        self.held_over(range, |kind| matches!(kind, Kind::Pin(needs) if gives(needs, Access::ReadWrite)))
+    }
+
     fn held(&mut self, ranges: &[Range<usize>], kind: Kind) -> u64 {
         self.next_hold += 1;
         let id = self.next_hold;
@@ -114,6 +119,11 @@ pub(super) fn waited_out(
         held = LET_GO.wait(held).unwrap_or_else(|e| e.into_inner());
     }
     held
+}
+
+/// Returns when some pin or claim was let go, or after `most`.
+pub(super) fn let_go_within(held: MutexGuard<'static, Table>, most: Duration) {
+    drop(LET_GO.wait_timeout(held, most));
 }
 
 pub fn pin(at: usize, len: usize, access: Access) -> Result<Pin, Refused> {

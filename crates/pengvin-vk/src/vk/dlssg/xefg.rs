@@ -2,6 +2,8 @@ use super::*;
 mod bridge;
 mod compute;
 mod flow;
+pub mod igdext;
+pub mod matrix;
 mod programs;
 pub use bridge::factory_address;
 pub use programs::{ARCHIVE, ARCHIVE_SHA, DLL, DLL_SHA, extract, install, verify_dll};
@@ -11,6 +13,8 @@ pub struct Asked {
     pub folder: PathBuf,
     pub enabled: bool,
     pub shown: Shown,
+    /// The library that translates DXIL for the matrix unit, when XeFG is to run there.
+    pub translator: Option<PathBuf>,
 }
 
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -23,6 +27,11 @@ pub(super) fn failed(why: &str) {
     turn_off(&FAILED, "XeFG", why);
 }
 
+/// A frame could not be recorded. On the matrix unit the next model runs on DP4a; there frame generation goes off.
+pub(super) fn frame_failed(xmx: bool, why: &str) {
+    if xmx { matrix::failed(why) } else { failed(why) }
+}
+
 pub(super) struct Engine {
     model: bridge::Model,
     compute: compute::Compute,
@@ -31,6 +40,8 @@ pub(super) struct Engine {
     held: Vec<Option<Arc<Inputs>>>,
     render: [u32; 2],
     flags: u32,
+    hdr: bool,
+    pub(super) xmx: bool,
 }
 
 fn flags(upscaler: u32) -> u32 {
@@ -48,6 +59,7 @@ pub(in crate::vk) fn scene_image(ctx: &'static VkContext, size: [u32; 2], format
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         ctx: &'static VkContext,
         size: [u32; 2],
@@ -56,6 +68,7 @@ impl Engine {
         render: [u32; 2],
         upscaler: u32,
         slots: usize,
+        frames: usize,
     ) -> Result<Self, String> {
         let hdr = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         let flags = flags(upscaler);
@@ -64,7 +77,19 @@ impl Engine {
             .xefg
             .ok_or("XeFG unavailable on this Vulkan device")?;
         let color = scene_image(ctx, size, format, drawn_into)?;
-        let model = bridge::Model::new(pci, size, render, if hdr { 24 } else { 28 }, flags)?;
+        let mut xmx = matrix::wanted(frames, hdr);
+        let make = |xmx| bridge::Model::new(pci, size, render, if hdr { 24 } else { 28 }, flags, xmx);
+        let model = match make(xmx) {
+            Err(why) if xmx => {
+                matrix::failed(&why);
+                xmx = false;
+                make(xmx)?
+            }
+            made => made?,
+        };
+        if matrix::ready() {
+            tracing::info!(frames, hdr, kernels = if xmx { "XMX" } else { "DP4a" }, "XeFG: model made");
+        }
         Ok(Self {
             model,
             compute: compute::Compute::new(ctx, hdr, output == VK_FORMAT_B8G8R8A8_UNORM),
@@ -73,10 +98,12 @@ impl Engine {
             held: vec![None; slots],
             render,
             flags,
+            hdr,
+            xmx,
         })
     }
-    pub(super) fn fits(&self, render: [u32; 2], upscaler: u32) -> bool {
-        self.render == render && self.flags == flags(upscaler)
+    pub(super) fn fits(&self, render: [u32; 2], upscaler: u32, frames: usize) -> bool {
+        self.render == render && self.flags == flags(upscaler) && self.xmx == matrix::wanted(frames, self.hdr)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn generate(

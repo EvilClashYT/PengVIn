@@ -2,7 +2,11 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
-static STAND_IN: OnceLock<CString> = OnceLock::new();
+/// Whose NVML the stand-in is. Each has its own, told of the card in its own way.
+pub(in crate::vk) const FRAME_GENERATION: usize = 0;
+pub(in crate::vk) const SUPER_RESOLUTION: usize = 1;
+
+static STAND_INS: [OnceLock<CString>; 2] = [const { OnceLock::new() }; 2];
 
 #[repr(C)]
 struct LinkMap {
@@ -42,21 +46,41 @@ const CALLS: i64 = 23;
 const JUMP_SLOT: u32 = 7;
 const PAGE: usize = 4096;
 
-unsafe extern "C" fn open(name: *const c_char, flags: c_int) -> *mut c_void {
-    let nvml = !name.is_null() && unsafe { CStr::from_ptr(name) } == c"libnvidia-ml.so.1";
-    let name = STAND_IN.get().filter(|_| nvml).map_or(name, |path| path.as_ptr());
-    unsafe { libc::dlopen(name, flags) }
+unsafe extern "C" fn open<const WHOSE: usize>(name: *const c_char, flags: c_int) -> *mut c_void {
+    let asked = if name.is_null() { c"" } else { unsafe { CStr::from_ptr(name) } };
+    let stand_in = STAND_INS[WHOSE].get().filter(|_| asked == c"libnvidia-ml.so.1");
+    let library = unsafe { libc::dlopen(stand_in.map_or(name, |path| path.as_ptr()), flags) };
+    // The only libraries NGX opens by path are its features' (as checked copies in memory), which then ask for NVML
+    // themselves.
+    if !library.is_null() && asked.to_bytes().contains(&b'/') {
+        let _ = unsafe { place::<WHOSE>(library) };
+    }
+    library
 }
 
-pub(super) fn answer(library: *mut c_void, stand_in: &Path) -> Result<(), String> {
+/// Has `library`, and what it opens itself, find the stand-in where it asks for NVML by name. Everyone else, such as
+/// an overlay that shows the card's load, still finds NVIDIA's own.
+pub(in crate::vk) fn answer<const WHOSE: usize>(library: *mut c_void, stand_in: &Path) -> Result<(), String> {
     let path = CString::new(stand_in.as_os_str().as_encoded_bytes()).map_err(|why| why.to_string())?;
-    STAND_IN.get_or_init(|| path);
-    let slot = unsafe { slot(library, c"dlopen") }.ok_or("NVIDIA's frame generation library does not open NVML itself")?;
+    STAND_INS[WHOSE].get_or_init(|| path);
+    unsafe { place::<WHOSE>(library) }
+}
+
+unsafe fn place<const WHOSE: usize>(library: *mut c_void) -> Result<(), String> {
+    unsafe { redirect(library, c"dlopen", open::<WHOSE> as *const ()) }
+}
+
+/// Has `library` call `to` where it calls the C library's `name`.
+///
+/// # Safety
+/// `to` has the C signature of `name`, and nothing runs in `library` meanwhile.
+pub(in crate::vk) unsafe fn redirect(library: *mut c_void, name: &CStr, to: *const ()) -> Result<(), String> {
+    let slot = unsafe { slot(library, name) }.ok_or_else(|| format!("NVIDIA's library does not call {name:?}"))?;
     let page = slot as usize & !(PAGE - 1);
     if unsafe { libc::mprotect(page as *mut c_void, PAGE, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-        return Err(format!("the NVML stand-in: {}", std::io::Error::last_os_error()));
+        return Err(format!("redirecting {name:?} of NVIDIA's library: {}", std::io::Error::last_os_error()));
     }
-    unsafe { slot.write(open as *const () as usize) };
+    unsafe { slot.write(to as usize) };
     Ok(())
 }
 

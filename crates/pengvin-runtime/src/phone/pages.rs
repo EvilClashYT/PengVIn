@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::title::{self, Code, Fault, Title};
+use crate::mods::start::Start;
 use wide::{Set, Sets, changes};
 
 pub(super) mod camera;
@@ -72,36 +73,24 @@ const KNOWN: [Code; 5] = [
     (
         "layout of its interface",
         LAY_OUT,
-        &[
-            0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x70, 0xBA, 0, 0x0A,
-            0, 0,
-        ],
+        Start::new(17, 0x0E39_7469_8040_5FCC),
     ),
     (
         "drawing of its interface",
         DRAW,
-        &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x4C, 0x01, 0, 0, 0x48, 0x89,
-            0xCE, 0x89, 0xD7,
-        ],
+        Start::new(18, 0xFB16_41F3_3833_1A85),
     ),
     (
         "scrolling of its interface",
         SHOW,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89,
-            0xC3, 0x49, 0x89, 0xD6, 0x48, 0x89, 0xCE,
-        ],
+        Start::new(21, 0xAE4C_4160_00EB_6699),
     ),
     (
         "pictures of its interface",
         photo::CHANGED,
-        &[
-            0x56, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x02, 0x48, 0x89, 0xCE, 0x3D, 0x29, 0x90, 0xAE,
-            0x5A,
-        ],
+        Start::new(15, 0x61C5_80EB_7E2D_1C90),
     ),
-    ("list of photos", photo::FIND, &photo::FIND_BYTES),
+    ("list of photos", photo::FIND, photo::FIND_START),
 ];
 
 static READY: AtomicBool = AtomicBool::new(false);

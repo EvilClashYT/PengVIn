@@ -359,9 +359,12 @@ fn system_message(code: u32) -> Option<&'static str> {
         121 => "The semaphore timeout period has expired.\r\n",
         122 => "The data area passed to a system call is too small.\r\n",
         123 => "The filename, directory name, or volume label syntax is incorrect.\r\n",
+        126 => "The specified module could not be found.\r\n",
+        127 => "The specified procedure could not be found.\r\n",
         145 => "The directory is not empty.\r\n",
         170 => "The requested resource is in use.\r\n",
         183 => "Cannot create a file when that file already exists.\r\n",
+        193 => "%1 is not a valid Win32 application.\r\n",
         206 => "The filename or extension is too long.\r\n",
         234 => "More data is available.\r\n",
         258 => "The wait operation timed out.\r\n",
@@ -379,6 +382,7 @@ fn system_message(code: u32) -> Option<&'static str> {
         1113 => {
             "No mapping for the Unicode character exists in the target multi-byte code page.\r\n"
         }
+        1114 => "A dynamic link library (DLL) initialization routine failed.\r\n",
         1167 => "The device is not connected.\r\n",
         1168 => "Element not found.\r\n",
         1223 => "The operation was canceled by the user.\r\n",
@@ -3040,7 +3044,10 @@ stubs! {
         BOOL::from(lcid == 0 || lcid == 0x7F || lcid & 0x3FF != 0);
     fn GetUserDefaultLCID() -> u32 = LANG_EN_US;
     fn GetUserDefaultUILanguage() -> u16 = LANG_EN_US as u16;
-    fn FreeEnvironmentStringsW(_strings: *mut u16) -> BOOL = 1;
+    fn FreeEnvironmentStringsW(strings: *mut u16) -> BOOL = {
+        locked(&ENVIRONMENT_BLOCKS).retain(|block| block.as_ptr() != strings.cast_const());
+        1
+    };
     /// x86 cache coherence is hardware-enforced and our mappings are already
     /// executable-visible; there is nothing to flush.
     fn FlushInstructionCache(_process: *mut c_void, _base: *const c_void, _size: usize) -> BOOL = 1;
@@ -3082,15 +3089,19 @@ pub(crate) unsafe extern "win64" fn EnumSystemLocalesW(proc_: usize, _flags: u32
     1
 }
 
-/// The whole environment as one double-NUL-terminated wide block. The block
-/// is leaked (bounded by call count); freeing is a no-op success.
+static ENVIRONMENT_BLOCKS: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+
+/// The whole environment as one double-NUL-terminated wide block, kept until
+/// `FreeEnvironmentStringsW` gets it back.
 pub(crate) unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
     let mut units: Vec<u16> = Vec::new();
     for (key, value) in std::env::vars_os() {
         units.extend(wide_nul(&format!("{}={}", key.to_string_lossy(), value.to_string_lossy())));
     }
     units.push(0);
-    Box::leak(units.into_boxed_slice()).as_mut_ptr()
+    let block = units.as_mut_ptr();
+    locked(&ENVIRONMENT_BLOCKS).push(units);
+    block
 }
 
 pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
@@ -3106,7 +3117,8 @@ pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
 struct Dc {
     bitmap: Option<usize>,
     stretch: i32,
-    font: Option<usize>,
+    /// The selected font's handle and em height, which outlive its deletion.
+    font: Option<(usize, i32)>,
     text_color: u32,
     bk_mode: i32,
 }
@@ -3129,10 +3141,11 @@ type GdiObjects = HashMap<usize, Box<GdiObj>>;
 
 static GDI_OBJECTS: LazyLock<Mutex<GdiObjects>> = LazyLock::new(Mutex::default);
 
+static NEXT_GDI: AtomicUsize = AtomicUsize::new(0x1_0002);
+
 fn gdi_insert(obj: GdiObj) -> usize {
-    let boxed = Box::new(obj);
-    let handle = &*boxed as *const GdiObj as usize;
-    locked(&GDI_OBJECTS).insert(handle, boxed);
+    let handle = NEXT_GDI.fetch_add(4, Ordering::Relaxed);
+    locked(&GDI_OBJECTS).insert(handle, Box::new(obj));
     handle
 }
 
@@ -3192,7 +3205,9 @@ stubs! {
     fn CreateCompatibleDC(_existing: *mut c_void) -> *mut c_void = new_dc() as *mut c_void;
     fn DeleteDC(dc: *mut c_void) -> BOOL = BOOL::from(delete_dc(dc as usize));
     fn DeleteObject(obj: *mut c_void) -> BOOL =
-        BOOL::from(gdi_remove(obj as usize, |object| matches!(object, GdiObj::Dib(_))));
+        BOOL::from(gdi_remove(obj as usize, |object| {
+            matches!(object, GdiObj::Dib(_) | GdiObj::Font { .. })
+        }));
     fn SetBkMode(dc: *mut c_void, mode: i32) -> i32 =
         with_dc(dc, |target| std::mem::replace(&mut target.bk_mode, mode)).unwrap_or(0);
     fn SetTextColor(dc: *mut c_void, color: u32) -> u32 =
@@ -3252,12 +3267,12 @@ pub(crate) unsafe extern "win64" fn CreateDIBSection(
 }
 
 /// # Safety
-/// `dc` is a DC from this slice; `obj` is a DIB from this slice.
+/// `dc` is a DC from this slice; `obj` is a DIB or font from this slice.
 pub(crate) unsafe extern "win64" fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void {
     let mut objects = locked(&GDI_OBJECTS);
-    let is_font = match objects.get(&(obj as usize)).map(|object| &**object) {
-        Some(GdiObj::Font { .. }) => true,
-        Some(GdiObj::Dib(_)) => false,
+    let font_em = match objects.get(&(obj as usize)).map(|object| &**object) {
+        Some(GdiObj::Font { em_px }) => Some(*em_px),
+        Some(GdiObj::Dib(_)) => None,
         _ => {
             set_last_error(ERROR_INVALID_HANDLE);
             return null_mut();
@@ -3267,8 +3282,11 @@ pub(crate) unsafe extern "win64" fn SelectObject(dc: *mut c_void, obj: *mut c_vo
         set_last_error(ERROR_INVALID_HANDLE);
         return null_mut();
     };
-    let slot = if is_font { &mut target.font } else { &mut target.bitmap };
-    slot.replace(obj as usize).map_or(null_mut(), |prev| prev as *mut c_void)
+    let previous = match font_em {
+        Some(em) => target.font.replace((obj as usize, em)).map(|(font, _)| font),
+        None => target.bitmap.replace(obj as usize),
+    };
+    previous.map_or(null_mut(), |prev| prev as *mut c_void)
 }
 
 /// Only the em height is kept: one embedded face serves every request (see `crate::dwrite`).
@@ -3299,12 +3317,8 @@ pub(crate) unsafe extern "win64" fn CreateFontW(
 }
 
 fn dc_font_em(objects: &GdiObjects, dc: usize) -> i32 {
-    let Some(GdiObj::Dc(Dc { font: Some(font), .. })) = objects.get(&dc).map(|object| &**object)
-    else {
-        return 16;
-    };
-    match objects.get(font).map(|object| &**object) {
-        Some(GdiObj::Font { em_px }) => *em_px,
+    match objects.get(&dc).map(|object| &**object) {
+        Some(GdiObj::Dc(Dc { font: Some((_, em_px)), .. })) => *em_px,
         _ => 16,
     }
 }

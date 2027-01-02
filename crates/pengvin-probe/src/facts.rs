@@ -132,6 +132,19 @@ names! {
         Video = "video",
         Present = "present",
     }
+    MemoryOp {
+        Allocate = "vkAllocateMemory",
+        Free = "vkFreeMemory",
+        CreateBuffer = "vkCreateBuffer",
+        DestroyBuffer = "vkDestroyBuffer",
+        CreateImage = "vkCreateImage",
+        DestroyImage = "vkDestroyImage",
+        BindBuffer = "vkBindBufferMemory",
+        BindImage = "vkBindImageMemory",
+        Sparse = "vkQueueBindSparse",
+        Unified = "vkQueueUnifiedMemoryBindsPENGVIN",
+        Immediate = "vkBindUnifiedMemoryPENGVIN",
+    }
     ResourceKind {
         Buffer = "buffer",
         Texture1d = "texture 1d",
@@ -455,6 +468,8 @@ facts! {
         };
     10 PassEnd "pass ends" Probe false false "where a pass ends, by the command after its last"
         { pass: u64 = Id("passes"), end: u32 = Count };
+    79 Delivery "queue deliveries" Probe false false "the host delivery call containing a successful submit, shared by every batch in that call"
+        { submit: u64 = Id("submits"), began: u64 = Raw, ended: u64 = Raw, batch: u32 = Number, batches: u32 = Count };
     11 Submit "submits" Probe true false "lists the title hands to a queue together"
         { id: u64 = Id("submits"), queue: u64 = Id("queues"), frame: u64 = Number }
         [lists = Id("lists")];
@@ -516,6 +531,12 @@ facts! {
         { waker: u32 = Number, wakee: u32 = Number, process: u32 = Number };
     34 Syscall "syscalls" Recorder false false "a system call of a title thread that took 50 µs or more, from the kernel"
         { number: u32 = Number, took: u64 = Took, ioctl: u64 = Number, result: u64 = Number };
+    83 ShaderKey "shader keys" Probe false false "the stage object cache key and whether this handle selects its plain twin"
+        { driver: u64 = Handle, a: u64 = Hash, b: u64 = Hash, c: u64 = Hash, d: u64 = Hash, plain: bool = Count };
+    82 Hitch "hitch windows" Recorder false false "rolling frame history around a frame over the capture threshold"
+        { frame: u64 = Number, took: u64 = Nanos, first: u64 = Number, last: u64 = Number };
+    81 ProbeLoss "probe loss" Recorder false false "the recorder noticed dropped probe events on this stream"
+        { events: u64 = Count };
     35 Job "card jobs" Recorder false false "a job the kernel's scheduler gave the card"
         { ring: u32 = Number, context: u64 = Number, seqno: u64 = Number, queued: u64 = At, ran: u64 = At, done: u64 = At, ioctl: u64 = Number };
     36 Evicted "evictions" Recorder false false "a buffer the kernel moved between vram and gtt"
@@ -562,8 +583,48 @@ facts! {
         { supported: bool = Count, acquired: bool = Count };
     58 RayBuild "ray builds" Probe false false "one acceleration structure command, numbered among builds in its list; primitives count instances for a top-level build"
         { list: u64 = Id("lists"), ordinal: u32 = Count, top: bool = Count, structures: u32 = Count, updates: u32 = Count, rehydrated: u32 = Count, primitives: u64 = Count, scratch: u64 = Bytes };
+    80 QuerySupport "query support" Probe false false "Vulkan query features, active query pools and advertised hardware counters per family"
+        { vendor: u32 = Number, device: u32 = Number, driver: u32 = Number, family: u32 = Number,
+          pipeline: bool = Count, precise: bool = Count, statistics_pool: bool = Count, passing_pool: bool = Count,
+          indirect: bool = Count, performance: bool = Count, enumerated: bool = Count, counters: u32 = Count };
     59 QueryStamps "query stamps" Probe false false "timestamp query support by queue family"
         { family: u32 = Count, valid_bits: u32 = Count };
+    67 Passing "passing samples" Probe false false "samples passing per-fragment tests in a precise occlusion query"
+        { list: u64 = Id("lists"), index: u32 = Count, samples: u64 = Count };
+    68 Executable "nvk executables" Probe false false "static compiler statistics for one shader object, including variants loaded from cache"
+        {
+            driver: u64 = Handle, instructions: u64 = Count, static_cycles: u64 = Count, max_warps_per_sm: u64 = Count,
+            memory_spills: u64 = Count, memory_fills: u64 = Count, register_spills: u64 = Count, register_fills: u64 = Count,
+            code_bytes: u64 = Bytes, gprs: u64 = Count, scratch_bytes: u64 = Bytes, shared_bytes: u64 = Bytes,
+        };
+    69 SemaphoreEvent "semaphore events" Probe false false "semaphore lifecycle: binary creation (1), timeline creation with initial value (2), destruction (3), successful host signal (4)"
+        { semaphore: u64 = Handle, operation: u32 = Number, value: u64 = Number };
+    70 MemoryOperation "memory operations" Probe false false "Vulkan memory and resource calls, with the result and host interval; sparse batches refer to sparse ranges"
+        {
+            began: u64 = Raw, ended: u64 = Raw, operation: MemoryOp = Kind::Enum(MemoryOp::NAMES), result: i32 = Number,
+            resource: u64 = Handle, memory: u64 = Handle, offset: u64 = Bytes, bytes: u64 = Bytes, memory_type: u32 = Number,
+            usage: u32 = Number, format: u32 = Number, width: u32 = Count, height: u32 = Count, depth: u32 = Count, batch: u64 = Number, site: u64 = Number, submit: u64 = Id("submits"),
+        };
+    71 SparseRange "sparse ranges" Probe false false "one buffer mapping in a vkQueueBindSparse batch; null memory unmaps the range"
+        { batch: u64 = Number, buffer: u64 = Handle, start: u64 = Bytes, bytes: u64 = Bytes, memory: u64 = Handle, offset: u64 = Bytes };
+    72 BarrierScope "barrier scopes" Probe false false "stage and access unions, layout changes and family changes across one deep pipeline barrier command"
+        {
+            list: u64 = Id("lists"), index: u32 = Count, src_stage: u64 = Number, dst_stage: u64 = Number,
+            src_access: u64 = Number, dst_access: u64 = Number, transitions: u32 = Count, families: u32 = Count,
+        };
+    73 UnifiedPoint "unified points" Probe false false "driver timeline points: batch zero observes the current point, other batches wait or publish a signal"
+        { batch: u64 = Number, semaphore: u64 = Handle, value: u64 = Number, signal: bool = Count };
+    77 PipelineCreation "pipeline creations" Probe false false "one driver creation call: shader objects (1), compute pipelines (2), graphics pipelines (3). Object details require a single input"
+        {
+            began: u64 = Raw, ended: u64 = Raw, operation: u32 = Number, count: u32 = Count, result: i32 = Number,
+            driver: u64 = Handle, flags: u32 = Number, cache: u64 = Handle, stage: u32 = Number, code_type: u32 = Number, bytes: usize = Bytes,
+        };
+    78 SwapchainAcquire "swapchain acquires" Probe false false "vkAcquireNextImageKHR returned an image and requested a binary semaphore signal"
+        { semaphore: u64 = Handle, swapchain: u64 = Handle, image: u32 = Number, suboptimal: bool = Count };
+    74 UnifiedRange "unified ranges" Probe false false "one title address range in a driver memory batch, including pool and mapping flags"
+        { batch: u64 = Number, address: u64 = Handle, bytes: u64 = Bytes, pool: u64 = Handle, offset: u64 = Bytes, flags: u32 = Number };
+    75 DeviceBudget "device budget" Probe false false "observed heap pressure and card-preferred bytes held elsewhere when available"
+        { vram_used: u64 = Bytes, vram_total: u64 = Bytes, gtt_used: u64 = Bytes, gtt_total: u64 = Bytes, evicted: u64 = Bytes, eviction_known: bool = Count };
     60 TaskReady "ready tasks" Probe false false "a task becomes runnable after publication or its final dependency"
         { task: usize = Handle, parent: usize = Handle };
     61 TaskRun "worker tasks" Probe false false "one execution attempt, with the callback inside a known dispatcher"
@@ -586,7 +647,7 @@ facts! {
 pub const fn kept(code: u16) -> bool {
     !matches!(
         code,
-        Pass::CODE | PassEnd::CODE | Submit::CODE | Call::CODE | Move::CODE | Counter::CODE | Semaphore::CODE | RayBuild::CODE | TaskReady::CODE | TaskRun::CODE | TaskEdge::CODE
+        Pass::CODE | PassEnd::CODE | Submit::CODE | Delivery::CODE | Call::CODE | Move::CODE | Counter::CODE | Semaphore::CODE | RayBuild::CODE | TaskReady::CODE | TaskRun::CODE | TaskEdge::CODE
     )
 }
 

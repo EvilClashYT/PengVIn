@@ -7,6 +7,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 use pengvin_formats::texture;
 
+#[cfg(feature = "frame-work")]
+use crate::d3d12x::list::witness::buffers;
 use crate::d3d12x::textures::{self, TextureId};
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
@@ -684,6 +686,7 @@ pub(crate) fn page_planner() -> Option<PagePlanner> {
 /// Allocation attributes: page size (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment log2 (bits 24-28),
 /// memory type (bits 29-32: write-combined for GPU-only heaps, cacheable otherwise); the console runtime's own choice is unknown.
 const DEFAULT_HEAP: u32 = 1;
+const UPLOAD_HEAP: u32 = 2;
 
 const WRITTEN_BUFFER_KEPT: u64 = 64 << 20;
 
@@ -848,6 +851,10 @@ impl Resource {
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        #[cfg(feature = "frame-work")]
+        if self.desc.dimension == BUFFER {
+            buffers::released(std::ptr::from_ref(self) as u64);
+        }
         if self.residency != 0 {
             crate::um::unkeep(self.residency);
         }
@@ -875,6 +882,8 @@ pub(crate) struct Made {
     pub(crate) texture: Option<TextureId>,
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,
+    /// Its heap is an upload heap, which D3D12 lets only the processor write.
+    pub(crate) upload: bool,
 }
 
 pub(crate) fn made(this: This) -> Option<Made> {
@@ -888,6 +897,7 @@ pub(crate) fn made(this: This) -> Option<Made> {
         texture: r.texture,
         address: r.data() as u64,
         desc: r.desc,
+        upload: r.heap.kind == UPLOAD_HEAP,
     })
 }
 
@@ -946,6 +956,10 @@ fn hand_out_resource(
         &resource.desc,
         info.map(|f| f.size),
     );
+    #[cfg(feature = "frame-work")]
+    if desc.dimension == BUFFER {
+        buffers::created(std::ptr::from_ref(&*resource) as u64, resource.data() as u64, desc.width);
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 

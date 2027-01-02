@@ -513,10 +513,11 @@ impl ConfigRegistry {
         rows
     }
 
-    pub(super) fn save_records<'a>(&self, root: &Path, loaded: impl IntoIterator<Item = &'a str>) {
+    /// `loaded` has each mod's name, and whether it has a game or channel on the TV.
+    pub(super) fn save_records<'a>(&self, root: &Path, loaded: impl IntoIterator<Item = (&'a str, bool)>) {
         let rows = self.rows();
-        for id in loaded {
-            super::saved_settings::write(root, id, rows.get(id).map_or(&[], Vec::as_slice));
+        for (id, tv) in loaded {
+            super::saved_settings::write(root, id, rows.get(id).map_or(&[], Vec::as_slice), tv);
         }
     }
 

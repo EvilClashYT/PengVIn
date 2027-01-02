@@ -499,11 +499,31 @@ fn on_thread_exit(_tid: u32, _exit_code: u32) {
     N04_TEB.with(|t| drop(t.take()));
 }
 
+/// Mappings of one thread's set-up, unmapped on drop, so a set-up that fails leaves none.
+#[derive(Debug, Default)]
+struct Mappings(Vec<(*mut u8, usize)>);
+
+impl Mappings {
+    fn map(&mut self, len: usize, what: &str) -> Result<*mut u8> {
+        let base = map(len, what)?;
+        self.0.push((base, len));
+        Ok(base)
+    }
+}
+
+impl Drop for Mappings {
+    fn drop(&mut self) {
+        for &(base, len) in &self.0 {
+            unmap(base, len);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TebPeb {
     teb_base: *mut u8,
-    tls_blocks: Vec<(*mut u8, usize)>,
-    tls_array: *mut u8,
+    /// The TEB, the TLS array and the TLS blocks made with them.
+    _mappings: Mappings,
 }
 
 impl TebPeb {
@@ -515,9 +535,9 @@ impl TebPeb {
         let Some(process) = PROCESS.get() else {
             anyhow::bail!("no native process: set_up_process first");
         };
-        let teb_base = map(TEB_SIZE, "TEB")?;
-        let tls_array = map(TLS_SLOTS * 8, "TLS array")?;
-        let mut tls_blocks = Vec::new();
+        let mut mappings = Mappings::default();
+        let teb_base = mappings.map(TEB_SIZE, "TEB")?;
+        let tls_array = mappings.map(TLS_SLOTS * 8, "TLS array")?;
         // Held until the thread is live, so a later image's index reaches it either way.
         let tls = process.tls.read().unwrap_or_else(|e| e.into_inner());
         for (index, slot) in tls.iter().enumerate() {
@@ -527,7 +547,7 @@ impl TebPeb {
             let (block, len) = tls_block(t)?;
             // SAFETY: the array holds `TLS_SLOTS` slots.
             unsafe { (tls_array as *mut usize).add(index).write(block as usize) };
-            tls_blocks.push((block, len));
+            mappings.0.push((block, len));
         }
         let teb = teb_base as *mut Teb;
         // SAFETY: a fresh zeroed mapping as large as the TEB.
@@ -558,8 +578,7 @@ impl TebPeb {
         drop(tls);
         Ok(Self {
             teb_base,
-            tls_blocks,
-            tls_array,
+            _mappings: mappings,
         })
     }
 
@@ -583,14 +602,10 @@ impl Drop for TebPeb {
             let at = live.iter().position(|l| l.teb == self.teb_base as usize);
             at.map(|i| live.swap_remove(i).later).unwrap_or_default()
         };
-        // SAFETY: clears this thread's GS base, then frees what only this thread used.
+        // SAFETY: clears this thread's GS base, then frees what only this thread used; `_mappings`
+        // is unmapped after this body.
         unsafe {
             syscall(SYS_arch_prctl, ARCH_SET_GS as c_long, 0);
-        }
-        unmap(self.teb_base, TEB_SIZE);
-        unmap(self.tls_array, TLS_SLOTS * 8);
-        for &(block, len) in &self.tls_blocks {
-            unmap(block, len);
         }
         for &(block, len) in &later {
             unmap(block as *mut u8, len);

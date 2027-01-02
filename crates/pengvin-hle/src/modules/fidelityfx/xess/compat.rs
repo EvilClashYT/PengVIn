@@ -1,5 +1,7 @@
+use super::igdext;
 use super::super::win::{heap_alloc, heap_free, module_a, process_heap, vprotect};
 use crate::HleResolver;
+use pengvin_gpu::vk::dlssg::xefg::matrix as xefg;
 use pengvin_loader::{ImportResolver, Provenance, Resolution};
 use pengvin_pe::ImportSymbol;
 use pengvin_win32 as win;
@@ -54,6 +56,8 @@ impl ImportResolver for Compat {
             | "CM_Get_DevNode_PropertyW" => no_device as *const () as usize,
             "CM_MapCrToWin32Err" => map_error as *const () as usize,
             "CreateDXGIFactory1" if self.frame_generation => pengvin_gpu::vk::dlssg::xefg::factory_address(),
+            "_wgetenv_s" if self.frame_generation && xefg::ready() => igdext::getenv as *const () as usize,
+            "_waccess" if self.frame_generation && xefg::ready() => igdext::access as *const () as usize,
             "IIDFromString" if self.frame_generation => no_guid as *const () as usize,
             "EnumDisplaySettingsA" | "GetMonitorInfoA" if self.frame_generation => unsupported as *const () as usize,
             "EventActivityIdControl" if self.frame_generation => invalid_key as *const () as usize,

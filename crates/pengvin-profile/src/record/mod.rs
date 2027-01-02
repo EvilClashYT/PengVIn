@@ -1,5 +1,7 @@
 mod clock;
 mod drain;
+mod history;
+pub use history::History;
 mod kernel;
 mod opcode;
 mod mapped;
@@ -31,6 +33,7 @@ pub use drain::{NAME_PROGRAM, NAME_SITE, NAME_WAIT_PLACE};
 const SWITCHES_A_BLOCK: usize = 16384;
 
 pub struct Knobs {
+    pub history: History,
     pub bare_every: u32,
     pub sample_hz: u32,
     pub stack_bytes: u32,
@@ -232,6 +235,9 @@ impl Recorder {
         }
         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         rows.row(&[], &["started_unix_ns", &wall.as_nanos().to_string()]);
+        rows.row(&[], &["hitch_ms", &knobs.history.threshold_ms.to_string()]);
+        rows.row(&[], &["hitch_before", &knobs.history.before.to_string()]);
+        rows.row(&[], &["hitch_after", &knobs.history.after.to_string()]);
         rows.row(&[], &["sample_hz", &knobs.sample_hz.to_string()]);
         rows.row(&[], &["stack_bytes", &knobs.stack_bytes.to_string()]);
         rows.row(&[], &["sampled", if knobs.in_turns { schema::IN_TURNS } else { "throughout" }]);
@@ -340,7 +346,7 @@ impl Recorder {
             .name("pengvin-probes".to_owned())
             .spawn(move || {
                 pin();
-                drain::Drain::new(shared, clock).run()
+                drain::Drain::new(shared, clock, knobs.history).run()
             })
             .ok();
         let shared = self.shared.clone();

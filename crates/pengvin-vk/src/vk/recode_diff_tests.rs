@@ -240,8 +240,8 @@ fn recode_graphics_vs_ps_clip_and_interp_matches_spirv() {
     // clip distance in pos1.x = x (clips left half x < 0!)
     // EXP target=12 (pos0), en=0xf, done=0: 0xF800_00CF, (7<<24)|(6<<16)|(5<<8)|4
     vs.extend([0xF800_00CF, (7 << 24) | (6 << 16) | (5 << 8) | 4]);
-    // EXP target=13 (pos1), en=0x1, done=1: 0xF800_10D1, 4
-    vs.extend([0xF800_10D1, 4]);
+    // EXP target=13 (pos1), en=0x1, done=1: 0xF800_08D1, 4
+    vs.extend([0xF800_08D1, 4]);
     // EXP target=32 (param0), en=0xf, done=0: 0xF800_020F, (11<<24)|(10<<16)|(9<<8)|8
     vs.extend([0xF800_020F, (11 << 24) | (10 << 16) | (9 << 8) | 8]);
     vs.push(END);
@@ -345,8 +345,8 @@ fn recode_graphics_mesh_and_pixel_clip_and_interp_matches_spirv() {
     op(&mut ms, "v_cmp_eq_u32", None, &[Arg::V(0), Arg::Code(128)]);
     op(&mut ms, "s_and_saveexec_b32", Some(Arg::S(16)), &[Arg::S(106)]);
     op(&mut ms, "v_mov_b32", Some(Arg::V(4)), &[Arg::Lit((1 << 10) | (2 << 20))]);
-    // EXP target=20 (prim), en=0x1, done=1: 0xF800_1141, 4
-    ms.extend([0xF800_1141, 4]);
+    // EXP target=20 (prim), en=0x1, done=1: 0xF800_0941, 4
+    ms.extend([0xF800_0941, 4]);
     op(&mut ms, "s_mov_b32", Some(Arg::S(126)), &[Arg::S(16)]);
 
     // Lanes 0..3 export pos0, pos1, param0
@@ -366,7 +366,7 @@ fn recode_graphics_mesh_and_pixel_clip_and_interp_matches_spirv() {
     // EXP target=12 (pos0), en=0xf, done=0
     ms.extend([0xF800_00CF, (7 << 24) | (6 << 16) | (5 << 8) | 4]);
     // EXP target=13 (pos1), en=0x1, done=1 (clip distance x)
-    ms.extend([0xF800_10D1, 4]);
+    ms.extend([0xF800_08D1, 4]);
     // EXP target=32 (param0), en=0xf, done=0
     ms.extend([0xF800_020F, (11 << 24) | (10 << 16) | (9 << 8) | 8]);
     op(&mut ms, "s_mov_b32", Some(Arg::S(126)), &[Arg::S(16)]);

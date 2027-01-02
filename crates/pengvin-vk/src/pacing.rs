@@ -55,6 +55,8 @@ const SIM_PENDING_MOST: usize = 4;
 const SIM_WORK_HISTORY: usize = 8;
 /// How long before a deadline a sleep stops sleeping and spins: a sleep wakes up to tens of microseconds late.
 const SPIN_TAIL_NS: u64 = 150_000;
+/// A card wait after a flip wait's hold that takes longer than this found the card still at work.
+const CARD_LATE_NS: u64 = 100_000;
 /// The most a flip wait waits for the presents before it to be settled on the screen.
 const UNSHOWN_MOST_NS: u64 = 1_000_000_000;
 /// The most frames `display.frame_latency` may keep on the card: the swapchain's three images present the image of the
@@ -152,10 +154,14 @@ struct State {
     /// The most frames a second `display.menu_frame_rate` allows on a menu page, 0 for no limit of its own.
     menu_limit: u32,
     benchmark_uncapped: bool,
+    hurries: bool,
+    last_seen: u64,
     origin_phase: u64,
     sim_phase: u64,
     /// When the present before was authorised.
     last_present: u64,
+    /// The deadline the last flip wait held the title to.
+    held_to: Option<u64>,
     last_sim_frame: Option<u64>,
     /// Wake times of pace waits not yet bound to a token.
     pending_wakes: VecDeque<u64>,
@@ -181,9 +187,12 @@ impl State {
             menu_refresh_ns: 0,
             menu_limit: 0,
             benchmark_uncapped: false,
+            hurries: false,
+            last_seen: 0,
             origin_phase: 0,
             sim_phase: 0,
             last_present: 0,
+            held_to: None,
             last_sim_frame: None,
             pending_wakes: VecDeque::new(),
             bound: 0,
@@ -198,11 +207,11 @@ impl State {
     }
 
     fn waits_on_screen(&self) -> bool {
-        self.schedule.aim_enabled() && !self.silent
+        self.schedule.aim_enabled() && !self.silent && !self.hurries
     }
 
     fn interval(&self) -> u64 {
-        if self.benchmark_uncapped {
+        if self.benchmark_uncapped || self.hurries {
             return 0;
         }
         let limit = 1_000_000_000u64.checked_div(self.menu_limit.into()).unwrap_or(0);
@@ -364,6 +373,31 @@ impl Policy {
         self.state().benchmark_uncapped = active;
     }
 
+    fn set_hurries(&self, hurries: bool) {
+        let mut st = self.state();
+        if st.hurries != hurries {
+            st.hurries = hurries;
+            st.origin_phase = 0;
+            st.sim_phase = 0;
+            st.schedule.clear_target();
+            drop(st);
+            self.presented.notify_all();
+        }
+    }
+
+    pub fn passes_unseen(&self) -> bool {
+        let mut st = self.state();
+        if !st.hurries {
+            return false;
+        }
+        let now = self.clock.now();
+        let passes = now.saturating_sub(st.last_seen) < SEEN_EVERY_NS;
+        if !passes {
+            st.last_seen = now;
+        }
+        passes
+    }
+
     pub(crate) fn set_asked(&self, asked: Option<u64>) {
         self.state().asked = asked;
     }
@@ -521,23 +555,30 @@ impl Policy {
         // nothing it would not wait out at PresentX after its frame is ready (in spin at 30 fps, held at PresentX
         // alone, 101 ms from its frame's beginning to the first pixel against 68).
         let due = st.due();
+        let until = deadline.map_or(due, |d| due.min(d));
+        let holds = !poll && until > self.clock.now();
+        st.held_to = (holds && until == due).then_some(due);
         drop(st);
         crate::light::Counter::DisplayWait.since(display);
-        let until = deadline.map_or(due, |d| due.min(d));
-        if !poll && until > self.clock.now() {
+        if holds {
             self.clock.sleep_until(until);
         }
         let Some(point) = point else { return S_OK };
         let left = if poll { Some(0) } else { deadline.map(|d| d.saturating_sub(self.clock.now())) };
         let wait = if poll { None } else { crate::light::start() };
+        let let_go = self.clock.now();
         let ready = reached(point, left);
         crate::light::Counter::FlipWait.since(wait);
+        // Late because of the card, not of the hold: its frame moves the ones after it.
+        if self.clock.now().saturating_sub(let_go) > CARD_LATE_NS {
+            self.state().held_to = None;
+        }
         if ready { S_OK } else { TIMEOUT }
     }
 
     /// PresentX's present of `token`: sleeps to its deadline, the cadence after the present before or the screen's
-    /// slot; authorised at the deadline if it came early, when it came if late (no catch-up). The work from the pace
-    /// wait that began its frame to here is learned.
+    /// slot; authorised at the deadline if it came early, when it came if late (the next catches up at most a sixteenth
+    /// of the interval). The work from the pace wait that began its frame to here is learned.
     pub fn authorize(&self, token: u64) -> Plan {
         let (mut deadline, mut requested, sim_wake) = {
             let mut st = self.state();
@@ -589,7 +630,10 @@ impl Policy {
             pengvin_core::diagnostics::perf::title::latency(arrived - sim_wake);
             st.record_work(arrived - sim_wake);
         }
-        st.last_present = at;
+        // A title held to the deadline always comes a little after it. Counted from then, those delays would add up, and
+        // each frame, whose beginning is paced on its own, would begin ever longer before its present. A frame that was
+        // not ready in time does move the ones after it, else their presents would be as uneven as its work.
+        st.last_present = if st.held_to == Some(deadline) { at.saturating_sub(requested / 16).max(deadline) } else { at };
         st.unshown += 1;
         Plan {
             target: st.schedule.plan(at, requested),
@@ -829,6 +873,15 @@ static DREW_UNTIL: AtomicU64 = AtomicU64::new(0);
 static RESTED_NS: AtomicU64 = AtomicU64::new(0);
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 const STALLED_NS: u64 = 100_000_000;
+const SEEN_EVERY_NS: u64 = 16_000_000;
+
+static HURRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hurry(hurries: bool) {
+    if HURRIES.swap(hurries, Ordering::AcqRel) != hurries {
+        policy().set_hurries(hurries);
+    }
+}
 const SPARE_NS: u64 = 1_000_000;
 
 fn drawing_began(now: u64) {
@@ -852,6 +905,9 @@ pub fn drawing() -> bool {
 }
 
 pub fn render_room(spent: std::time::Duration) -> Option<std::time::Duration> {
+    if HURRIES.load(Ordering::Relaxed) {
+        return None;
+    }
     let since = DRAWING_SINCE.load(Ordering::Relaxed);
     let last = if since != 0 { since } else { DREW_UNTIL.load(Ordering::Relaxed) };
     let (rested, frame) = (RESTED_NS.load(Ordering::Relaxed), FRAME_NS.load(Ordering::Relaxed));

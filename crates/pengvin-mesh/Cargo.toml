@@ -1,0 +1,29 @@
+[package]
+name = "pengvin-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pengvin-link = { workspace = true, features = ["ring"] }
+pengvin-core.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tempfile.workspace = true
+age = { version = "0.11.3", default-features = false }
+base64 = "0.22"
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+iroh-mainline-address-lookup = "0.6.1"
+iroh-mainline-endpoint-discovery = "0.2.0"
+n0-mainline = "0.8"
+futures-lite = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "signal", "time", "macros", "io-util", "fs"] }
+
+[lints]
+workspace = true

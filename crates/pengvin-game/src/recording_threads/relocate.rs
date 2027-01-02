@@ -128,6 +128,20 @@ fn rip_field(decoder: &Decoder<'_>, ins: &iced_x86::Instruction) -> Option<u32> 
         .then_some(offsets.displacement_offset() as u32)
 }
 
+const PART: u32 = 1 << 20;
+
+fn side_by_side<T: Sync, R: Send>(all: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = pengvin_linux::cpu::threads().min(8);
+    let share = all.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = all.chunks(share).map(|own| scope.spawn(|| own.iter().map(&f).collect::<Vec<R>>())).collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
 pub unsafe fn search(
     base: usize,
     moved: &[Moved],
@@ -154,14 +168,22 @@ pub unsafe fn search(
         }
     }
 
-    let mut candidates: Vec<u32> = Vec::new();
-    for section in &layout.code {
+    let parts: Vec<Range<u32>> = layout
+        .code
+        .iter()
+        .flat_map(|section| {
+            let end = section.end;
+            section.clone().step_by(PART as usize).map(move |start| start..end.min(start + PART + 3))
+        })
+        .collect();
+    let find = |part: &Range<u32>| {
+        let mut candidates: Vec<u32> = Vec::new();
         let code = unsafe {
-            std::slice::from_raw_parts((base + section.start as usize) as *const u8, section.len())
+            std::slice::from_raw_parts((base + part.start as usize) as *const u8, part.len())
         };
         for (i, w) in code.windows(4).enumerate() {
             let value = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            let next = section.start.wrapping_add(i as u32 + 4).wrapping_add(value);
+            let next = part.start.wrapping_add(i as u32 + 4).wrapping_add(value);
             if next.wrapping_sub(lowest.wrapping_sub(4)) >= highest - lowest + 4
                 && value.wrapping_sub(lowest) >= highest - lowest
             {
@@ -172,23 +194,19 @@ pub unsafe fn search(
                 .any(|&tail| holder(&ranges, next.wrapping_add(tail)).is_some())
                 || holder(&ranges, value).is_some()
             {
-                candidates.push(section.start + i as u32);
+                candidates.push(part.start + i as u32);
             }
         }
-    }
+        candidates
+    };
+    let candidates: Vec<u32> = side_by_side(&parts, find).into_iter().flatten().collect();
 
-    let mut sites: Vec<Site> = Vec::new();
-    let mut counts = vec![0u32; moved.len()];
-    let mut done_until = 0u32;
-    let mut c = 0usize;
-    while c < candidates.len() {
-        let at = candidates[c];
-        if at < done_until {
-            c += 1;
+    let mut bodies: Vec<(u32, u32)> = Vec::new();
+    for at in candidates {
+        if bodies.last().is_some_and(|&(_, end)| at < end) {
             continue;
         }
         let Some(section) = layout.code.iter().find(|s| s.contains(&at)) else {
-            c += 1;
             continue;
         };
         let i = layout.functions.partition_point(|&(begin, _)| begin <= at);
@@ -202,9 +220,13 @@ pub unsafe fn search(
                     .map_or(section.end, |&(begin, _)| begin.min(section.end)),
             ),
         };
+        bodies.push((begin, end));
+    }
+    let decode = |&(begin, end): &(u32, u32)| {
         let bytes = unsafe {
             std::slice::from_raw_parts((base + begin as usize) as *const u8, (end - begin) as usize)
         };
+        let mut sites: Vec<Site> = Vec::new();
         let mut decoder = Decoder::with_ip(64, bytes, u64::from(begin), DecoderOptions::NONE);
         let mut image_relative = None;
         while decoder.can_decode() {
@@ -219,7 +241,6 @@ pub unsafe fn search(
             if let Some(offset) = rip_field(&decoder, &ins) {
                 if let Some(range) = u32::try_from(ins.ip_rel_memory_address()).ok().and_then(|to| holder(&ranges, to)) {
                     sites.push(Site { field: rva + offset, range });
-                    counts[range] += 1;
                 }
             } else if (ins.memory_base() != Register::None || ins.memory_index() != Register::None)
                 && decoder.get_constant_offsets(&ins).displacement_size() == 4
@@ -228,11 +249,16 @@ pub unsafe fn search(
                 image_relative.get_or_insert((rva, range));
             }
         }
+        (sites, image_relative)
+    };
+    let mut sites: Vec<Site> = Vec::new();
+    let mut counts = vec![0u32; moved.len()];
+    for (own, image_relative) in side_by_side(&bodies, decode) {
         if let Some((rva, range)) = image_relative {
             return Err(MoveError::ImageRelative(rva, range));
         }
-        done_until = end;
-        c += 1;
+        own.iter().for_each(|site| counts[site.range] += 1);
+        sites.extend(own);
     }
 
     for (i, m) in moved.iter().enumerate() {

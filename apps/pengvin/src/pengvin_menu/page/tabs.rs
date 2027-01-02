@@ -5,7 +5,8 @@ use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
-use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::needs::Blocked;
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
@@ -28,8 +29,7 @@ enum When {
 enum Part {
     Section { title: u32, order: u32, rows: &'static [Row] },
     Layout(&'static str),
-    Group { group: usize, order: u32 },
-    Advanced { order: u32 },
+    Custom,
     Mods,
     Saves,
 }
@@ -105,7 +105,7 @@ const fn ray_part<const I: usize>() -> Control<bool> {
 
 static PLACED: &[Setting] = &[
     toggle(Control { id: SID_WIN_MODE.id, read: || draft::window_mode() == 0, write: |on| draft::set_window_mode(i32::from(!on)), keys: SID_WIN_MODE.keys }, 0x5056_0201),
-    list(Control { id: ids::SID_ASPECT_RATIO, read: config::aspect_ratio, write: config::set_aspect_ratio, keys: &[shared::ASPECT_RATIO] }, 0x5056_020f, AspectRatio::MENU)
+    choice(Control { id: ids::SID_ASPECT_RATIO, read: config::aspect_place, write: config::set_aspect_place, keys: &[shared::ASPECT_RATIO] }, 0x5056_020f, Last::Open(config::aspect_last), Label::Each(aspect_label))
         .then(Then::Dependents).noted(aspect_note),
     choice(Control { id: ids::SID_OUT_RES, read: config::output_res_preset, write: choose_output, keys: &[shared::OUTPUT] }, 0x5056_0203, Last::Live(config::output_res_last), Label::Each(output_label)).noted(output_note),
     rate(SID_FPS_CAP, 0x5056_0205).noted(rate_note),
@@ -123,7 +123,7 @@ static PLACED: &[Setting] = &[
     choice(SID_HDR_MODE, 0x5056_0409, Last::Fixed(shared::HDR_ROWS.len() as i32 - 1), Label::Each(hdr_label)),
     choice(SID_UPS_ACTIVE, 0x5056_0301, Last::Open(upscaler_last), Label::Each(upscaler_label))
         .mapped(Map::Upscalers).then(Then::Rebuild).noted(upscaler_note),
-    choice(SID_UPS_QUAL.showing(draft::quality), 0x5056_0303, Last::Live(draft::quality_last), Label::Each(quality_label))
+    choice(Control { id: ids::SID_UPS_QUAL, read: draft::quality_row, write: draft::set_quality_row, keys: SID_UPS_QUAL.keys }, 0x5056_0303, Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
     toggle(SID_NEURAL_RENDERING, 0x5056_0397)
         .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock).then(Then::Rebuild),
@@ -164,6 +164,15 @@ static PLACED: &[Setting] = &[
     choice(SID_DLSS_PRESET, 0x5056_0305, Last::Open(config::dlss_last), Label::Each(dlss_label))
         .when(|| compact_choices().upscalers.contains(&Upscaler::Dlss) && config::dlss_last() > 0)
         .locked(|| (upscaler() != Upscaler::Dlss as i32).then_some(H_DIS_NEED_DLSS_ACTIVE)).then(Then::Rebuild),
+    percent(SID_DLSS_SHARPNESS, 0x5056_030b, pengvin_hle::settings::DlssSharpness::STEPS)
+        .when(|| compact_choices().upscalers.contains(&Upscaler::Dlss))
+        .locked(|| (upscaler() != Upscaler::Dlss as i32).then_some(H_DIS_NEED_DLSS_ACTIVE)),
+    toggle(SID_APEX_RR, 0x5056_04ae)
+        .when(|| compact_choices().upscalers.contains(&Upscaler::ApexNr))
+        .locked(|| (upscaler() != Upscaler::ApexNr as i32).then_some(H_DIS_NEED_APEX_ACTIVE)).then(Then::Rebuild),
+    percent(SID_APEX_SHARPNESS, 0x5056_030d, pengvin_hle::settings::ApexSharpness::STEPS)
+        .when(|| compact_choices().upscalers.contains(&Upscaler::ApexNr))
+        .locked(|| (upscaler() != Upscaler::ApexNr as i32).then_some(H_DIS_NEED_APEX_ACTIVE)),
     list(SID_TAA.showing(|| config::title_taa(draft::taa_mode(), upscaler())), 0x5056_0401, AntiAliasing::MENU)
         .locked(|| (upscaler() != Upscaler::Off as i32).then_some(H_DIS_UPS_ACTIVE_AA)),
     choice(SID_FG_BACKEND.showing(draft::generation), 0x5056_0323, Last::Open(generation_last), Label::Each(generation_label))
@@ -178,56 +187,75 @@ static PLACED: &[Setting] = &[
         .locked(pacing_lock),
     toggle(SID_REFRESH_SLOTS, 0x5056_046b),
     list(SID_RAY_TRACING, 0x5056_0430, RayTracing::MENU)
-        .then(Then::Dependents),
+        .then(Then::Rebuild).noted(ray_tracing_note),
     toggle(ray_part::<0>(), 0x5056_0432)
-        .locked(rt_part_lock).then(Then::Dependents),
+        .locked(rt_part_lock).then(Then::Rebuild),
     toggle(ray_part::<1>(), 0x5056_0434)
-        .locked(rt_part_lock),
+        .locked(rt_part_lock).then(Then::Dependents),
     toggle(ray_part::<2>(), 0x5056_0436)
-        .locked(rt_part_lock).noted(shadows_note),
+        .locked(rt_part_lock).then(Then::Dependents).noted(shadows_note),
     list(SID_TEX_DETAIL, 0x5056_0407, TextureDetail::MENU),
-    percent(SID_LOD, 0x5056_0419, config::LOD_STEPS),
-    percent(SID_GRASS, 0x5056_043a, config::GRASS_STEPS),
+    percent(SID_LOD, 0x5056_0419, config::LOD_STEPS)
+        .noted(|| graphics::experimental(shared::LOD_SCALE, draft::lod_scale())),
+    percent(SID_GRASS, 0x5056_043a, config::GRASS_STEPS)
+        .noted(|| graphics::experimental(shared::GRASS_LOD, draft::grass_lod())),
     slider(SID_TREE_LOD, 0x5056_041D, crate::settings::TreeDistance::STEPS)
         .when(tree_lod::available),
     list(SID_SMALL_OBJECTS, 0x5056_043c, SmallObjects::MENU),
+    percent(Control { write: draft::set_crowds, ..SID_POPULATION }, 0x5056_04b0, pengvin_game::population::Population::STEPS)
+        .then(Then::Dependents).noted(crowds_note),
+    percent(SID_POPULATION_PEOPLE.showing(draft::people), 0x5056_04b2, pengvin_game::population::Population::STEPS),
+    percent(SID_POPULATION_TRAFFIC.showing(draft::traffic), 0x5056_04b4, pengvin_game::population::Population::STEPS),
+    percent(SID_POPULATION_PARKED.showing(draft::parked), 0x5056_04b6, pengvin_game::population::Population::STEPS),
     toggle(SID_MBLUR, 0x5056_0403).then(Then::Dependents),
     percent(SID_MBLUR_SCALE, 0x5056_0405, config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, 0x5056_0415),
-    toggle(SID_WATER_FILTER, 0x5056_0488),
+    toggle(SID_WATER_FILTER, 0x5056_0488).locked(water_lock).then(Then::Dependents),
+    toggle(SID_STRONGER_WATER_REFLECTIONS, 0x5056_049e)
+        .locked(|| water_lock().or((!draft::water_filter()).then_some(H_DIS_NEED_WATER_FILTER))),
     list(SID_FOG_SMOOTHING, 0x5056_048a, FogSmoothing::MENU),
     toggle(SID_RAY_REGENERATION, 0x5056_049c)
         .when(regeneration_offered).locked(regeneration_lock).then(Then::Rebuild).noted(regeneration_note),
     choice(SID_REGENERATION_QUALITY, 0x5056_048e, Last::Fixed(pengvin_game::resolution::Fsr4Preset::ALL.len() as i32 - 1), Label::Each(regeneration_quality_label))
-        .when(regeneration_offered).locked(|| regenerated_lock().or((!draft::full_reflections()).then_some(H_DIS_NEED_FULL_REFLECTIONS))),
+        .when(regeneration_offered).locked(|| regenerated_lock().or_else(reflections_lock).or_else(full_size_lock)),
     toggle(SID_FULL_REFLECTIONS, 0x5056_0490)
-        .locked(reflections_lock).then(Then::Dependents).noted(full_reflections_note),
+        .locked(|| reconstructs_rays().then_some(H_DIS_RECONSTRUCTION).or_else(reflections_lock)).then(Then::Dependents).noted(full_reflections_note),
     toggle(SID_WINDOW_GLASS, 0x5056_0492)
-        .when(regeneration_offered).locked(filtered_reflections_lock).then(Then::Dependents),
+        .when(looks_offered).locked(looks_lock).then(Then::Dependents),
     percent(SID_WINDOW_GLASS_STRENGTH, 0x5056_0494, crate::settings::GlassStrength::STEPS)
-        .when(regeneration_offered).locked(glass_lock),
+        .when(looks_offered).locked(glass_lock),
     slider(SID_WINDOW_GLASS_DISTANCE, 0x5056_0496, crate::settings::GlassDistance::STEPS)
-        .when(regeneration_offered).locked(glass_lock),
+        .when(looks_offered).locked(glass_lock),
+    toggle(SID_FINE_HAIR, 0x5056_04b8).locked(hair_lock),
+    percent(SID_STRAND_WIDTH, 0x5056_04ba, crate::settings::StrandWidth::STEPS).locked(hair_lock),
     toggle(SID_CAR_PAINT, 0x5056_0498)
-        .when(regeneration_offered).locked(filtered_reflections_lock).then(Then::Dependents),
+        .when(looks_offered).locked(looks_lock).then(Then::Dependents),
     percent(SID_CAR_PAINT_STRENGTH, 0x5056_049a, crate::settings::PaintStrength::STEPS)
-        .when(regeneration_offered).locked(paint_lock),
+        .when(looks_offered).locked(paint_lock),
     toggle(SID_COLOUR_FILTER, 0x5056_046d),
     toggle(SID_DOF, 0x5056_0417).noted(dof_note),
     toggle(SID_HEAT_HAZE, 0x5056_041B).when(crate::heat_haze::available),
-    toggle(SID_SHOW_ADVANCED, 0x5056_043e).then(Then::Rebuild),
     toggle(SID_PHONE_WALK, 0x5056_0484),
     percent(SID_MOUSE_SENSITIVITY, 0x5056_0467, config::SENSITIVITY_STEPS),
     percent(SID_AIM_SENSITIVITY, 0x5056_0469, config::SENSITIVITY_STEPS),
     toggle(SID_ADAPTIVE_TRIGGERS, 0x5056_0461).then(Then::Dependents),
     slider(SID_TRIGGER_STRENGTH, 0x5056_0471, pengvin_game::pad_effects::TriggerStrength::STEPS)
         .locked(|| (!draft::adaptive_triggers()).then_some(0)),
+    toggle(SID_THROTTLE_NOTCH, 0x5056_04a0)
+        .locked(|| (!draft::adaptive_triggers()).then_some(0)),
     slider(SID_RUMBLE_STRENGTH, 0x5056_0473, pengvin_hle::settings::RumbleStrength::STEPS),
-    toggle(SID_STEAM_HAPTICS, 0x5056_0486),
-    slider(SID_HAPTICS_STRENGTH, 0x5056_0475, pengvin_game::haptics::HapticsStrength::STEPS),
-    toggle(SID_CONTROLLER_SPEAKER, 0x5056_0463),
-    choice(SID_LIGHT_BAR_COLOR, 0x5056_0480, Last::Fixed(LightBarColor::ALL.len() as i32 - 1), Label::Each(color_label)),
+    toggle(SID_CONTROLLER_HAPTICS, 0x5056_04a2).then(Then::Dependents),
+    percent(SID_HAPTICS_STRENGTH, 0x5056_0475, pengvin_game::haptics::HapticsStrength::STEPS)
+        .locked(|| (!draft::controller_haptics()).then_some(0)).then(Then::Dependents),
+    toggle(SID_QUIET_HAPTICS, 0x5056_0486).locked(haptics_lock),
+    toggle(SID_MIX_RUMBLE, 0x5056_04a6).locked(haptics_lock),
+    slider(SID_HAPTICS_GAIN_DB, 0x5056_04a4, pengvin_game::haptics::HapticsGain::STEPS).locked(haptics_lock),
+    toggle(SID_CONTROLLER_SPEAKER, 0x5056_0463).then(Then::Dependents),
+    slider(SID_SPEAKER_GAIN_DB, 0x5056_04a8, pengvin_game::haptics::SpeakerGain::STEPS).locked(speaker_lock),
+    toggle(SID_POLICE_RADIO, 0x5056_04aa).locked(speaker_lock),
+    toggle(SID_POLICE_SCANNER, 0x5056_04ac).locked(speaker_lock),
+    choice(Control { read: color_place, write: set_color_place, ..SID_LIGHT_BAR_COLOR }, 0x5056_0480, Last::Open(color_last), Label::Each(color_label)),
     choice(SID_LIGHT_BAR_LEVEL, 0x5056_0482, Last::Fixed(LightBarLevel::ALL.len() as i32 - 1), Label::Each(level_label))
         .then(Then::Dependents),
     percent(SID_LIGHT_BAR_BRIGHTNESS, 0x5056_0465, pengvin_game::pad_effects::LightBarBrightness::STEPS)
@@ -252,15 +280,13 @@ static TABS: &[Tab] = &[
             Part::Layout("General"),
         ],
     },
-    Tab { id: TAB_DISPLAY_ID, title: H_TAB_DISPLAY, when: When::Always, parts: &[Part::Layout("Display")] },
-    Tab {
-        id: TAB_GRAPHICS_ID,
-        title: H_TAB_GRAPHICS,
-        when: When::Always,
-        parts: &[Part::Group { group: 0, order: 110 }, Part::Layout("Graphics"), Part::Advanced { order: 70 }],
-    },
-    Tab { id: TAB_INPUT_ID, title: H_TAB_INPUT, when: When::Always, parts: &[Part::Layout("Input")] },
-    Tab { id: TAB_OVERLAYS_ID, title: H_TAB_OVERLAYS, when: When::Always, parts: &[Part::Layout("Overlays")] },
+    Tab { id: TAB_GRAPHICS_ID, title: H_TAB_GRAPHICS, when: When::Always, parts: &[Part::Layout("Graphics")] },
+    Tab { id: TAB_PERFORMANCE_ID, title: H_TAB_PERFORMANCE, when: When::Always, parts: &[Part::Layout("Performance")] },
+    Tab { id: TAB_QUALITY_ID, title: H_TAB_QUALITY, when: When::Always, parts: &[Part::Layout("Quality of Life")] },
+    Tab { id: TAB_CUSTOM_GRAPHICS_ID, title: H_TAB_CUSTOM_GRAPHICS, when: When::Always, parts: &[Part::Custom] },
+    Tab { id: TAB_CAMERA_ID, title: H_TAB_CAMERA, when: When::Always, parts: &[Part::Layout("Camera & HUD")] },
+    Tab { id: TAB_INPUT_ID, title: H_TAB_INPUT, when: When::Always, parts: &[Part::Layout("Controls")] },
+    Tab { id: TAB_PENGVIN_ID, title: H_TAB_PENGVIN, when: When::Always, parts: &[Part::Layout("PengVIn")] },
     Tab { id: save_names::TAB_ID, title: save_names::H_TAB, when: When::Always, parts: &[Part::Saves] },
     Tab { id: TAB_MODS_ID, title: H_TAB_MODS, when: When::Mods, parts: &[Part::Mods] },
     Tab {
@@ -383,7 +409,8 @@ impl Setting {
     }
 
     pub(super) fn follows(&self) -> bool {
-        self.lock.is_some() || matches!(self.kind, Kind::Choice { last: Last::Live(_), .. })
+        let part = self.keys().iter().any(|key| crate::settings::POPULATION_PARTS.contains(key));
+        part || self.lock.is_some() || matches!(self.kind, Kind::Choice { last: Last::Live(_), .. })
     }
 
     pub(super) fn live_last(&self) -> Option<i32> {
@@ -407,8 +434,27 @@ impl Setting {
         }
     }
 
+    /// The title draws the thumb from zero. Shift negative ranges and keep signed values in the draft.
+    fn origin(&self) -> f32 {
+        match self.kind {
+            Kind::Slider { steps: [min, ..], percent: false, .. } => min.min(0.0),
+            _ => 0.0,
+        }
+    }
+
+    pub(super) fn value_at(&self, position: f32) -> f32 {
+        position + self.origin()
+    }
+
+    /// Only relabel a valid position. Keep the interned labels to one per slider step.
+    pub(super) fn signed_label(&self, position: f32) -> Option<f32> {
+        let Kind::Slider { steps, .. } = self.kind else { return None };
+        let [min, max, _] = steps;
+        (self.origin() < 0.0 && (0.0..=max - min).contains(&position)).then(|| config::on(self.value_at(position), steps))
+    }
+
     pub(super) fn relabels(&self) -> bool {
-        matches!(self.kind, Kind::Rate(_) | Kind::Slider { percent: true, .. })
+        matches!(self.kind, Kind::Rate(_) | Kind::Slider { percent: true, .. }) || self.origin() < 0.0
     }
 
     pub(super) fn on(&self) -> Option<bool> {
@@ -420,7 +466,7 @@ impl Setting {
 
     pub(super) fn amount(&self) -> Option<f32> {
         match &self.kind {
-            Kind::Slider { value, .. } => Some((value.read)()),
+            Kind::Slider { value, .. } => Some((value.read)() - self.origin()),
             Kind::Rate(value) => Some(value.position()),
             _ => None,
         }
@@ -442,7 +488,7 @@ impl Setting {
 
     pub(super) fn set_amount(&self, amount: f32) {
         match &self.kind {
-            Kind::Slider { value, .. } => (value.write)(amount),
+            Kind::Slider { value, .. } => (value.write)(self.value_at(amount)),
             Kind::Rate(value) => value.pick(amount),
             _ => {}
         }
@@ -462,7 +508,8 @@ impl Setting {
             Kind::Toggle(ref value) => bool_item(title, desc, Source::Fixed(self), (value.read)(), blocked),
             Kind::Slider { steps, ref value, .. } => {
                 let [min, max, step] = steps;
-                float_item(title, desc, Source::Fixed(self), [(value.read)(), min, max, step], blocked)
+                let origin = self.origin();
+                float_item(title, desc, Source::Fixed(self), [(value.read)() - origin, min - origin, max - origin, step], blocked)
             }
             Kind::Rate(ref value) => float_item(title, desc, Source::Fixed(self), [value.position(), 0.0, shared::slider_top(), 1.0], blocked),
             Kind::Choice { first, ref value, ref map, .. } => {
@@ -585,12 +632,9 @@ pub(super) unsafe fn fill(base: usize, items: usize, tab: u32) {
                 }
             }
             Part::Layout(group) => unsafe { push_layout(base, items, group) },
-            Part::Group { group, order } => unsafe { push_graphics_group(base, items, group, order) },
-            Part::Advanced { order } => {
-                if draft::advanced_graphics() {
-                    for group in 1..GROUPS.len() {
-                        unsafe { push_graphics_group(base, items, group, order - group as u32) };
-                    }
+            Part::Custom => {
+                for group in 1..GROUPS.len() {
+                    unsafe { push_graphics_group(base, items, group, 100 - group as u32) };
                 }
             }
             Part::Mods => unsafe { super::mods::fill(base, items) },
@@ -655,10 +699,33 @@ unsafe fn push_row(base: usize, section: *mut SectionVec, row: &'static Row) {
     unsafe { push_item_to_section(base, section, item) };
 }
 
+/// Whether `key` is off, so that the rows set in under it have no use.
+fn is_off(key: &str) -> bool {
+    match key {
+        shared::HDR => shared::hdr_of(draft::hdr_mode()) == Some(false),
+        shared::FRAME_GENERATION => draft::generation() == FrameGeneration::Off as i32,
+        _ => PLACED.iter().any(|setting| setting.keys().contains(&key) && matches!(&setting.kind, Kind::Toggle(value) if !(value.read)())),
+    }
+}
+
+/// Whether switching `setting` shows or hides rows set in under it.
+pub(super) fn folds(setting: &Setting) -> bool {
+    setting.keys().iter().any(|key| !matches!(*key, shared::UPSCALER | shared::POPULATION) && !crate::settings::layout::nested(key).is_empty())
+}
+
 unsafe fn push_layout(base: usize, items: usize, group: &str) {
     let mut order = 100;
     for (index, rows) in crate::settings::layout::sections().enumerate().filter(|(_, rows)| rows[0].group == group) {
-        let keys: Vec<&str> = rows.iter().filter(|row| row.ui == crate::settings::layout::Ui::Both).map(|row| row.key).collect();
+        // How deep the setting that is off sits, while the rows under it pass.
+        let mut off = None;
+        let shown = rows.iter().filter(|row| {
+            if off.is_some_and(|off| row.depth > off) {
+                return false;
+            }
+            off = is_off(row.key).then_some(row.depth);
+            true
+        });
+        let keys: Vec<&str> = shown.filter(|row| row.ui == crate::settings::layout::Ui::Both).map(|row| row.key).collect();
         if keys.is_empty() {
             continue;
         }
@@ -674,10 +741,16 @@ unsafe fn push_layout(base: usize, items: usize, group: &str) {
 }
 
 unsafe fn push_key(base: usize, section: *mut SectionVec, key: &str) {
+    if key == KEYS[0] {
+        if let Some(row) = graphics::row(FIRST_SID) {
+            unsafe { push_item_to_section(base, section, graphics_item(FIRST_SID, &row)) };
+        }
+        return;
+    }
     let item = match PLACED.iter().find(|setting| setting.keys().contains(&key)) {
         Some(setting) if setting.keys()[0] == key && (setting.available)() => setting.control(),
         Some(_) => return,
-        None if !graphics::offered(key) => return,
+        None if !graphics::offered(key) || graphics::waits(key) == Some(Blocked::Card) => return,
         None => match graphics::listed_sid(key).and_then(|sid| Some((sid, graphics::row(sid)?))) {
             Some((sid, row)) => graphics_item(sid, &row),
             None => return,
@@ -697,10 +770,10 @@ fn graphics_loaded() -> bool {
     graphics::row(FIRST_SID).is_some()
 }
 
-/// Whether `key` of graphics group `group` gets a row there: group 0 is the preset, on top of the tab; the
-/// others list only what the layout leaves to Advanced, the rest having rows of their own elsewhere.
-fn graphics_row_shown(group: usize, key: &str) -> bool {
-    group == 0 || crate::settings::layout::advanced(key)
+/// Whether `key` gets a row in Custom Graphics, which lists only what the layout leaves to it.
+fn graphics_row_shown(key: &str) -> bool {
+    use crate::settings::layout;
+    layout::find(key).is_some_and(|(row, _)| row.group == layout::CUSTOM_GRAPHICS)
 }
 
 /// The rows of group `group` as one section of the tab.
@@ -711,7 +784,7 @@ unsafe fn push_graphics_group(base: usize, items: usize, group: usize, sort_orde
     unsafe {
         let section = open_section(base, items, H_GFX_GROUP + group as u32, sort_order);
         for sid in group_sids(group) {
-            if !graphics_row_shown(group, KEYS[(sid - FIRST_SID) as usize]) {
+            if !graphics_row_shown(KEYS[(sid - FIRST_SID) as usize]) {
                 continue;
             }
             if let Some(row) = graphics::row(sid) {
@@ -802,10 +875,15 @@ fn generation_label(at: usize) -> Option<&'static [u8]> {
 
 fn quality_label(at: usize) -> Option<&'static [u8]> {
     quality_labels(draft::upscaler_backend() == Upscaler::Title as i32).get(at).copied()
+        .or_else(|| Some(intern(shared::quality_of(draft::quality_at(at as i32)).label(Upscaler::Fsr4))))
 }
 
 fn regeneration_quality_label(at: usize) -> Option<&'static [u8]> {
     quality_labels(false).get(at).copied()
+}
+
+fn aspect_label(at: usize) -> Option<&'static [u8]> {
+    Some(intern(&config::aspect_ratio_name(config::aspect_at(at as i32))))
 }
 
 fn output_label(at: usize) -> Option<&'static [u8]> {
@@ -821,7 +899,26 @@ fn hdr_label(at: usize) -> Option<&'static [u8]> {
 }
 
 fn color_label(at: usize) -> Option<&'static [u8]> {
-    LightBarColor::ALL.get(at).map(|color| intern(color.label()))
+    LightBarColor::ALL.get(at).copied().or_else(own_color).map(|color| intern(color.label()))
+}
+
+/// The color the player typed, which the list has after the named ones.
+fn own_color() -> Option<LightBarColor> {
+    let picked = LightBarColor::at(draft::light_bar_color()).filter(|color| matches!(color, LightBarColor::Custom(_)));
+    picked.or_else(pengvin_game::pad_effects::own_light_bar_color)
+}
+
+fn color_last() -> i32 {
+    LightBarColor::ALL.len() as i32 - i32::from(own_color().is_none())
+}
+
+fn color_place() -> i32 {
+    draft::light_bar_color().min(LightBarColor::ALL.len() as i32)
+}
+
+fn set_color_place(place: i32) {
+    let color = LightBarColor::at(place).or_else(own_color);
+    draft::set_light_bar_color(color.map_or(place, LightBarColor::row));
 }
 
 fn level_label(at: usize) -> Option<&'static [u8]> {
@@ -867,6 +964,10 @@ fn neural_controls() -> bool {
     draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::adjustable()
 }
 
+fn hair_lock() -> Option<u32> {
+    matches!(gpu_caps::upscaler(upscaler()), Upscaler::Off | Upscaler::Title).then_some(H_DIS_HAIR)
+}
+
 fn neural_rendering_lock() -> Option<u32> {
     // A saved choice must still be switchable after a change of GPU or output.
     if draft::neural_rendering() {
@@ -906,6 +1007,14 @@ fn pacing_lock() -> Option<u32> {
     (!paced).then_some(H_DIS_FSR_NOT_PACED)
 }
 
+fn haptics_lock() -> Option<u32> {
+    draft::haptics_off().then_some(0)
+}
+
+fn speaker_lock() -> Option<u32> {
+    (!draft::controller_speaker()).then_some(0)
+}
+
 fn overlay_lock() -> Option<u32> {
     (!draft::perf_hud_shown()).then_some(H_DIS_PERF_HUD_OFF)
 }
@@ -923,7 +1032,7 @@ fn rt_part_shown(part: usize) -> bool {
     }
 }
 
-fn regeneration_offered() -> bool {
+pub(in crate::pengvin_menu) fn regeneration_offered() -> bool {
     static OFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFFERED.get_or_init(|| pengvin_gpu::external::rr::attached() || crate::settings::get().supports_ray_regeneration())
 }
@@ -935,9 +1044,13 @@ fn regeneration_lock() -> Option<u32> {
     reconstructs_rays().then_some(H_DIS_NEED_NO_RECONSTRUCTION)
 }
 
-/// Whether the picked upscaler and DLSS model run Ray Reconstruction.
+/// Whether the picked upscaler and model run Ray Reconstruction.
 pub(in crate::pengvin_menu) fn reconstructs_rays() -> bool {
-    gpu_caps::upscaler(upscaler()) == Upscaler::Dlss && config::dlss_reconstructs(draft::dlss_preset())
+    match gpu_caps::upscaler(upscaler()) {
+        Upscaler::Dlss => config::dlss_reconstructs(draft::dlss_preset()),
+        Upscaler::ApexNr => draft::apex_rr(),
+        _ => false,
+    }
 }
 
 fn regeneration_note() -> Option<String> {
@@ -950,12 +1063,37 @@ fn regenerated_lock() -> Option<u32> {
 }
 
 fn reflections_lock() -> Option<u32> {
-    (!rt_part_shown(0)).then_some(H_DIS_NEED_REFLECTIONS)
+    (!draft::traces_reflections()).then_some(H_DIS_NEED_REFLECTIONS)
+}
+
+/// Global illumination on Ultra has the title trace full-resolution reflections by itself.
+fn full_size_lock() -> Option<u32> {
+    (!draft::full_reflections() && !crate::settings::get().picks_ultra_lighting()).then_some(H_DIS_NEED_FULL_REFLECTIONS)
+}
+
+/// Whether something filters the reflections that can also change how they look.
+fn looks_offered() -> bool {
+    regeneration_offered() || reconstructs_rays()
 }
 
 /// Why a setting of how filtered reflections look changes nothing.
-fn filtered_reflections_lock() -> Option<u32> {
+fn looks_lock() -> Option<u32> {
+    if reconstructs_rays() {
+        return (draft::ray_tracing() == 1).then_some(H_DIS_NEED_RT).or_else(reflections_lock);
+    }
     regenerated_lock().or_else(reflections_lock)
+}
+
+/// Neither water row changes anything while the title's own filter, or Ray Reconstruction, writes the water.
+fn water_lock() -> Option<u32> {
+    if reconstructs_rays() {
+        return Some(H_DIS_RECONSTRUCTION);
+    }
+    let mode = draft::ray_tracing_mode();
+    let regenerates = mode != RayTracing::Minimal && regeneration_offered() && draft::ray_regeneration();
+    let lit = crate::settings::get().picks_ultra_lighting() && !mode.disables_gi(draft::ray_traced(1));
+    let full = draft::traces_reflections() && (draft::full_reflections() || lit);
+    (full && !regenerates).then_some(H_DIS_WATER_NEEDS_REGENERATION)
 }
 
 fn full_reflections_note() -> Option<String> {
@@ -964,7 +1102,7 @@ fn full_reflections_note() -> Option<String> {
 }
 
 fn paint_lock() -> Option<u32> {
-    filtered_reflections_lock().or((!draft::car_paint()).then_some(H_DIS_NEED_PAINT))
+    looks_lock().or((!draft::car_paint()).then_some(H_DIS_NEED_PAINT))
 }
 
 /// A part's row is switchable only in Custom, and says why not otherwise.
@@ -977,7 +1115,7 @@ fn rt_part_lock() -> Option<u32> {
 }
 
 fn glass_lock() -> Option<u32> {
-    filtered_reflections_lock().or((!draft::window_glass()).then_some(H_DIS_NEED_GLASS))
+    looks_lock().or((!draft::window_glass()).then_some(H_DIS_NEED_GLASS))
 }
 
 fn restart(current: impl std::fmt::Display) -> String {
@@ -1005,6 +1143,7 @@ fn upscaler_note() -> Option<String> {
             Provider::Fsr3 => Upscaler::Fsr3,
             Provider::Fsr4 => Upscaler::Fsr4,
             Provider::Xess => Upscaler::Xess,
+            Provider::ApexNr => Upscaler::ApexNr,
             Provider::Unknown => return None,
         };
         if !matches!(gpu_caps::upscaler(cur), Upscaler::Off | Upscaler::Title) {
@@ -1046,15 +1185,18 @@ fn rate_note() -> Option<String> {
     }
 }
 
+fn crowds_note() -> Option<String> {
+    draft::crowds_custom().then(|| "Custom, since People, Moving Traffic and Parked Cars differ. Moving it sets all three.".to_owned())
+}
+
 fn hud_note() -> Option<String> {
     let st = crate::pengvin_menu::boot_state()?;
-    if !st.use_vi_ultrawide {
-        return None;
-    }
-    if draft::hud_scale() == st.hud_scale {
-        return Some("Changes apply on the next launch.".to_owned());
-    }
-    Some(restart(format!("{:.0}%", st.hud_scale * 100.0)))
+    (draft::hud_scale() != st.hud_scale).then(|| restart(format!("{:.0}%", st.hud_scale * 100.0)))
+}
+
+fn ray_tracing_note() -> Option<String> {
+    let off = crate::settings::parts_off(RayTracing::at(draft::ray_tracing()), [0, 1, 2].map(draft::ray_traced));
+    (off != 0).then(|| crate::graphics_ui::EXPERIMENTAL.to_owned())
 }
 
 fn shadows_note() -> Option<String> {

@@ -6,12 +6,12 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::every::{GLOBAL_SLOTS, VIEW, VIEW_BYTES, descriptor, make, moved, put, read, turn};
+use super::every::{GLOBAL_SLOTS, Named, VIEW, VIEW_BYTES, moved, put, read, turn};
 use super::raw::{DEPTH, image};
 use super::buffer;
 use crate::d3d12x::{backend, sync};
 use crate::vk::compute::Storage;
-use crate::vk::dlssg::{OwnImage, barrier};
+use crate::vk::dlssg::barrier;
 use crate::vk::ffi::*;
 
 const SLOTS: usize = 8;
@@ -21,7 +21,7 @@ const FOG: [(u64, u32, VkFormat); 3] =
 
 struct Laid {
     size: [u32; 2],
-    images: [(Arc<OwnImage>, [u32; 8]); 3],
+    images: [Arc<Named>; 3],
 }
 
 static LAID: Mutex<Option<Laid>> = Mutex::new(None);
@@ -50,11 +50,7 @@ pub(crate) fn lay(
     }
     let mut held = LAID.lock().unwrap_or_else(|e| e.into_inner());
     if held.as_ref().is_none_or(|laid| laid.size != size) {
-        let one = |(_, dxgi, format)| {
-            let image = make(size, format)?;
-            let words = descriptor(&image, dxgi)?;
-            Ok::<_, String>((image, words))
-        };
+        let one = |(_, dxgi, format)| Named::new(size, format, dxgi);
         let [a, b, c] = FOG;
         *held = Some(Laid { size, images: [one(a)?, one(b)?, one(c)?] });
     }
@@ -63,20 +59,20 @@ pub(crate) fn lay(
     if still == 0 {
         return Err("no memory for its view".into());
     }
-    moved(&mut globals[VIEW as usize * 8..], still);
-    for (&(slot, ..), (_, words)) in FOG.iter().zip(&laid.images) {
-        own[slot as usize * 8..][..8].copy_from_slice(words);
+    moved(&mut globals[VIEW as usize * 8..], still)?;
+    for (&(slot, ..), image) in FOG.iter().zip(&laid.images) {
+        own[slot as usize * 8..][..8].copy_from_slice(image.read());
     }
     let tables = [put(room(globals.len() * 4), &globals)?, put(room(own.len() * 4), &own)?];
-    let fresh: Vec<_> = laid.images.iter().filter_map(|(image, _)| image.to_general()).collect();
+    let fresh: Vec<_> = laid.images.iter().filter_map(|image| image.to_general()).collect();
     barrier(ctx, cmd, &fresh);
     turn(cmd, view, bytes, still, 0)?;
-    let to = laid.images.each_ref().map(|(image, _)| image.view);
+    let to = laid.images.each_ref().map(|image| image.view);
     let views = [depth.depth_view.unwrap_or(depth.default_view), far.default_view, light.default_view, clear.default_view, to[0], to[1], to[2]];
     let groups = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
     // SAFETY: a recording command buffer, views of what the pass declares, and the title's constants.
     unsafe { run.dispatch(cmd, views, [], [view as u32, (view >> 32) as u32], groups) };
     barrier(ctx, cmd, &[]);
-    sync::hold(cmd, (laid.images.each_ref().map(|(image, _)| image.clone()), depth, far, light, clear));
+    sync::hold(cmd, (laid.images.clone(), depth, far, light, clear));
     Ok(tables)
 }

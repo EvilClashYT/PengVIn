@@ -81,7 +81,7 @@ pub(in crate::d3d12x) fn may_take_rows(pso: &PipelineState, targets: &Targets) -
     let native = target.nvk_ir && target.lane_ir;
     !targets.masked
         && !targets.mesh_statistics
-        && (native || matches!(target.gfx, HostGfx::Gfx11 | HostGfx::Gfx12))
+        && (native || matches!(target.gfx, HostGfx::Gfx10_3 | HostGfx::Gfx11 | HostGfx::Gfx12))
         && !target.mesh_via_compute
         && pso.row_reads().is_some_and(|reads| !native || reads.pixel.is_none())
 }

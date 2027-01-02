@@ -12,11 +12,15 @@ pub mod hud;
 pub mod light;
 pub mod menu_overlay;
 pub mod layers;
+mod nvml;
 pub mod object;
 pub mod pacing;
 pub mod residency;
 pub mod root_signature;
+pub mod screens;
 pub mod settings;
+pub mod texture_layers;
+pub mod texture_override;
 pub mod title_memory;
 pub mod topology;
 pub mod um;
@@ -40,6 +44,13 @@ fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool 
 /// it up. The boot estimate in the display report can be stale; this is the runtime truth.
 pub fn frame_generation_running() -> bool {
     vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
+}
+
+/// Whether frame generation is served, or only paused, as it is under the title's menu: it will want its images again.
+pub fn frame_generation_stands() -> bool {
+    use vk::framegen::FrameGen::{Paused, Served};
+    vk::dlssg::state().is_some_and(|(state, _)| matches!(state, Paused | Served))
+        || (vk::framegen::effect_ready() && matches!(vk::framegen::state().0, Paused | Served))
 }
 
 /// The frames any provider generated since the title started.

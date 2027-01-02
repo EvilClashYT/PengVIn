@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use pengvin_gui::locale::en;
 use pengvin_gui::{Callout, ControlsLayout, KeyCap};
-use rico::keyboard_events::{DEFAULT_KEY_BINDS, bindings};
+use rico::keyboard_events::{Binding, DEFAULT_KEY_BINDS, bindings};
 use serde_json::Value;
 
 use super::view::{model, s};
@@ -156,12 +156,11 @@ pub fn actions(text: &str, common: &[&str]) -> Vec<String> {
 
 /// The actions on `key` that rebinding it can change, in the file's order: the ones without a condition.
 pub fn on_key(text: &str, key: &str) -> Vec<String> {
-    bindings(text)
-        .unwrap_or_default()
-        .iter()
-        .filter(|b| b.qualifier.is_empty() && b.key.eq_ignore_ascii_case(key))
-        .map(|b| b.action.to_owned())
-        .collect()
+    editable(&bindings(text).unwrap_or_default(), key).map(str::to_owned).collect()
+}
+
+fn editable<'a>(rows: &'a [Binding<'a>], key: &'a str) -> impl Iterator<Item = &'a str> {
+    rows.iter().filter(move |b| b.qualifier.is_empty() && b.key.eq_ignore_ascii_case(key)).map(|b| b.action)
 }
 
 /// The keyboard's keys, each with what it is bound to. `names` are the key names the bindings file takes.
@@ -177,7 +176,7 @@ pub fn keycaps(text: &str, names: &str, actions: &[String], readable: impl Fn(&s
             let (w, h) = point(&device["size"], id).unwrap_or((40.0, 40.0));
             let name = names.split_whitespace().find(|name| key_id(name) == *id).unwrap_or_default();
             let bound: Vec<_> = rows.iter().filter(|b| !name.is_empty() && b.key.eq_ignore_ascii_case(name)).map(|b| readable(b.action)).collect();
-            let editable = if name.is_empty() { Vec::new() } else { on_key(text, name) };
+            let editable: Vec<_> = if name.is_empty() { Vec::new() } else { editable(&rows, name).collect() };
             let chosen = (0..SLOTS)
                 .map(|slot| editable.get(slot).and_then(|action| actions.iter().position(|a| a == action)).map_or(0, |at| at as i32 + 1))
                 .collect();

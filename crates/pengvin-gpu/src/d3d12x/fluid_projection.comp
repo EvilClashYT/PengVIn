@@ -3,6 +3,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef PENGVIN_ARC
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
@@ -16,6 +21,32 @@ layout(push_constant, std430) uniform Root { uint word[64]; } root;
 #define readStored(flags, view, coord, lod) read3F(view, (coord).xyz)
 #define writeVolume(flags, view, coord, lod, value) write3F(view, (coord).xyz, value)
 #define spacingOf(table) field1(fieldsOf(tableRow(table, 0u)), 168u)
+#elif defined(PENGVIN_ARC)
+#include "arc_access.glsl"
+#define View uvec3
+#define Table uint64_t
+#define volume(table, index) handleOf(descriptorAt((table) + uint64_t(index) * 16ul))
+
+vec4 readVolume(uint flags, View h, ivec4 coord, int lod) {
+    if (h.z != 0u) {
+        if (h.x == 1u) return uintBitsToFloat(imageLoad(storageU3[h.z], coord.xyz));
+        if (h.x == 2u) return intBitsToFloat(imageLoad(storageI3[h.z], coord.xyz));
+        return imageLoad(storageF3[h.z], coord.xyz);
+    }
+    if (h.x == 1u) return uintBitsToFloat(texelFetch(sampledU3[min(h.y, 16383u)], coord.xyz, 0));
+    if (h.x == 2u) return intBitsToFloat(texelFetch(sampledI3[min(h.y, 16383u)], coord.xyz, 0));
+    return texelFetch(sampledF3[min(h.y, 32767u)], coord.xyz, 0);
+}
+
+void writeVolume(uint flags, View h, ivec4 coord, int lod, vec4 value) {
+    if (h.z == 0u) return;
+    if (h.x == 1u) imageStore(storageU3[h.z], coord.xyz, floatBitsToUint(value));
+    else if (h.x == 2u) imageStore(storageI3[h.z], coord.xyz, floatBitsToInt(value));
+    else imageStore(storageF3[h.z], coord.xyz, value);
+}
+
+#define readStored readVolume
+#define spacingOf(table) wordAt(descriptorAt(table), 168u)
 #else
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
 

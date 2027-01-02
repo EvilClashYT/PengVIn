@@ -205,16 +205,21 @@ fn section(image: &[u8], name: &[u8]) -> Option<Section> {
 /// `.rdata`, and the vtable after the locator's address there.
 fn check_slot(image: &[u8], base: u64, rdata: Section, class: &[u8]) -> Option<usize> {
     let rdata_end = (rdata.rva + rdata.size).min(image.len());
-    let names = image.windows(class.len()).enumerate().filter(|(_, w)| *w == class).map(|(at, _)| at);
-    names.filter_map(|name| u32::try_from(name.checked_sub(0x10)?).ok()).find_map(|descriptor| {
-        let locator = (rdata.rva..=rdata_end.checked_sub(0x18)?).step_by(4).find(|&at| {
-            u32_at(image, at) == Some(1)
+    let finds = |within: std::ops::Range<usize>, needle: &[u8], step: usize| -> Vec<usize> {
+        let found = image.get(within.clone()).map(|part| memchr::memmem::find_iter(part, needle));
+        found.into_iter().flatten().filter(|at| at.is_multiple_of(step)).map(|at| within.start + at).collect()
+    };
+    let names = finds(0..image.len(), class, 1);
+    names.into_iter().filter_map(|name| u32::try_from(name.checked_sub(0x10)?).ok()).find_map(|descriptor| {
+        let last = rdata_end.checked_sub(0x18)?;
+        let locator = finds(rdata.rva + 0xc..rdata_end, &descriptor.to_le_bytes(), 4).into_iter().map(|at| at - 0xc).find(|&at| {
+            at <= last
+                && u32_at(image, at) == Some(1)
                 && u32_at(image, at + 4) == Some(0)
-                && u32_at(image, at + 0xc) == Some(descriptor)
                 && u32_at(image, at + 0x14) == u32::try_from(at).ok()
         })?;
         let pointer = base + locator as u64;
-        let meta = (rdata.rva..=rdata_end.checked_sub(8)?).step_by(8).find(|&at| u64_at(image, at) == Some(pointer))?;
+        let meta = finds(rdata.rva..rdata_end, &pointer.to_le_bytes(), 8).into_iter().next()?;
         let slot = meta + 8 + CHECK_SLOT * 8;
         (slot + 8 <= rdata_end).then_some(slot)
     })

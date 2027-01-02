@@ -25,7 +25,9 @@ impl Region {
                 sys::close(fd);
                 return Err(why);
             }
-            let region = Self::map(fd)?;
+            let region = Self::map(fd).inspect_err(|_| {
+                sys::close(fd);
+            })?;
             let control = region.base.cast::<Control>();
             (*control).magic = MAGIC;
             (*control).block = BLOCK as u64;
@@ -122,6 +124,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         unsafe {
             sys::munmap(self.base.cast::<c_void>(), REGION);
+            sys::close(self.fd);
         }
     }
 }

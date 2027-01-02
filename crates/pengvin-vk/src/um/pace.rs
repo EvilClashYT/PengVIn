@@ -6,6 +6,11 @@ const REST_URGENT: u32 = 2;
 const REST_PER_HOLD: u32 = 16;
 const REST_AT_MOST: Duration = Duration::from_secs(5);
 const JAMMED: u32 = 50;
+/// Rests between two steps on a busy card that cannot queue them: each holds all work back, however few pages it moves.
+const REST_HOT_STOP: u32 = 2;
+const REST_FULL_STOP: u32 = 20;
+const REST_SMALL_STOP: u32 = 50;
+const FULL_STOP: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(super) struct Card {
@@ -23,6 +28,7 @@ pub(super) struct Pace {
     full_at: u32,
     jammed_at: Option<u32>,
     held_until: Option<Instant>,
+    stopped_at: Option<u32>,
 }
 
 fn rested(times: u32, since: u32, tick: u32, most: u32) -> bool {
@@ -54,6 +60,22 @@ impl Pace {
         if !card.idle {
             self.jammed_at = Some(tick);
         }
+    }
+
+    /// Whether a busy card may be stopped again to move `pages`; `hot` when the card reads them now.
+    pub(super) fn may_stop(&self, tick: u32, pages: usize, hot: bool) -> bool {
+        let rest = if hot {
+            REST_HOT_STOP
+        } else if pages >= FULL_STOP {
+            REST_FULL_STOP
+        } else {
+            REST_SMALL_STOP
+        };
+        self.stopped_at.is_none_or(|at| tick.wrapping_sub(at) >= rest)
+    }
+
+    pub(super) fn stopped(&mut self, tick: u32) {
+        self.stopped_at = Some(tick);
     }
 
     pub(super) fn holds(&self, tick: u32, now: Instant) -> bool {

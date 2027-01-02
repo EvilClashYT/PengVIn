@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pengvin_game::hooks::FrameTrace;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+const SIMULATION_START: u8 = 1;
 
 /// In place of `gfxFrameTrace_Mark(frame, phase, value)`: the pacing policy's turn, then the title's own.
 extern "win64" fn mark(frame: u64, phase: u8, value: u64) {
+    if phase == SIMULATION_START {
+        pengvin_gpu::pacing::hurry(pengvin_game::loading::hurries());
+    }
     if pengvin_gpu::pacing::frame_trace_mark(frame, phase) {
         pengvin_hle::request_input_poll();
     }

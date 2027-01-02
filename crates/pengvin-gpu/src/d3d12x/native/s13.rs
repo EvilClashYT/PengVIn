@@ -8,7 +8,7 @@ const DEFORMABLE_RIGID_SKINNING: [u8; 32] = [
 ];
 
 fn supported(t: &Target) -> bool {
-    t.on_nvk() || t.native_lanes() && t.turns && t.declares_f32_flush()
+    t.on_nvk() || t.arc || t.native_lanes() && t.turns && t.declares_f32_flush()
 }
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {

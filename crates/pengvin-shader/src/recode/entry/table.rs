@@ -44,9 +44,7 @@ fn narrow(x: u16, ends: u16, row: u16, base: u16) -> Vec<Inst> {
 
 pub(super) fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     let options = program.options;
-    if program.card == Card::Rdna2 {
-        return Err(Refused::Stage("a table of meshes on this card"));
-    }
+    let rdna2 = program.card == Card::Rdna2;
     let word = |w: usize| FIRST_USER + w as u16;
     let live = program.starts_live();
     if (word(WORDS.end)..FIRST_USER + 32).any(|r| live.has(r)) {
@@ -55,14 +53,25 @@ pub(super) fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     let given: Vec<u16> = WORDS.map(word).collect();
     program.user_words(FIRST_USER, &given);
     given.iter().for_each(|&r| program.early.put(r));
-    let wave = program.early(1)?;
-    let group = program.early(4)?;
-    program.input(Source::WaveId, 0, s(wave, 1));
-    let sources = [Source::GroupX, Source::GroupY, Source::GroupZ, Source::GroupsX, Source::GroupsY];
-    let [x, y, z, nx, ny] = [group, group + 1, group + 2, group + 3, program.early(1)?];
-    for (source, r) in sources.into_iter().zip([x, y, z, nx, ny]) {
-        program.input(source, 0, s(r, 1));
-    }
+    let (mut start, x, wave) = if rdna2 {
+        rdna2_group_index(program, false)?
+    } else {
+        let wave = program.early(1)?;
+        let group = program.early(4)?;
+        program.input(Source::WaveId, 0, s(wave, 1));
+        let sources = [Source::GroupX, Source::GroupY, Source::GroupZ, Source::GroupsX, Source::GroupsY];
+        let [x, y, z, nx, ny] = [group, group + 1, group + 2, group + 3, program.early(1)?];
+        for (source, r) in sources.into_iter().zip([x, y, z, nx, ny]) {
+            program.input(source, 0, s(r, 1));
+        }
+        let start = vec![
+            times(z, z, s(ny, 1)),
+            two(ADD, y, s(y, 1), s(z, 1)),
+            times(y, y, s(nx, 1)),
+            two(ADD, x, s(x, 1), s(y, 1)),
+        ];
+        (start, x, wave)
+    };
     let [rows, tops] = [program.early(2)?, program.early(2)?];
     for (to, from) in [(rows, ROWS_ADDRESS), (tops, ENDS_ADDRESS)] {
         for q in 0..2 {
@@ -71,18 +80,14 @@ pub(super) fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     }
     let ends = word(WORDS.start);
     let [base, row, short] = [program.early(1)?, program.early(1)?, program.early(1)?];
-    let start = vec![
+    start.extend([
         two(AND, short, s(tops, 1), k(SHORT)),
         two(XOR, tops, s(tops, 1), s(short, 1)),
         two(LSHL, base, k(TOPS), s(short, 1)),
-        times(z, z, s(ny, 1)),
-        two(ADD, y, s(y, 1), s(z, 1)),
-        times(y, y, s(nx, 1)),
-        two(ADD, x, s(x, 1), s(y, 1)),
         load(ends, tops, s(base, 1)),
         compare("s_cmp_lt_u32", s(x, 1), s(ends + WIDE - 1, 1)),
         jump("s_cbranch_scc1", &[SCC_BIT], 4),
-    ];
+    ]);
     let past = vec![compare("s_cmp_eq_u32", s(wave, 1), k(0)), jump("s_cbranch_scc0", &[SCC_BIT], 3)];
     let nothing = vec![mov(s(M0, 1), k(0)), allocate()];
     let mut first = vec![mov(s(base, 1), k(0)), mov(s(row, 1), k(0))];
@@ -102,9 +107,11 @@ pub(super) fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
         load(word(WORDS.start), rows, s(row, 1)),
         two(SUB, x, s(x, 1), s(base, 1)),
         times(x, x, k(options.ngg_es_verts)),
-        two(LSHL, MESH_INFO, s(wave, 1), k(24)),
-        mov(v(GROUP_VERTEX, 1), s(x, 1)),
     ]);
+    if !rdna2 {
+        last.push(two(LSHL, MESH_INFO, s(wave, 1), k(24)));
+    }
+    last.push(mov(v(GROUP_VERTEX, 1), s(x, 1)));
     let blocks = vec![
         block(start, vec![1, 4]),
         block(past, vec![2, 3]),

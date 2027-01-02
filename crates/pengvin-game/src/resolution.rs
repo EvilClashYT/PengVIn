@@ -107,6 +107,11 @@ pub fn automatic_output_for((width, height): (u32, u32)) -> Option<(u32, u32)> {
     MODES.iter().rev().copied().find(|&(w, h)| w <= width && h <= height).filter(|&size| size != FOUR_K)
 }
 
+/// Whether an output is one of the title's own modes, in their 16:9 shape.
+pub fn title_mode(size: (u32, u32), aspect_override: Option<f32>) -> bool {
+    MODES.contains(&size) && aspect_override.is_none_or(|a| (a - 16.0 / 9.0).abs() < 0.02)
+}
+
 pub fn unlisted(size: (u32, u32)) -> bool {
     !MODES.contains(&size) && !wide(size)
 }
@@ -137,6 +142,18 @@ pub fn common_sizes(aspect: f32) -> &'static [(u32, u32)] {
         .iter()
         .min_by(|a, b| (a.0 - aspect).abs().total_cmp(&(b.0 - aspect).abs()))
         .map_or(&[], |&(_, sizes)| sizes)
+}
+
+/// The ratios a player can type: `wide` takes any of them, while a taller output has to be one of the listed sizes.
+pub const OWN_ASPECTS: std::ops::RangeInclusive<f64> = 1.8..=32.0 / 9.0;
+
+/// Sizes of exactly this shape at the heights of common monitors, largest first.
+pub fn own_sizes(aspect: f32) -> Vec<(u32, u32)> {
+    [2160, 1600, 1440, 1200, 1080, 900, 800, 720]
+        .into_iter()
+        .map(|height| ((height as f32 * aspect / 2.0).round() as u32 * 2, height))
+        .filter(|&size| wide(size))
+        .collect()
 }
 
 pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), or ultrawide size (720 to 2160 high, at most 7680 wide)";
@@ -277,7 +294,8 @@ impl Scaling {
                 (width as f32 / output.0 as f32).log2() - 1.0
             }
             // NVIDIA's DLSS programming guide, section 3.5: log2(render / display) - 1.
-            Upscaler::Dlss => preset.scale().log2() - 1.0,
+            // ANR SDK (`anr.h`): mip_lod_bias = log2(render / output) - 1.
+            Upscaler::Dlss | Upscaler::ApexNr => preset.scale().log2() - 1.0,
             Upscaler::Xess => preset.scale().log2(),
             Upscaler::Title | Upscaler::Off => 0.0,
         }
@@ -461,6 +479,29 @@ pub(crate) fn commit<'a>(base: usize, name: &str, changes: impl IntoIterator<Ite
     true
 }
 
+/// Runs a reset of the title's graphics only while the title's main thread waits for it.
+///
+/// The render thread asks for a wanted reset twice a frame (`+0x23cf537`, `+0x23cf562`). Wanted at the first, the main
+/// thread is held until the reset is over. Wanted only at the second, it already builds the next frame, which then
+/// keeps pointers to what the reset frees (`+0x5387616`). Such a reset now waits for the next frame's first question.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
+pub unsafe fn apply_reset_order(base: usize, size: usize) {
+    const SECOND: Site = Site {
+        at: 0x23cf562,
+        what: "the render thread's second question for a reset",
+        bytes: &[0xff, 0x90, 0xa0, 0x00, 0x00, 0x00, 0x84, 0xc0, 0x74, 0x14],
+    };
+    // `and al, bl` for `test al, al`: bl holds the first answer
+    let code = [&SECOND.bytes[..6], &[0x20, 0xd8]].concat();
+    // SAFETY: the caller's promise.
+    let done = unsafe { write(base, size, &SECOND, &code) };
+    if done != Patched::Done {
+        tracing::warn!(site = format_args!("{:#x}", SECOND.at), what = SECOND.what, ?done, "graphics reset: left as the title has it");
+    }
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u32, u32)>) -> bool {
@@ -514,16 +555,59 @@ pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fsr4Preset {
-    #[serde(rename = "native")]
     NativeAA,
     UltraQuality,
     Quality,
     Balanced,
     Performance,
     UltraPerformance,
+    /// A percentage of the output's width and height, written as a number. Only `from_percent` makes one.
+    Custom(u8),
+}
+
+impl serde::Serialize for Fsr4Preset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Custom(percent) => serializer.serialize_u8(*percent),
+            named => serializer.serialize_str(named.name()),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Fsr4Preset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Fsr4Preset;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("native, ultra_quality, quality, balanced, performance, ultra_performance or a percentage from 33 to 100")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Fsr4Preset, E> {
+                Fsr4Preset::ALL.into_iter().find(|preset| preset.name() == text)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(text), &self))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, percent: i64) -> Result<Fsr4Preset, E> {
+                Fsr4Preset::from_percent(percent).ok_or_else(|| E::invalid_value(serde::de::Unexpected::Signed(percent), &self))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, percent: u64) -> Result<Fsr4Preset, E> {
+                self.visit_i64(i64::try_from(percent).unwrap_or(i64::MAX))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn percent_text(percent: u8) -> &'static str {
+    static TEXTS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| (0..=100).map(|percent| format!("{percent}%")).collect());
+    &TEXTS[usize::from(percent.min(100))]
 }
 
 impl Fsr4Preset {
@@ -536,6 +620,25 @@ impl Fsr4Preset {
         Self::UltraPerformance,
     ];
 
+    /// None outside 33 to 100. A percentage that a named quality has gives that one.
+    pub fn from_percent(percent: i64) -> Option<Self> {
+        let percent = u8::try_from(percent).ok().filter(|percent| (33..=100).contains(percent))?;
+        Some(Self::ALL.into_iter().find(|preset| preset.percent() == percent).unwrap_or(Self::Custom(percent)))
+    }
+
+    pub fn percent(self) -> u8 {
+        (self.scale() * 100.0).round() as u8
+    }
+
+    /// The named quality at this scale or the next lower one.
+    pub fn named(self) -> Self {
+        Self::ALL.into_iter().find(|preset| preset.scale() <= self.scale()).unwrap_or(Self::UltraPerformance)
+    }
+
+    pub fn runs_on(self, upscaler: Upscaler) -> bool {
+        Self::available(upscaler).contains(&self) || upscaler != Upscaler::Title && matches!(self, Self::Custom(_))
+    }
+
     pub fn label(self, upscaler: Upscaler) -> &'static str {
         match self {
             Self::NativeAA => en("Native AA (100%)"),
@@ -545,6 +648,7 @@ impl Fsr4Preset {
             Self::Performance => en("Performance (50%)"),
             Self::UltraPerformance if upscaler == Upscaler::Title => en("Performance (50%)"),
             Self::UltraPerformance => en("Ultra Performance (33%)"),
+            Self::Custom(percent) => percent_text(percent),
         }
     }
 
@@ -571,6 +675,7 @@ impl Fsr4Preset {
             Self::Balanced => "Balanced",
             Self::Performance => "Performance",
             Self::UltraPerformance => "Ultra Perf.",
+            Self::Custom(percent) => percent_text(percent),
         }
     }
 
@@ -582,17 +687,17 @@ impl Fsr4Preset {
             Self::Balanced => "balanced",
             Self::Performance => "performance",
             Self::UltraPerformance => "ultra_performance",
+            Self::Custom(percent) => percent_text(percent),
         }
     }
 
     fn mode(self) -> u8 {
         match self {
             Self::NativeAA => 0,
-            Self::UltraQuality => 1,
-            Self::Quality => 1,
-            Self::Balanced => 2,
-            Self::Performance => 3,
-            Self::UltraPerformance => 4,
+            Self::UltraQuality | Self::Quality | Self::Custom(67..) => 1,
+            Self::Balanced | Self::Custom(59..) => 2,
+            Self::Performance | Self::Custom(50..) => 3,
+            Self::UltraPerformance | Self::Custom(_) => 4,
         }
     }
 
@@ -604,6 +709,7 @@ impl Fsr4Preset {
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
             Self::UltraPerformance => 1.0 / 3.0,
+            Self::Custom(percent) => f32::from(percent) / 100.0,
         }
     }
 }
@@ -675,6 +781,8 @@ pub enum Upscaler {
     Fsr3,
     Dlss,
     Xess,
+    /// Apex Neural Rendering Super Resolution on Vulkan.
+    ApexNr,
     /// No upscaler: the title renders at the output size.
     Off,
 }
@@ -685,18 +793,19 @@ pengvin_core::choices!(rows Upscaler {
     Upscaler::Fsr3 => "AMD FSR 3.1",
     Upscaler::Dlss => "DLSS",
     Upscaler::Xess => "Intel XeSS",
+    Upscaler::ApexNr => "Apex NR",
     Upscaler::Off => "Off (Native)",
 });
 
 impl Upscaler {
     pub fn menu_scale(self, quality: Fsr4Preset) -> f32 {
-        if self == Self::Title { quality.scale().max(0.5) } else { 1.0 }
+        if self == Self::Title { quality.named().scale().max(0.5) } else { 1.0 }
     }
 
-    /// FidelityFX supplies the render inputs for FSR, DLSS and XeSS.
+    /// FidelityFX supplies the render inputs for FSR, DLSS, XeSS and Apex NR.
     pub fn fidelityfx(self, quality: Fsr4Preset) -> Fsr4 {
         match self {
-            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess => Fsr4::with(quality),
+            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess | Self::ApexNr => Fsr4::with(quality),
             Self::Title | Self::Off => Fsr4::OFF,
         }
     }
@@ -740,8 +849,26 @@ pub(crate) const FSR_MASKS: [Site; 3] = [
     Site { at: 0x28f003c, what: "FidelityFX passes its masks", bytes: &[0x80, 0xbf, 0x98, 0x00, 0x00, 0x00, 0x01] },
 ];
 
+/// `(size + 15) / 16` groups each way for the pass that fills the masks, `FSRCreateMasks`. Its groups of 16 pixels lie only
+/// 14 apart, so the last eighth on the right and at the bottom kept whatever the memory held.
+pub(crate) const FSR_MASK_GROUPS: Site = Site {
+    at: 0x28efd4f,
+    what: "the size of FidelityFX's masks",
+    bytes: &[
+        0x8d, 0x42, 0x0f, 0x83, 0xc2, 0x1e, 0x41, 0x8d, 0x48, 0x0f, 0x85, 0xc0, 0x0f, 0x49, 0xd0, 0x41, 0x83, 0xc0,
+        0x1e, 0xc1, 0xfa, 0x04, 0x85, 0xc9, 0x44, 0x0f, 0x49, 0xc1, 0x4c, 0x89, 0xf9, 0x41, 0xc1, 0xf8, 0x04,
+    ],
+};
+
 pub(crate) fn fsr4_mask_code() -> Vec<(&'static Site, Vec<u8>)> {
-    FSR_MASKS.iter().map(|site| (site, [&site.bytes[..6], &[0x00]].concat())).collect()
+    let mut groups = vec![
+        0x8d, 0x54, 0x92, 0x3f, 0xc1, 0xfa, 0x06, // edx = (edx * 5 + 63) >> 6, at least (edx - 1) / 14
+        0x47, 0x8d, 0x44, 0x80, 0x3f, 0x41, 0xc1, 0xf8, 0x06, // r8d the same
+        0x4c, 0x89, 0xf9, // mov rcx, r15, as before
+    ];
+    groups.resize(FSR_MASK_GROUPS.bytes.len(), 0x90);
+    let on = FSR_MASKS.iter().map(|site| (site, [&site.bytes[..6], &[0x00]].concat()));
+    on.chain([(&FSR_MASK_GROUPS, groups)]).collect()
 }
 
 /// The constructor's store at +0x144 sets +0x146 (auto exposure) to 1; writing 0 there makes FidelityFX take the title's own exposure texture (flags 0x09 instead of 0x29).
@@ -981,6 +1108,11 @@ impl AppliedOutput {
 
     pub fn ultrawide(&self) -> bool {
         matches!(self.resize, Resize::Wide(_))
+    }
+
+    /// Whether the output's patches sized the title's render heaps, which `pool_sizes::BootSizing` does otherwise.
+    pub fn sized_heaps(&self) -> bool {
+        matches!(self.resize, Resize::Wide(boot) if boot.heaps)
     }
 
     pub fn fits(&self, w: u32, h: u32, hud: f64) -> bool {

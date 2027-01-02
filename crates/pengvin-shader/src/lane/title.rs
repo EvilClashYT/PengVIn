@@ -162,6 +162,7 @@ pub(super) fn hold(f: &mut Func, opts: &ShaderOptions) -> usize {
     let past = match opts.target.addresses {
         Addresses::Direct if opts.target.nvk_ir => Past::Window { least: opts.target.nvidia_sm >= 120 },
         Addresses::Rebased => Past::Nothing,
+        Addresses::Identity if opts.target.picks_lanes() => Past::Nothing,
         _ => return 0,
     };
     let base = opts.user_sgpr_base;

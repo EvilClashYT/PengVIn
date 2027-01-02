@@ -5,7 +5,7 @@ box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
 box_packages=(base-devel git python python-numpy rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
-  libxcb libx11 libxshmfence libxrandr wayland libpipewire pipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
+  libxcb libx11 libxshmfence libxrandr wayland libpipewire pipewire libxcursor libxi libxkbcommon-x11 fontconfig
   alsa-lib libpulse mesa)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
@@ -223,6 +223,11 @@ sync_mirror() {
 
 sync_release() {
   if [[ -n $host ]]; then sync_mirror; return; fi
+  if [[ $radicle == true ]]; then
+    progress sync
+    radicle_revision "$branch" --refresh >/dev/null || exit 20
+    return
+  fi
   local -a dist_args=()
   [[ -z $report ]] || dist_args+=(--progress)
   [[ $installer != true ]] || dist_args+=(--installer)
@@ -230,7 +235,15 @@ sync_release() {
   "$dist_bin" dist sync "${dist_args[@]}" || exit 20
 }
 
+radicle_revision() {
+  local channel=$1
+  shift
+  [[ $channel != unstable ]] || set -- "$@" --unstable
+  "$dist_bin" dist radicle "$@"
+}
+
 revision() {
+  if [[ $radicle == true ]]; then radicle_revision "$1"; return; fi
   if [[ -n $host ]]; then
     git -C "$store" rev-parse --verify -q "refs/heads/$1^{commit}" || return 20
     return 0
@@ -496,8 +509,8 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store previous
-  local clean=false host= fetch=git refs=refs/pengvin installer=false dist_bin= checkout_dir=
+  local branch=main option tip restore= prepare=false history=false sources=false refresh=false synced=false opened=false store previous
+  local clean=false radicle=false host= fetch=git refs=refs/pengvin installer=false dist_bin= checkout_dir=
   local args=("$@") boxed=false
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -505,9 +518,11 @@ main() {
   for option; do
     case $option in
       --unstable) branch=unstable ;;
+      --radicle) radicle=true ;;
       --progress) report=--progress ;;
       --installer) installer=true ;;
       --clean-builds) [[ $mode != --check ]] || stop "Cleaning builds requires an update."; clean=true ;;
+      --prepare) [[ $mode == --check ]] || stop "Invalid update option."; prepare=true ;;
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
@@ -525,6 +540,9 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
+  if [[ $radicle == true ]]; then
+    [[ -z $host && $installer == false && $mode != install ]] || stop "Radicle is only available for launcher updates."
+  fi
   if [[ $installer == true ]]; then
     [[ $mode == --update && -z $host && -z $restore && $branch == main ]] || stop "The installer only supports Stable."
   fi
@@ -546,7 +564,7 @@ main() {
     store=$data/mirrors/$(printf %s "$host" | git hash-object --stdin) refs=refs/pengvin-host
   else
     resolve_dist_bin
-    store=$data/mirrors/dist
+    if [[ $radicle == true ]]; then store=$data/mirrors/radicle; else store=$data/mirrors/dist; fi
   fi
   if [[ $mode != --check ]]; then
     mkdir -p "$data/staging"
@@ -557,6 +575,13 @@ main() {
     fi
   fi
   [[ $mode != install ]] || step "Checking for updates"
+  if [[ $refresh == true && $radicle == false && -z $host && $sources == false && $prepare == false ]]; then
+    local -a check_args=()
+    [[ $branch != unstable ]] || check_args+=(--unstable)
+    [[ $history == false ]] || check_args+=(--history)
+    "$dist_bin" dist check "${check_args[@]}" || exit 20
+    return
+  fi
   if [[ $refresh == true || $mode == --update && -z $restore ]] ||
     { [[ $mode == install ]] && { [[ ! -d $store ]] || ! revision "$branch" >/dev/null 2>&1; }; }; then
     sync_release

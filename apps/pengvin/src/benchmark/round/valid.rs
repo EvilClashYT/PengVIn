@@ -1,3 +1,5 @@
+use pengvin_runtime::route::scene::AWAY_M;
+
 use super::report::things;
 use super::{Cell, End, Launch};
 
@@ -21,8 +23,13 @@ impl Judged {
     }
 }
 
+pub(super) fn away(metres: Option<f32>) -> Option<String> {
+    metres.filter(|metres| *metres > AWAY_M).map(|metres| format!("the player was {metres:.0} m away from the stop"))
+}
+
 pub(super) fn window(cell: &Cell) -> Judged {
     let mut judged = Judged::default();
+    judged.spoiled.extend(away(cell.away_m));
     if let Some(halves) = cell.walked_m {
         match cell.still_ms {
             None => judged.spoiled.push("the walk was interrupted".to_owned()),
@@ -52,6 +59,9 @@ pub(super) fn window(cell: &Cell) -> Judged {
         Some(count) => judged.spoiled.push(format!("{count} shaders compiled meanwhile")),
         None if cell.builds + cell.urgent == 0 => {}
         None => judged.unsure.push("shaders may have been compiled meanwhile".to_owned()),
+    }
+    if cell.joined > 0 {
+        judged.spoiled.push(format!("ray hit joins finished meanwhile: {}", cell.joined));
     }
     if cell.compiling {
         judged.spoiled.push("shaders were still being compiled".to_owned());

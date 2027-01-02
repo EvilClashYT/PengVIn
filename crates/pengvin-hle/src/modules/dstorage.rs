@@ -40,14 +40,18 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// `E_FAIL`: a worker panicked while reading, decoding or landing a request.
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
+mod ahead;
 mod archives;
 mod blocks;
 mod disk;
 mod landings;
+mod paint;
 mod store;
 mod title_reads;
 
-pub use archives::ARCHIVES;
+pub(crate) use ahead::save_chosen;
+pub use ahead::start as read_ahead;
+pub use archives::{ARCHIVES, explain_exhausted_chunks, explain_read_past_end};
 pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
 pub use title_reads::read_failed;
@@ -98,9 +102,16 @@ extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
 }
 
 extern "win64" fn release<T>(this: *mut Instance<T>) -> u32 {
+    release_with(this, |_| {})
+}
+
+/// `last` sees the state before the last reference frees it.
+fn release_with<T>(this: *mut Instance<T>, last: impl FnOnce(&T)) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
+        // SAFETY: as above; no reference is left to write through.
+        last(&unsafe { &*this }.state);
         // SAFETY: the last reference; created by `Instance::create`.
         drop(unsafe { Box::from_raw(this) });
     }
@@ -166,6 +177,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             claims,
             fault_told: AtomicBool::new(false),
             shown,
+            seated: ahead::Seated::default(),
         },
     );
     OPENED_FILES
@@ -313,6 +325,7 @@ struct File {
     fault_told: AtomicBool,
     /// True when this file came from a mod's `file_overlay` layer rather than the title's own disk.
     shown: bool,
+    seated: ahead::Seated,
 }
 
 impl File {
@@ -352,6 +365,16 @@ impl File {
         if !self.fault_told.swap(true, Ordering::Relaxed) {
             report(self.name(), fault);
         }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let object = std::ptr::from_ref(self).addr() - std::mem::offset_of!(Instance<File>, state);
+        OPENED_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(opened, _)| *opened != object);
     }
 }
 
@@ -546,12 +569,16 @@ impl Patience {
     }
 }
 
+fn loading() -> bool {
+    pengvin_game::mips::travelling() || pengvin_game::loading::hurries()
+}
+
 fn drawing() -> bool {
-    pengvin_gpu::pacing::drawing() && !pengvin_game::mips::travelling()
+    pengvin_gpu::pacing::drawing() && !loading()
 }
 
 fn simulating() -> Option<u64> {
-    pengvin_gpu::pacing::simulation_frame().filter(|_| !pengvin_game::mips::travelling())
+    pengvin_gpu::pacing::simulation_frame().filter(|_| !loading())
 }
 
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -733,8 +760,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        let workers = pengvin_linux::cpu::threads().min(WORKERS);
         let started = (0..workers)
             .filter(|&i| {
                 pengvin_linux::thread::spawn(
@@ -809,9 +835,7 @@ fn trim_after(available: usize) -> Duration {
 
 fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
-    if index > 0 {
-        pengvin_linux::thread::lower_current(WORKER_NICE);
-    }
+    let mut is_behind = index == 0;
     let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
@@ -844,6 +868,10 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         };
         drop(lanes);
         idle = None;
+        if !is_behind && !loading() {
+            pengvin_linux::thread::lower_current(WORKER_NICE);
+            is_behind = true;
+        }
         let asked = pengvin_probe::now();
         let reading = pengvin_probe::span!("streaming: a request");
         if let Some(ahead) = job.ahead.take() {
@@ -1363,22 +1391,15 @@ impl FileRef {
 
 impl Drop for FileRef {
     fn drop(&mut self) {
-        if release(self.file) != 0 {
-            return;
-        }
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            let files = OPENED_FILES.lock().unwrap_or_else(|e| e.into_inner());
-            let path = files
-                .iter()
-                .rev()
-                .find(|f| f.0 == self.file as usize)
-                .map_or("?", |f| f.1.as_str());
-            tracing::warn!(
-                path,
-                destination = format_args!("{:#x}", self.destination),
-                "dstorage: the title released a file with a read of it outstanding; the console's last release waits for it, ours does not (first time only)"
-            );
+        release_with(self.file, |file| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    path = file.raw_path.as_str(),
+                    destination = format_args!("{:#x}", self.destination),
+                    "dstorage: the title released a file with a read of it outstanding; the console's last release waits for it, ours does not (first time only)"
+                );
+            });
         });
     }
 }
@@ -1791,6 +1812,7 @@ fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> 
                 with_payload(request, bc, skip, attempt, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
+            paint::correct(request, out);
             if let Some(key) = ram_key {
                 blocks::put_decoded(key, out);
             }
@@ -1801,6 +1823,7 @@ fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> 
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
             into_target(request, target, size, zlib, |out| {
                 let n = decode(source, out)?;
+                paint::correct(request, out);
                 if let Some(key) = ram_key
                     && n == size
                 {
@@ -1852,6 +1875,9 @@ fn with_payload<T>(
         };
         // The console's order: zlib first, then BCPack.
         let packed_len = if bc != 0 && options & ZLIB != 0 && !skip {
+            if request.intermediate_size == 0 {
+                return Err(fail(E_INVALIDARG, "zlib + BCPack request has zero intermediate size"));
+            }
             request.intermediate_size as usize
         } else {
             0
@@ -2209,6 +2235,7 @@ fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'
         return Ok(out.len());
     }
     let files = &file.files;
+    let noted = ahead::Reading::starts(&file.seated, &files.first, request.offset);
     let _reading = pengvin_probe::tally!("streaming: a file is read");
     let mut done = 0;
     loop {
@@ -2232,7 +2259,11 @@ fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'
             }
         }
     }
-    if done >= PAGE && !blocks::room_for_file_cache() {
+    let is_held = noted.as_ref().is_some_and(ahead::Reading::is_held);
+    if let Some(noted) = noted {
+        noted.ends(done);
+    }
+    if done >= PAGE && !is_held && !blocks::room_for_file_cache() {
         files.drop_cached(request.offset, done);
     }
     for ov in &overrides {

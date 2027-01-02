@@ -9,6 +9,7 @@ use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 
 use super::tool;
 use crate::run::Reporter;
+use crate::run::driver::FrameGenerationKernels;
 use crate::run::failure::{At, Failure};
 use crate::settings::Settings;
 
@@ -105,6 +106,7 @@ const PROGRAMS: &str =
 const PROGRAMS_SHA: &str = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222";
 const NOTICES: &str = "https://raw.githubusercontent.com/dashdogy/MFG-Unlocker/v1.7.3";
 const UNZIP: [tool::Need; 1] = [tool::tool("unzip", "unzip", "unzip", "unzip")];
+const TAR: [tool::Need; 1] = [tool::tool("tar", "tar", "tar", "tar")];
 const XEFG: [Piece; 6] = [
     INTEL[0],
     INTEL[1],
@@ -178,6 +180,7 @@ pub fn verified(path: &Path, digest: &str) -> bool {
         return false;
     };
     let matches = hash == digest;
+    hashes.retain(|path, _| path.exists());
     hashes.insert(path.to_owned(), (id, hash));
     matches
 }
@@ -431,41 +434,83 @@ impl Sdk {
 pub fn apex_installed(settings: &Settings) -> bool {
     use pengvin_gpu::vk::dlssg::apex;
     let dir = settings.paths.apex_nr();
-    apex::has_models(&dir) && verified(&dir.join(apex::DLL), apex::SHA)
+    apex::has_models(&dir) && verified(&dir.join(apex::LIBRARY), apex::SHA)
 }
 
-const ADDON: &str =
-    "https://github.com/apex-compute/ANR/releases/download/FG-V.B20/anr-fg-V.B20-addon.zip";
-const ADDON_SHA: &str = "750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae";
+/// The compiler for Apex NR's NVIDIA kernels, on the cards that run them through NVK.
+fn apex_compiler(settings: &Settings) -> Option<PathBuf> {
+    use pengvin_gpu::vk::dlssg::apex::cuda;
+    let runs = matches!(super::dlssg_kernels(settings), FrameGenerationKernels::Compiled(card) if cuda::runs_on(card));
+    runs.then(|| settings.paths.apex_package().join(cuda::COMPILER))
+}
 
-pub fn apex_download() -> Download {
-    Download {
-        name: ADDON.rsplit('/').next().unwrap_or(ADDON).to_owned(),
-        url: ADDON.to_owned(),
-        sha256: ADDON_SHA,
-    }
+pub fn apex_lacks_compiler(settings: &Settings) -> bool {
+    apex_compiler(settings).is_some_and(|compiler| !compiler.is_file())
+}
+
+const SDK_ARCHIVE: &str =
+    "https://github.com/apex-compute/ANR/releases/download/v0.2.1/anr-sdk-linux-x64-0.2.1.tar.gz";
+const SDK_SHA: &str = "172c19e4ca50c02a588783c381ad7aacb7828696e019aa63e429d75bcfc4dc89";
+
+pub fn apex_downloads(settings: &Settings) -> Vec<Download> {
+    let library = Download {
+        name: SDK_ARCHIVE
+            .rsplit('/')
+            .next()
+            .unwrap_or(SDK_ARCHIVE)
+            .to_owned(),
+        url: SDK_ARCHIVE.to_owned(),
+        sha256: SDK_SHA,
+    };
+    std::iter::once(library).chain(apex_compiler(settings).map(|_| super::kernels::download())).collect()
 }
 
 pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
-    use pengvin_gpu::vk::dlssg::apex;
-    if apex_installed(settings) {
-        return Ok(());
+    if !apex_installed(settings) {
+        install_apex(settings, reporter)?;
     }
+    if let Some(compiler) = apex_compiler(settings).filter(|compiler| !compiler.is_file())
+        && let Err(failure) = super::kernels::keep_compiler(&compiler, reporter)
+    {
+        if crate::run::child::stopped() {
+            return Err(failure);
+        }
+        tracing::warn!(reason = failure.message(), "Apex NR has no kernel compiler");
+        reporter.note("NVIDIA's kernel compiler could not be installed, so Apex NR runs slower.");
+    }
+    Ok(())
+}
+
+fn install_apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
+    use pengvin_gpu::vk::dlssg::apex;
     let to = settings.paths.apex_package();
     if to.exists() {
-        return Err(Failure::Config(format!("Incomplete Apex NR installation. Move {} aside and run pengvin setup apex-nr again.", to.display())));
+        return Err(Failure::Config(format!(
+            "Incomplete Apex NR installation. Move {} aside and run `{} setup apex-nr` again.",
+            to.display(),
+            pengvin_core::paths::program()
+        )));
     }
-    tool::require("Apex NR", &UNZIP)?;
+    tool::require("Apex NR", &TAR)?;
     let parent = to.parent().unwrap();
     std::fs::create_dir_all(parent).at(parent.display())?;
     let staging = tempfile::tempdir_in(parent).at(parent.display())?;
-    let zip = staging.path().join("addon.zip");
+    let archive = staging.path().join("sdk.tar.gz");
     let package = staging.path().join("package");
-    reporter.installing(en("Downloading Apex NR FG Beta from Apex Compute…"));
-    fetch(ADDON, ADDON_SHA, &zip, reporter)?;
-    tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
+    std::fs::create_dir(&package).at(package.display())?;
+    reporter.installing(en("Downloading Apex NR 0.2.1 from Apex Compute…"));
+    fetch(SDK_ARCHIVE, SDK_SHA, &archive, reporter)?;
+    tool::shows(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&package),
+        reporter,
+    )
+    .map_err(Failure::Fetch)?;
     let dir = package.join(apex::PROVIDER);
-    if !apex::has_models(&dir) || !verified(&dir.join(apex::DLL), apex::SHA) {
+    if !apex::has_models(&dir) || !verified(&dir.join(apex::LIBRARY), apex::SHA) {
         return Err(Failure::Fetch("Apex NR provider verification failed".into()));
     }
     std::fs::rename(&package, &to).at(to.display())

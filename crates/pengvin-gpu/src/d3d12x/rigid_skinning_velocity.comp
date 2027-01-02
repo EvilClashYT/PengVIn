@@ -9,11 +9,22 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #include "buffer_format.glsl"
 #define COMPACT [[dont_unroll]]
+#ifdef PENGVIN_ARC
+#include "turns.glsl"
+#include "raw_words_arc.glsl"
+#define raw_ld1(f, d, vo, so, ix, b) loadWords1(d, (vo) + (so))
+#define raw_ld2(f, d, vo, so, ix, b) loadWords2(d, (vo) + (so))
+#define raw_ld3(f, d, vo, so, ix, b) loadWords3(d, (vo) + (so))
+#define raw_ld4(f, d, vo, so, ix, b) loadWords4(d, (vo) + (so))
+#define raw_st3(f, d, vo, so, ix, b, v) storeWords3(d, (vo) + (so), v)
+const uint RAW_W3 = 0u;
+#else
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
+#endif
 #ifdef PENGVIN_NVK
 #include "nvk.glsl"
-#else
+#elif !defined(PENGVIN_ARC)
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint raw_ld1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 raw_ld2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 raw_ld3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
@@ -92,6 +103,8 @@ uvec4 row_load_uvec4(RawBuf b, uint off) { return load4(b.bytes, off, 0u, 16u); 
 #define scalar_load_uvec2(b, off) load2((b).bytes, off, 0u, 4u)
 #define scalar_load_uvec4(b, off) load4((b).bytes, off, 0u, 4u)
 #define scalar_load_row(b, off, at) load4((b).bytes, off, at, 16u)
+// A load that runs past the end of its buffer gives 0 for all of its words.
+#define scalar_load_vec3(b, off) uintBitsToFloat(load3((b).bytes, off, 0u, 4u))
 
 void raw_store_vec3(RawBuf b, uint off, vec3 v) {
     store3(b.bytes, off, 0u, 4u, floatBitsToUint(v));
@@ -116,6 +129,7 @@ void store_uav_outputs(uvec3 cell, uint out_stride, uint out_elem, uint packed_n
 #define bindless_texels bindless_desc
 #define to_row_buf to_raw_buf
 #define scalar_load_row(b, off, at) scalar_load_uvec4(b, (off) + (at))
+#define scalar_load_vec3(b, off) uintBitsToFloat(scalar_load_uvec4(b, off)).xyz
 uint64_t title_va(uint64_t addr, uint64_t bytes) {
     return addr;
 }
@@ -222,13 +236,25 @@ void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
     uint64_t last = uint64_t((0x7ffffff0u - elem_bytes) - base_rem);
     uint64_t at = idx_bytes | (uint64_t(disp & align_mask) << 32);
     bool fits = lane_in && (at <= last);
+#ifdef PENGVIN_ARC
+    // Whole 32-bit words are all this program writes.
+    if (!fits || (fmt - 20u > 2u && fmt - 62u > 2u && fmt < 72u)) {
+        return;
+    }
+    Words p = Words(packUint2x32(uvec2(aligned_w0, adj_w1)) + uint64_t(disp));
+    for (uint c = 0u; c < elem_bytes >> 2; c++) {
+        p.w[c] = val;
+    }
+#else
     uint voff = fits ? disp : 0x80000000u;
     uint raw_w3 = (d.w & 0xc0600000u) | RAW_OOB_LEVEL | 0x00000facu | (fmt << 12);
     raw_st4(0x100009u, uvec4(aligned_w0, adj_w1, 0x7ffffff0u, raw_w3), voff, 0u, 0u, 0u, uvec4(val));
+#endif
 }
 #endif
 
 void store_uav_outputs(uvec4 d, uint out_stride, uint out_elem, uint packed_nt, bool write_vel, uint packed_vel) {
+#ifndef PENGVIN_ARC
     uint fmt = bufferFormat(d.w);
     uint stride = bitfieldExtract(d.y, 16, 14);
     uint oob = bitfieldExtract(d.w, 28, 2);
@@ -251,6 +277,7 @@ void store_uav_outputs(uvec4 d, uint out_stride, uint out_elem, uint packed_nt, 
         }
         return;
     }
+#endif
     uint count = write_vel ? 2u : 1u;
     COMPACT for (uint k = 0u; k < count; k++) {
         format_store_splat_u32_idxen(d, out_elem + k, (k == 0u) ? packed_nt : packed_vel);
@@ -276,6 +303,15 @@ uint f2u_sat(float a) {
 #endif
 }
 
+#ifdef PENGVIN_ARC
+// The number wins over NaN, which the plain functions leave open.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin_f32(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax_f32(float a, float b);
+
+float clamp01(float x) {
+    return isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+}
+#else
 float clamp01(float x) {
     return clamp(x, 0.0, 1.0);
 }
@@ -287,6 +323,7 @@ float nmin_f32(float a, float b) {
 float nmax_f32(float a, float b) {
     return max(a, b);
 }
+#endif
 
 float med3_f32(float a, float b, float c) {
     // v_med3_f32 takes the least numeric operand on NaN. Both bounds here are ordered constants.
@@ -565,10 +602,10 @@ vec3 apply_mat3x4_dir_norm(BoneMat3x4 m, vec3 d) {
 
 void apply_squash(RawBuf byte_buf, uint mat_off, BoneMat3x4 cur_skin, inout vec3 pos) {
     uint mbase = mat_off & ~3u;
-    vec3 m0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase)).xyz;
-    vec3 m1 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 16u)).xyz;
-    vec3 m2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 32u)).xyz;
-    vec3 m3 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 48u)).xyz;
+    vec3 m0 = scalar_load_vec3(byte_buf, mbase);
+    vec3 m1 = scalar_load_vec3(byte_buf, mbase + 16u);
+    vec3 m2 = scalar_load_vec3(byte_buf, mbase + 32u);
+    vec3 m3 = scalar_load_vec3(byte_buf, mbase + 48u);
 
     uint pbase = userWords[9] & ~3u;
     vec4 P0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, pbase));
@@ -898,10 +935,10 @@ void process_batch(
     vec3 p_prev = pos;
     if (do_local_xform) {
         uint base = mat_off & ~3u;
-        vec3 L0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base)).xyz;
-        vec3 L1 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 16u)).xyz;
-        vec3 L2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 32u)).xyz;
-        vec3 L3 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 48u)).xyz;
+        vec3 L0 = scalar_load_vec3(byte_buf, base);
+        vec3 L1 = scalar_load_vec3(byte_buf, base + 16u);
+        vec3 L2 = scalar_load_vec3(byte_buf, base + 32u);
+        vec3 L3 = scalar_load_vec3(byte_buf, base + 48u);
 
         precise vec3 cp = fma(L1, vec3(cur_pos.y), L3);
         cp = fma(L0, vec3(cur_pos.x), cp);
@@ -987,7 +1024,7 @@ void main() {
     }
 
     RawBuf batch_tbl = to_row_buf(table_desc(4u, 0x1c0u));
-#ifdef PENGVIN_NVK
+#if defined(PENGVIN_NVK) || defined(PENGVIN_ARC)
     for (uint i = 0u; i < batch_count; i++) {
         uvec4 range_vb = scalar_load_row(batch_tbl, (batch_start + i) * 176u, 64u);
         if (gid >= range_vb.x && gid < range_vb.x + range_vb.y) {

@@ -19,7 +19,6 @@ const SAMPLES: usize = 255;
 const BESIDE: f32 = 8.0;
 const WANDER: f32 = 16.0;
 const SPREAD: f32 = 0.04;
-const GROUP: usize = 12;
 const STRANGERS: u32 = 12;
 const STRANGERS_IN: u32 = 140;
 
@@ -226,7 +225,7 @@ impl Kept {
     pub(super) fn new(frame: Arc<OwnedAs>, sent: Arc<AtomicBool>, rows: Vec<Row>, room: u32, pace: [f32; 3], stands: impl Fn(u64) -> bool) -> Self {
         let slots = rows.iter().zip(0..).map(|(row, at)| if row.blas != 0 && stands(row.blas) { at } else { UNPLACED }).collect();
         let free: Vec<u32> = (rows.len() as u32..room).collect();
-        let spares = free.chunks(GROUP).map(|slots| Group { slots: slots.iter().rev().copied().collect(), cage: None }).collect();
+        let spares = free.chunks(free.len().isqrt().max(1)).map(|slots| Group { slots: slots.iter().rev().copied().collect(), cage: None }).collect();
         let homes = rows.iter().map(|row| row.at).collect();
         Self { frame, room, sent, rows, slots, homes, pace, moved: [0.0; 3], left: Vec::new(), spares, strangers: 0, fresh: 0, age: 0 }
     }

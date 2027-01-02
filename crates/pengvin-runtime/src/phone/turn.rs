@@ -9,21 +9,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use super::now_ms;
 use super::title::{Code, Fault, Title};
 use crate::mods::natives;
+use crate::mods::start::Start;
 
 /// Where an object is held, in its own space: (out, the object, how its bones are read) whether it is.
 const HELD_AT: usize = 0x4FA_A640;
-const HELD_AT_BYTES: [u8; 19] = [
-    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x89, 0xCE, 0x8B, 0x8A, 0x9C,
-    0, 0, 0,
-];
+const HELD_AT_START: Start = Start::new(19, 0xB3FE_9764_D359_CFEA);
 /// Gives the object a script's handle names.
 const OBJECT: usize = 0x7B_A630;
 const KNOWN: [Code; 1] = [(
     "object of a handle",
     OBJECT,
-    &[
-        0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x96, 0xCC, 0xC7, 0xFF, 0x48, 0x85, 0xC0,
-    ],
+    Start::new(13, 0xC1D9_B108_98EB_D046),
 )];
 
 /// Whether a body leans, sits or does the like at a place for it: (the body).
@@ -62,7 +58,7 @@ static STAYS: AtomicBool = AtomicBool::new(false);
 pub(super) fn install(base: usize) -> Result<(), String> {
     (Title { base }).known(&KNOWN)?;
     let held_at = held_at as *const () as usize;
-    crate::mods::chain_builtin_detour(base + HELD_AT, &HELD_AT_BYTES, held_at, &ORIGINAL)
+    crate::mods::start::chain_known_detour(base + HELD_AT, HELD_AT_START, held_at, &ORIGINAL)
 }
 
 /// Whether the player's body cannot walk while the phone is out: it leans or sits.
@@ -140,7 +136,7 @@ pub(super) fn frame(t: Title, side: bool) -> Result<(), Fault> {
     STAYS.store(stays, Ordering::Release);
     let body = ped.map(|ped| t.object(OBJECT, ped)).transpose()?;
     super::grip::hold(t, body)?;
-    if body.is_some() && !stays {
+    if super::extras() && body.is_some() && !stays {
         pengvin_game::first_person::phone_in_hand();
         if pengvin_game::first_person::with_phone() {
             rico::turn::free_pitch();

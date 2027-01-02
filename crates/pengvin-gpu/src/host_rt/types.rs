@@ -168,6 +168,34 @@ impl OwnedBuild {
         self.flags & D3D12_BUILD_FLAG_PERFORM_UPDATE != 0
     }
 
+    /// The same top tree with nothing in it, built in full.
+    pub(crate) fn without_instances(&self) -> Self {
+        Self {
+            source_va: 0,
+            flags: self.flags & !D3D12_BUILD_FLAG_PERFORM_UPDATE,
+            num_descs: 0,
+            instance_descs_va: 0,
+            postbuild: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// A top tree with nothing in it, with scratch of our own.
+    pub(crate) fn empty_top_at(dest_va: u64) -> Self {
+        Self {
+            dest_va,
+            source_va: 0,
+            scratch_va: 0,
+            is_tlas: true,
+            is_rehydrate: false,
+            flags: 0,
+            num_descs: 0,
+            instance_descs_va: 0,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+        }
+    }
+
     pub fn source_key(&self) -> u64 {
         if self.source_va != 0 { self.source_va } else { self.dest_va }
     }

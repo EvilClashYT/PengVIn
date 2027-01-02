@@ -1,0 +1,181 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+
+// The bilateral luminance grid of the exposure (c70680dd). One group counts a tile of 64 x 64 pixels into 32 levels.
+// The title works out the lens shading of both axes at every pixel; here the group does it once for its 64 columns and
+// 64 rows, and the lanes share it.
+const uint THREADS = 128u;
+layout(local_size_x = THREADS) in;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+#include "arc_access.glsl"
+layout(constant_id = 0) const uint clampLinear = 0u;
+
+#define real precise float
+#define real2 precise vec2
+#define real3 precise vec3
+
+const uint PASS = 5u;
+const float EPSILON = uintBitsToFloat(0x322bcc77u);
+
+float bits(uint x) { return uintBitsToFloat(x); }
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+vec4 rowAt(uvec4 d, uint off) {
+    uint size = sizeOf(d);
+    if (size >= 16u && off <= size - 16u) return uintBitsToFloat(Words4((address(d) + off) & ~3ul).v);
+    return vec4(numberAt(d, off), numberAt(d, off + 4u), numberAt(d, off + 8u), numberAt(d, off + 12u));
+}
+
+#define plane(off) sampledF[min(handle(PASS, off).y, 262143u)]
+
+// Lens shading as horizontal, then vertical colour of each column and row.
+shared float falloff[6][64];
+// The title's 64 lanes each count their own 64 pixels, so that a half word holds a sum. The same 64 parts here.
+shared uint cells[64 * 32];
+
+struct Lens {
+    vec3 low;
+    vec3 middle;
+    vec3 high;
+    vec4 bounds;
+    float slope;
+};
+
+Lens lens(uvec4 pass, bool horizontal) {
+    const uint base = 0x50u;
+    vec3 white = texelFetch(plane(0u), ivec2(horizontal ? 3 : 2, 0), 0).rgb;
+    uint start = base + (horizontal ? 68u : 0u);
+    vec4 a = rowAt(pass, start);
+    vec4 b = rowAt(pass, start + 16u);
+    vec4 c = rowAt(pass, start + 32u);
+    vec4 d = rowAt(pass, start + 48u);
+    float least = numberAt(pass, base + 144u);
+    real3 low = max(vec3(least), fma(vec3(d.z), vec3(white.x), a.xyz));
+    real3 mid = max(vec3(least), fma(vec3(d.w), vec3(white.y), b.xyz));
+    real3 high = max(vec3(least), fma(vec3(numberAt(pass, start + 64u)), vec3(white.z), c.xyz));
+    float bias = numberAt(pass, base + (horizontal ? 140u : 136u));
+    mid = fma(vec3(bias), fma(vec3(0.5), high + low, -mid), mid);
+    return Lens(low, mid, high, vec4(a.w, b.w, c.w, d.x), d.y);
+}
+
+vec3 shadeAt(Lens l, float t) {
+    real a = sat(l.bounds.x + sat(l.slope * t));
+    real b = sat(sat(l.bounds.w * sat(t - l.bounds.y)) - l.bounds.z);
+    real3 left = fma(l.middle - l.low, vec3(a), l.low);
+    real3 right = fma(l.high - l.middle, vec3(b), l.middle);
+    return fma(right - left, vec3(t), left);
+}
+
+struct Region {
+    float amount;
+    vec4 area;
+    vec4 rotation;
+    vec4 edge;
+};
+
+float blend(Region r, vec2 uv, vec2 levels) {
+    real weight = 0.0;
+    if (floatBitsToUint(r.amount) != 0u) {
+        real2 p = uv - r.area.xy;
+        real2 q = r.area.zw * fma(r.rotation.yw, vec2(p.y), r.rotation.xz * p.x);
+        real a = max(0.0, r.edge.w * fma(q.y, q.y, fma(q.x, q.x, -r.edge.x)));
+        real ramp = a < 1.0 ? 1.0 - exp2(-10.0 * a) : bits(0x3f7f8034u) + (a > 1.0 ? exp2(10.0 * (a - 2.0)) : 0.0);
+        weight = ramp * r.amount;
+    }
+    return sat(fma(levels.y, sat(weight), levels.x));
+}
+
+uint packedWeight(float t, float factor) {
+    return (uint(t * factor) << 16) | uint(512.0 * factor);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uvec4 pass = descriptor(PASS, 0x80u);
+    vec4 size = rowAt(pass, 0xf0u);
+    uvec2 limit = floatBitsToUint(size.zw);
+    uvec2 base = gl_WorkGroupID.xy * 64u;
+
+    Lens across = lens(pass, true);
+    Lens down = lens(pass, false);
+    for (uint i = lane; i < 128u; i += THREADS) {
+        bool column = i < 64u;
+        uint axis = i & 63u;
+        real t = (float(axis + (column ? base.x : base.y)) + 0.5) * (column ? size.x : size.y);
+        Lens l;
+        l.low = column ? across.low : down.low;
+        l.middle = column ? across.middle : down.middle;
+        l.high = column ? across.high : down.high;
+        l.bounds = column ? across.bounds : down.bounds;
+        l.slope = column ? across.slope : down.slope;
+        vec3 c = shadeAt(l, t);
+        uint start = column ? 0u : 3u;
+        falloff[start + 0u][axis] = c.x;
+        falloff[start + 1u][axis] = c.y;
+        falloff[start + 2u][axis] = c.z;
+    }
+    for (uint at = lane; at < 64u * 32u; at += THREADS) cells[at] = 0u;
+
+    vec2 range = texelFetch(plane(0u), ivec2(4, 0), 0).yz;
+    real low = log2(range.x + EPSILON);
+    real span = max(EPSILON, log2(range.y + EPSILON) - low);
+    real inverse = 1.0 / span;
+    real3 luma = vec3(bits(0x3e59999au), bits(0x3f372474u), bits(0x3d93a92au)) * numberAt(descriptor(4u, 0x80u), 0u);
+    vec2 levels = rowAt(pass, 0u).xy;
+    Region region = Region(numberAt(pass, 0x2cu), rowAt(pass, 0x10u), rowAt(pass, 0x30u), rowAt(pass, 0x40u));
+    uint lightSlot = min(handle(PASS, 0x20u).y, 262143u);
+    uint otherSlot = min(handle(PASS, 0x40u).y, 262143u);
+    barrier();
+
+    // The lanes of a thread stand on 8 x 4 pixels next to each other.
+    uvec2 place = uvec2((lane & 7u) | ((lane >> 2) & 8u), ((lane >> 3) & 3u) | ((lane >> 4) & 4u));
+    for (uint y = place.y; y < 64u; y += 8u) {
+        for (uint x = place.x; x < 64u; x += 16u) {
+            uvec2 pixel = base + uvec2(x, y);
+            if (any(greaterThanEqual(pixel, limit))) continue;
+            vec3 horizontal = vec3(falloff[0][x], falloff[1][x], falloff[2][x]);
+            vec3 vertical = vec3(falloff[3][y], falloff[4][y], falloff[5][y]);
+            real2 uv = (vec2(pixel) + 0.5) * size.xy;
+            real3 light = textureLod(sampler2D(sampledF[lightSlot], samplers[clampLinear]), uv, 0.0).rgb;
+            light *= vertical;
+            light *= horizontal;
+            if (floatBitsToUint(levels.x) != 0u) {
+                vec3 other = textureLod(sampler2D(sampledF[otherSlot], samplers[clampLinear]), uv, 0.0).rgb;
+                light = fma(other - light, vec3(blend(region, uv, levels)), light);
+            }
+            real value = min(range.y, max(range.x, fma(luma.x, light.x, fma(luma.y, light.y, luma.z * light.z))));
+            real t = (log2(value + EPSILON) - low) * inverse;
+            real bin = sat(t) * 31.0;
+            uint i = min(uint(bin), 31u);
+            float f = fract(bin);
+            uint part = ((y & 7u) * 8u + (x & 7u)) * 32u;
+            atomicAdd(cells[part + i], packedWeight(t * 512.0, 1.0 - f));
+            if (f != 0.0) atomicAdd(cells[part + min(i + 1u, 31u)], packedWeight(t * 512.0, f));
+        }
+    }
+    barrier();
+    if (lane >= 32u) return;
+
+    real sum = 0.0;
+    uint count = 0u;
+    const float SCALE = 1.0 / 512.0;
+    for (uint i = 0u; i < 64u; ++i) {
+        uint part = cells[i * 32u + lane];
+        uint weight = part & 65535u;
+        real offset = (SCALE * float(weight)) * low * inverse;
+        sum = fma(fma(SCALE, float(part >> 16), offset), span, sum);
+        count += weight;
+    }
+    uvec3 target = handle(PASS, 0x60u);
+    if (target.z == 0u) return;
+    vec4 cell = vec4(sum, SCALE * float(count), sum, sum);
+    ivec3 at = ivec3(base / 64u, lane);
+    if (target.x == 1u) imageStore(storageU3[target.z], at, floatBitsToUint(cell));
+    else if (target.x == 2u) imageStore(storageI3[target.z], at, floatBitsToInt(cell));
+    else imageStore(storageF3[target.z], at, cell);
+}

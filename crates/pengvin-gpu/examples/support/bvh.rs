@@ -1,7 +1,17 @@
 #![allow(dead_code)]
 
+use pengvin_gpu::vk::VkContext;
 use pengvin_shader::harness::asm::{Arg, END, Mods, assemble};
 use pengvin_shader::native::ComputeIo;
+use pengvin_shader::{HostGfx, Target};
+
+// The patched driver reads the native BVH64 instruction from PVIR.
+pub fn target(ctx: &VkContext, gfx: HostGfx) -> Target {
+    Target {
+        nir: ctx.host().nir,
+        ..ctx.host().shader_facts.target(gfx)
+    }
+}
 
 pub const TITLE: [u32; 4] = [0, 0x8000_0000, 0xffff_ffff, 0x8900_03ff];
 pub const MISS: u32 = u32::MAX;

@@ -118,8 +118,9 @@ impl Preparation {
         let resuming = done < self.done;
         self.done = self.done.max(done);
         if !resuming {
-            self.failed = p.failed.min(done);
-            self.skipped = p.skipped.min(done - self.failed);
+            // Shaders the title has never been seen to use are not worth a warning.
+            self.failed = p.failed.saturating_sub(p.unseen).min(done);
+            self.skipped = (p.skipped + p.unseen).min(done - self.failed);
             self.compiled = p.compiled.min(done - self.failed - self.skipped);
             self.recovered = p.recovered.min(done - self.failed - self.skipped - self.compiled);
         }
@@ -176,6 +177,7 @@ impl Preparation {
 }
 
 pub fn window() -> ExitCode {
+    let _left_out = super::drivers::leave_nvidia_out();
     let ui = match ShaderWindow::new() {
         Ok(ui) => ui,
         Err(error) => {

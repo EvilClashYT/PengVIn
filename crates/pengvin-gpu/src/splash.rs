@@ -17,6 +17,7 @@ const CLOSED: u8 = 2;
 const CLOSING: u8 = 3;
 const HOLD_MAX: Duration = Duration::from_secs(4);
 static CLOSING_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static PASSED: AtomicBool = AtomicBool::new(false);
 static ARMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
@@ -110,6 +111,10 @@ pub fn modal_open() -> bool {
     MODAL_OPEN.load(Ordering::Acquire)
 }
 
+pub fn closed() -> bool {
+    STATE.load(Ordering::Relaxed) == CLOSED
+}
+
 pub fn first_screen(up: bool) {
     if up {
         arm();
@@ -137,6 +142,33 @@ pub fn arm() {
     }
 }
 
+pub fn pass() {
+    if STATE
+        .compare_exchange(BOOT, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        PASSED.store(true, Ordering::Relaxed);
+        *CLOSING_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        remember_load(LOADED_BYTES.load(Ordering::Relaxed));
+        tracing::info!(
+            boot_ms = STARTED.get().map_or(0, |started| started.elapsed().as_millis() as u64),
+            "splash: the first screen is passed unseen; the picture stays until the next screen"
+        );
+    }
+}
+
+/// The player is in the world. Without a first screen before it, as when a mod starts the title there, nothing
+/// else takes the picture away.
+pub fn in_world() {
+    if STATE
+        .compare_exchange(BOOT, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::info!("splash: the world is there without a first screen");
+        close();
+    }
+}
+
 pub fn dismiss() {
     if STATE
         .compare_exchange(ARMED, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
@@ -146,6 +178,15 @@ pub fn dismiss() {
         if PICTURE.get().is_some_and(Option::is_some) {
             tracing::info!("splash: the first screen was left; the picture stays until the next screen");
         }
+    }
+}
+
+/// For a title started straight into the world: it has no first screen whose leaving would close
+/// the splash (`first_screen`), so the splash goes now.
+pub(crate) fn close_at_once() {
+    if STATE.swap(CLOSED, Ordering::Relaxed) != CLOSED {
+        replace_shown(None);
+        tracing::info!("splash: the world is reached, no longer drawn");
     }
 }
 
@@ -344,8 +385,10 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
     let (w, h) = (frame.desc.width, frame.desc.height);
     if state == CLOSING {
         let rect = [0, 0, w as i32, (h as f32 * 0.2) as i32];
-        let done = Box::new(move |_: u32, _: u32, rgba: &[u8]| {
-            if !lay::is_flat(rgba, key()) {
+        let done = Box::new(move |sw: u32, sh: u32, rgba: &[u8]| {
+            let is_empty = PASSED.load(Ordering::Relaxed)
+                && lay::is_flat(rgba, lay::corner_colour(rgba, sw, sh).map(|c| f32::from(c) / 255.0));
+            if !is_empty && !lay::is_flat(rgba, key()) {
                 close();
             }
             PROBING.store(false, Ordering::Relaxed);

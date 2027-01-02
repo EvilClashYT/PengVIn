@@ -733,13 +733,6 @@ impl<'a> LoweringCtx<'a> {
                 (self.b.bitcast(f32_ty, clamped), fits)
             }
         };
-        let ray_tmax_f32 = if let Some(cap_bits) = self.opts.rq_tmax_cap {
-            let cap_f32 = self.b.const_f32(f32::from_bits(cap_bits));
-            let safe_cap = self.b.glsl(f32_ty, GLSL_N_MAX, &[cap_f32, tmin_f32]);
-            self.b.glsl(f32_ty, GLSL_N_MIN, &[tmax_f32, safe_cap])
-        } else {
-            tmax_f32
-        };
 
         let cull_mask = match q.instance_mask {
             InstanceMask::Const(m) => self.b.const_u32(u32::from(m)),
@@ -763,16 +756,6 @@ impl<'a> LoweringCtx<'a> {
             // Lifted ray queries only commit triangle intersections (never OpRayQueryGenerateIntersectionKHR),
             // so SkipAABBsKHR is semantically identical and lets drivers DCE dead AABB traversal branches.
             const_ray_flags |= ray_flag::SKIP_AABBS;
-        }
-        let force_opaque = self.opts.rq_force_opaque
-            && matches!(
-                q.callback.as_ref().map(|cb| cb.commit_decision),
-                None | Some(CommitDecision::Always)
-            );
-        if force_opaque {
-            const_ray_flags = (const_ray_flags
-                & !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE))
-                | ray_flag::FORCE_OPAQUE;
         }
         let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
         if nearest_needed {
@@ -807,9 +790,6 @@ impl<'a> LoweringCtx<'a> {
                     dyn_mask &= !conflicting;
                 }
             }
-            if force_opaque {
-                dyn_mask &= !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE);
-            }
             if nearest_needed {
                 dyn_mask &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
             }
@@ -821,7 +801,7 @@ impl<'a> LoweringCtx<'a> {
             const_flags
         };
         let ray = [
-            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, ray_tmax_f32,
+            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
         ];
 
         let mut lane_active = self.exec_active();

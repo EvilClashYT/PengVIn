@@ -27,6 +27,9 @@ impl App {
                     path: s(path.to_string_lossy()),
                     when: s(when),
                     live: false,
+                    large: false,
+                    stem: s(""),
+                    tail: s(""),
                 }
             })
             .collect();

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{PipeReader, PipeWriter, Write};
+use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -66,6 +67,47 @@ pub struct Prepared {
     pub channel: Option<(PipeReader, PipeWriter)>,
 }
 
+/// How long systemd may take to answer whether it limits a program's memory.
+const LIMIT_ANSWER: Duration = Duration::from_secs(5);
+
+fn scope() -> Command {
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--scope", "--collect", "--quiet"]);
+    command
+}
+
+/// Asks systemd to limit the memory of a program that ends at once. The error is what it said.
+pub fn try_limit() -> Result<(), String> {
+    let mut child = scope()
+        .args(["-p", "MemoryMax=64M", "--", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|why| why.to_string())?;
+    let deadline = Instant::now() + LIMIT_ANSWER;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|why| why.to_string())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer within {} seconds", LIMIT_ANSWER.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut said = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_end(&mut said);
+    }
+    let said = String::from_utf8_lossy(&said).split_whitespace().collect::<Vec<_>>().join(" ");
+    Err(if said.is_empty() { status.to_string() } else { said })
+}
+
 fn memfd(bytes: &[u8]) -> Result<OwnedFd, Failure> {
     let fd = unsafe { libc::memfd_create(c"pengvin-handoff".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
@@ -88,9 +130,9 @@ impl<H: Serialize> Spec<H> {
                 if !self.exe.try_exists().at(self.exe.display())? {
                     return Err(Failure::Tool("Restart PengVIn because its executable is no longer available.".into()));
                 }
-                let mut command = Command::new("systemd-run");
+                let mut command = scope();
                 command
-                    .args(["--user", "--scope", "--collect", "--quiet", "--unit", &unit.name])
+                    .args(["--unit", &unit.name])
                     .args(["-p", &format!("MemoryMax={}M", unit.memory_mib)])
                     .args(["-p", &format!("MemorySwapMax={}M", unit.swap.mib())]);
                 if let Some(weight) = unit.cpu_weight {
@@ -135,11 +177,27 @@ impl<H: Serialize> Spec<H> {
             }
             note = Some("Missing vkBasalt effects will be skipped.");
         }
+        // Without its launcher, a preparation would run on unseen and keep the saved shaders from the next start.
+        let launcher = (self.command == "step").then(std::process::id);
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {
                     if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(launcher) = launcher {
+                    // Until the new program runs, the launcher's own handler would swallow the signal.
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    let mut term: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut term);
+                    libc::sigaddset(&mut term, libc::SIGTERM);
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &term, std::ptr::null_mut());
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != launcher {
+                        libc::_exit(1);
                     }
                 }
                 Ok(())

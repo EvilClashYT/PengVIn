@@ -22,7 +22,21 @@ pub fn world_mip_bias() -> f32 {
 }
 
 pub(super) fn mip_bias() -> i16 {
-    (world_mip_bias().clamp(-8.0, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
+    in_steps(world_mip_bias())
+}
+
+/// The upscalers' quality steps, native first.
+pub(super) const SCALES: [f32; 6] = [1.0, 1.0 / 1.3, 2.0 / 3.0, 1.0 / 1.7, 0.5, 1.0 / 3.0];
+
+/// What those steps ask for, so that a change between them finds its shaders made.
+pub(super) fn mip_biases() -> impl Iterator<Item = i16> {
+    // DLSS and FSR ask for one level more than XeSS.
+    let steps = SCALES.into_iter().flat_map(|scale| [0.0, 1.0].map(|more| if scale < 1.0 { scale.log2() - more } else { 0.0 }));
+    steps.filter(|_| SHARP_TREES.on()).map(in_steps)
+}
+
+fn in_steps(bias: f32) -> i16 {
+    (bias.clamp(-8.0, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
 }
 
 pub(super) fn sharpen(program: u32, code: &[u8], mip_bias: i16) -> Option<Vec<u8>> {

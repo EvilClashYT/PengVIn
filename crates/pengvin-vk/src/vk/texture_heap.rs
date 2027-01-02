@@ -14,8 +14,7 @@ const BUDGET_CACHE_TTL: Duration = Duration::from_millis(16);
 struct BudgetSample {
     heap: u32,
     at: Instant,
-    /// Bytes available under `budget - usage - headroom`, or `None` when the driver reports no budget.
-    available: Option<u64>,
+    room: Option<crate::residency::HeapBudget>,
 }
 
 pub use self::ranges::{BLOCK, Class, Load, Stats};
@@ -169,19 +168,17 @@ impl TextureHeap {
             .budget_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sample) = *cache
-            && sample.heap == heap
-            && sample.at.elapsed() < BUDGET_CACHE_TTL
-        {
-            return sample.available.is_none_or(|avail| need <= avail);
-        }
-        let available = self.ctx.residency(heap).map(|r| r.available());
-        *cache = Some(BudgetSample {
-            heap,
-            at: Instant::now(),
-            available,
-        });
-        available.is_none_or(|avail| need <= avail)
+        let room = match *cache {
+            Some(sample) if sample.heap == heap && sample.at.elapsed() < BUDGET_CACHE_TTL => sample.room,
+            _ => {
+                let room = self.ctx.residency(heap);
+                *cache = Some(BudgetSample { heap, at: Instant::now(), room });
+                room
+            }
+        };
+        let capacity = self.ctx.memory_properties.memoryHeaps[heap as usize].size;
+        let pending = super::dlssg::streaming_reserve(self.ctx.driver_id, capacity);
+        room.is_none_or(|r| need <= r.free.saturating_sub((r.headroom + pending).max(crate::um::working_room())))
     }
 
     fn invalidate_budget_cache(&self) {

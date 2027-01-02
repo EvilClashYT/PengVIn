@@ -1,6 +1,6 @@
 //! ABI v1.3 `texture_layers` table.
 
-use pengvin_gpu::d3d12x::texture_layers as layers;
+use pengvin_vk::texture_layers as layers;
 
 use pengvin_mod::layers::TextureLayer;
 

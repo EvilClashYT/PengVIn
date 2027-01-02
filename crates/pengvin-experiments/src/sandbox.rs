@@ -23,13 +23,20 @@ const ENVIRONMENT: [&str; 6] = [
     "C.UTF-8",
 ];
 
+/// Compare the experiment journals and prior play with the shader lists shipped in this build.
+pub type UnshippedShaders = fn(&Path, &[PathBuf]) -> Result<Option<crate::ShaderLists>>;
+
 #[derive(Clone)]
 pub struct Profile {
     pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
     pub mesa: Option<Driver>,
+    /// The launcher picked patched NVK on the NVIDIA kernel module for this card.
+    pub nvk_rm: bool,
     /// Whether this PC has what building that driver takes, apart from Mesa's source.
     pub builds_mesa: bool,
+    /// What to install first, where that is why it can't.
+    pub mesa_needs: Option<String>,
     pub game: PathBuf,
     pub shader_cache: PathBuf,
     pub deps: PathBuf,
@@ -37,11 +44,30 @@ pub struct Profile {
     pub compile_keep_free: u64,
     pub swap_max: u64,
     pub check_graphics: fn(&str, &Path) -> Result<()>,
+    /// Whether a setup's settings start AMD Ray Regeneration on this PC.
+    pub regenerates: fn(&str, &Path) -> Result<bool>,
+    pub unshipped_shaders: UnshippedShaders,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
 impl Profile {
+    fn device(&self, name: &OsStr) -> bool {
+        if name == "dri" {
+            return true;
+        }
+        let name = name.to_string_lossy();
+        if self.mesa.is_none() {
+            return name.starts_with("nvidia");
+        }
+        // The RM transport opens the control channel and numbered GPU channels, without UVM or modeset.
+        self.nvk_rm && (name == "nvidiactl"
+            || name.strip_prefix("nvidia").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    }
+
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
+        if experiment.settings.elevated_risk {
+            crate::Limits::read()?.allows(experiment)?;
+        }
         let study = &experiment.settings;
         if let Some(plan) = &study.mesa {
             ensure!(
@@ -51,7 +77,8 @@ impl Profile {
             );
             ensure!(
                 plan.supported(self),
-                "This experiment needs the local Mesa checkout and build tools."
+                "{}",
+                self.mesa_needs.as_deref().unwrap_or("This experiment needs the local Mesa checkout and build tools.")
             );
         }
         if let Some(driver) = self.mesa {
@@ -96,9 +123,13 @@ impl Profile {
         &self,
         cmd: &mut Command,
         work: &Path,
-        built: Option<&crate::mesa::Artifact>,
+        build: &crate::executor::Build,
     ) -> Result<()> {
         bind(cmd, "--ro-bind-try", &self.deps, "/deps");
+        if let Some(bridge) = &build.bridge {
+            bind(cmd, "--ro-bind", bridge, Path::new("/deps").join(crate::bridge::FOLDER));
+        }
+        let built = build.mesa.as_ref();
         if let Some(driver) = self.mesa {
             let manifest = self.mesa_manifest(driver, built.is_some())?;
             let local = work.join("mesa.json");
@@ -311,6 +342,10 @@ glslangValidator --version >/dev/null || exit 42
 
 pub async fn ready() -> Result<String> {
     Display::open()?;
+    compiler().await
+}
+
+pub(super) async fn compiler() -> Result<String> {
     let channel = channel()?;
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -366,6 +401,28 @@ exec rustc -vV
     Ok(id)
 }
 
+/// Whether the sandbox, where NVK is built, has an `LLVMSPIRVLib` that matches its LLVM.
+pub fn nvk_llvm() -> Result<(), String> {
+    let mut command = bwrap(Command::new("bwrap"));
+    command.args(ENVIRONMENT).args(["--", "sh", "-c", r#"
+version=$(llvm-config --version) || exit 47
+release=${version%.*}
+echo "$release"
+next=${release%.*}.$((${release#*.} + 1))
+pkg-config --exists "LLVMSPIRVLib >= $release" "LLVMSPIRVLib < $next" || exit 48
+"#]);
+    // A sandbox that doesn't start is for [`ready`] to report.
+    let Ok(output) = command.as_std_mut().output() else { return Ok(()) };
+    match output.status.code() {
+        Some(47) => Err("This experiment needs LLVM installed system-wide.".into()),
+        Some(48) => Err(format!(
+            "This experiment needs LLVMSPIRVLib {} installed system-wide.",
+            String::from_utf8_lossy(&output.stdout).trim()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn extract(view: &Path, reserve: u64) -> Result<Command> {
     let (mut cmd, _) = limited(reserve, 0, false)?;
     storage::folder(&view.join("src"))?;
@@ -416,6 +473,7 @@ pub fn mesa(
     let jobs = build_jobs(limit, 4);
     cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:/mesa-tools:$PATH"
+export LLVM_CONFIG=llvm-config
 mkdir source
 cd source
 tar -xf /mesa.tar
@@ -428,10 +486,58 @@ install="$2"
 target="$3"
 library="$4"
 shift 4
+if [ "$0" = nvk ] && ! grep -q "'nvk-rm'" meson.options; then
+    for option do
+        shift
+        if [ "$option" != -Dnvk-rm=enabled ]; then
+            set -- "$@" "$option"
+        fi
+    done
+fi
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix="/deps/$install" "$@"
 ninja -C /work/build -j "$jobs" "$target"
 strip --strip-debug -o "/work/$library" "/work/build/$target"
 "#,driver.id(),&jobs,driver.install_dir(),driver.target(),driver.library()]).args(driver.meson(&key[..40])).stdout(Stdio::piped());
+    Ok(cmd)
+}
+
+/// The step of `pengvin setup` that installs the bridge to AMD Ray Regeneration.
+pub const BRIDGE_STEP: &str = "ray-regeneration";
+
+/// Outside the sandbox: this launcher saves what it would download to build its own bridge.
+pub fn bridge_downloads(folder: &Path) -> Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["setup", BRIDGE_STEP, "--profile", "default", "--save"])
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+/// Has a build install its bridge into `folder` from `downloads`, or only say whether the one there is current.
+pub fn bridge(binary: &Path, folder: &Path, downloads: Option<&Path>, profile: &Profile) -> Result<Command> {
+    let (mut cmd, _) = limited(profile.compile_keep_free, 0, false)?;
+    bind(&mut cmd, "--ro-bind", binary, "/pengvin");
+    let destination = Path::new("/deps").join(crate::bridge::FOLDER);
+    bind(&mut cmd, if downloads.is_some() { "--bind" } else { "--ro-bind" }, folder, destination);
+    if let Some(downloads) = downloads {
+        bind(&mut cmd, "--ro-bind", downloads, "/deps/downloads");
+    }
+    cmd.args(ENVIRONMENT);
+    // On NixOS the headers and libraries are only found through these.
+    for key in ["CPATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"] {
+        let paths = std::env::var_os(key).unwrap_or_default();
+        let paths: Vec<_> = std::env::split_paths(&paths).filter(|p| p.starts_with("/nix/store")).collect();
+        if !paths.is_empty() {
+            cmd.args(["--setenv", key]).arg(std::env::join_paths(paths)?);
+        }
+    }
+    cmd.args(["--", "/pengvin", "setup", BRIDGE_STEP, "--set", "paths.deps=/deps"]);
+    if downloads.is_none() {
+        cmd.arg("--dry-run");
+    }
+    cmd.stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -511,13 +617,13 @@ fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<(Command, u64)> {
     Ok((cmd, limit))
 }
 
-fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
+fn sandbox_command(profile: &Profile, launch: bool) -> Result<(Command, u64)> {
     let (reserve, swap) = if launch {
         (profile.keep_free, profile.swap_max)
     } else {
         (profile.compile_keep_free, 0)
     };
-    let (mut cmd, _) = limited(reserve, swap, true)?;
+    let (mut cmd, limit) = limited(reserve, swap, true)?;
     cmd.args(ENVIRONMENT).args([
         "--setenv",
         "WAYLAND_DISPLAY",
@@ -531,7 +637,7 @@ fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
         cmd.args(["--setenv", "LD_LIBRARY_PATH"])
             .arg(std::env::join_paths(libraries)?);
     }
-    Ok(cmd)
+    Ok((cmd, limit))
 }
 
 pub fn benchmark(
@@ -542,12 +648,12 @@ pub fn benchmark(
     first: bool,
     instruments: Option<measurement::Instruments>,
     display: &Display,
-) -> Result<Command> {
+) -> Result<(Command, u64)> {
     let launch = matches!(
         phase,
         Phase::Native(..) | Phase::Measure(_) | Phase::Diagnostics(_)
     );
-    let mut cmd = sandbox_command(profile, launch)?;
+    let (mut cmd, limit) = sandbox_command(profile, launch)?;
     bind(
         &mut cmd,
         "--ro-bind",
@@ -578,8 +684,7 @@ pub fn benchmark(
         bind(&mut cmd, "--ro-bind-try", path, path);
     }
     for item in fs::read_dir("/dev")?.flatten() {
-        let name = item.file_name();
-        if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {
+        if profile.device(&item.file_name()) {
             bind(&mut cmd, "--dev-bind", item.path(), item.path());
         }
     }
@@ -589,7 +694,7 @@ pub fn benchmark(
         profile.game.canonicalize()?,
         "/title",
     );
-    profile.mount_deps(&mut cmd, work, build.mesa.as_ref())?;
+    profile.mount_deps(&mut cmd, work, build)?;
     bind(&mut cmd, "--ro-bind", &build.binary, "/pengvin");
     bind(
         &mut cmd,
@@ -665,5 +770,5 @@ pub fn benchmark(
         "/request.json",
     ]);
     cmd.stderr(Stdio::piped()).stdout(Stdio::piped());
-    Ok(cmd)
+    Ok((cmd, limit))
 }

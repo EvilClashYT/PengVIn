@@ -16,7 +16,7 @@ struct Seen {
 }
 
 fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
-    if recording.generator {
+    if recording.generator.is_some() {
         let begun = recording.reached.is_some() || recording.closed.is_some();
         let on = u16::from(begun) << sync::generator_lane();
         return Sent {
@@ -58,7 +58,7 @@ fn unfinished(recording: &Recording, sent: &HashMap<u64, Sent>) -> Vec<Seen> {
         .collect()
 }
 
-fn shared(seen: Vec<Seen>) -> Vec<Seen> {
+fn by_turns(seen: Vec<Seen>) -> Vec<(usize, Seen)> {
     let mut taken = HashMap::<u16, usize>::new();
     let mut turns: Vec<(usize, Seen)> = seen
         .into_iter()
@@ -69,12 +69,17 @@ fn shared(seen: Vec<Seen>) -> Vec<Seen> {
         })
         .collect();
     turns.sort_by_key(|(turn, _)| *turn);
+    turns
+}
+
+fn shared(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut turns = by_turns(seen);
     turns.truncate(ROOM);
     turns.sort_by_key(|(_, seen)| seen.lanes);
     turns.into_iter().map(|(_, seen)| seen).collect()
 }
 
-fn found() -> Vec<Seen> {
+fn stood_and_ahead() -> (Vec<Seen>, Vec<Seen>) {
     let sent = sync::sent_closes();
     let mut here: Vec<Seen> = Vec::new();
     let mut ahead = Vec::new();
@@ -95,9 +100,30 @@ fn found() -> Vec<Seen> {
             here.push(seen);
         }
     }
+    (here, ahead)
+}
+
+fn found() -> Vec<Seen> {
+    let (here, ahead) = stood_and_ahead();
     let mut found = shared(here);
     found.append(&mut shared(ahead));
     found
+}
+
+/// The programs the card stood in, the queues taking turns, or `None` where no mark tells. Waits for no lock.
+pub(super) fn programs() -> Option<Vec<String>> {
+    let (here, ahead) = stood_and_ahead();
+    if here.is_empty() && ahead.is_empty() {
+        return None;
+    }
+    let mut programs: Vec<String> = Vec::new();
+    for (_, seen) in by_turns(here) {
+        let name = named(seen.step.programs, "+");
+        if !programs.contains(&name) {
+            programs.push(name);
+        }
+    }
+    Some(programs)
 }
 
 pub(super) fn at_crash() -> Option<String> {
@@ -126,7 +152,7 @@ pub(super) fn tell(what: &str, why: &str) -> Option<Vec<Bind>> {
     Some(binds)
 }
 
-fn named(programs: [u32; 4]) -> String {
+fn named(programs: [u32; 4], between: &str) -> String {
     if let [0, name, part, 0] = programs
         && name != 0
     {
@@ -137,23 +163,27 @@ fn named(programs: [u32; 4]) -> String {
         .filter(|id| **id != 0)
         .map(|id| format!("{id:08x}"))
         .collect();
-    ids.join("/")
+    ids.join(between)
 }
 
 fn summary(seen: &[Seen]) -> String {
     let mut text = String::from("programs the card did not finish:");
     for s in seen {
+        let queue = if s.lanes == 0 { "queue not known".to_owned() } else { format!("lane mask {:#x}", s.lanes) };
         text.push_str(&format!(
-            "\n  {} in list {} ({} on lane mask {:#x}), {} of {}, after {} of its calls: programs {}",
+            "\n  {} in list {} ({} on {queue}), {} of {}, after {} of its calls: programs {}",
             if s.step.graphics { "graphics" } else { "compute " },
             s.number,
             if s.here { "the card stood here" } else { "submitted, not reached" },
-            s.lanes,
             s.step.at + 1,
             s.count,
             s.step.calls,
-            named(s.step.programs)
+            named(s.step.programs, "/")
         ));
+    }
+    let dropped = sync::dropped_lists();
+    if dropped != 0 {
+        text.push_str(&format!("\n  and up to {dropped} more lists sent before these, too many to keep"));
     }
     text
 }

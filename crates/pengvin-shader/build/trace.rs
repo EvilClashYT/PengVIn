@@ -50,131 +50,227 @@ fn imported(base: &str, tree: &UseTree) -> Option<Vec<(String, String)>> {
 pub struct Program {
     types: HashSet<String>,
     exports: HashMap<String, String>,
-    bindings: HashMap<String, String>,
     declarations: HashMap<String, blake3::Hasher>,
     shared: Vec<String>,
     units: Vec<(blake3::Hash, String)>,
 }
 
-impl Program {
-    pub fn parse(&mut self, name: &str, text: &str) -> syn::File {
-        let file = syn::parse_file(text).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let base = module(name);
-        for item in &file.items {
-            let (ident, attrs) = match item {
-                Item::Struct(t) => (&t.ident, &t.attrs),
-                Item::Enum(t) => (&t.ident, &t.attrs),
-                Item::Use(u)
-                    if u.attrs.is_empty()
-                        && u.leading_colon.is_none()
-                        && !matches!(u.vis, syn::Visibility::Inherited) =>
-                {
-                    for (name, path) in imported(base, &u.tree).unwrap_or_default() {
-                        self.exports.insert(format!("{base}/{name}"), path);
-                    }
+pub struct ParsedFile {
+    types: Vec<String>,
+    exports: Vec<(String, String)>,
+    top_items: Vec<TopItem>,
+}
+
+enum TopItem {
+    Use {
+        range: Range<usize>,
+        names: Vec<(String, String)>,
+    },
+    FnOrConst(Scope),
+    Impl(Vec<Scope>),
+    Other(Vec<Scope>),
+}
+
+pub struct PreparedFile {
+    name: String,
+    declarations: Vec<(String, blake3::Hash)>,
+    units: Vec<(usize, blake3::Hash, String)>,
+    shape: String,
+    raw: String,
+}
+
+fn qualify(bindings: &HashMap<String, String>, fragment: &str) -> String {
+    let code = super::source::code(fragment);
+    if bindings.is_empty() {
+        return code;
+    }
+    let mut qualified = code.clone();
+    for word in code.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if let Some(path) = bindings.get(word) {
+            qualified.push('\0');
+            qualified.push_str(path);
+        }
+    }
+    qualified
+}
+
+pub fn parse_file(name: &str, text: &str) -> ParsedFile {
+    let file = syn::parse_file(text).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let base = module(name);
+    let mut types = Vec::new();
+    let mut exports = Vec::new();
+    for item in &file.items {
+        let (ident, attrs) = match item {
+            Item::Struct(t) => (&t.ident, &t.attrs),
+            Item::Enum(t) => (&t.ident, &t.attrs),
+            Item::Use(u)
+                if u.attrs.is_empty()
+                    && u.leading_colon.is_none()
+                    && !matches!(u.vis, syn::Visibility::Inherited) =>
+            {
+                for (n, path) in imported(base, &u.tree).unwrap_or_default() {
+                    exports.push((format!("{base}/{n}"), path));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if !attrs
+            .iter()
+            .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+        {
+            types.push(format!("{base}/{ident}"));
+        }
+    }
+
+    let leaf = !file
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Mod(_) | Item::Macro(_)));
+    let mut top_items = Vec::new();
+    for item in &file.items {
+        match item {
+            Item::Use(import)
+                if leaf
+                    && matches!(import.vis, syn::Visibility::Inherited)
+                    && import.attrs.is_empty()
+                    && import.leading_colon.is_none() =>
+            {
+                if let Some(names) = imported(base, &import.tree) {
+                    top_items.push(TopItem::Use {
+                        range: import.span().byte_range(),
+                        names,
+                    });
                     continue;
                 }
-                _ => continue,
-            };
-            if !attrs
-                .iter()
-                .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-            {
-                self.types.insert(format!("{base}/{ident}"));
+                let mut tmp = Scope::default();
+                tmp.visit_item(item);
+                top_items.push(TopItem::Other(tmp.children));
+            }
+            Item::Fn(fun) if fun.sig.constness.is_none() => {
+                let mut tmp = Scope::default();
+                tmp.named(0, fun.span(), &fun.sig, &fun.block);
+                for child in tmp.children {
+                    top_items.push(TopItem::FnOrConst(child));
+                }
+            }
+            Item::Const(value) if literal(&value.expr) => {
+                top_items.push(TopItem::FnOrConst(Scope {
+                    range: value.span().byte_range(),
+                    symbol: Some((0, value.ident.to_string())),
+                    ..Default::default()
+                }));
+            }
+            Item::Impl(group) if group.trait_.is_none() => {
+                let mut tmp = Scope::default();
+                for member in &group.items {
+                    match member {
+                        syn::ImplItem::Fn(fun) if fun.sig.constness.is_none() => {
+                            tmp.named(1, fun.span(), &fun.sig, &fun.block);
+                        }
+                        _ => tmp.visit_impl_item(member),
+                    }
+                }
+                top_items.push(TopItem::Impl(tmp.children));
+            }
+            _ => {
+                let mut tmp = Scope::default();
+                tmp.visit_item(item);
+                top_items.push(TopItem::Other(tmp.children));
             }
         }
-        file
     }
 
-    fn bind(&mut self, base: &str, item: &syn::ItemUse) -> bool {
-        if !matches!(item.vis, syn::Visibility::Inherited)
-            || !item.attrs.is_empty()
-            || item.leading_colon.is_some()
-        {
-            return false;
-        }
-        let Some(names) = imported(base, &item.tree) else {
-            return false;
-        };
-        if !names
-            .iter()
-            .all(|(_, p)| self.types.contains(self.exports.get(p).unwrap_or(p)))
-        {
-            return false;
-        }
-        self.bindings.extend(names);
-        true
+    ParsedFile {
+        types,
+        exports,
+        top_items,
+    }
+}
+
+impl Program {
+    pub fn register(&mut self, parsed: &ParsedFile) {
+        self.types.extend(parsed.types.iter().cloned());
+        self.exports.extend(parsed.exports.iter().cloned());
     }
 
-    fn code(&self, fragment: &str) -> String {
-        let code = super::source::code(fragment);
-        if self.bindings.is_empty() {
-            return code;
-        }
-        let mut qualified = code.clone();
-        for word in code.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if let Some(path) = self.bindings.get(word) {
-                qualified.push('\0');
-                qualified.push_str(path);
-            }
-        }
-        qualified
-    }
-
-    pub fn instrument(&mut self, name: &str, file: &syn::File, text: &str, code: &mut String) {
-        self.bindings.clear();
+    pub fn prepare(&self, name: &str, parsed: ParsedFile, text: &str, raw: String) -> PreparedFile {
+        let mut bindings = HashMap::new();
         let mut scope = Scope {
             range: 0..text.len(),
             ..Default::default()
         };
-        let leaf = !file
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Mod(_) | Item::Macro(_)));
         let mut owner = 0;
-        for item in &file.items {
+        for item in parsed.top_items {
             match item {
-                Item::Use(import) if leaf && self.bind(module(name), import) => {
-                    let range = import.span().byte_range();
-                    scope.children.push(Scope {
-                        range,
-                        ..Default::default()
-                    });
-                    continue;
-                }
-                Item::Fn(fun) if fun.sig.constness.is_none() => {
-                    scope.named(0, fun.span(), &fun.sig, &fun.block);
-                    continue;
-                }
-                Item::Const(value) if literal(&value.expr) => {
-                    scope.children.push(Scope {
-                        range: value.span().byte_range(),
-                        symbol: Some((0, value.ident.to_string())),
-                        ..Default::default()
-                    });
-                    continue;
-                }
-                Item::Impl(group) if group.trait_.is_none() => {
-                    for member in &group.items {
-                        match member {
-                            syn::ImplItem::Fn(fun) if fun.sig.constness.is_none() => {
-                                scope.named(owner + 1, fun.span(), &fun.sig, &fun.block);
-                            }
-                            _ => scope.visit_impl_item(member),
-                        }
+                TopItem::Use { range, names } => {
+                    if names
+                        .iter()
+                        .all(|(_, p)| self.types.contains(self.exports.get(p).unwrap_or(p)))
+                    {
+                        bindings.extend(names);
+                        scope.children.push(Scope {
+                            range,
+                            ..Default::default()
+                        });
+                        continue;
                     }
                 }
-                _ => scope.visit_item(item),
+                TopItem::FnOrConst(child) => {
+                    scope.children.push(child);
+                    continue;
+                }
+                TopItem::Impl(mut children) => {
+                    for child in &mut children {
+                        if let Some((slot, _)) = &mut child.symbol {
+                            *slot = owner + 1;
+                        }
+                    }
+                    scope.children.extend(children);
+                }
+                TopItem::Other(children) => scope.children.extend(children),
             }
             owner += 1;
         }
-        let mut inserts = Vec::new();
-        scope.emit(blake3::hash(name.as_bytes()), text, self, &mut inserts);
-        for (pos, index) in inserts.into_iter().rev() {
-            code.insert_str(pos, &format!("crate::dependencies::record({index});"));
+        let mut declarations = Vec::new();
+        let mut units = Vec::new();
+        scope.collect(
+            blake3::hash(name.as_bytes()),
+            text,
+            &bindings,
+            &mut declarations,
+            &mut units,
+        );
+        let shape = qualify(&bindings, &scope.shape(text));
+        PreparedFile {
+            name: name.to_owned(),
+            declarations,
+            units,
+            shape,
+            raw,
         }
-        self.shared.push(name.to_owned());
-        self.shared.push(self.code(&scope.shape(text)));
+    }
+
+    pub fn apply(&mut self, mut prepared: PreparedFile) -> String {
+        for (name, id) in prepared.declarations {
+            self.declarations
+                .entry(name)
+                .or_default()
+                .update(id.as_bytes());
+        }
+        let mut inserts = Vec::with_capacity(prepared.units.len());
+        for (pos, id, code) in prepared.units {
+            inserts.push((pos, self.units.len()));
+            self.units.push((id, code));
+        }
+        for (pos, index) in inserts.into_iter().rev() {
+            prepared
+                .raw
+                .insert_str(pos, &format!("crate::dependencies::record({index});"));
+        }
+        self.shared.push(prepared.name);
+        self.shared.push(prepared.shape);
+        prepared.raw
     }
 
     pub fn whole(&mut self, name: &str, code: String) -> usize {
@@ -195,14 +291,38 @@ impl Program {
         for shared in &self.shared {
             self.fingerprint(common, shared);
         }
-        self.units
-            .iter()
-            .map(|(id, code)| {
-                let mut h = blake3::Hasher::new_keyed(id.as_bytes());
-                self.fingerprint(&mut h, code);
-                *h.finalize().as_bytes()
-            })
-            .collect()
+        if self.units.is_empty() {
+            return Vec::new();
+        }
+        let workers = std::env::var("NUM_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(1))
+            .clamp(1, self.units.len());
+        let chunk = self.units.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .units
+                .chunks(chunk)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|(id, code)| {
+                                let mut h = blake3::Hasher::new_keyed(id.as_bytes());
+                                self.fingerprint(&mut h, code);
+                                *h.finalize().as_bytes()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(self.units.len());
+            for h in handles {
+                out.extend(h.join().unwrap());
+            }
+            out
+        })
     }
 }
 
@@ -249,28 +369,25 @@ impl Scope {
         masked
     }
 
-    fn emit(
+    fn collect(
         &self,
         parent: blake3::Hash,
         text: &str,
-        program: &mut Program,
-        inserts: &mut Vec<(usize, usize)>,
+        bindings: &HashMap<String, String>,
+        declarations: &mut Vec<(String, blake3::Hash)>,
+        units: &mut Vec<(usize, blake3::Hash, String)>,
     ) {
         let mut position = 0u64;
         for child in &self.children {
             let id = match &child.symbol {
                 Some((owner, name)) => {
                     let end = child.body.unwrap_or(child.range.end);
-                    let header = program.code(&text[child.range.start..end]);
+                    let header = qualify(bindings, &text[child.range.start..end]);
                     let mut id = blake3::Hasher::new_keyed(parent.as_bytes());
                     id.update(&(*owner as u64).to_le_bytes())
                         .update(header.as_bytes());
                     let id = id.finalize();
-                    program
-                        .declarations
-                        .entry(name.clone())
-                        .or_default()
-                        .update(id.as_bytes());
+                    declarations.push((name.clone(), id));
                     id
                 }
                 None if child.body.is_none() => continue,
@@ -280,10 +397,9 @@ impl Scope {
                 }
             };
             let Some(body) = child.body else { continue };
-            let code = program.code(&child.shape(text));
-            inserts.push((body + 1, program.units.len()));
-            program.units.push((id, code));
-            child.emit(id, text, program, inserts);
+            let code = qualify(bindings, &child.shape(text));
+            units.push((body + 1, id, code));
+            child.collect(id, text, bindings, declarations, units);
         }
     }
 }

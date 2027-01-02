@@ -78,8 +78,9 @@ void main() {
     vec4 value = textureLod(plane, uv, 0.0);
     vec3 shown = value.rgb;
     if (!sdr_output) {
-        shown = encode_pq(shown);
-        value.a = 1.0;
+        // build_hdr10 reserves this bilinear pass for the final grid draw, which has no colour key.
+        colour = vec4(encode_pq(shown), 1.0);
+        return;
     } else if (pq_input) {
         shown = encode(to_sdr(decode_pq(shown)));
     } else if (srgb_view) {

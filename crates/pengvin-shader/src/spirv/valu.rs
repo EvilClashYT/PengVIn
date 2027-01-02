@@ -243,6 +243,9 @@ impl<'a> LoweringCtx<'a> {
                 let src0 = self.read_op_u32(&v.src[0]);
                 let res = if self.w64.uniform_inputs.contains(&inst.offset) {
                     src0
+                } else if let Some((_, group)) = self.group_read.filter(|&(at, _)| at == inst.offset) {
+                    self.flush_pending_rfl();
+                    group
                 } else if self.w64.active() {
                     if let Some(def_val) = self.w64_readfirstlane_deferred(inst.offset, src0) {
                         def_val
@@ -1143,7 +1146,7 @@ impl<'a> LoweringCtx<'a> {
                 let signed = name == "v_cvt_pknorm_i16_f32";
                 let mut a = self.read_valu_f32(v, 0);
                 let mut b = self.read_valu_f32(v, 1);
-                if signed && !self.opts.target.keeps_nan_payloads {
+                if signed && (!self.opts.target.keeps_nan_payloads || self.opts.target.card_halves) {
                     a = self.zero_for_nan(v, 0, a);
                     b = self.zero_for_nan(v, 1, b);
                 }
@@ -2002,8 +2005,13 @@ impl<'a> LoweringCtx<'a> {
         let flags = self.b.const_u32(flags);
         let r = if !half && self.opts.nvk_sfu() {
             self.nvk_turns(angle, cosine)
+        } else if self.opts.target.short_turns && !half {
+            let function = self.short_turns_function();
+            self.b.func_call(f32_ty, function, &[angle, flags])
         } else if self.harness.is_some() {
             super::turns::write_turns_inline(&mut self.b, angle, flags)
+        } else if !half && self.opts.pairs_turns() && let Some(r) = self.turns_of_pair(angle, cosine) {
+            r
         } else {
             let function = self.turns_function();
             self.b.func_call(f32_ty, function, &[angle, flags])
@@ -2336,7 +2344,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn fma_to_half(&mut self, ops: [u32; 3], clamp: bool) -> u32 {
-        if self.opts.target.native_mix_f16 && !self.opts.strip_custom_ext_for_validation {
+        if self.cuts_to_half() || self.opts.target.native_mix_f16 && !self.opts.strip_custom_ext_for_validation {
             self.mixed_fma_f16(ops, clamp)
         } else if self.card_math {
             let r = self.emit_fma_f32(ops, false);
@@ -2350,16 +2358,65 @@ impl<'a> LoweringCtx<'a> {
             }
             self.half_of_f32(r)
         } else {
-            let odd = self.fma_to_odd_f32(ops);
+            let nearest = !self.host_halves_rtz && self.half_rounds() == super::rounding::Rounds::Host;
+            let odd = if self.opts.target.card_halves && nearest {
+                let f32_ty = self.b.ty_f32();
+                let f = self.fma_for_half_fn();
+                self.b.func_call(f32_ty, f, &ops)
+            } else {
+                self.fma_to_odd_f32(ops)
+            };
             let odd = if clamp { self.unit_clamp(32, odd) } else { odd };
             self.half_of_f32(odd)
         }
+    }
+
+    fn cuts_to_half(&self) -> bool {
+        let target = &self.opts.target;
+        target.cuts_to_half && target.card_halves && !self.opts.strip_custom_ext_for_validation
     }
 
     fn fma_to_odd_f32(&mut self, [a, b, c]: [u32; 3]) -> u32 {
         let f32_ty = self.b.ty_f32();
         let f = self.fma_odd_fn();
         self.b.func_call(f32_ty, f, &[a, b, c])
+    }
+
+    /// An f32 that rounds to the nearest half as the exact `a * b + c` does: the f32 `Fma`, unless it lies halfway
+    /// between two halves or is a NaN; then [`Self::fma_odd_fn`]'s. The halves are 2^-24 apart below 2^-13, and above
+    /// it a tie is 0x1000 in the 13 bits a half drops.
+    fn fma_for_half_fn(&mut self) -> u32 {
+        if let Some(f) = self.fma_for_half_fn {
+            return f;
+        }
+        let odd_fn = self.fma_odd_fn();
+        let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
+        let (helper, p) = self.begin_helper("fma for half", f32_ty, &[f32_ty, f32_ty, f32_ty]);
+        let sum = self.b.glsl(f32_ty, GLSL_FMA, &[p[0], p[1], p[2]]);
+        let bits = self.b.bitcast(u32_ty, sum);
+        let [dropped, halfway] = [0x1fff, 0x1000].map(|v| self.b.const_u32(v));
+        let low = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, dropped]);
+        let tie = self.b.emit_res(OP_I_EQUAL, bool_ty, &[low, halfway]);
+        let [steps, middle] = [16_777_216.0, 0.5].map(|v| self.b.const_f32(v));
+        let small = self.b.emit_res(OP_F_MUL, f32_ty, &[sum, steps]);
+        let whole = self.b.glsl(f32_ty, GLSL_FLOOR, &[small]);
+        let part = self.b.emit_res(OP_F_SUB, f32_ty, &[small, whole]);
+        // Unordered: a NaN goes the exact way too.
+        let small_tie = self.b.emit_res(OP_F_UNORD_EQUAL, bool_ty, &[part, middle]);
+        let slow = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[tie, small_tie]);
+        let from = self.b.current_label();
+        let exact = self.b.alloc_id();
+        let merge = self.b.alloc_id();
+        self.b.selection_merge(merge);
+        self.b.branch_cond(slow, exact, merge);
+        self.b.label(exact);
+        let odd = self.b.func_call(f32_ty, odd_fn, &[p[0], p[1], p[2]]);
+        self.b.branch(merge);
+        self.b.label(merge);
+        let result = self.b.phi(f32_ty, &[(sum, from), (odd, exact)]);
+        let f = self.end_helper(helper, result);
+        self.fma_for_half_fn = Some(f);
+        f
     }
 
     fn msb_u64(&mut self, x: u32) -> u32 {
@@ -2850,6 +2907,7 @@ impl<'a> LoweringCtx<'a> {
 
     /// One branch for the whole open group: the decision runs only where some member is ±FLT_MIN.
     pub(super) fn close_fused_group(&mut self) {
+        self.close_waiting_formats();
         if self.fused_group.is_empty() {
             return;
         }
@@ -3907,6 +3965,15 @@ impl<'a> LoweringCtx<'a> {
             return self.card_half_toward_zero(bits, false);
         }
         let u32_ty = self.b.ty_u32();
+        if self.cuts_to_half() {
+            let (f32_ty, f16_ty, u16_ty) = (self.b.ty_f32(), self.b.ty_f16(), self.b.ty_u16());
+            // `x * 1.0 - 0.0` is `x`; the driver leaves only the conversion of it.
+            let x = self.b.bitcast(f32_ty, bits);
+            let [one, minus_zero] = [1.0, -0.0].map(|v| self.b.const_f32(v));
+            let half = self.b.emit_res(OP_MIX_F16, f16_ty, &[MIX_F16_TOWARD_ZERO, x, one, minus_zero]);
+            let half = self.b.bitcast(u16_ty, half);
+            return self.b.emit_res(OP_U_CONVERT, u32_ty, &[half]);
+        }
         let bool_ty = self.b.ty_bool();
         let (c13, c16, c23) = (self.b.const_u32(13), self.b.const_u32(16), self.b.const_u32(23));
         let high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[bits, c16]);

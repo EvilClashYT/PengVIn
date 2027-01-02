@@ -10,7 +10,7 @@ export struct KeroseneSettings {
 }
 
 // One of a mod's own settings, as it registered them the last time the title started with it.
-export enum ModSettingKind { toggle, number, choice }
+export enum ModSettingKind { toggle, number, choice, hotkey }
 export struct ModSetting {
     key: string, label: string, help: string, kind: ModSettingKind,
     // The switch it belongs to is off: it shows greyed out.
@@ -20,11 +20,16 @@ export struct ModSetting {
     number: float, low: float, high: float, step: float, start: float, whole: bool, decimals: int,
     // A choice: its options and the one chosen.
     options: [string], chosen: int,
+    // One of PengVIn's own hotkeys: what it is bound to, whether that is not its default, and whether it waits to be pressed.
+    bound: string, changed: bool, waiting: bool,
 }
 
 export enum StylePack { unavailable, missing, outdated, current, other, external }
 
-export enum BrowserStatus { available, installed, update }
+// One of the optional downloads the catalog has for a mod, and what its link does.
+export struct ModPack { at: int, name: string, action: string, size: string }
+
+export enum BrowserStatus { available, installed, update, manual }
 
 export struct BrowserDep {
     // The catalog entry it resolves to: its id, or its source's key and its id.
@@ -33,6 +38,9 @@ export struct BrowserDep {
     name: string,
     installed: bool,
 }
+
+// An earlier version of a mod, and how long ago the catalog first listed it: English with {count} in it.
+export struct BrowserVersion { version: string, listed: string, listed-count: int, installed: bool }
 
 export struct BrowserMod {
     // Tells this entry apart from another source's entry for the same mod id.
@@ -62,16 +70,34 @@ export struct BrowserMod {
     origin: string,
     // Installed by Browse, which may then update, reinstall or remove it; not a folder put there by hand.
     managed: bool,
+    // Placed in the mods folder by hand and replaceable with this catalog entry on confirmation.
+    replaceable: bool,
+    // An existing .pengvin-browser.json could not be read or parsed, so Browse leaves the folder alone.
+    invalid-record: bool,
+    // The version declared by a hand-placed mod, and what the page says about switching it:
+    // English, with both versions in place of {from} and {to}.
+    manual-version: string,
+    manual-note: string,
+    // The version it stays on because the player chose it over the listed one, or empty, and what the page
+    // says then: English, with both versions in place of {from} and {to}.
+    held: string,
+    held-note: string,
     // Installed by Browse from another source than the one listing it now: Browse may only remove it.
     other-source: bool,
+    // This PengVIn cannot run it, so it is not installed.
+    refused: bool,
     // Its tile, as an installed mod's.
     icon: image, wordmark: bool, initial: string, tint: int,
     favorite: bool,
-    // How long ago it was updated: English with {count} in it, or empty when nothing dates it.
+    // How long ago the catalog first listed it, and how long ago it was updated since: English with
+    // {count} in it, or empty when nothing dates it.
+    added: string, added-count: int,
     updated: string, updated-count: int,
+    // The one of them the list goes by; empty when it goes by name.
+    date: string, date-count: int,
 }
 
-// A catalog or mod source: PengVIn's own catalog, or a GitHub, GTAHub or Radicle link the user added.
+// A catalog or mod source: PengVIn's own catalog, or a link the user added.
 export struct BrowserSource {
     key: string,
     label: string,
@@ -87,6 +113,9 @@ export struct BrowserSource {
 // A mod the removal dialog lists, and whether it is ticked.
 export struct RemovalChoice { name: string, ticked: bool }
 
+// Settings a mod's benchmark can run with, for one run.
+export struct BenchmarkPreset { id: string, name: string, description: string }
+
 export struct ModEntry {
     file: string, title: string, label: string, byline: string, description: string,
     problem: string, enabled: bool, switchable: bool, load-error: string,
@@ -98,6 +127,7 @@ export struct ModEntry {
     folder: string,
     // Optional downloadable asset pack (e.g. Villain Wear styles & fursuit mesh patches).
     styles: StylePack,
+    packs: [ModPack],
     kerosene: bool, settings: KeroseneSettings,
     // Its own settings, for the title's next start, and the name the title keeps them under.
     options: [ModSetting], id: string,
@@ -105,6 +135,10 @@ export struct ModEntry {
     readme: string,
     // Its programs may use the network.
     network: bool,
+    // It can run a benchmark by itself.
+    benchmark: bool,
+    // The presets it brings, and the id of the one a row of Mods.benchmarks stands for.
+    presets: [BenchmarkPreset], preset: string,
     // Browse installed it, so it can be removed.
     removable: bool,
     favorite: bool,
@@ -115,6 +149,8 @@ export struct ModEntry {
     // What updating it changes, when a later version of it is available: English, with the versions in place
     // of {from} and {to}, as in the caption that says it.
     update: string, update-from: string, update-to: string,
+    // The player chose the version it is at, so the list does not point out its update.
+    held: bool,
     // Its tile in the list: its icon (Kerosene's banner, a wordmark, cut to its first letter), else
     // its initial on one of Ink.tints.
     icon: image, wordmark: bool, initial: string, tint: int,
@@ -214,6 +250,11 @@ export global Mods {
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
+    // One of the row's optional downloads, by its place among them.
+    callback download-pack(string, int);
+    // The one on its way: its row and its place there.
+    in property <string> pack-file;
+    in property <int> pack-at;
     // Stop using folder asks first, unless the list would stay as it is: whether it is asking, and what the list
     // shows once it is answered.
     in-out property <bool> drop-open;
@@ -222,6 +263,19 @@ export global Mods {
     callback ask-drop-folder();
     callback drop-folder();
     callback launch(bool);
+    // The mods that are on and can run a benchmark, for the Benchmarks page. One with presets is there again
+    // for each of them.
+    in property <[ModEntry]> benchmarks;
+    // One of them has presets, whose names are longer.
+    in property <bool> benchmark-presets;
+    // What that page can run, PengVIn's own benchmark first, and the one picked.
+    in property <[string]> benchmark-names;
+    in property <int> benchmark-pick;
+    callback pick-benchmark(int);
+    // Opens the page a mod's benchmark wrote.
+    callback open-report(string);
+    // Starts the title to run the benchmark picked.
+    callback benchmark();
     // Kerosene's pad buttons, and its settings for the row with this file.
     in property <[string]> buttons;
     callback set-language(string, string);
@@ -232,6 +286,9 @@ export global Mods {
     callback set-switch(string, string, bool);
     callback set-number(string, string, float);
     callback set-choice(string, string, int);
+    // One of PengVIn's own hotkeys on the row's page, by its key: asks for a new one, and goes back to its default.
+    callback bind-hotkey(string);
+    callback reset-hotkey(string);
     // Community Mod Browser state (GTAHub for public, GitHub for devs).
     in-out property <bool> browsing;
     in property <string> browser-source;
@@ -246,9 +303,9 @@ export global Mods {
     in-out property <string> browser-query;
     in property <[string]> browser-categories;
     in-out property <int> browser-category;
-    // The mods updated last come first, rather than the catalog's own order.
-    in property <bool> newest-first;
-    callback sort-newest-first(bool);
+    // What comes first: 0 the mods added last, 1 the mods updated last, 2 by name from A to Z.
+    in property <int> browser-order;
+    callback order-browser(int);
     in-out property <bool> browser-favorites-only;
     // Nothing is starred, rather than nothing found.
     out property <bool> browser-unstarred: root.browser-favorites-only && root.browser-query == "" && root.browser-category == 0;
@@ -261,14 +318,22 @@ export global Mods {
     callback browser-refresh();
     callback browser-filter();
     callback browser-chose();
-    // These four take the entry's key: two sources may list the same mod id.
+    // These five take the entry's key: two sources may list the same mod id.
     callback browser-select-id(string);
     callback browser-install(string);
     callback browser-install-source(string);
     callback browser-update(string);
+    callback browser-replace(string);
+    // The chosen mod's earlier versions, listed once the player opens them.
+    in-out property <bool> browser-versions-open;
+    in property <bool> browser-versions-loading;
+    in property <string> browser-versions-problem;
+    in property <[BrowserVersion]> browser-versions;
+    callback browser-show-versions();
+    callback browser-install-past(string, string);
     callback browser-cancel();
     callback browser-remove(string);
-    // Sources: extra catalogs or single mods added by GitHub, GTAHub or Radicle link.
+    // Sources: extra catalogs or single mods added by link.
     in-out property <bool> browser-sources-open;
     in property <[BrowserSource]> browser-sources;
     in-out property <string> browser-source-input;
@@ -278,12 +343,14 @@ export global Mods {
     callback browser-remove-source(string);
     // The mod whose removal waits for a second click, or "".
     in-out property <string> browser-removing;
+    // The catalog entry whose manual-copy replacement waits for a second click, or "".
+    in-out property <string> browser-replacing;
     // A row's text in the language shown. Its author, like the rest of what a mod says about itself, stays as written.
     public pure function caption-of(entry: ModEntry) -> string {
         return entry.caption == entry.author ? entry.caption : Locale.fill(Locale.t(entry.caption), "to", entry.update-to);
     }
     public pure function update-of(entry: ModEntry) -> string {
-        return Locale.fill(Locale.fill(Locale.t(entry.update), "from", entry.update-from), "to", entry.update-to);
+        return Locale.fill(Locale.fill(Locale.fill(Locale.t(entry.update), "from", entry.update-from), "to", entry.update-to), "mod", entry.title);
     }
     public pure function last-load-of(entry: ModEntry) -> string {
         return Locale.fill(Locale.t(entry.last-load), "when", Locale.fill(Locale.t(entry.last-load-when), "count", entry.last-load-count));
@@ -369,7 +436,7 @@ component ModRow inherits Rectangle {
                         Glyph { name: "alert"; colour: Ink.warn; width: 13px; height: 13px; }
                     }
                     // A later version: the download over its tile.
-                    if root.entry.problem == "" && root.entry.update != "": Rectangle {
+                    if root.entry.problem == "" && root.entry.update != "" && !root.entry.held: Rectangle {
                         x: parent.width - 18px; y: parent.height - 18px; width: 18px; height: 18px; border-radius: 5px;
                         background: Ink.raised;
                         Glyph { name: "download"; colour: Ink.accent; width: 13px; height: 13px; }
@@ -380,7 +447,7 @@ component ModRow inherits Rectangle {
                 ModName { name: root.entry.title; favorite: root.entry.favorite; }
                 // The badge on the tile already marks a problem.
                 Caption { text: Mods.caption-of(root.entry);
-                    color: root.entry.problem == "" && root.entry.update != "" ? Ink.accent : Ink.muted; wrap: no-wrap; overflow: elide; }
+                    color: root.entry.problem == "" && root.entry.update != "" && !root.entry.held ? Ink.accent : Ink.muted; wrap: no-wrap; overflow: elide; }
                 if root.entry.last-load != "": Caption { text: Mods.last-load-of(root.entry);
                     color: root.entry.load-error != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
             }
@@ -423,6 +490,7 @@ component Library inherits Card {
         }
         // Still there for a short list while it is in effect, so it can be undone.
         if Mods.installed-count > 4 || Mods.enabled-first: Select {
+            accessible-label: Locale.t("Sort order"); 
             model: [Locale.t("By name"), Locale.t("Enabled first")];
             current-index: Mods.enabled-first ? 1 : 0;
             picked(i) => { Mods.sort-enabled-first(i == 1); }
@@ -746,7 +814,23 @@ component Detail inherits Card {
                         Caption { text: Mods.chosen.folder; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                         VerticalLayout { alignment: center; TextLink { label: Locale.t("Open folder"); activate => { Mods.browse(Mods.chosen.file); } } }
                     }
-                    if Mods.chosen.styles != StylePack.unavailable: HorizontalLayout { spacing: Ink.space-3;
+                    for pack in Mods.chosen.packs: HorizontalLayout { spacing: Ink.space-3;
+                        property <bool> coming: Mods.pack-file == Mods.chosen.file && Mods.pack-at == pack.at;
+                        VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
+                        Caption { text: pack.name; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+                        VerticalLayout { alignment: center;
+                            if !coming: TextLink {
+                                label: pack.size == "" ? Locale.t(pack.action) : Locale.t(pack.action) + " (" + pack.size + ")";
+                                enabled: root.editable && !Mods.build-busy;
+                                activate => { Mods.download-pack(Mods.chosen.file, pack.at); }
+                            }
+                            if coming: TextLink {
+                                label: Mods.browser-cancelling ? Locale.t("Cancelling…") : Locale.t("Cancel"); enabled: !Mods.browser-cancelling;
+                                activate => { Mods.browser-cancel(); }
+                            }
+                        }
+                    }
+                    if Mods.chosen.styles != StylePack.unavailable && Mods.chosen.packs.length == 0: HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
                         Caption {
                             text: Mods.assets-busy ? Locale.t("Downloading optional assets...")
@@ -773,25 +857,25 @@ component Detail inherits Card {
                     if Mods.chosen.kerosene: VerticalLayout { spacing: 4px; max-width: 860px;
                         SettingLine { icon: "sliders"; title: Locale.t("Language");
                             VerticalLayout { alignment: center;
-                                Select { width: 232px; enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
+                                Select { width: 232px; accessible-label: Locale.t("Language"); enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
                                     picked(i) => { Mods.set-language(Mods.chosen.file, root.kerosene.languages[i]); } }
                             }
                         }
                         SettingLine { icon: "keyboard"; title: Locale.t("Menu on the keyboard");
                             VerticalLayout { alignment: center;
-                                Select { width: 232px; enabled: root.editable; model: root.kerosene.keys; current-index: root.kerosene.key;
+                                Select { width: 232px; accessible-label: Locale.t("Menu on the keyboard"); enabled: root.editable; model: root.kerosene.keys; current-index: root.kerosene.key;
                                     picked(i) => { Mods.set-menu-key(Mods.chosen.file, root.kerosene.keys[i]); } }
                             }
                         }
                         SettingLine { icon: "gamepad"; title: Locale.t("Menu on a controller");
                             HorizontalLayout { width: 232px; spacing: 8px;
                                 VerticalLayout { alignment: center;
-                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.first;
+                                    Select { accessible-label: Locale.t("Menu on a controller"); enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.first;
                                         picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 0, Mods.buttons[i]); } }
                                 }
                                 BodyText { text: "+"; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 0; }
                                 VerticalLayout { alignment: center;
-                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.second;
+                                    Select { accessible-label: Locale.t("Menu on a controller"); enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.second;
                                         picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 1, Mods.buttons[i]); } }
                                 }
                             }
@@ -799,7 +883,11 @@ component Detail inherits Card {
                     }
                     if Mods.chosen.options.length > 0: VerticalLayout { spacing: 4px; max-width: 860px;
                         for option in Mods.chosen.options: VerticalLayout {
-                            SettingLine { icon: "sliders"; title: option.label; dim: option.held;
+                            SettingLine { icon: "sliders"; title: option.kind == ModSettingKind.hotkey ? Locale.t(option.label) : option.label; dim: option.held;
+                                if option.changed && !option.waiting: VerticalLayout { alignment: center;
+                                    IconButton { icon: "undo"; quiet: true; size: 24px; colour: Ink.muted; enabled: root.editable; accessible-label: Locale.t("Reset to default");
+                                        activate => { Mods.reset-hotkey(option.key); } }
+                                }
                                 if option.kind == ModSettingKind.toggle: VerticalLayout { alignment: center;
                                     Toggle { checked: option.on; label: option.label; enabled: root.editable && !option.held;
                                         toggled(on) => { Mods.set-switch(Mods.chosen.file, option.key, on); } }
@@ -811,12 +899,17 @@ component Detail inherits Card {
                                         committed(value) => { Mods.set-number(Mods.chosen.file, option.key, value); } }
                                 }
                                 if option.kind == ModSettingKind.choice: VerticalLayout { alignment: center;
-                                    Select { width: 232px; enabled: root.editable && !option.held; model: option.options; current-index: option.chosen;
+                                    Select { width: 232px; accessible-label: option.label; enabled: root.editable && !option.held; model: option.options; current-index: option.chosen;
                                         picked(i) => { Mods.set-choice(Mods.chosen.file, option.key, i); } }
+                                }
+                                if option.kind == ModSettingKind.hotkey: VerticalLayout { alignment: center;
+                                    Action { width: 232px; label: option.bound; kind: option.waiting ? ActionKind.primary : ActionKind.secondary; enabled: root.editable;
+                                        accessible-label: Locale.t(option.label) + ": " + Locale.t(option.bound);
+                                        activate => { Mods.bind-hotkey(option.key); } }
                                 }
                             }
                             // Under its title, past the line's icon.
-                            if option.help != "": HorizontalLayout { padding-left: 32px; padding-right: 244px; Caption { text: option.help; } }
+                            if option.help != "": HorizontalLayout { padding-left: 32px; padding-right: 244px; Caption { text: option.kind == ModSettingKind.hotkey ? Locale.t(option.help) : option.help; } }
                         }
                     }
                     if (Mods.chosen.kerosene || Mods.chosen.offered || Mods.chosen.folder != "" || Mods.chosen.options.length > 0) && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
@@ -882,14 +975,19 @@ component BrowserRow inherits Rectangle {
                     ModName { name: root.entry.name; favorite: root.entry.favorite; horizontal-stretch: 1; }
                     if root.entry.status == BrowserStatus.installed: VerticalLayout { alignment: center; Pill { label: Locale.t("Installed"); variant: PillVariant.ok; } }
                     if root.entry.status == BrowserStatus.update: VerticalLayout { alignment: center; Pill { label: Locale.t("Update"); variant: PillVariant.warn; } }
+                    if root.entry.status == BrowserStatus.manual: VerticalLayout { alignment: center; Pill { label: Locale.t("Manual"); variant: PillVariant.accent; } }
                 }
-                Caption {
-                    // An added source's long label goes last, so the version telling two entries
-                    // of one mod apart stays in view.
-                    text: root.entry.origin != ""
-                        ? (root.entry.byline != "" ? root.entry.byline + "  ·  " : "") + root.entry.origin
-                        : root.entry.category + (root.entry.byline != "" ? "  ·  " + root.entry.byline : "");
-                    wrap: no-wrap; overflow: elide;
+                HorizontalLayout { spacing: Ink.space-2;
+                    Caption {
+                        horizontal-stretch: 1;
+                        // An added source's long label goes last, so the version telling two entries
+                        // of one mod apart stays in view.
+                        text: root.entry.origin != ""
+                            ? (root.entry.byline != "" ? root.entry.byline + "  ·  " : "") + root.entry.origin
+                            : root.entry.category + (root.entry.byline != "" ? "  ·  " + root.entry.byline : "");
+                        wrap: no-wrap; overflow: elide;
+                    }
+                    if root.entry.date != "": Caption { text: Locale.fill(Locale.t(root.entry.date), "count", root.entry.date-count); wrap: no-wrap; }
                 }
                 if root.entry.requires-summary != "": Caption {
                     text: Locale.fill(Locale.t("Requires: {mods}"), "mods", root.entry.requires-summary);
@@ -924,18 +1022,18 @@ component BrowserLibrary inherits Card {
             StarFilter { on: Mods.browser-favorites-only; activate => { Mods.browser-favorites-only = !Mods.browser-favorites-only; Mods.browser-filter(); } }
         }
         HorizontalLayout { spacing: Ink.space-2;
-            // Both as wide, whatever they say.
+            // Each as wide as its longest name needs, the order's being longer. They share the rest.
             if Mods.browser-categories.length > 1: Select {
-                preferred-width: 0px; horizontal-stretch: 1;
+                min-width: 136px; preferred-width: 136px; horizontal-stretch: 1; accessible-label: Locale.t("Category");
                 model: Mods.browser-categories;
                 current-index: Mods.browser-category;
                 picked(i) => { Mods.browser-category = i; Mods.browser-filter(); }
             }
             Select {
-                preferred-width: 0px; horizontal-stretch: 1;
-                model: [Locale.t("Catalog order"), Locale.t("Newest first")];
-                current-index: Mods.newest-first ? 1 : 0;
-                picked(i) => { Mods.sort-newest-first(i == 1); }
+                preferred-width: 190px; horizontal-stretch: 1; accessible-label: Locale.t("Sort order");
+                model: [Locale.t("Recently added"), Locale.t("Recently updated"), Locale.t("Alphabetical")];
+                current-index: Mods.browser-order;
+                picked(i) => { Mods.order-browser(i); }
             }
         }
         if Mods.browser-items.length == 0: VerticalLayout {
@@ -964,6 +1062,10 @@ component BrowserLibrary inherits Card {
 }
 
 component BrowserHero inherits Rectangle {
+    // `line`, then `message` with how long ago in place of {when}, unless that is empty.
+    pure function dated(line: string, message: string, when: string, count: int) -> string {
+        return when == "" ? line : (line == "" ? "" : line + "  ·  ") + Locale.fill(message, "when", Locale.fill(Locale.t(when), "count", count));
+    }
     min-height: 112px; max-height: 164px; vertical-stretch: 0;
     border-radius: Ink.card-radius; clip: true;
     background: @linear-gradient(112deg, #1e1125 0%, #391433 50%, #792143 100%);
@@ -984,8 +1086,8 @@ component BrowserHero inherits Rectangle {
             }
         }
         Text {
-            text: Mods.browser-chosen.byline + (Mods.browser-chosen.updated == "" ? "" : (Mods.browser-chosen.byline == "" ? "" : "  ·  ")
-                + Locale.fill(Locale.t("Updated {when}"), "when", Locale.fill(Locale.t(Mods.browser-chosen.updated), "count", Mods.browser-chosen.updated-count)));
+            property <string> added: root.dated(Mods.browser-chosen.byline, Locale.t("Added {when}"), Mods.browser-chosen.added, Mods.browser-chosen.added-count);
+            text: root.dated(self.added, Locale.t("Updated {when}"), Mods.browser-chosen.updated, Mods.browser-chosen.updated-count);
             font-size: Ink.label-size; font-weight: Ink.medium; color: #efd6e9; overflow: elide;
         }
     }
@@ -996,8 +1098,10 @@ component BrowserDetail inherits Card {
     property <BrowserMod> item: Mods.browser-chosen;
     property <bool> can-act: root.editable && !Mods.build-busy && Mods.folder != "";
     // An install waits for the sources being fetched, so it starts once they are in.
-    property <bool> can-install: root.can-act && !Mods.browser-loading;
-    property <bool> asking: root.item.id != "" && Mods.browser-removing == root.item.id;
+    property <bool> can-install: root.can-act && !Mods.browser-loading && !root.item.refused;
+    property <bool> asking-remove: root.item.id != "" && Mods.browser-removing == root.item.id;
+    property <bool> asking-replace: root.item.key != "" && root.item.replaceable && Mods.browser-replacing == root.item.key;
+    property <bool> asking: root.asking-remove || root.asking-replace;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 44px;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
@@ -1005,16 +1109,23 @@ component BrowserDetail inherits Card {
                 Caption { text: root.item.library; wrap: no-wrap; overflow: elide; }
             }
             if !root.asking: VerticalLayout { alignment: center; StarButton { id: root.item.id; starred: root.item.favorite; } }
-            if root.asking: BodyText { text: Locale.fill(Locale.t("Remove {mod} from your mods folder?"), "mod", root.item.name); vertical-alignment: center; horizontal-stretch: 0; }
-            if root.asking: Action {
+            if root.asking-remove: BodyText { text: Locale.fill(Locale.t("Remove {mod} from your mods folder?"), "mod", root.item.name); vertical-alignment: center; horizontal-stretch: 0; }
+            if root.asking-remove: Action {
                 label: Locale.t("Remove"); icon: "x"; kind: ActionKind.danger; enabled: root.can-act;
                 activate => { Mods.browser-remove(root.item.id); }
             }
-            if root.asking: Action { label: Locale.t("Cancel"); activate => { Mods.browser-removing = ""; } }
-            if !root.asking: VerticalLayout { alignment: center;
+            if root.asking-remove: Action { label: Locale.t("Cancel"); activate => { Mods.browser-removing = ""; } }
+            if root.asking-replace: BodyText { text: Locale.fill(Locale.t("Replace your manual copy of {mod}?"), "mod", root.item.name); vertical-alignment: center; horizontal-stretch: 0; wrap: no-wrap; overflow: elide; }
+            if root.asking-replace: Action {
+                label: Locale.t("Replace"); icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
+                activate => { Mods.browser-replace(root.item.key); }
+            }
+            if root.asking-replace: Action { label: Locale.t("Cancel"); activate => { Mods.browser-replacing = ""; } }
+            if !root.asking && (!root.item.refused || root.item.status != BrowserStatus.available): VerticalLayout { alignment: center;
                 Pill {
                     label: root.item.status == BrowserStatus.installed ? Locale.t("Installed")
                         : root.item.status == BrowserStatus.update ? Locale.t("Update available")
+                        : root.item.status == BrowserStatus.manual ? Locale.t("Manual")
                         : Locale.t("Available");
                     variant: root.item.status == BrowserStatus.installed ? PillVariant.ok
                         : root.item.status == BrowserStatus.update ? PillVariant.warn
@@ -1029,15 +1140,23 @@ component BrowserDetail inherits Card {
                 icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.key); }
             }
-            if !root.asking && root.item.managed && root.item.status == BrowserStatus.update: Action {
+            if !root.asking && root.item.replaceable: Action {
+                label: root.item.missing-deps-count > 0
+                    ? (root.item.missing-deps-count == 1 ? Locale.t("Switch to catalog (+1 dep)")
+                        : Locale.fill(Locale.t("Switch to catalog (+{count} deps)"), "count", root.item.missing-deps-count))
+                    : Locale.t("Switch to catalog");
+                icon: "download"; enabled: root.can-install;
+                activate => { Mods.browser-replacing = root.item.key; }
+            }
+            if !root.asking && root.item.managed && (root.item.status == BrowserStatus.update || root.item.held != ""): Action {
                 label: Locale.t("Update"); icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-update(root.item.key); }
             }
-            if !root.asking && root.item.managed && root.item.status == BrowserStatus.installed: Action {
+            if !root.asking && root.item.managed && root.item.status == BrowserStatus.installed && root.item.held == "": Action {
                 label: Locale.t("Reinstall"); icon: "refresh"; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.key); }
             }
-            if !root.asking && root.item.has-prebuilt && root.item.has-source
+            if !root.asking && root.item.has-prebuilt && root.item.has-source && root.item.held == ""
                 && (root.item.managed || root.item.status == BrowserStatus.available): Action {
                 label: Locale.t("Build from source"); icon: "code"; enabled: root.can-install;
                 activate => { Mods.browser-install-source(root.item.key); }
@@ -1110,16 +1229,68 @@ component BrowserDetail inherits Card {
                         }
                     }
                 }
+                if root.item.held != "": BodyText {
+                    text: Locale.fill(Locale.fill(Locale.t(root.item.held-note), "from", root.item.held), "to", root.item.version);
+                    color: Ink.muted;
+                }
+                if root.item.refused: BodyText { text: Locale.fill(Locale.t("{mod} needs a newer PengVIn."), "mod", root.item.name); color: Ink.warn-text; }
                 if root.item.other-source: BodyText {
                     text: Locale.t("It was installed from another source. Remove it to install this one.");
                     color: Ink.muted;
                 }
-                if root.item.status != BrowserStatus.available && !root.item.managed && !root.item.other-source: BodyText {
-                    text: Locale.t("It was put in your mods folder by hand, so Browse leaves it as it is.");
+                if root.item.status == BrowserStatus.manual: BodyText {
+                    text: Locale.fill(Locale.fill(Locale.t(root.item.manual-note), "from", root.item.manual-version), "to", root.item.version);
+                    color: Ink.muted;
+                }
+                if root.item.invalid-record: BodyText {
+                    text: Locale.t("Its install record could not be read, so Browse leaves it as it is.");
+                    color: Ink.muted;
+                }
+                if root.item.status == BrowserStatus.installed && !root.item.managed && !root.item.other-source && !root.item.invalid-record: BodyText {
+                    text: Locale.t("Built into PengVIn, so Browse leaves it as it is.");
                     color: Ink.muted;
                 }
                 if root.item.summary != "": BodyText { text: root.item.summary; font-weight: Ink.semibold; }
                 if root.item.description != "": BodyText { text: root.item.description; color: Ink.muted; }
+
+                // Only PengVIn's catalog keeps them, and they replace only what Browse installed.
+                if root.item.id != "" && root.item.origin == "" && (root.item.managed || root.item.status == BrowserStatus.available): Rectangle {
+                    background: Ink.well; border-radius: Ink.control-radius;
+                    VerticalLayout { padding: Ink.space-4; spacing: Ink.space-2;
+                        HorizontalLayout { spacing: Ink.space-2;
+                            VerticalLayout { alignment: center; Glyph { name: "undo"; colour: Ink.muted; } }
+                            Text { text: Locale.t("Earlier versions"); font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; }
+                            VerticalLayout { alignment: center;
+                                TextLink { label: Mods.browser-versions-open ? Locale.t("Hide") : Locale.t("Show");
+                                    activate => { Mods.browser-versions-open = !Mods.browser-versions-open; Mods.browser-show-versions(); } }
+                            }
+                        }
+                        if Mods.browser-versions-open: VerticalLayout { spacing: Ink.space-2;
+                            if Mods.browser-versions.length > 0: Caption { text: Locale.t("An earlier version stays until you update it. It may not work with this PengVIn or your saved settings."); }
+                            if Mods.browser-versions.length > 0 && Mods.browser-has-installed-dependents: Caption {
+                                text: Locale.t("Installed mods that need this one may stop working with an earlier version."); color: Ink.warn-text; }
+                            if Mods.browser-versions-loading: Caption { text: Locale.t("Loading versions…"); }
+                            if !Mods.browser-versions-loading && Mods.browser-versions-problem != "": HorizontalLayout { spacing: Ink.space-3;
+                                Caption { text: Mods.browser-versions-problem; color: Ink.warn-text; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; TextLink { label: Locale.t("Try again"); activate => { Mods.browser-show-versions(); } } }
+                            }
+                            if !Mods.browser-versions-loading && !Mods.browser-loading && Mods.browser-versions-problem == "" && Mods.browser-versions.length == 0: Caption {
+                                text: Locale.t("No earlier versions."); }
+                            for past in Mods.browser-versions: HorizontalLayout { height: 32px; spacing: Ink.space-3;
+                                BodyText { text: past.version; vertical-alignment: center; }
+                                Caption { text: Locale.fill(Locale.t(past.listed), "count", past.listed-count); vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center;
+                                    if past.installed: Pill { label: Locale.t("Installed"); variant: PillVariant.ok; }
+                                    if !past.installed: TextLink {
+                                        label: Locale.t("Install"); accessible-label: Locale.t("Install") + " " + past.version;
+                                        enabled: root.can-act && !Mods.browser-loading;
+                                        activate => { Mods.browser-install-past(root.item.key, past.version); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if Mods.browser-deps.length > 0: Rectangle {
                     background: Ink.well; border-radius: Ink.control-radius;
@@ -1242,7 +1413,7 @@ component SourcesPanel inherits Card {
         HorizontalLayout { spacing: Ink.space-3;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 SectionTitle { text: Locale.t("Sources"); }
-                Caption { text: Locale.t("Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."); }
+                Caption { text: Locale.t("Add another catalog, or a single mod, by its link."); }
             }
             VerticalLayout { alignment: center;
                 Action { label: Locale.t("Done"); activate => { Mods.browser-sources-open = false; } }
@@ -1265,7 +1436,7 @@ component SourcesPanel inherits Card {
         }
         if Mods.browser-source-problem != "": Caption { text: Mods.browser-source-problem; color: Ink.warn-text; }
         Caption {
-            text: Locale.t("Link a repository, or a folder in one, that holds a catalog.json or a mod.toml.");
+            text: Locale.t("Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website.");
         }
         ScrollView {
             vertical-stretch: 1;

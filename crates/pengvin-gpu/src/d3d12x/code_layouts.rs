@@ -508,7 +508,7 @@ pub(crate) fn passes(
     layouts: &[Vec<InputElement>],
     pairs: &[Pass],
     files: &HashMap<[u8; 16], Vec<u8>>,
-    wants: impl Fn(&[u8; 16], &[u8]) -> bool,
+    wants: impl Fn(&[u8; 16]) -> bool,
 ) -> Vec<(Pass, Vec<InputElement>)> {
     let mut by_file: HashMap<[u8; 16], Vec<Vec<InputElement>>> = HashMap::new();
     let mut out = Vec::new();
@@ -516,7 +516,7 @@ pub(crate) fn passes(
         let fed = by_file.entry(pass.0).or_insert_with(|| {
             files
                 .get(&pass.0)
-                .filter(|f| wants(&pass.0, f))
+                .filter(|_| wants(&pass.0))
                 .and_then(|f| signature_rows(f, *b"ISG1"))
                 .map_or_else(Vec::new, |rows| feeding(layouts, &rows))
         });

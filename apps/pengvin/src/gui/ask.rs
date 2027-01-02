@@ -1,11 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use pengvin_gui::slint::ComponentHandle;
-use pengvin_gui::{AskWindow, Ink};
+use pengvin_gui::slint::winit_030::{WinitWindowAccessor, winit};
+use pengvin_gui::slint::{self, ComponentHandle};
+use pengvin_gui::{AskWindow, DriverConfirmWindow, Ink};
 use pengvin_hle::settings::TextEntry;
 
 #[derive(clap::Args)]
@@ -59,6 +61,159 @@ pub fn run(args: &Args) -> ExitCode {
         Ok(None) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("pengvin: the text entry cannot open: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// How long the question waits to get in front before it counts anyway, for a desktop that never says so. It has to stay
+/// below `LOGIN_SECONDS` in `run::nouveau`.
+const UNSEEN: Duration = Duration::from_secs(60);
+/// Enter only goes back when it was meant for this window, not for a password that was being typed when it opened. So it
+/// does nothing for this long after the window comes to the front and after every other key.
+const QUIET: Duration = Duration::from_secs(5);
+
+/// The question about the driver, with a window on every monitor: a single one can open on a monitor nobody looks at or
+/// that has no picture. Only a full-screen window can choose its monitor on Wayland.
+struct Question {
+    seconds: u64,
+    opened: Instant,
+    /// Since when it counts. A lock screen or GNOME's overview can hide it, so that is once one window is in front.
+    counting: Cell<Option<Instant>>,
+    quiet: Cell<Instant>,
+    front: Cell<bool>,
+    windows: RefCell<Vec<(DriverConfirmWindow, Option<winit::monitor::MonitorHandle>)>>,
+}
+
+impl Question {
+    fn say(word: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{word}").and_then(|()| out.flush());
+    }
+
+    fn answer(keep: bool) {
+        Self::say(if keep { "keep" } else { "back" });
+        let _ = slint::quit_event_loop();
+    }
+
+    fn left(&self) -> u64 {
+        self.seconds.saturating_sub(self.counting.get().map_or(0, |since| since.elapsed().as_secs()))
+    }
+
+    fn open(self: &Rc<Self>) -> Result<(), slint::PlatformError> {
+        let ui = DriverConfirmWindow::new()?;
+        // The launcher's own, so the window has its icon on Wayland too. It needs a window to exist first.
+        slint::set_xdg_app_id("pengvin")?;
+        super::dress(ui.global::<Ink>(), ui.global::<pengvin_gui::Locale>());
+        ui.set_seconds(self.left() as i32);
+        let question = Rc::downgrade(self);
+        ui.on_front(move |front| {
+            if let Some(question) = question.upgrade() {
+                question.front.set(front);
+                question.quiet.set(Instant::now());
+            }
+        });
+        let question = Rc::downgrade(self);
+        ui.on_typed(move || {
+            if let Some(question) = question.upgrade() {
+                question.quiet.set(Instant::now());
+            }
+        });
+        let question = Rc::downgrade(self);
+        ui.on_entered(move || {
+            if question.upgrade().is_some_and(|question| question.quiet.get().elapsed() >= QUIET) {
+                Self::answer(false);
+            }
+        });
+        ui.on_answered(Self::answer);
+        // All of them come up again with what is left of the time.
+        ui.window().on_close_requested(|| {
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+        ui.show()?;
+        self.windows.borrow_mut().push((ui, None));
+        Ok(())
+    }
+
+    /// Puts a window on each monitor. One can still be waking up when the question opens, so this looks again and again.
+    fn cover(self: &Rc<Self>) {
+        let Some(monitors) = self.windows.borrow().first().and_then(|(ui, _)| {
+            ui.window().with_winit_window(|window| window.available_monitors().collect::<Vec<_>>())
+        }) else {
+            return;
+        };
+        if monitors.is_empty() {
+            return;
+        }
+        // The window of a monitor that is gone goes to the next new one.
+        for (_, on) in self.windows.borrow_mut().iter_mut() {
+            on.take_if(|on| !monitors.contains(on));
+        }
+        for monitor in monitors {
+            if self.windows.borrow().iter().any(|(_, on)| on.as_ref() == Some(&monitor)) {
+                continue;
+            }
+            let spare = self.windows.borrow().iter().any(|(_, on)| on.is_none());
+            if !spare && let Err(error) = self.open() {
+                eprintln!("pengvin: the driver question cannot open on every monitor: {error}");
+                return;
+            }
+            if let Some((ui, on)) = self.windows.borrow_mut().iter_mut().find(|(_, on)| on.is_none()) {
+                let full = winit::window::Fullscreen::Borderless(Some(monitor.clone()));
+                if ui.window().with_winit_window(|window| window.set_fullscreen(Some(full))).is_some() {
+                    *on = Some(monitor.clone());
+                }
+            }
+        }
+    }
+
+    fn tick(self: &Rc<Self>) {
+        let hidden = self.counting.get().is_none() && !self.front.get() && self.opened.elapsed() < UNSEEN;
+        // On X11 a window takes the focus when it goes full-screen, also behind a lock screen.
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty());
+        if wayland || !hidden {
+            self.cover();
+        }
+        if hidden {
+            return;
+        }
+        if self.counting.get().is_none() {
+            self.counting.set(Some(Instant::now()));
+            Self::say("shown");
+        }
+        let left = self.left();
+        for (ui, _) in self.windows.borrow().iter() {
+            ui.set_seconds(left as i32);
+        }
+        if left == 0 {
+            Self::answer(false);
+        }
+    }
+}
+
+/// Asks whether the driver the PC was just switched to stays (`run::nouveau`), and prints `shown` once it counts down,
+/// then `keep` or `back`. A window closed without an answer prints nothing more and comes up again.
+pub fn driver(seconds: u32) -> ExitCode {
+    let ask = || {
+        let question = Rc::new(Question {
+            seconds: seconds.max(1).into(),
+            opened: Instant::now(),
+            counting: Cell::new(None),
+            quiet: Cell::new(Instant::now()),
+            front: Cell::new(false),
+            windows: RefCell::default(),
+        });
+        question.open()?;
+        let timer = slint::Timer::default();
+        let ticking = Rc::clone(&question);
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || ticking.tick());
+        slint::run_event_loop_until_quit()
+    };
+    match ask() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pengvin: the driver question cannot open: {error}");
             ExitCode::FAILURE
         }
     }

@@ -1,7 +1,10 @@
+pub mod screens;
+
 use std::fs::File;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// `_IOW('d', 0x45, struct drm_amdgpu_info)` from `<drm/amdgpu_drm.h>`.
 const DRM_IOCTL_AMDGPU_INFO: libc::c_ulong = 0x4020_6445;
@@ -18,12 +21,41 @@ const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = 0xc050_64a7;
 const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = 0xc040_64aa;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = 0xc020_64b9;
 const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
 
+/// Whether `fd` is a file of the Nouveau module. Mesa's NVK also runs on NVIDIA's own kernel driver, whose
+/// files give the numbers of Nouveau's requests another meaning.
+pub fn on_nouveau(fd: RawFd) -> bool {
+    #[repr(C)]
+    struct Version {
+        numbers: [libc::c_int; 3],
+        name_len: usize,
+        name: *mut u8,
+        date_len: usize,
+        date: *mut u8,
+        desc_len: usize,
+        desc: *mut u8,
+    }
+    const DRM_IOCTL_VERSION: libc::c_ulong = 0xc040_6400;
+    const _: () = assert!(size_of::<Version>() == 64);
+    let mut name = [0u8; 16];
+    let none = std::ptr::null_mut();
+    let mut version = Version {
+        numbers: [0; 3], name_len: name.len(), name: name.as_mut_ptr(), date_len: 0, date: none, desc_len: 0, desc: none,
+    };
+    // SAFETY: `version` is the `struct drm_version` the ioctl reads and writes, and `name` holds `name_len` bytes.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_VERSION, &raw mut version) };
+    result == 0 && name.get(..version.name_len) == Some(b"nouveau")
+}
+
 fn nouveau_parameter(fd: RawFd, param: u64, value: u64) -> Result<u64, i32> {
     const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    if !on_nouveau(fd) {
+        return Err(libc::ENODEV);
+    }
     let mut query = [param, value];
     // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
     let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
@@ -64,21 +96,49 @@ pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
     nouveau_getparam(fd, NOUVEAU_GETPARAM_VRAM_USED).ok()
 }
 
-pub fn nouveau_hold_max_clocks(fd: RawFd) -> bool {
+/// Whether the Nouveau module does it; `None` where another kernel driver has the card.
+pub fn nouveau_hold_max_clocks(fd: RawFd) -> Option<bool> {
     const NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS: u64 = 0x5056_4703;
-    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1)
+    on_nouveau(fd).then(|| nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1))
+}
+
+/// Which power limit Nouveau is to give a laptop's card (`patches/nvidia/nouveau-laptop-power-raise.patch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardPower {
+    Usual,
+    Raised,
+    Aggressive,
+}
+
+/// The limit the card holds now in milliwatts, or 0 without a raise. A raise ends 30 seconds after the last request or
+/// with the last use of the file behind `fd`. `EOVERFLOW` says that the card drew too much, once also for `Usual`.
+pub fn nouveau_card_power(fd: RawFd, power: CardPower) -> Result<u32, i32> {
+    #[repr(C)]
+    struct Request {
+        mode: u32,
+        limit_mw: u32,
+    }
+    const DRM_IOCTL_NOUVEAU_CARD_POWER: libc::c_ulong = 0xc008_649e;
+    const _: () = assert!(size_of::<Request>() == 8);
+    if !on_nouveau(fd) {
+        return Err(libc::ENODEV);
+    }
+    let mode = match power {
+        CardPower::Usual => 0,
+        CardPower::Raised => 1,
+        CardPower::Aggressive => 2,
+    };
+    let mut request = Request { mode, limit_mw: 0 };
+    // SAFETY: `request` is the `struct drm_nouveau_card_power` the ioctl reads and writes, and it outlives the call.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_CARD_POWER, &raw mut request) };
+    if result == 0 { Ok(request.limit_mw) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
 }
 
 pub fn nouveau_page_bytes(fd: RawFd) -> Option<[u64; 3]> {
-    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
     const NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES: u64 = 0x5056_4702;
     let mut bytes = [21, 16, 12];
     for page in &mut bytes {
-        let mut query = [NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page];
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        *page = query[1];
+        *page = nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page).ok()?;
     }
     Some(bytes)
 }
@@ -291,6 +351,20 @@ const _: () = assert!(size_of::<DrmModeCrtc>() == 104);
 const _: () = assert!(size_of::<DrmModeObjGetProperties>() == 32);
 const _: () = assert!(size_of::<DrmModeGetProperty>() == 64);
 
+/// Active CRTC display mode for a connected DRM output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveMode {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u32,
+    /// The refresh rate in thousandths of a hertz.
+    pub refresh_mhz: u32,
+    /// Pixel clock in kHz from `drm_mode_modeinfo.clock`.
+    pub clock_khz: u32,
+    /// The active scanout period on Nouveau, before rounding to whole Hz.
+    pub nouveau_period: Option<Duration>,
+}
+
 /// A connected DRM display output with its kernel VRR capability and active refresh rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorInfo {
@@ -300,6 +374,12 @@ pub struct ConnectorInfo {
     pub vrr_capable: Option<bool>,
     /// Active CRTC refresh rate in Hz when the connector is currently driven by a CRTC.
     pub refresh_hz: Option<u32>,
+    /// Active CRTC mode details when the connector is currently driven by a CRTC.
+    pub mode: Option<ActiveMode>,
+    /// PCI vendor ID of the DRM card owning this connector (e.g. `0x10de` for NVIDIA), when readable from sysfs.
+    pub vendor_id: Option<u16>,
+    /// PCI device ID of that card, when readable from sysfs.
+    pub device_id: Option<u16>,
 }
 
 fn connector_name(connector_type: u32, type_id: u32) -> Option<String> {
@@ -341,10 +421,20 @@ fn mode_refresh_hz(mode: &DrmModeModeInfo) -> Option<u32> {
     (1..=1000).contains(&mode.vrefresh).then_some(mode.vrefresh)
 }
 
+fn mode_refresh_mhz(mode: &DrmModeModeInfo) -> Option<u32> {
+    let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal) * u64::from(mode.vscan.max(1));
+    u32::try_from((u64::from(mode.clock) * 1_000_000).checked_div(pixels)?).ok().filter(|&rate| rate > 0)
+}
+
 fn connector_vrr_capable(fd: libc::c_int, connector_id: u32) -> Option<bool> {
+    object_property(fd, DRM_MODE_OBJECT_CONNECTOR, connector_id, |name, value| (name == b"vrr_capable").then_some(value != 0))
+}
+
+/// What `pick` makes of the first property of a connector or CRTC it takes, given its name and value.
+fn object_property<T>(fd: libc::c_int, kind: u32, id: u32, mut pick: impl FnMut(&[u8], u64) -> Option<T>) -> Option<T> {
     let mut header = DrmModeObjGetProperties {
-        obj_id: connector_id,
-        obj_type: DRM_MODE_OBJECT_CONNECTOR,
+        obj_id: id,
+        obj_type: kind,
         ..Default::default()
     };
     // SAFETY: `fd` is an open DRM card node and `header` matches `struct drm_mode_obj_get_properties`.
@@ -371,14 +461,15 @@ fn connector_vrr_capable(fd: libc::c_int, connector_id: u32) -> Option<bool> {
             continue;
         }
         let end = prop.name.iter().position(|&b| b == 0).unwrap_or(prop.name.len());
-        if &prop.name[..end] == b"vrr_capable" {
-            return Some(values[i] != 0);
+        if let Some(picked) = pick(&prop.name[..end], values[i]) {
+            return Some(picked);
         }
     }
     None
 }
 
-fn encoder_refresh_hz(fd: libc::c_int, encoder_id: u32) -> Option<u32> {
+/// The CRTC that drives an encoder, while it shows a picture.
+fn encoder_crtc(fd: libc::c_int, encoder_id: u32) -> Option<DrmModeCrtc> {
     if encoder_id == 0 {
         return None;
     }
@@ -392,11 +483,50 @@ fn encoder_refresh_hz(fd: libc::c_int, encoder_id: u32) -> Option<u32> {
     if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &raw mut crtc) } < 0 || crtc.mode_valid == 0 {
         return None;
     }
-    mode_refresh_hz(&crtc.mode)
+    Some(crtc)
 }
 
-fn card_connectors(file: &File, out: &mut Vec<ConnectorInfo>) {
+fn encoder_mode(fd: libc::c_int, encoder_id: u32) -> Option<ActiveMode> {
+    let crtc = encoder_crtc(fd, encoder_id)?;
+    let refresh_hz = mode_refresh_hz(&crtc.mode)?;
+    let m = crtc.mode;
+    // DRM_MODE_FLAG_INTERLACE and DRM_MODE_FLAG_DBLSCAN change the number of scans per frame.
+    let nouveau_period = (m.flags & 0x30 == 0 && m.vscan <= 1 && m.clock != 0 && on_nouveau(fd))
+        .then(|| {
+            let pixels = u64::from(m.htotal) * u64::from(m.vtotal);
+            Duration::from_nanos(pixels * 1_000_000 / u64::from(m.clock))
+        })
+        .filter(|p| (Duration::from_millis(2)..=Duration::from_millis(100)).contains(p));
+    Some(ActiveMode {
+        nouveau_period,
+        width: crtc.mode.hdisplay,
+        height: crtc.mode.vdisplay,
+        refresh_hz,
+        refresh_mhz: mode_refresh_mhz(&crtc.mode).unwrap_or(refresh_hz * 1000),
+        clock_khz: crtc.mode.clock,
+    })
+}
+
+/// `id` is `"vendor"` or `"device"`.
+fn card_pci_id(card_path: &Path, id: &str) -> Option<u16> {
+    let name = card_path.file_name()?.to_str()?;
+    let raw = std::fs::read_to_string(Path::new("/sys/class/drm").join(name).join("device").join(id)).ok()?;
+    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X"))?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn card_connectors(file: &File, [vendor_id, device_id]: [Option<u16>; 2], out: &mut Vec<ConnectorInfo>) {
     let fd = file.as_raw_fd();
+    each_connected(fd, |name, connector_id, encoder_id| {
+        let vrr_capable = connector_vrr_capable(fd, connector_id);
+        let mode = encoder_mode(fd, encoder_id);
+        let refresh_hz = mode.map(|m| m.refresh_hz);
+        out.push(ConnectorInfo { name, vrr_capable, refresh_hz, mode, vendor_id, device_id });
+    });
+}
+
+/// Gives `found` each connected connector's name, its id and its encoder's id.
+fn each_connected(fd: RawFd, mut found: impl FnMut(String, u32, u32)) {
     let mut res = DrmModeCardRes::default();
     // SAFETY: `fd` is an open DRM card node and `res` matches `struct drm_mode_card_res`.
     if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES as _, &raw mut res) } < 0 {
@@ -443,34 +573,30 @@ fn card_connectors(file: &File, out: &mut Vec<ConnectorInfo>) {
         let Some(name) = connector_name(conn.connector_type, conn.connector_type_id) else {
             continue;
         };
-        let vrr_capable = connector_vrr_capable(fd, connector_id);
-        let refresh_hz = encoder_refresh_hz(fd, conn.encoder_id);
-        out.push(ConnectorInfo { name, vrr_capable, refresh_hz });
+        found(name, connector_id, conn.encoder_id);
     }
 }
 
 /// Extracts the ASCII monitor product name from raw EDID descriptor blocks (tag `0xFC`, else `0xFE`).
 pub fn parse_edid_monitor_name(edid: &[u8]) -> Option<String> {
+    edid_text(edid, 0xfc).or_else(|| edid_text(edid, 0xfe))
+}
+
+/// The ASCII text of the first EDID descriptor block with this tag.
+fn edid_text(edid: &[u8], tag: u8) -> Option<String> {
     if edid.len() < 128 || edid[..8] != [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00] {
         return None;
     }
-    for wanted in [0xfc, 0xfe] {
-        for offset in [54usize, 72, 90, 108] {
-            let block = &edid[offset..offset + 18];
-            if block[..4] == [0x00, 0x00, 0x00, wanted] {
-                let raw = &block[5..18];
-                let end = raw.iter().position(|&b| b == b'\n' || b == 0).unwrap_or(raw.len());
-                let Ok(raw_text) = std::str::from_utf8(&raw[..end]) else {
-                    continue;
-                };
-                let text = raw_text.trim();
-                if !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
-                    return Some(text.to_owned());
-                }
-            }
+    [54usize, 72, 90, 108].into_iter().find_map(|offset| {
+        let block = &edid[offset..offset + 18];
+        if block[..4] != [0x00, 0x00, 0x00, tag] {
+            return None;
         }
-    }
-    None
+        let raw = &block[5..18];
+        let end = raw.iter().position(|&b| b == b'\n' || b == 0).unwrap_or(raw.len());
+        let text = std::str::from_utf8(&raw[..end]).ok()?.trim();
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')).then(|| text.to_owned())
+    })
 }
 
 /// Maps connected DRM connector port names (such as `DP-1`, `HDMI-A-1`) to their EDID display
@@ -539,7 +665,7 @@ pub fn connected_connectors() -> Vec<ConnectorInfo> {
     let mut out = Vec::new();
     for card in cards {
         if let Ok(file) = File::open(&card) {
-            card_connectors(&file, &mut out);
+            card_connectors(&file, ["vendor", "device"].map(|id| card_pci_id(&card, id)), &mut out);
         }
     }
     out

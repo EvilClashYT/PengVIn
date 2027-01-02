@@ -1,4 +1,5 @@
-//! ABI v1.9 `calls`: calls to and from the player on the in-game phone.
+//! ABI v1.9 `calls`: calls to and from the player on the in-game phone. v1.10 `line`: whether the
+//! player is on any.
 //!
 //! A call is the title's own: its ringtone, its screen and its buttons, with the mod's name and
 //! picture. One is on the phone at a time and the others wait, the title's first; all wait while the
@@ -6,7 +7,7 @@
 //! up or the mod ends it: what is said is for the mod to play.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::Utf8;
 
@@ -24,6 +25,15 @@ pub const CALL_MISSED: u32 = 5;
 pub const CALL_OVER: u32 = 6;
 /// The title takes no calls from mods.
 pub const CALL_REFUSED: u32 = 7;
+
+/// PengVIn cannot say: the phone was not looked at yet or is not made ready, or PengVIn is older.
+pub const LINE_UNKNOWN: u32 = 0;
+/// The player is on no call.
+pub const LINE_FREE: u32 = 1;
+/// The phone rings, or dials.
+pub const LINE_RINGS: u32 = 2;
+/// The call was answered.
+pub const LINE_TALKS: u32 = 3;
 
 /// A call as `start` takes it; laid out as `pengvin_call_t`.
 #[repr(C)]
@@ -83,6 +93,27 @@ impl CallsApi {
     }
 }
 
+/// Raw C-ABI v1.10 table; laid out as `pengvin_line_api_t`. Any thread.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LineApi {
+    pub ctx: usize,
+    /// One `LINE_*`: whether the player is on a call, the title's or any mod's. A call that waits for
+    /// the phone does not count. PengVIn looks after it from the first time a mod asks, so that one
+    /// gives [`LINE_UNKNOWN`]. Needs the phone made ready as `calls.start` does.
+    pub state: unsafe extern "C" fn(ctx: usize) -> u32,
+}
+
+impl LineApi {
+    /// A table that cannot say; hosts fill the real one.
+    pub fn unsupported(ctx: usize) -> Self {
+        unsafe extern "C" fn state(_: usize) -> u32 {
+            LINE_UNKNOWN
+        }
+        Self { ctx, state }
+    }
+}
+
 /// Who a call of a Rust mod is with. Called on the title's script thread; it must return at once.
 pub trait Caller: Send + Sync + 'static {
     /// One `CALL_*`.
@@ -100,27 +131,70 @@ pub struct Call<'a> {
     pub flags: u32,
 }
 
-/// Safe handle over [`CallsApi`].
+/// Safe handle over [`CallsApi`] and [`LineApi`].
 #[derive(Clone, Copy)]
 pub struct Calls<'a> {
     pub(crate) api: &'a CallsApi,
+    pub(crate) line: &'a LineApi,
 }
 
-unsafe extern "C" fn news<C: Caller>(user: usize, id: u32, news: u32) {
-    // SAFETY: `Calls::start` leaked a `C` there.
-    let caller = unsafe { &*(user as *const C) };
+/// Who this mod's calls are with, until each hears its last news. A callback finds its caller here,
+/// so one that comes after that finds none.
+struct Callers {
+    kept: Vec<(usize, Arc<dyn Caller>)>,
+    last: usize,
+}
+
+static CALLERS: Mutex<Callers> = Mutex::new(Callers { kept: Vec::new(), last: 0 });
+
+fn callers() -> MutexGuard<'static, Callers> {
+    CALLERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lets go of the caller that is `user`.
+fn forget(user: usize) {
+    let gone = {
+        let mut callers = callers();
+        let at = callers.kept.iter().position(|&(u, _)| u == user);
+        at.map(|at| callers.kept.remove(at))
+    };
+    // Outside the lock: a caller's `Drop` can make calls.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(gone)));
+}
+
+/// Lets go of every caller: the mod shuts down, and the host tells none of them anything any more.
+pub(crate) fn forget_all() {
+    let kept = std::mem::take(&mut callers().kept);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(kept)));
+}
+
+unsafe extern "C" fn news(user: usize, id: u32, news: u32) {
+    let caller = callers().kept.iter().find(|&&(u, _)| u == user).map(|(_, c)| Arc::clone(c));
+    let Some(caller) = caller else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| caller.news(id, news)));
+    // The end of the call is the last it hears.
+    if (CALL_HUNG_UP..=CALL_REFUSED).contains(&news) {
+        drop(caller);
+        forget(user);
+    }
 }
 
 impl Calls<'_> {
-    /// Has the phone ring or dial; the call's id. `caller` is kept until the title closes. See
-    /// [`CallsApi::start`].
+    /// Has the phone ring or dial; the call's id. `caller` is kept until the call's last news, or
+    /// until the mod shuts down. See [`CallsApi::start`].
     pub fn start<C: Caller>(&self, call: &Call<'_>, caller: Arc<C>) -> Option<u32> {
         let (picture_width, picture_height, picture) = call.picture.unwrap_or_default();
         if picture.len() as u64 != u64::from(picture_width) * u64::from(picture_height) * 4 {
             return None;
         }
-        let user = Arc::into_raw(caller);
+        // There before the host can tell it anything.
+        let user = {
+            let mut callers = callers();
+            callers.last += 1;
+            let user = callers.last;
+            callers.kept.push((user, caller));
+            user
+        };
         let desc = CallDesc {
             size: size_of::<CallDesc>() as u32,
             flags: call.flags,
@@ -129,16 +203,22 @@ impl Calls<'_> {
             picture_width,
             picture_height,
             title_picture: call.title_picture,
-            on_news: Some(news::<C>),
-            user: user as usize,
+            on_news: Some(news),
+            user,
         };
         // SAFETY: `desc` and what it lends live across the call; the host copies them.
         let id = unsafe { (self.api.start)(self.api.ctx, &desc) };
         if id == 0 {
-            // SAFETY: from `into_raw` above, and the host kept nothing of it.
-            drop(unsafe { Arc::from_raw(user) });
+            // The host kept nothing of it.
+            forget(user);
         }
         (id != 0).then_some(id)
+    }
+
+    /// ABI v1.10: see [`LineApi::state`].
+    pub fn line(&self) -> u32 {
+        // SAFETY: plain values.
+        unsafe { (self.line.state)(self.line.ctx) }
     }
 
     /// See [`CallsApi::end`].

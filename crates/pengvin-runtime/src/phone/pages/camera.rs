@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::wide::Set::{self, Asked, Margins};
 use super::wide::{EACH, NO_MARGINS, Way};
 use super::{ID, LAY_OUT, PARENT, any, any_other, put};
+use crate::mods::start::Start;
 use crate::phone::now_ms;
 use crate::phone::title::{self, Code, Fault, Title};
 
@@ -20,22 +21,17 @@ const SIZE: u64 = 0xB0;
 /// Where the title asks for the width over the height of what an effect leaves clear, and what
 /// answers: (the number of a format).
 const FORMAT_CALL: usize = 0x290_EF12;
-const FORMAT_CALL_BYTES: [u8; 5] = [0xE8, 0x99, 0xFF, 0xFF, 0xFF];
 pub(crate) const FORMAT: usize = 0x290_EEB0;
 const KNOWN: [Code; 2] = [
     (
         "format of its camera's picture",
         FORMAT,
-        &[
-            0x83, 0xF9, 0x05, 0x77, 0x0F, 0x89, 0xC8, 0x48, 0x8D, 0x15, 0xEE, 0x1F, 0x9F, 0x03,
-        ],
+        Start::new(14, 0xD13D_ED19_86D9_C156),
     ),
     (
         "blur of its camera",
         FORMAT_CALL - 0x0D,
-        &[
-            0xC5, 0xFA, 0x10, 0x46, 0x08, 0xC5, 0xFA, 0x11, 0x47, 0x04, 0x8B, 0x4E, 0x04,
-        ],
+        Start::new(13, 0x4008_B4F5_8736_C8FF),
     ),
 ];
 /// The number of the square, as the camera has it.
@@ -61,8 +57,9 @@ static MADE_FOR: AtomicU64 = AtomicU64::new(0);
 pub(in crate::phone) fn install(base: usize) -> Result<(), String> {
     (Title { base }).known(&KNOWN)?;
     let hook = format as *const () as usize;
+    let call = title::call_of(FORMAT_CALL, FORMAT);
     // SAFETY: a direct call in the title's code, checked by its bytes, which nothing runs yet.
-    unsafe { pengvin_loader::detour::call_site(base + FORMAT_CALL, &FORMAT_CALL_BYTES, hook) }
+    unsafe { pengvin_loader::detour::call_site(base + FORMAT_CALL, &call, hook) }
         .map_err(|why| why.to_string())?;
     HOOKED.store(true, Ordering::Release);
     Ok(())

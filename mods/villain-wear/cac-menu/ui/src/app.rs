@@ -622,7 +622,17 @@ pub struct LeadState {
     host_baseline: Option<HashSet<Piece>>,
 }
 
+/// Undo steps kept for each lead: past them, the oldest goes.
+const UNDO_MOST: usize = 100;
+
 impl LeadState {
+    fn push_undo(&mut self, look: Appearance) {
+        if self.undo.len() >= UNDO_MOST {
+            self.undo.remove(0);
+        }
+        self.undo.push(look);
+    }
+
     fn fit_looks(&mut self) {
         self.look_sel = self.look_sel.min(self.saved.len().min(LOOKS_SHOWN).saturating_sub(1));
         if self.look_name.trim().is_empty() || (self.baseline.is_none() && self.saved.iter().any(|(n, _)| *n == self.look_name)) {
@@ -2701,7 +2711,7 @@ impl App {
         }
         // undo bookkeeping: a committed look the interface did not set itself is a new undo step
         if self.view.committed != self.last_committed {
-            self.lead.undo.push(std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
+            self.lead.push_undo(std::mem::replace(&mut self.last_committed, self.view.committed.clone()));
             self.lead.redo.clear();
             self.dirty = true;
         }
@@ -2892,7 +2902,7 @@ impl App {
 
     fn set_look(&mut self, look: Appearance, push_undo: bool) {
         if push_undo {
-            self.lead.undo.push(self.view.committed.clone());
+            self.lead.push_undo(self.view.committed.clone());
             self.lead.redo.clear();
         }
         self.last_committed = look.clone();
@@ -3740,7 +3750,7 @@ impl App {
         self.look_actions.push(if redo { Btn::Redo } else { Btn::Undo });
         self.wear_state_reset();
         let now = self.view.committed.clone();
-        if redo { self.lead.undo.push(now) } else { self.lead.redo.push(now) }
+        if redo { self.lead.push_undo(now) } else { self.lead.redo.push(now) }
         self.set_look(look, false);
     }
 

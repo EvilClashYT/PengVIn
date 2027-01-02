@@ -105,6 +105,29 @@ pub fn form(inst: &Instruction, fields: &Fields) -> String {
     form
 }
 
+/// How many vector registers the instructions of a program name.
+pub fn highest_vector(list: &[Instruction], wave64: bool) -> u16 {
+    let mut most = 0;
+    let mut see = |op: &Operand| {
+        if let Operand::Vector { reg, dwords } = *op {
+            most = most.max(u16::from(reg) + u16::from(dwords));
+        }
+    };
+    for i in list {
+        match i.fields(wave64) {
+            Fields::Valu(a) => a.dst.iter().chain(&a.src).for_each(&mut see),
+            Fields::Ds { dst, addr, data, .. } => dst.iter().chain(&addr).chain(&data).for_each(&mut see),
+            Fields::Buffer { data, addr, .. } => data.iter().chain([&addr]).for_each(&mut see),
+            Fields::Image { data, addr, .. } => addr.iter().chain([&data]).for_each(&mut see),
+            Fields::Exp { src, .. } => src.iter().flatten().for_each(&mut see),
+            Fields::Vintrp { dst, src, .. } => [dst, src].iter().for_each(&mut see),
+            Fields::Flat { dst, addr, data, .. } => dst.iter().chain(&addr).chain(&data).for_each(&mut see),
+            _ => {}
+        }
+    }
+    most
+}
+
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));

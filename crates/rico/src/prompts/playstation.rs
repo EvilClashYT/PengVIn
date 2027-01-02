@@ -10,6 +10,9 @@ pub(crate) const PICTURES: [u32; 12] = [30, 31, 32, 33, 34, 35, 16, 36, 37, 25, 
 type Layers = Vec<([u8; 4], Vec<Contour>)>;
 
 const MID: f64 = 640.0;
+const OUTLINE: f64 = 48.0;
+const DISC_OUTER: f64 = MID;
+const DISC_WHITE: f64 = DISC_OUTER - OUTLINE;
 
 fn point(x: f64, y: f64) -> Point {
     Point {
@@ -111,41 +114,63 @@ fn label(text: &str, cap: f64, centre: (i16, i16), fonts: &dyn TextFonts) -> Opt
     Some((BLACK, orient(set_text(text, Face::Bold, cap, centre, 1.0, fonts)?)))
 }
 
-fn face(symbol: Vec<Contour>) -> Option<Layers> {
-    Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, orient(symbol))])
-}
-
-fn shoulder(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
-    Some(vec![(WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]), label(text, 430.0, (640, 640), fonts)?])
-}
-
-fn stick(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+fn disc() -> Option<Layers> {
     Some(vec![
-        (WHITE, vec![circle(MID, MID, 600.0)?]),
-        (BLACK, orient(vec![circle(MID, MID, 530.0)?, circle(MID, MID, 470.0)?])),
-        label(text, 380.0, (640, 640), fonts)?,
+        (BLACK, vec![circle(MID, MID, DISC_OUTER)?]),
+        (WHITE, vec![circle(MID, MID, DISC_WHITE)?]),
     ])
 }
 
+fn face(symbol: Vec<Contour>) -> Option<Layers> {
+    let mut layers = disc()?;
+    layers.push((BLACK, orient(symbol)));
+    Some(layers)
+}
+
+fn letter(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+    let mut layers = disc()?;
+    layers.push(label(text, 620.0, (640, 640), fonts)?);
+    Some(layers)
+}
+
+fn shoulder(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+    Some(vec![
+        (BLACK, vec![rounded(60.0 - OUTLINE, 300.0 - OUTLINE, 1220.0 + OUTLINE, 980.0 + OUTLINE, 230.0 + OUTLINE)?]),
+        (WHITE, vec![rounded(60.0, 300.0, 1220.0, 980.0, 230.0)?]),
+        label(text, 430.0, (640, 640), fonts)?,
+    ])
+}
+
+fn stick(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+    let mut layers = disc()?;
+    layers.push((BLACK, orient(vec![circle(MID, MID, 522.0)?, circle(MID, MID, 462.0)?])));
+    layers.push(label(text, 380.0, (640, 640), fonts)?);
+    Some(layers)
+}
+
 fn trigger(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
-    Some(vec![(WHITE, vec![rounded(170.0, 80.0, 1110.0, 1200.0, 330.0)?]), label(text, 430.0, (640, 660), fonts)?])
+    Some(vec![
+        (BLACK, vec![rounded(170.0 - OUTLINE, 80.0 - OUTLINE, 1110.0 + OUTLINE, 1200.0 + OUTLINE, 330.0 + OUTLINE)?]),
+        (WHITE, vec![rounded(170.0, 80.0, 1110.0, 1200.0, 330.0)?]),
+        label(text, 430.0, (640, 660), fonts)?,
+    ])
 }
 
 pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
-    const STROKE: f64 = 105.0;
+    const STROKE: f64 = 115.0;
     match number {
-        30 => face(vec![plus(300.0, STROKE, 45.0)?]),
-        31 => face(vec![circle(MID, MID, 290.0)?, circle(MID, MID, 290.0 - STROKE)?]),
+        30 => face(vec![plus(435.0, STROKE, 45.0)?]),
+        31 => face(vec![circle(MID, MID, 412.0)?, circle(MID, MID, 412.0 - STROKE)?]),
         32 => {
-            let (o, i) = (265.0, 265.0 - STROKE);
+            let (o, i) = (362.0, 362.0 - STROKE);
             face(vec![
-                rounded(MID - o, MID - o, MID + o, MID + o, 20.0)?,
-                rounded(MID - i, MID - i, MID + i, MID + i, 8.0)?,
+                rounded(MID - o, MID - o, MID + o, MID + o, 16.0)?,
+                rounded(MID - i, MID - i, MID + i, MID + i, 6.0)?,
             ])
         }
         33 => face(vec![
-            triangle(700.0, 370.0)?,
-            triangle(700.0, 370.0 - 2.0 * STROKE)?,
+            triangle(720.0, 440.0)?,
+            triangle(720.0, 440.0 - 2.0 * STROKE)?,
         ]),
         34 => shoulder("L1", fonts),
         36 => shoulder("R1", fonts),
@@ -178,7 +203,7 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
             }
             Some(vec![
                 (BLACK, vec![rounded(440.0, 30.0, 840.0, 450.0, 40.0)?]),
-                (BLACK, vec![capsule(238.0)?]),
+                (BLACK, vec![capsule(190.0 + OUTLINE)?]),
                 (WHITE, bars),
                 (WHITE, vec![capsule(190.0)?]),
             ])
@@ -188,7 +213,7 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
         39 => {
             let pad = [(100.0, 360.0), (1180.0, 360.0), (1050.0, 920.0), (230.0, 920.0)];
             Some(vec![
-                (BLACK, vec![rounded_polygon(&pad, 110.0, 48.0)?]),
+                (BLACK, vec![rounded_polygon(&pad, 110.0, OUTLINE)?]),
                 (WHITE, vec![rounded_polygon(&pad, 110.0, 0.0)?]),
             ])
         }
@@ -200,14 +225,11 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
 /// Switch's A is on the right, B at the bottom, X at the top, Y on the left), L / R, ZL / ZR, the sticks, minus
 /// (View's place) and plus (Menu's).
 pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
-    let letter = |text: &str| -> Option<Layers> {
-        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), label(text, 620.0, (640, 640), fonts)?])
-    };
     match number {
-        30 => letter("B"),
-        31 => letter("A"),
-        32 => letter("Y"),
-        33 => letter("X"),
+        30 => letter("B", fonts),
+        31 => letter("A", fonts),
+        32 => letter("Y", fonts),
+        33 => letter("X", fonts),
         34 => shoulder("L", fonts),
         36 => shoulder("R", fonts),
         35 => shoulder("ZL", fonts),
@@ -224,14 +246,11 @@ pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers>
 /// Controllers label their buttons: A, B, X, Y at the Xbox places, L1 / R1, L2 / R2, the sticks' L3 / R3, and
 /// Steam's View (two overlapping windows) and Menu (three bars).
 pub(crate) fn steam_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
-    let letter = |text: &str| -> Option<Layers> {
-        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), label(text, 620.0, (640, 640), fonts)?])
-    };
     match number {
-        30 => letter("A"),
-        31 => letter("B"),
-        32 => letter("X"),
-        33 => letter("Y"),
+        30 => letter("A", fonts),
+        31 => letter("B", fonts),
+        32 => letter("X", fonts),
+        33 => letter("Y", fonts),
         34 => shoulder("L1", fonts),
         36 => shoulder("R1", fonts),
         35 => trigger("L2", fonts),
@@ -249,19 +268,20 @@ pub(crate) fn steam_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
                 ])
             };
             let ([back_out, back_in], [front_out, front_in]) = (window(480.0, 370.0)?, window(330.0, 520.0)?);
-            Some(vec![
-                (WHITE, vec![circle(MID, MID, 600.0)?]),
-                (BLACK, orient(vec![back_out, back_in])),
-                (BLACK, vec![front_out]),
-                (WHITE, vec![front_in]),
-            ])
+            let mut layers = disc()?;
+            layers.push((BLACK, orient(vec![back_out, back_in])));
+            layers.push((BLACK, vec![front_out]));
+            layers.push((WHITE, vec![front_in]));
+            Some(layers)
         }
         38 => {
             let bars = [(430.0, 530.0), (590.0, 690.0), (750.0, 850.0)]
                 .iter()
                 .map(|&(top, bottom)| rounded(370.0, top, 910.0, bottom, 45.0))
                 .collect::<Option<Vec<_>>>()?;
-            Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, bars)])
+            let mut layers = disc()?;
+            layers.push((BLACK, bars));
+            Some(layers)
         }
         _ => None,
     }

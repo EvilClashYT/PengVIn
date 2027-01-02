@@ -99,6 +99,7 @@ impl Refused {
 enum Stop {
     Refused(Refused),
     Torn(HashSet<usize>, Refused),
+    Far(HashSet<usize>, Refused),
     Own(mem::Own),
 }
 
@@ -149,7 +150,7 @@ pub fn material_word(code: &[u8], opts: &ShaderOptions, words: u32) -> Option<Ma
     if words == 0 || !opts.target.nvk_ir || !opts.target.lane_ir || !opts.target.tunes(20) {
         return None;
     }
-    let raised = caught(|| raise(code, opts, false)).ok()?;
+    let raised = caught(|| raise(code, opts, Names::Slots)).ok()?;
     locality::selector(&raised.f, opts, words)
 }
 
@@ -162,13 +163,24 @@ pub fn translate(code: &[u8], opts: &ShaderOptions) -> Result<CompiledShader, Re
     made
 }
 
+/// How `heap::settle` names what it finds in the title's heap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// By slot wherever a wave shares it.
+    Slots,
+    /// Samplers by their index alone, for shaders that pick them lane by lane.
+    ShortSamplers,
+    /// Like `ShortSamplers`, and textures only by their own number, for ray hits that are joined later.
+    Joined,
+}
+
 fn translated(code: &[u8], opts: &ShaderOptions) -> Result<CompiledShader, Refused> {
     let mut plain = !family::runs(opts);
-    let mut short = false;
+    let mut names = Names::Slots;
     family::report(Covered::default());
     loop {
-        match caught(|| lower(raise_as(code, opts, short, plain)?, opts, code, short)) {
-            Err(why) if why.0 == LANE_SAMPLER && !short => short = true,
+        match caught(|| lower(raise_as(code, opts, names, plain)?, opts, code, names != Names::Slots)) {
+            Err(why) if why.0 == LANE_SAMPLER && names == Names::Slots => names = Names::ShortSamplers,
             Err(why) if !plain => {
                 family::regret(&why);
                 plain = true;
@@ -185,11 +197,11 @@ fn caught<T>(make: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
     })
 }
 
-fn raise(code: &[u8], opts: &ShaderOptions, short: bool) -> Result<Raised, Refused> {
-    raise_as(code, opts, short, !family::runs(opts))
+fn raise(code: &[u8], opts: &ShaderOptions, names: Names) -> Result<Raised, Refused> {
+    raise_as(code, opts, names, !family::runs(opts))
 }
 
-fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Result<Raised, Refused> {
+fn raise_as(code: &[u8], opts: &ShaderOptions, names: Names, plain: bool) -> Result<Raised, Refused> {
     if opts.strip_custom_ext_for_validation && module(opts) {
         return refuse("a module no validator reads");
     }
@@ -199,7 +211,7 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Resu
     if opts.harness.is_some() || opts.probe.is_some() || opts.variants.is_some() {
         return refuse("a translation for something other than the card");
     }
-    if opts.loop_cap.is_some() {
+    if opts.loop_cap.is_some() && !module(opts) {
         return refuse("a count of every loop's turns");
     }
     mesh::covers(opts)?;
@@ -208,20 +220,47 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Resu
     let roots = crate::spirv::roots::chosen(code, opts).map_err(|e| Refused(e.to_string()))?;
     let mut together = HashSet::default();
     let mut own = mem::Own::default();
+    let mut far = Far::Unseen;
     loop {
-        match woven(code, opts, &insts, &roots, &together, &own, short, plain) {
+        let why = match woven(code, opts, &insts, &roots, &together, &own, names, plain, far) {
             Ok(made) => return Ok(made),
-            Err(Stop::Refused(why)) => return Err(why),
-            Err(Stop::Own(more)) => own.extend(more),
+            Err(Stop::Refused(why)) => why,
+            Err(Stop::Own(more)) => {
+                own.extend(more);
+                continue;
+            }
             Err(Stop::Torn(ways, why)) => {
                 let known = together.len();
                 together.extend(ways);
-                if together.len() == known {
-                    return Err(why);
+                if together.len() != known {
+                    continue;
                 }
+                why
             }
+            Err(Stop::Far(ways, why)) => {
+                far = Far::Kept;
+                let known = together.len();
+                together.extend(ways);
+                if together.len() != known {
+                    continue;
+                }
+                why
+            }
+        };
+        if far != Far::Kept {
+            return Err(why);
         }
+        // Kept whole it cannot be written: then the program comes out as if nobody had looked.
+        (together, own, far) = (HashSet::default(), mem::Own::default(), Far::Left);
     }
+}
+
+/// What became of the branches under which lanes ask for a value of a lane that is not there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Far {
+    Unseen,
+    Kept,
+    Left,
 }
 
 fn woven(
@@ -231,8 +270,9 @@ fn woven(
     roots: &crate::spirv::roots::Chosen,
     together: &HashSet<usize>,
     own: &mem::Own,
-    short: bool,
+    names: Names,
     plain: bool,
+    far: Far,
 ) -> Result<Raised, Stop> {
     let mut lane = build::Lane::new(opts, roots, code);
     lane.f.by_slot = !module(opts) && !opts.target.image_handles;
@@ -297,6 +337,9 @@ fn woven(
     let mut f = std::mem::take(&mut lane.f);
     lone::read_when_off(&mut f, &lane.guarded);
     f = if geometry { mesh::settle(f, opts)? } else { pass::clean(f) };
+    if far != Far::Left && !lane.reaching.is_empty() && meet::reaches_out(&f) {
+        return Err(Stop::Far(lane.reaching, Refused("a value of a lane that is not there".into())));
+    }
     if let Some(which) = opts.order {
         if quads.is_some() || !opts.target.joins_groups() {
             return Err(Refused("an order the card's driver cannot split".into()).into());
@@ -312,7 +355,7 @@ fn woven(
     if opts.stage == ShaderStage::Pixel && opts.target.nvidia_sm != 0 && pixel::take_helpers_along(&mut f) {
         f = pass::clean(f);
     }
-    let settled = if opts.texture_mirror() { heap::settle(&mut f, &mut literals, short, !opts.target.tunes(SLOT_CHECKS))? } else { pass::settle_slots(&mut f, &mut literals)? };
+    let settled = if opts.texture_mirror() { heap::settle(&mut f, &mut literals, names, !opts.target.tunes(SLOT_CHECKS))? } else { pass::settle_slots(&mut f, &mut literals)? };
     if settled != 0 {
         f = pass::clean(f);
     }
@@ -320,7 +363,7 @@ fn woven(
         f = pass::clean(f);
     }
     if !plain && f.joined == 0 {
-        f = family::apply(f, opts, &mut literals, quads.is_some());
+        f = family::apply(f, opts, &mut literals, quads.is_some(), code);
         quads = quads.filter(|_| family::sloped(&f));
     }
     if meet::join(&mut f, opts, plain)? != 0 {

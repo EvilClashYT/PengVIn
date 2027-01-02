@@ -1,0 +1,88 @@
+drm/nouveau/disp/gb202: turn off infoframe units that are still on
+Author: sur
+
+On RTX 50 cards, the units that send infoframes and DisplayPort packets can still be
+on when the driver loads, and they go on sending what they have to whatever the head
+drives next. A GB203 had two on head 0 with an SDR version of the HDR metadata. Next to
+the real one, a Samsung Odyssey G7 dropped the picture every few seconds or showed none
+at all, with a link that looked fine. NVIDIA's driver uses head 3 there, which had none.
+
+So turn all of them off when the display engine is set up. Putting the two packets back
+brings the problem back.
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+index f03dd3c9e568..220d54fac033 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+@@ -117,6 +117,37 @@ gb202_sor_dp_sdp(struct nvkm_ior *ior, int head, u8 slot, u8 mode, const void *d
+ 	return 0;
+ }
+ 
++/* The generic infoframe units can still be on from before the driver was loaded. They go
++ * on sending what they have to whatever the head drives next. A GB203 had two units with
++ * an SDR version of the HDR metadata on head 0, and with those next to the real one, a
++ * monitor kept dropping the picture. So start with all of them off.
++ */
++static void
++gb202_disp_init(struct nvkm_disp *disp)
++{
++	struct nvkm_subdev *subdev = &disp->engine.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_head *head;
++
++	list_for_each_entry(head, &disp->heads, head) {
++		for (int i = 0; i < 10; i++) {
++			const u32 ctrl = 0x6f0130 + head->id * 0x400 + i * 8;
++			const u32 data = nvkm_rd32(device, ctrl);
++
++			if (!(data & 0x00000001))
++				continue;
++
++			nvkm_debug(subdev, "head-%d: infoframe unit %d was on (%08x)\n",
++				   head->id, i, data);
++			nvkm_mask(device, ctrl, 0x00000001, 0x00000000);
++			nvkm_msec(device, 100,
++				if (!(nvkm_rd32(device, ctrl) & 0x00400000))
++					break;
++			);
++		}
++	}
++}
++
+ /* General Control Packet AVMute bracket. The GCP unit moved to slot 1 on
+  * NVD5.0. Only SB0 (the AVMute bit) is ours to write so we must not do a
+  * full write here: SB1 carries the deep-color CD/PP fields, and SB1_CTRL
+@@ -234,6 +265,7 @@ gb202_gsp_disp = {
+ 	.gsp.hdmi_infoframe_avi = gv100_sor_hdmi_infoframe_avi,
+ 	.gsp.hdmi_infoframe_vsi = gb202_sor_hdmi_infoframe_vsi,
+ 	.gsp.dp_sdp = gb202_sor_dp_sdp,
++	.gsp.init = gb202_disp_init,
+ };
+ 
+ int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
+index 0c120e4764bb..f08696c41b5c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/priv.h
+@@ -48,6 +48,7 @@ struct nvkm_disp_func {
+ 		void (*hdmi_gcp)(struct nvkm_ior *, int head, bool enable);
+ 		void (*hdmi_infoframe_avi)(struct nvkm_ior *, int head, void *data, u32 size);
+ 		void (*hdmi_infoframe_vsi)(struct nvkm_ior *, int head, void *data, u32 size);
++		void (*init)(struct nvkm_disp *);
+ 		/* Optional, without it RM sends the packets. */
+ 		int (*dp_sdp)(struct nvkm_ior *, int head, u8 slot, u8 mode,
+ 			      const void *data, u8 size);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 3e0e0103b9fc..cf73f6efdd1b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1530,6 +1530,9 @@ r535_disp_init(struct nvkm_disp *disp)
+ 	if (ret)
+ 		return ret;
+ 
++	if (disp->func->gsp.init)
++		disp->func->gsp.init(disp);
++
+ 	return 0;
+ }
+ 

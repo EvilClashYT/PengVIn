@@ -361,6 +361,12 @@ pub(crate) fn at_handle(handle: u64) -> AtHandle {
     front().map_or(AtHandle::Dead, |f| f.at_handle(handle))
 }
 
+/// The texture behind `words`, a view of `handle` from level `first`. None once the view has changed.
+#[cfg(feature = "frame-work")]
+pub(crate) fn viewed_texture(handle: u64, words: &[u32; 8], first: u32) -> Option<Arc<HostTexture>> {
+    front()?.views.viewed(handle, words, first)
+}
+
 pub(crate) fn queued() -> bool {
     front().is_some_and(|f| f.queued())
 }
@@ -707,6 +713,7 @@ impl LoadedMemory {
 
 #[derive(Default)]
 struct Retained {
+    dynamic: bool,
     prefix: Option<Arc<[u8]>>,
     memory: Option<LoadedMemory>,
     level0: Option<Arc<Plain>>,
@@ -1263,6 +1270,54 @@ impl MipStream for Front {
         Some(handle)
     }
 
+    fn picture(&self, desc: Desc, rgba: &[u8], replace: Option<u64>) -> Option<(u64, u64)> {
+        let mut shaped = describe(&desc, 0).ok()?;
+        shaped.kept.dynamic = true;
+        let image = &shaped.full;
+        let layout = &shaped.layout;
+        let size = layout.size;
+        let pitch = image.width as usize * 4;
+        if image.dxgi_format != 28 || image.mip_levels != 1 || image.array_layers != 1
+            || image.depth != 1 || rgba.len() != pitch * image.height as usize
+        {
+            return None;
+        }
+        if let Some(handle) = replace {
+            let (_, old) = self.model.shown(handle)?;
+            // One outstanding change per picture. Never restage a title-owned loaded texture.
+            if !old.is_picture() || old.shown() != Shown::Made
+                || old.desc().width != image.width || old.desc().height != image.height
+            {
+                return None;
+            }
+        }
+        let mut tiled = vec![0; usize::try_from(size).ok()?];
+        layout.tile(&mut tiled, 0, 0, rgba, pitch, rgba.len()).ok()?;
+        let texture = self.hosts.picture(image).ok()?;
+        let upload = self.hosts.stage_bytes(&tiled, layout, 0, &[(0, 0)])?;
+        texture.make_retile_views(&upload);
+        if let Some(handle) = replace {
+            self.views.make_ready(handle, 0, &texture);
+            let _gate = locked(&self.gate);
+            return self.model.restage_picture(handle, texture, upload).then_some((handle, size));
+        }
+        // Unlike a loaded file there is no guest pointer to retain for CPU readers.
+        let range = Range {
+            kind: Kind::Loaded, texinfo: 0, class: 0, desc, first: 0, size,
+            levels: 1, slices: 1, shifted: false,
+        };
+        let _gate = locked(&self.gate);
+        let handle = self.model.hand_out_loaded(&range, Some(texture), Some(upload));
+        if handle == HANDLE {
+            self.exhausted();
+            return None;
+        }
+        self.views.open(handle);
+        self.attach(handle, shaped);
+        self.handed(Kind::Loaded);
+        Some((handle, size))
+    }
+
     fn wants_reads(&self, handle: u64) -> bool {
         self.kept.get().is_none() || self.model.wants_reads(handle)
     }
@@ -1376,8 +1431,15 @@ impl MipStream for Front {
     }
 
     fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
-        if let Some(plain) = self.details(handle, |s| s.kept.level0.clone()).flatten() {
-            return Ok(plain);
+        if let Some((dynamic, cached)) = self.details(handle, |s| (s.kept.dynamic, s.kept.level0.clone())) {
+            // A picture keeps the same handle across pixel revisions. Only immutable
+            // loaded textures can keep a CPU readback for the lifetime of the handle.
+            if dynamic {
+                return self.level(handle, 0, 0).map(Arc::new);
+            }
+            if let Some(plain) = cached {
+                return Ok(plain);
+            }
         }
         let plain = Arc::new(match self.loaded_ramp(handle) {
             Some(ramp) => self.read(Ok(ramp))?,

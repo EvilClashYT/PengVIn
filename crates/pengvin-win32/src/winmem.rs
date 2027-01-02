@@ -13,8 +13,8 @@ use pengvin_linux::mem::{self, Access, Owner, PAGE, Place, Refused, State, Table
 
 use crate::fail;
 use crate::winerror::{
-    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
 };
 use crate::watch;
 
@@ -55,7 +55,14 @@ pub(crate) fn set_errno(code: libc::c_int) {
 }
 
 fn taken<T>(result: Result<T, Refused>) -> Option<T> {
-    result.map_err(|refused| set_errno(refused.errno())).ok()
+    result
+        .map_err(|refused| {
+            set_errno(match refused {
+                Refused::NotReserved => libc::EFAULT,
+                other => other.errno(),
+            });
+        })
+        .ok()
 }
 
 fn whole_pages(at: usize, len: usize) -> Result<Range<usize>, Refused> {
@@ -302,8 +309,14 @@ fn errno() -> libc::c_int {
 fn explained<T>(refused: impl Fn(&T) -> bool, call: impl FnOnce() -> T) -> T {
     set_errno(0);
     let got = call();
-    if refused(&got) && errno() == 0 {
-        set_errno(libc::EINVAL);
+    if refused(&got) {
+        if errno() == 0 {
+            set_errno(libc::EINVAL);
+        }
+        crate::thread::set_last_error(match errno() {
+            libc::EFAULT => ERROR_INVALID_ADDRESS,
+            other => crate::fs::errno_to_win32(other),
+        });
     }
     got
 }
@@ -337,6 +350,7 @@ fn reset(at: usize, size: usize) -> *mut c_void {
     if inside {
         page as *mut c_void
     } else {
+        set_errno(libc::EFAULT);
         std::ptr::null_mut()
     }
 }
@@ -372,11 +386,16 @@ unsafe fn placement(params: *const MEM_EXTENDED_PARAMETER, count: u32) -> Option
         let lowest = req.LowestStartingAddress as usize;
         let highest = match req.HighestEndingAddress as usize {
             0 => USER_END,
-            end => end.checked_add(1)?,
+            end => end
+                .checked_add(1)
+                .filter(|end| end.is_multiple_of(GRANULARITY))?,
         };
-        if lowest >= highest {
+        let aligned = req.Alignment == 0
+            || req.Alignment.is_power_of_two() && req.Alignment >= GRANULARITY;
+        if !lowest.is_multiple_of(GRANULARITY) || !aligned || lowest >= highest {
             return None;
         }
+        let lowest = lowest.max(GRANULARITY);
         place = Place::Within { lowest, highest };
         align = req.Alignment.max(GRANULARITY);
     }
@@ -528,7 +547,7 @@ struct FileMapping {
     copy_on_write: bool,
 }
 
-static MAPPED_VIEWS: LazyLock<Mutex<HashMap<usize, usize>>> =
+static MAPPED_VIEWS: LazyLock<Mutex<HashMap<usize, (usize, PAGE_PROTECTION_FLAGS)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<(i32, bool)> {
@@ -739,10 +758,34 @@ fn map_view(
     if ptr == libc::MAP_FAILED {
         return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
+    let view_protect = match (
+        prot & libc::PROT_READ != 0,
+        prot & libc::PROT_WRITE != 0,
+        prot & libc::PROT_EXEC != 0,
+    ) {
+        (true, true, true) => {
+            if is_copy {
+                PAGE_EXECUTE_WRITECOPY
+            } else {
+                PAGE_EXECUTE_READWRITE
+            }
+        }
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (false, false, true) => PAGE_EXECUTE,
+        (true, true, false) => {
+            if is_copy {
+                PAGE_WRITECOPY
+            } else {
+                PAGE_READWRITE
+            }
+        }
+        (true, false, false) => PAGE_READONLY,
+        _ => PAGE_NOACCESS,
+    };
     MAPPED_VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(ptr as usize, len);
+        .insert(ptr as usize, (len, view_protect));
     ptr
 }
 
@@ -793,9 +836,16 @@ pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(ptr as usize));
-    if let Some(len) = view {
+    if let Some((len, protect)) = view {
         // SAFETY: `ptr` is a live `mmap` view of `len` bytes removed from `MAPPED_VIEWS`.
-        unsafe { libc::munmap(ptr as *mut c_void, len) };
+        if unsafe { libc::munmap(ptr as *mut c_void, len) } != 0 {
+            let why = errno();
+            MAPPED_VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ptr as usize, (len, protect));
+            return fail(crate::fs::errno_to_win32(why), 0);
+        }
         1
     } else {
         fail(ERROR_INVALID_PARAMETER, 0)
@@ -869,10 +919,11 @@ pub unsafe extern "win64" fn VirtualProtect(
     flnewprotect: PAGE_PROTECTION_FLAGS,
     lpfloldprotect: *mut PAGE_PROTECTION_FLAGS,
 ) -> BOOL {
+    if lpfloldprotect.is_null() {
+        set_errno(libc::EFAULT);
+        return fail(ERROR_NOACCESS, 0);
+    }
     let old = explained(Option::is_none, || {
-        if lpfloldprotect.is_null() {
-            return None;
-        }
         let (at, access) = (lpaddress as usize, protection(flnewprotect)?);
         taken(match mem::protect(at, dwsize, access) {
             // Our DLLs are code and tables of the host's images.
@@ -899,6 +950,7 @@ pub unsafe extern "win64" fn VirtualQuery(
     let at = lpaddress as usize;
     if lpbuffer.is_null() || dwlength < size_of::<MEMORY_BASIC_INFORMATION>() || at >= USER_END {
         set_errno(libc::EINVAL);
+        crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     let (info, _) = describe(at);
@@ -963,17 +1015,43 @@ fn describe(at: usize) -> (MEMORY_BASIC_INFORMATION, Holder) {
                 Type: MEM_IMAGE,
                 ..Default::default()
             }, Holder::Image),
-            None => (MEMORY_BASIC_INFORMATION {
-                BaseAddress: page as *mut c_void,
-                RegionSize: [mem::next_reservation(at), mem::next_host_segment(at)]
+            None => {
+                let views = MAPPED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((&base, &(len, protect))) = views.iter().find(|&(&base, &(len, _))| {
+                    let mapped_len = len.next_multiple_of(PAGE);
+                    base <= at && at < base.saturating_add(mapped_len)
+                }) {
+                    let mapped_len = len.next_multiple_of(PAGE);
+                    let end = base.saturating_add(mapped_len).min(USER_END);
+                    return (MEMORY_BASIC_INFORMATION {
+                        BaseAddress: page as *mut c_void,
+                        AllocationBase: base as *mut c_void,
+                        AllocationProtect: protect,
+                        RegionSize: end.saturating_sub(page),
+                        State: MEM_COMMIT,
+                        Protect: protect,
+                        Type: MEM_MAPPED,
+                        ..Default::default()
+                    }, Holder::Title);
+                }
+                let next_view = views.keys().copied().filter(|&base| base > at).min();
+                drop(views);
+                (MEMORY_BASIC_INFORMATION {
+                    BaseAddress: page as *mut c_void,
+                    RegionSize: [
+                        mem::next_reservation(at),
+                        mem::next_host_segment(at),
+                        next_view,
+                    ]
                     .into_iter()
                     .flatten()
                     .fold(USER_END, usize::min)
                     - page,
-                State: MEM_FREE,
-                Protect: PAGE_NOACCESS,
-                ..Default::default()
-            }, Holder::Free),
+                    State: MEM_FREE,
+                    Protect: PAGE_NOACCESS,
+                    ..Default::default()
+                }, Holder::Free)
+            },
         },
     }
 }
@@ -1069,7 +1147,7 @@ pub unsafe fn VirtualQueryEx(
 ) -> usize {
     if !is_current(hprocess) {
         set_errno(libc::EINVAL);
-        return 0;
+        return fail(ERROR_INVALID_HANDLE, 0);
     }
     // SAFETY: the caller's promise.
     unsafe { VirtualQuery(lpaddress, lpbuffer, dwlength) }
@@ -1234,6 +1312,12 @@ fn local_free(p: *mut c_void) -> bool {
         unsafe { libc::free(p) };
     }
     ours
+}
+
+/// Takes a `GlobalAlloc` block over from the title: `LocalFree` and `GlobalReAlloc` refuse it
+/// from here on, and the caller frees it. False for anything else.
+pub(crate) fn local_take(p: *mut c_void) -> bool {
+    crate::locked(&LOCAL).remove(&(p as usize)).is_some()
 }
 
 pub mod exports {
@@ -1600,7 +1684,7 @@ pub(crate) mod tests {
         let align = 16 * GRANULARITY;
         let len = 4 * align;
         let at = quiet_range(len);
-        let (lowest, highest) = (at + PAGE, at + len);
+        let (lowest, highest) = (at + GRANULARITY, at + len);
         let mut req = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: lowest as *mut c_void,
             HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -1662,9 +1746,11 @@ pub(crate) mod tests {
         assert_eq!(query(base + 7 * PAGE).State, MEM_RESERVE);
         let end = base + 4 * GRANULARITY;
         assert_eq!(alloc(end - PAGE, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE), 0);
+        assert_eq!(crate::thread::last_error(), ERROR_INVALID_ADDRESS);
         assert_eq!(free(base, 0, MEM_RELEASE), 1);
         let hole = Hole::new(GRANULARITY);
         assert_eq!(alloc(hole.raw, PAGE, MEM_COMMIT, PAGE_READWRITE), 0);
+        assert_eq!(crate::thread::last_error(), ERROR_INVALID_ADDRESS);
         assert!(write_faults(hole.raw));
     }
 

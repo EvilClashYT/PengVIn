@@ -6,6 +6,7 @@ pub mod display;
 pub mod engine;
 pub mod gameplay_fov;
 pub mod gpu_caps;
+mod boot_screen;
 mod graphics;
 pub mod hook;
 pub mod icon;
@@ -13,6 +14,7 @@ pub mod icon_data;
 pub mod menu;
 pub mod native_extent;
 pub mod page;
+pub(crate) mod preview;
 mod save_names;
 pub mod shared;
 pub mod sys;
@@ -64,7 +66,7 @@ pub fn boot_state() -> Option<BootAppliedState> {
 
 fn resize(w: u32, h: u32) -> Option<(&'static resolution::AppliedOutput, f64)> {
     let boot = BOOT.get()?;
-    let hud = f64::from(config::hud_scale());
+    let hud = f64::from(boot.state.hud_scale);
     if !ultrawide::fits(boot.capacity, (w, h), ultrawide::running_scale(boot)) {
         return None;
     }
@@ -97,7 +99,7 @@ pub(crate) fn log(line: &str) {
     let t = elapsed_s();
     let path = data_dir().join("pengvin-menu.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[t={t:6.2}s] {line}");
+        let _ = f.write_all(&crate::identity::for_log(format!("[t={t:6.2}s] {line}\n").as_bytes()));
     }
 }
 
@@ -132,7 +134,9 @@ pub(crate) fn menu_output_for(
     };
     let (mut rx, mut ry) = if let Some(ar) = aspect_override {
         let cur_ar = (base_w as f32) / (base_h as f32);
-        if (cur_ar - ar).abs() < 0.06 {
+        // A named ratio is that of every monitor sold under it: 21:9 ones are 2.37 to 2.39 wide.
+        let named = crate::settings::AspectRatio::ALL.iter().any(|ratio| ratio.value() == Some(ar));
+        if (cur_ar - ar).abs() < if named { 0.06 } else { 0.002 } {
             (base_w, base_h)
         } else if cur_ar > ar {
             (((base_h as f32) * ar).round() as u32, base_h)
@@ -155,7 +159,15 @@ pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: r
     let aspect_idx = config::aspect_ratio();
     let res_preset = config::output_res_preset();
     let aspect_override = config::aspect_ratio_value(aspect_idx);
-    let size = menu_output(display.output, aspect_override);
+    let hud_scale = config::hud_scale();
+    let resized_hud = (hud_scale - 1.0).abs() > 0.005;
+    // The HUD's size is set with the output's, so resizing it needs one, even the title's own for its console.
+    let size = menu_output(display.output, aspect_override).or_else(|| {
+        resized_hud.then(|| match crate::settings::get().title.console {
+            pengvin_gpu::console::Console::SeriesS => (1920, 1080),
+            _ => resolution::default_output(),
+        })
+    });
     let sized = size.is_some();
     let (rx, ry) = size.unwrap_or_else(resolution::default_output);
 
@@ -174,9 +186,7 @@ pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: r
         None => {}
     }
 
-    let is_stock_16_9 = resolution::MODES.contains(&(rx, ry))
-        && aspect_override.is_none_or(|a| (a - (16.0 / 9.0)).abs() < 0.02);
-    let use_vi_ultrawide = sized && !is_stock_16_9;
+    let use_vi_ultrawide = sized && (!resolution::title_mode((rx, ry), aspect_override) || resized_hud);
     let booted = booted_upscaler(ups, scaling.external.is_some());
     let native_pool = shared || scaling.scale() >= 1.0;
     log(&format!(
@@ -196,7 +206,7 @@ pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: r
         sized,
         aspect_override,
         use_vi_ultrawide,
-        hud_scale: config::hud_scale(),
+        hud_scale,
         native_pool,
     }
 }

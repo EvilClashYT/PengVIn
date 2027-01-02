@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 const MIB: usize = 1 << 20;
 pub(super) const RESERVE: usize = 3072 * MIB;
 pub(super) const REFRESH: Duration = Duration::from_secs(1);
-const UNUSED_FLOOR: usize = 2048 * MIB;
-const UNUSED_REFRESH: Duration = Duration::from_millis(250);
+const FILE_CACHE_FLOOR: usize = 2048 * MIB;
 
 const DECODED_SHARDS: usize = 8;
 const DECODED_BASE: usize = 512 * MIB;
@@ -381,9 +380,11 @@ pub(super) fn available() -> (Instant, usize) {
     sampled(&SAMPLE, REFRESH, pengvin_linux::mem::available)
 }
 
+/// Whether what was just read from a file may stay in the kernel's file cache. The cache itself counts as room, since
+/// the kernel takes it back when it needs to: by unused memory alone, a cache that had filled the RAM once would have
+/// every later read dropped, and read from the disk again each time.
 pub(super) fn room_for_file_cache() -> bool {
-    static SAMPLE: Sample = Mutex::new(None);
-    sampled(&SAMPLE, UNUSED_REFRESH, pengvin_linux::mem::unused).1 > UNUSED_FLOOR
+    available().1 > FILE_CACHE_FLOOR
 }
 
 impl Blocks {

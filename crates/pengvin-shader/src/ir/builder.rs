@@ -192,6 +192,8 @@ pub struct Builder {
     cur_label: u32,
     dominator_cse: bool,
     pub(crate) project_masks: bool,
+    /// Leaves the host free to flatten a selection on whether a lane is active.
+    pub(crate) flatten_lanes: bool,
     pub(crate) own_ir: bool,
     pub(crate) reuse_inputs: bool,
     pub(crate) constant_phis: bool,
@@ -244,6 +246,7 @@ impl Builder {
             indexed_storage_arrays: HashMap::new(),
             dominator_cse: false,
             project_masks: false,
+            flatten_lanes: false,
             own_ir: false,
             reuse_inputs: false,
             constant_phis: false,
@@ -863,6 +866,12 @@ impl Builder {
             UFAM_I32_UNKNOWN => (self.ty_i32(), IMG_FMT_UNKNOWN),
             UFAM_R32UI => (self.ty_u32(), IMG_FMT_R32UI),
             UFAM_R32I => (self.ty_i32(), IMG_FMT_R32I),
+            UFAM_R64UI => {
+                self.add_capability(CAP_INT64_IMAGE);
+                self.add_capability(CAP_INT64_ATOMICS);
+                self.add_extension("SPV_EXT_shader_image_int64");
+                (self.ty_u64(), IMG_FMT_R64UI)
+            }
             _ => (self.ty_f32(), IMG_FMT_UNKNOWN),
         };
         let (dim, arrayed, ms) = match udim {
@@ -880,7 +889,7 @@ impl Builder {
         let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, arr_ty);
         let var_id = self.global_var(ptr_ty, SC_UNIFORM_CONSTANT);
         self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
-        self.decorate(var_id, DEC_BINDING, &[storage_binding(ufam, udim)]);
+        self.decorate(var_id, DEC_BINDING, &[storage_binding(if ufam == UFAM_R64UI { UFAM_R32UI } else { ufam }, udim)]);
         self.add_interface_var(var_id);
         self.indexed_storage_arrays
             .insert((ufam, udim), (var_id, img_ty));
@@ -1199,7 +1208,8 @@ impl Builder {
     /// so the host writes its values under its own exec mask too and the inactive lanes keep theirs in the same
     /// registers, where a flattened one selects every value that outlives it.
     pub fn selection_merge_lanes(&mut self, merge_lbl: u32) {
-        self.emit(OP_SELECTION_MERGE, &[merge_lbl, SELECTION_CONTROL_DONT_FLATTEN]);
+        let control = if self.flatten_lanes { SELECTION_CONTROL_NONE } else { SELECTION_CONTROL_DONT_FLATTEN };
+        self.emit(OP_SELECTION_MERGE, &[merge_lbl, control]);
     }
 
     pub fn loop_merge(&mut self, merge_lbl: u32, continue_lbl: u32) {

@@ -81,9 +81,9 @@ pub fn layout() -> Layout {
             Speakers::Surround51 => (Layout::of(SURROUND_51), "[audio] speakers".to_owned()),
             Speakers::Surround71 => (Layout::of(SURROUND_71), "[audio] speakers".to_owned()),
             Speakers::Auto => match ask_default_output() {
-                Ok((map, name)) => {
+                Ok((map, kind)) => {
                     let layout = layout_for(mask_of_pulse_map(&map));
-                    let why = format!("the default output {name} ({} channels)", map.len());
+                    let why = format!("the default output, {kind} ({} channels)", map.len());
                     let _ = OUTPUT.set(Output { channels: map.len() as u16 });
                     (layout, why)
                 }
@@ -228,10 +228,10 @@ pub(crate) fn alsa_order(mask: u32) -> Option<Vec<usize>> {
     }
 }
 
-/// The default output's channel map (`pa_channel_position_t` each) and name, from the sound server
+/// The default output's channel map (`pa_channel_position_t` each) and kind, from the sound server
 /// (PipeWire's PulseAudio server, or PulseAudio), on a thread of its own so a server that never
 /// answers costs `ASK_LIMIT` and no more.
-fn ask_default_output() -> Result<(Vec<i32>, String), String> {
+fn ask_default_output() -> Result<(Vec<i32>, &'static str), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("pengvin-audio-ask".into())
@@ -294,8 +294,23 @@ mod pulse {
 
     #[derive(Default)]
     struct Answer {
-        map: Option<(Vec<i32>, String)>,
+        map: Option<(Vec<i32>, &'static str)>,
         done: bool,
+    }
+
+    /// What the log says of an output instead of its name, which can be the player's own.
+    fn kind_of(name: &str) -> &'static str {
+        if name.starts_with("bluez_") {
+            "Bluetooth"
+        } else if name.starts_with("alsa_output.usb-") {
+            "USB"
+        } else if name.starts_with("alsa_output.pci-") {
+            "PCI"
+        } else if name == "auto_null" {
+            "a stand-in for none"
+        } else {
+            "of another kind"
+        }
     }
 
     unsafe extern "C" fn sink_info(_: *mut c_void, info: *const SinkInfo, eol: c_int, data: *mut c_void) {
@@ -306,20 +321,20 @@ mod pulse {
             && let Some(info) = unsafe { info.as_ref() }
         {
             let n = usize::from(info.channel_map.channels).min(32);
-            let name = if info.description.is_null() {
-                String::new()
+            let name = if info.name.is_null() {
+                c""
             } else {
                 // SAFETY: NUL-terminated string owned by the description.
-                unsafe { CStr::from_ptr(info.description) }.to_string_lossy().into_owned()
+                unsafe { CStr::from_ptr(info.name) }
             };
-            answer.map = Some((info.channel_map.map[..n].to_vec(), name));
+            answer.map = Some((info.channel_map.map[..n].to_vec(), kind_of(&name.to_string_lossy())));
         }
         if eol != 0 {
             answer.done = true;
         }
     }
 
-    pub(super) fn default_sink() -> Result<(Vec<i32>, String), String> {
+    pub(super) fn default_sink() -> Result<(Vec<i32>, &'static str), String> {
         // SAFETY: NUL-terminated library name.
         let lib = unsafe { libc::dlopen(c"libpulse.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if lib.is_null() {

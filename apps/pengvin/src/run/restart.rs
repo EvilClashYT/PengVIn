@@ -1,8 +1,7 @@
 //! Restart at the launcher: only it has the original config layers and can prepare a fresh title.
 use std::fs::File;
-use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pengvin_win32::psm;
@@ -62,25 +61,25 @@ impl Launcher {
         )
     }
 
-    pub(super) fn reserve(&mut self, game: &Path, saves: &Path) -> Result<RawFd, Failure> {
+    pub(super) fn reserve(&mut self, game: &Path, saves: &Path) -> Result<(&File, PathBuf), Failure> {
         let id = pengvin_hle::runtime::Title::from_dir(game).id;
         let dir = saves.join(format!("{id:08X}"));
         std::fs::create_dir_all(&dir).at(dir.display())?;
         let path = dir.join("instance.lock");
         // A changed config can point at a different save directory. Lock it before
         // releasing the old one, and recognize another path to the same file.
-        if let Some(file) = &self.instance
+        let same = if let Some(file) = &self.instance
             && let Ok(current) = path.metadata()
         {
             let held = file.metadata().at(path.display())?;
-            if (current.dev(), current.ino()) == (held.dev(), held.ino()) {
-                return Ok(file.as_raw_fd());
-            }
+            (current.dev(), current.ino()) == (held.dev(), held.ino())
+        } else {
+            false
+        };
+        if !same {
+            self.instance = Some(psm::reserve_instance(&path).map_err(Failure::Locked)?);
         }
-        let file = psm::reserve_instance(&path).map_err(Failure::Locked)?;
-        let fd = file.as_raw_fd();
-        self.instance = Some(file);
-        Ok(fd)
+        Ok((self.instance.as_ref().unwrap(), dir))
     }
 
     pub(super) fn replaces_driver(&mut self, said: &[Message]) -> bool {

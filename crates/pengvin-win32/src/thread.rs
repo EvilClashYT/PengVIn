@@ -716,6 +716,14 @@ pub extern "win64" fn GetCurrentProcessId() -> u32 {
     std::process::id()
 }
 
+/// The CPU this thread is on, numbered as in the affinity masks and below what
+/// `GetNativeSystemInfo` counts.
+pub extern "win64" fn GetCurrentProcessorNumber() -> u32 {
+    // SAFETY: `sched_getcpu` has no preconditions.
+    let cpu = unsafe { libc::sched_getcpu() }.max(0) as usize;
+    (cpu % online_cpu_count()) as u32
+}
+
 pub extern "win64" fn GetProcessId(Process: HANDLE) -> u32 {
     if Process == CURRENT_PROCESS_HANDLE {
         GetCurrentProcessId()
@@ -3360,7 +3368,8 @@ struct Fiber {
     started: bool,
     stack_lo: usize,
     stack_hi: usize,
-    // Registry ownership (1) plus one per in-flight switch.
+    // Registry ownership (1) plus one from the switch onto this fiber until
+    // its context is saved again. A paused fiber holds only the first.
     refs: AtomicU32,
 }
 
@@ -3491,17 +3500,27 @@ fn teb_stack() -> (usize, usize) {
     }
 }
 
-/// Drop one reference; reclaim the allocation at zero (removing it from the
-/// registry first when it is still there).
-fn fiber_release_ref(handle: usize) {
-    let fiber = unsafe { &*(handle as *const Fiber) };
-    if fiber.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let taken = locked(&FIBERS).remove(&handle);
-        match taken {
-            Some(boxed) => drop(boxed),
-            // Orphaned by DeleteFiber: reclaim the leaked allocation.
-            None => drop(unsafe { Box::from_raw(handle as *mut Fiber) }),
-        }
+/// Drop one reference; reclaim the allocation at zero. The registry holds a
+/// reference of its own, so by then `DeleteFiber` has removed the fiber.
+///
+/// # Safety
+/// The caller owns the reference it drops, on a fiber from `register_fiber`,
+/// and doesn't run on that fiber's stack.
+unsafe fn fiber_release_ref(fiber: *mut Fiber) {
+    if unsafe { &(*fiber).refs }.fetch_sub(1, Ordering::AcqRel) == 1 {
+        drop(unsafe { Box::from_raw(fiber) });
+    }
+}
+
+/// First thing on `current` after a switch onto it: the fiber the thread came
+/// from has its context saved by now, so its running reference ends here.
+///
+/// # Safety
+/// `current` is the running fiber and was just switched onto.
+unsafe fn fiber_landed(current: usize) {
+    unsafe {
+        let from = (*(current as *const Fiber)).return_to;
+        fiber_release_ref(from as *mut Fiber);
     }
 }
 
@@ -3514,6 +3533,8 @@ thread_local! {
 
 extern "C" fn fiber_trampoline() {
     let handle = CURRENT_FIBER.get();
+    // SAFETY: a new context starts here, straight from the switch onto it.
+    unsafe { fiber_landed(handle) };
     let (entry, param) = locked(&FIBERS)
         .get(&handle)
         .map_or((0, 0), |fiber| (fiber.entry, fiber.param));
@@ -3549,7 +3570,9 @@ fn register_fiber(
         stack_hi,
         refs: AtomicU32::new(1),
     });
+    // A converted thread already runs on its fiber.
     if fiber.started {
+        *fiber.refs.get_mut() += 1;
         unsafe { libc::getcontext(&mut fiber.ctx) };
     }
     let handle = &*fiber as *const Fiber as usize;
@@ -3574,41 +3597,33 @@ fn fiber_switch(target: usize) -> bool {
     }
     let (cur_ctx, tgt_ctx, tgt_bounds) = {
         let mut fibers = locked(&FIBERS);
-        let ((tgt_ctx, tgt_ptr), tgt_bounds) = {
-            let Some(tgt) = fibers.get_mut(&target) else {
-                return false;
-            };
-            tgt.return_to = current;
-            if !tgt.started {
-                unsafe { libc::getcontext(&mut tgt.ctx) };
-                if let Some(stack) = tgt.stack.as_ref() {
-                    tgt.ctx.uc_stack.ss_sp = stack.usable_ptr() as *mut c_void;
-                    tgt.ctx.uc_stack.ss_size = stack.usable_len();
-                    tgt.ctx.uc_stack.ss_flags = 0;
-                }
-                tgt.ctx.uc_link = std::ptr::null_mut();
-                unsafe { libc::makecontext(&mut tgt.ctx, fiber_trampoline, 0) };
-                tgt.started = true;
-            }
-            tgt.refs.fetch_add(1, Ordering::Relaxed);
-            let tgt_ptr: *const Fiber = &**tgt;
-            let tgt_bounds = (tgt.stack_lo, tgt.stack_hi);
-            ((&raw mut tgt.ctx, tgt_ptr as usize), tgt_bounds)
-        };
         let Some(cur) = fibers.get_mut(&current) else {
-            unsafe { &*(tgt_ptr as *const Fiber) }
-                .refs
-                .fetch_sub(1, Ordering::Relaxed);
             return false;
         };
-        cur.refs.fetch_add(1, Ordering::Relaxed);
-        (&raw mut cur.ctx, tgt_ctx, tgt_bounds)
+        let cur_ctx = &raw mut cur.ctx;
+        let Some(tgt) = fibers.get_mut(&target) else {
+            return false;
+        };
+        tgt.return_to = current;
+        if !tgt.started {
+            unsafe { libc::getcontext(&mut tgt.ctx) };
+            if let Some(stack) = tgt.stack.as_ref() {
+                tgt.ctx.uc_stack.ss_sp = stack.usable_ptr() as *mut c_void;
+                tgt.ctx.uc_stack.ss_size = stack.usable_len();
+                tgt.ctx.uc_stack.ss_flags = 0;
+            }
+            tgt.ctx.uc_link = std::ptr::null_mut();
+            unsafe { libc::makecontext(&mut tgt.ctx, fiber_trampoline, 0) };
+            tgt.started = true;
+        }
+        tgt.refs.fetch_add(1, Ordering::Relaxed);
+        (cur_ctx, &raw mut tgt.ctx, (tgt.stack_lo, tgt.stack_hi))
     };
     CURRENT_FIBER.set(target);
     teb_set_stack(tgt_bounds.0, tgt_bounds.1, target);
     unsafe { libc::swapcontext(cur_ctx, tgt_ctx) };
-    fiber_release_ref(target);
-    fiber_release_ref(current);
+    // SAFETY: back on `current`, straight from the switch that resumed it.
+    unsafe { fiber_landed(current) };
     true
 }
 
@@ -3640,11 +3655,10 @@ pub unsafe extern "win64" fn DeleteFiber(fiber: HANDLE) {
     }
     let taken = locked(&FIBERS).remove(&handle);
     if let Some(boxed) = taken {
-        let ptr = Box::into_raw(boxed);
-        if unsafe { &*ptr }.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-            drop(unsafe { Box::from_raw(ptr) });
-        }
-        // Otherwise orphaned: the last in-flight switch release reclaims it.
+        // A paused fiber goes here. One that a thread is still switching away
+        // from goes when that thread has landed on the next fiber.
+        // SAFETY: the registry's reference, and this fiber isn't the running one.
+        unsafe { fiber_release_ref(Box::into_raw(boxed)) };
     }
 }
 
@@ -3701,6 +3715,8 @@ enum SnapshotData {
 }
 
 static SNAPSHOTS: LazyLock<Mutex<HashMap<usize, SnapshotData>>> = LazyLock::new(Default::default);
+/// Above every sync-table handle, and never given twice.
+static NEXT_SNAPSHOT: AtomicUsize = AtomicUsize::new(1 << 32);
 
 fn this_process(process: HANDLE) -> Result<(), u32> {
     require(process == CURRENT_PROCESS_HANDLE, ERROR_INVALID_HANDLE)
@@ -3724,7 +3740,7 @@ pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H
         tids.sort_unstable();
         SnapshotData::Threads(tids, 0)
     };
-    let handle = Box::leak(Box::new(0u64)) as *mut u64 as usize;
+    let handle = NEXT_SNAPSHOT.fetch_add(4, Ordering::Relaxed);
     let mut snapshots = locked(&SNAPSHOTS);
     snapshots.insert(handle, data);
     // Bound the table: snapshot handles cannot be closed through CloseHandle
@@ -4432,7 +4448,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         GetThreadContext, SetThreadContext, OpenProcess, QueryFullProcessImageNameW,
         K32EnumProcessModules, K32GetModuleInformation, K32GetModuleBaseNameW, K32GetModuleBaseNameA,
         K32GetModuleFileNameExW, K32GetModuleFileNameExA,
-        GetCurrentProcess, GetCurrentProcessId, GetProcessId,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessId, GetCurrentProcessorNumber,
         GetCurrentThread, GetCurrentThreadId, GetThreadId, OpenThread,
         SetThreadStackGuarantee, GetCurrentThreadStackLimits,
         CreateThread, CreateRemoteThreadEx, ExitThread, ExitProcess, GetExitCodeThread,

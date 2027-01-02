@@ -218,6 +218,7 @@ component ReportForm inherits VerticalLayout {
                 spacing: Ink.space-4;
                 Label { text: Locale.t("Kind of problem"); vertical-alignment: center; horizontal-stretch: 1; }
                 Select {
+                    accessible-label: Locale.t("Kind of problem"); 
                     width: Ink.control-column-width; model: Reports.categories; current-index: Reports.category;
                     display-value: Reports.category >= 0 ? Reports.categories[Reports.category] : Locale.t("Choose");
                     picked(index) => { Reports.pick-category(index); }

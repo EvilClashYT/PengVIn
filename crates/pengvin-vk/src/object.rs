@@ -296,16 +296,21 @@ const MAX_SLOTS: usize = 160;
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
 
-extern "win64" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
-    if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+#[inline(never)]
+extern "win64" fn report_missing(kind: usize, slot: usize) -> HRESULT {
+    if !REPORTED[kind][slot].swap(true, Ordering::Relaxed) {
         tracing::warn!(
-            object = KINDS[KIND],
-            slot = format_args!("{:#x}", SLOT * 8),
+            object = KINDS[kind],
+            slot = format_args!("{:#x}", slot * 8),
             caller = caller(),
             "method not implemented"
         );
     }
     E_NOTIMPL
+}
+
+extern "win64" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
+    report_missing(KIND, SLOT)
 }
 
 static TITLE_CALLERS: std::sync::OnceLock<fn(usize) -> String> = std::sync::OnceLock::new();

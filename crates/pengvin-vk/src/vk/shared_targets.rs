@@ -6,7 +6,7 @@ use super::ffi::*;
 use crate::um::SectionPage;
 
 pengvin_core::switch!(SHARE_TARGETS = "dev.gpu.share_targets", NvidiaAndNvk, Launch,
-    "Render targets the title puts on the same pages of its transient pool share card memory too, on cards under 11 GiB, and under 20 GiB at 4K.");
+    "Render targets the title puts on the same pages of its transient pool share card memory too, on cards under 11 GiB, under 13 GiB on NVK, and under 20 GiB at 4K.");
 pengvin_core::switch!(SHARE_STORAGE = "dev.gpu.share_storage", NvidiaAndNvk, Launch,
     "Where render targets share card memory, the transient pool's compute textures do too.");
 pengvin_core::switch!(SHARE_ANY_CARD = "dev.gpu.share_any_card", Never, Launch,
@@ -26,6 +26,7 @@ struct VkMemoryCompressedImagesPENGVIN {
 const PAGE: u64 = 64 << 10;
 const BLOCK: u64 = 128 << 20;
 const SMALL_CARD: u64 = 11 << 30;
+const SMALL_CARD_NVK: u64 = 13 << 30;
 const CARD_AT_4K: u64 = 20 << 30;
 const PIXELS_4K: u64 = 3200 * 1800;
 
@@ -70,15 +71,16 @@ pub fn on(ctx: &VkContext) -> bool {
         let heaps = &memory.memoryHeaps[..memory.memoryHeapCount as usize];
         let card = heaps.iter().filter(|heap| heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0).map(|heap| heap.size).max().unwrap_or(0);
         let output = crate::frame::output();
-        let on = shares(card, output);
+        let on = shares(card, output, ctx.driver_id == VK_DRIVER_ID_MESA_NVK);
         tracing::info!(on, card_mb = card >> 20, ?output, "render targets of the title's transient pool share card memory");
         on
     })
 }
 
-fn shares(card: u64, output: Option<(u32, u32)>) -> bool {
+fn shares(card: u64, output: Option<(u32, u32)>, nvk: bool) -> bool {
     let pixels = output.map_or(0, |(width, height)| u64::from(width) * u64::from(height));
-    card < SMALL_CARD || card < CARD_AT_4K && pixels >= PIXELS_4K
+    let small = if nvk { SMALL_CARD_NVK } else { SMALL_CARD };
+    card < small || card < CARD_AT_4K && pixels >= PIXELS_4K
 }
 
 pub fn storage_too() -> bool {
@@ -145,6 +147,7 @@ struct Block {
     kind: u32,
     size: u64,
     placed: Vec<Placed>,
+    idle: bool,
 }
 
 impl Drop for Block {
@@ -166,7 +169,9 @@ impl Drop for Share {
         let Some(index) = state.blocks.iter().position(|block| block.memory == self.memory) else {
             return;
         };
-        let placed = &mut state.blocks[index].placed;
+        let block = &mut state.blocks[index];
+        block.idle = false;
+        let placed = &mut block.placed;
         placed.retain_mut(|placed| {
             placed.waits |= placed.id == self.id;
             placed.id != self.id || placed.planned == plan
@@ -182,17 +187,42 @@ pub struct Held {
     pub images: u64,
     pub asked: u64,
     pub blocks: u64,
+    pub occupied: u64,
+    pub unclaimed: u64,
 }
 
 pub fn held() -> Held {
-    state().blocks.iter().fold(Held::default(), |sum, block| {
-        let images = block.placed.iter().filter(|placed| !placed.waits);
-        Held {
-            images: sum.images + images.clone().count() as u64,
-            asked: sum.asked + images.map(|placed| placed.to - placed.from).sum::<u64>(),
-            blocks: sum.blocks + block.size,
+    let mut held = Held::default();
+    let mut spans = Vec::new();
+    for block in &state().blocks {
+        held.blocks += block.size;
+        spans.clear();
+        for image in block.placed.iter().filter(|p| !p.waits) {
+            held.images += 1;
+            held.asked += image.to - image.from;
+            spans.push((image.from, image.to));
         }
-    })
+        if spans.is_empty() {
+            held.unclaimed += block.size;
+        }
+        spans.sort_unstable();
+        let mut end = 0;
+        for &(from, to) in &spans {
+            held.occupied += to.saturating_sub(end.max(from));
+            end = end.max(to);
+        }
+    }
+    held
+}
+
+pub fn return_unclaimed() -> u64 {
+    let Ok(mut state) = STATE.try_lock() else { return 0 };
+    let gone: Vec<_> = state.blocks.extract_if(.., |block| {
+        let empty = block.placed.iter().all(|p| p.waits);
+        std::mem::replace(&mut block.idle, empty) && empty
+    }).collect();
+    drop(state);
+    gone.iter().map(|block| block.size).sum()
 }
 
 fn state() -> MutexGuard<'static, State> {
@@ -278,7 +308,7 @@ fn fit(ctx: &'static VkContext, state: &mut State, one: Wanted, waits: bool) -> 
         None => {
             let bytes = BLOCK.max(size);
             let memory = allocate(ctx, bytes, kind)?;
-            blocks.push(Block { ctx, memory, kind, size: bytes, placed: Vec::new() });
+            blocks.push(Block { ctx, memory, kind, size: bytes, placed: Vec::new(), idle: false });
             (blocks.len() - 1, 0)
         }
     };

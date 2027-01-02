@@ -194,7 +194,25 @@ pub fn mark_pump_thread() {
     PUMP_THREAD.with(|c| c.set(true));
 }
 
+thread_local! {
+    static HURRIES: std::cell::Cell<Option<fn() -> bool>> = const { std::cell::Cell::new(None) };
+}
+
+const POLL_MOST_MS: u32 = 33;
+const POLL_HURRIED: Duration = Duration::from_micros(50);
+
+pub fn hurry_polls(when: fn() -> bool) {
+    HURRIES.set(Some(when));
+}
+
 pub extern "win64" fn SleepEx(dwMilliseconds: u32, bAlertable: BOOL) -> u32 {
+    if bAlertable == 0
+        && (1..=POLL_MOST_MS).contains(&dwMilliseconds)
+        && HURRIES.get().is_some_and(|when| when())
+    {
+        delay(false, Some(Deadline::Monotonic(clock::monotonic().saturating_add(POLL_HURRIED))));
+        return 0;
+    }
     // Only the pump's plain finite sleeps go to the pump wait. Alertable sleeps still deliver APCs,
     // and `Sleep(0)` still yields.
     if dwMilliseconds != INFINITE

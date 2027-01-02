@@ -366,10 +366,13 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         && matches!(
             ACTIVE_TAB_ID.load(Ordering::Acquire),
             TAB_GENERAL_ID
-                | TAB_DISPLAY_ID
                 | TAB_GRAPHICS_ID
+                | TAB_PERFORMANCE_ID
+                | TAB_CAMERA_ID
+                | TAB_CUSTOM_GRAPHICS_ID
                 | TAB_INPUT_ID
-                | TAB_OVERLAYS_ID
+                | TAB_QUALITY_ID
+                | TAB_PENGVIN_ID
                 | TAB_ADVANCED_ID
                 | TAB_MODS_ID
         )
@@ -378,16 +381,21 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     }
     let position: f32 = s.parse().ok()?;
     let sid = row_sid(node);
+    let setting = sid.and_then(tabs::find);
     // The Frame Rate Limit slider stands at an index into its caps: it shows the cap's FPS, and Off past the top. The
     // value column is about 3 digits wide, so the word is short.
-    match sid.and_then(tabs::find).map(|setting| &setting.kind) {
+    match setting.map(|setting| &setting.kind) {
         Some(Kind::Rate(_)) => return Some(zh::label(shared::slider_label(position))),
         Some(Kind::Slider { percent: true, .. }) => {
             if let Some(percent) = percent_text(s) {
                 return Some(intern(&percent));
             }
         }
-        _ => {}
+        _ => {
+            if let Some(value) = setting.and_then(|setting| setting.signed_label(position)) {
+                return Some(intern(&value.to_string()));
+            }
+        }
     }
 
     let num: usize = s.parse().ok()?;

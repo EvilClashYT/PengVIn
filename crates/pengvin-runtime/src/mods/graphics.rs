@@ -3,10 +3,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use pengvin_gpu::{
-    ExternalFrame,
+use pengvin_vk::{
     frame::{FrameContext, Readback},
-    layers::Frames,
+    layers::{ExternalFrame, Frames},
 };
 use pengvin_mod::gpu::{CardGrabFrame, CardGrabNotifyFn, ExternalOverlayProviderFn};
 

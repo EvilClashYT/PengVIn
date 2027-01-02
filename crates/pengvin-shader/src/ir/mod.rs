@@ -5,6 +5,7 @@ mod constant_phis;
 mod dead_code;
 pub(crate) mod flow;
 pub(crate) mod graph;
+pub(crate) mod group_reads;
 mod gvn;
 mod invariants;
 mod lane_values;

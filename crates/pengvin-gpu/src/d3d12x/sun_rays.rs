@@ -19,6 +19,10 @@ const EVERY_PIXEL: [u32; 2] = [0x76bc_4f8e, 0xf080_b0cf];
 /// CS_CopyShadowTileCounts, which writes the groups of every class.
 const COUNTS: (u32, usize) = (0xc3fb_d613, 1536);
 
+/// 4.0 and 1.0 as operands.
+const FOUR_FRAMES: u32 = 0xf6;
+const ONE_FRAME: u32 = 0xf2;
+
 struct Programs {
     raw: bool,
     traces: [NativeProgram; 2],
@@ -82,6 +86,9 @@ fn load(game: &Path, raw: bool) -> Result<Programs, String> {
         return Err("the trace's two suns are not where they were".into());
     }
     if !raw {
+        if !filtered.iter_mut().all(|trace| keep_history(&mut trace.code)) {
+            return Err("the trace's history is not where it was".into());
+        }
         traces = filtered.clone();
     } else if !traces.iter_mut().all(|trace| leave_raw(&mut trace.code)) {
         return Err("the trace's history or blur is not where it was".into());
@@ -104,10 +111,9 @@ pub(super) fn shipped_id(id: u32) -> u32 {
     PROGRAMS.get().map_or(id, |programs| programs.shipped_id(id))
 }
 
-/// Whether the program with this id traces a ray for every pixel, enough to show each leaf as its texture draws it. Under
-/// AMD Ray Regeneration it keeps the title's cone.
+/// Whether the program with this id traces a ray for every pixel, enough to show each leaf as its texture draws it.
 pub(super) fn every_pixel(id: u32) -> bool {
-    PROGRAMS.get().filter(|programs| programs.raw).is_some_and(|programs| programs.ids.contains(&id) || programs.filtered_ids.contains(&id))
+    PROGRAMS.get().is_some_and(|programs| programs.ids.contains(&id) || programs.filtered_ids.contains(&id))
 }
 
 /// The trace that keeps the title's history and blur, for a raw one.
@@ -153,12 +159,31 @@ fn eight_groups(code: &mut [u8]) -> bool {
     swap(code, 0x170, &LOADS, &[a[0], a[1], b[0], b[1], c[0], c[1]])
 }
 
+/// `v_cndmask_b32 vN, 4.0, 1.0, sM`: the most frames of history a pixel keeps, one where the title marks it.
+fn frames_kept(before: u32, word: u32) -> bool {
+    before >> 16 == 0xd501 && before & 0xff00 == 0 && word & 0x3_ffff == ONE_FRAME << 9 | FOUR_FRAMES
+}
+
+/// Keeps four frames of history on the pixels the title marks too, cars among them, in each of the trace's three copies.
+/// The title keeps one there, which its wide sun hides. With the small one the edge of a shadow shows each pixel's ray, as
+/// teeth.
+fn keep_history(code: &mut [u8]) -> bool {
+    let words = code.as_chunks_mut::<4>().0;
+    let mut found = 0;
+    for at in 1..words.len() {
+        let [before, word] = [words[at - 1], words[at]].map(u32::from_le_bytes);
+        if frames_kept(before, word) {
+            words[at] = (word & !(0x1ff << 9) | FOUR_FRAMES << 9).to_le_bytes();
+            found += 1;
+        }
+    }
+    found == 3
+}
+
 /// Keeps one frame of history instead of four, stores a blur of no width and draws other random numbers every frame, in
 /// each of the trace's three copies.
 fn leave_raw(code: &mut [u8]) -> bool {
     const BLUR: u32 = 0x3caa_aaab;
-    const FOUR_FRAMES: u32 = 0xf6;
-    const ONE_FRAME: u32 = 0xf2;
     let (mut blurs, mut histories) = (0, 0);
     let words = code.as_chunks_mut::<4>().0;
     for at in 1..words.len() {
@@ -168,8 +193,7 @@ fn leave_raw(code: &mut [u8]) -> bool {
             words[at] = 0f32.to_le_bytes();
             blurs += 1;
         }
-        // v_cndmask_b32 vN, 4.0, 1.0, sM
-        if before >> 16 == 0xd501 && before & 0xff00 == 0 && word & 0x3_ffff == ONE_FRAME << 9 | FOUR_FRAMES {
+        if frames_kept(before, word) {
             words[at] = (word & !0x1ff | ONE_FRAME).to_le_bytes();
             histories += 1;
         }

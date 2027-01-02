@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use crate::menu_overlay::Notice;
+use crate::menu_overlay::{Notice, Preview};
 use crate::vk::compose::{PerfHud, Plane, Space};
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::{VkCommandBuffer, VkExtent2D};
@@ -23,6 +23,7 @@ pub type Layers = fn(u32, u32) -> Frames;
 pub struct Panels {
     pub surface: Option<(Arc<LayeredFrame>, i32, i32)>,
     pub banners: [Option<Notice>; 2],
+    pub preview: Option<Arc<Preview>>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +139,7 @@ impl<K> Layer<K> {
 
     pub(crate) fn plane(&self) -> Option<Plane<'_>> {
         let i = self.current.as_ref()?;
+        i.image.note_use();
         Some(Plane {
             source: i.area.source,
             placement: Some(i.area.placement),
@@ -169,6 +171,7 @@ pub(crate) struct Stack {
     scene: Vec<Layer<Arc<[u8]>>>,
     surface: Layer<Weak<LayeredFrame>>,
     banners: [Layer<Notice>; 2],
+    preview: Layer<Weak<Preview>>,
     extent: (u32, u32),
 }
 
@@ -178,6 +181,7 @@ impl Stack {
             scene: Vec::new(),
             surface: Layer::new(slots),
             banners: std::array::from_fn(|_| Layer::new(slots)),
+            preview: Layer::new(slots),
             extent: (0, 0),
         }
     }
@@ -218,6 +222,18 @@ impl Stack {
                 layer.upload(pass, notice, Area::full(placement), 28, size, pixels.as_flattened())
             });
         }
+        self.preview.prepare(pass, |layer| {
+            let photo = panels.preview?;
+            let area = Area::full(photo.placement(extent));
+            let key = Arc::downgrade(&photo);
+            if let Some(image) = &mut layer.current
+                && image.key.ptr_eq(&key)
+            {
+                image.area = area;
+                return layer.current.take();
+            }
+            layer.upload(pass, key, area, 28, photo.size, photo.pixels.as_flattened())
+        });
         let mut frames = frame
             .overlays
             .filter(|_| extent.width != 0 && extent.height != 0)
@@ -260,8 +276,13 @@ impl Stack {
         self.banners.each_ref().map(Layer::hud)
     }
 
+    pub(crate) fn preview(&self) -> Option<PerfHud<'_>> {
+        self.preview.hud()
+    }
+
     pub(crate) fn invalidate_upload(&mut self) {
         self.surface.current = None;
+        self.preview.current = None;
         for layer in &mut self.banners {
             layer.current = None;
         }
@@ -272,6 +293,7 @@ impl Stack {
 
     pub(crate) fn destroy(&mut self) {
         self.surface.destroy();
+        self.preview.destroy();
         for layer in &mut self.banners {
             layer.destroy();
         }

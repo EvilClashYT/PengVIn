@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D guide;
+layout(binding = 1, r32ui) readonly uniform uimage2D colour;
+layout(binding = 2, r32ui) writeonly uniform uimage2D result;
+layout(push_constant) uniform Frame { vec2 jitter; } frame;
+const float SHUTTER = 0.40;
+
+#include "reflection.glsl"
+#include "rgb9e5.glsl"
+
+// The title draws hair with gaps. Borrow motion from adjacent strands so
+// reconstructed pixels in those gaps get the same exposure. Fade the effect
+// at the outer edge, where there is little support for hair motion.
+vec3 hairMotion(ivec2 p, vec2 scale) {
+    vec2 pos = (vec2(p) + 0.5) * scale + frame.jitter;
+    ivec2 base = ivec2(floor(pos));
+    ivec2 last = textureSize(guide, 0) - 1;
+    vec2 sum = vec2(0.0);
+    float weight = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        ivec2 q = base + ivec2(i % 3, i / 3) - 1;
+        vec3 g = texelFetch(guide, clamp(q, ivec2(0), last), 0).xyz;
+        if (g.z <= 0.0 || !(dot(g.xy, g.xy) < 1048576.0)) continue;
+        vec2 d = abs(vec2(q) + 0.5 - pos);
+        vec2 w = 1.5 - d;
+        float a = w.x * w.y;
+        sum += a * g.xy;
+        weight += a;
+    }
+    return vec3(sum / max(weight, 0.001) / scale, smoothstep(0.0, 2.25, weight));
+}
+
+vec3 readColour(ivec2 q) {
+    return light9(imageLoad(colour, clamp(q, ivec2(0), imageSize(colour) - 1)).x);
+}
+
+// Integrate the entire reconstructed image along the motion vector. Clipping
+// individual samples to the hair mask leaves sharp flecks between strands.
+uint expose(ivec2 p, uint original, vec2 scale) {
+    vec3 motion = hairMotion(p, scale);
+    float speed = length(motion.xy);
+    if (!(speed > 0.60 && speed < 1024.0)) return original;
+    vec2 span = SHUTTER * motion.xy * min(1.0, 48.0 / speed);
+    vec3 center = light9(original);
+    vec3 total = center;
+    for (int i = -4; i <= 4; ++i) {
+        if (i == 0) continue;
+        vec2 offset = span * (float(i) / 9.0);
+        ivec2 q = p + ivec2(floor(offset));
+        vec2 f = fract(offset);
+        vec3 a = mix(readColour(q), readColour(q + ivec2(1, 0)), f.x);
+        vec3 b = mix(readColour(q + ivec2(0, 1)), readColour(q + ivec2(1, 1)), f.x);
+        total += mix(a, b, f.y);
+    }
+    return pack_rgb9e5(mix(center, total / 9.0, motion.z));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(colour);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 scale = vec2(textureSize(guide, 0)) / vec2(size);
+    uint word = expose(p, imageLoad(colour, p).x, scale);
+    imageStore(result, p, uvec4(word));
+}

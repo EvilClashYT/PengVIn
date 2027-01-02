@@ -2,11 +2,13 @@
 //! title's loader will see them, and the mods PengVIn builds itself while that folder lacks them.
 //! Files are inspected and renamed here, never loaded.
 mod browser;
+mod hotkey;
 mod icon;
 mod kerosene;
 mod library;
 pub(crate) use library::keep_one_kerosene;
 mod offer;
+mod packs;
 mod readme;
 mod spotify;
 mod tidy;
@@ -19,10 +21,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pengvin_gui::locale::en;
 use pengvin_gui::slint::{ComponentHandle, Image, Model, ModelRc, SharedString};
-use pengvin_gui::{ModEntry, ModPicture, ModSetting, ModSettingKind, Mods, StylePack};
+use pengvin_gui::{BenchmarkPreset, ModEntry, ModPicture, ModSetting, ModSettingKind, Mods, StylePack};
 use pengvin_runtime::mods::{ConfigKind, SavedSetting, SavedValue, save_setting};
 
 use super::{Activity, App, open, post, s, view, worded};
+use crate::run::benchmark_mod::Pick;
 
 /// What the page lists: every entry of the last read, before the search narrows it.
 #[derive(Default)]
@@ -48,6 +51,8 @@ pub(super) struct Shelf {
     reading: u64,
     reader: Reader,
     browser: browser::BrowserState,
+    /// The hotkey that waits for what it is to be bound to.
+    listening: Option<hotkey::Listening>,
     /// What the open removal dialog asks about.
     removal: tidy::Removal,
 }
@@ -64,7 +69,7 @@ struct Listed {
     refusals: Option<offer::Refusals>,
     /// The updates to PengVIn's builds in the folder.
     updates: Vec<update::Update>,
-    /// The folder has a mod from the catalog, which may have an update.
+    /// The folder has a mod from the catalog, or one that moved there, which may have an update.
     catalogued: bool,
 }
 
@@ -238,13 +243,24 @@ impl library::Entry {
             readme: s(self.readme.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default()),
             settings,
             id: s(self.id),
-            options: view::model(self.settings.into_iter().map(option).collect()),
+            options: view::model(self.settings.into_iter().map(option).chain(hotkey::rows(self.hotkeys)).collect()),
             folder: s(self.data.map(|data| data.display().to_string()).unwrap_or_default()),
             network: self.network,
+            benchmark: self.benchmark,
+            presets: view::model(self.presets.into_iter().map(|preset| BenchmarkPreset {
+                id: s(preset.id),
+                name: s(preset.name),
+                description: s(preset.description),
+            }).collect()),
             removable: self.removable,
             ..ModEntry::default()
         }
     }
+}
+
+/// The benchmark a row of the Benchmarks page's list stands for.
+fn benchmark(row: &ModEntry) -> Pick {
+    Pick { id: row.id.to_string(), preset: Some(row.preset.to_string()).filter(|preset| !preset.is_empty()) }
 }
 
 /// The pictures in one row, each where the ones before it end at a height of one, the row's length
@@ -384,6 +400,8 @@ impl App {
                 // The removal dialog asks about mods of the folder the page leaves.
                 shelf.removal = tidy::Removal::default();
                 ui.set_remove_open(false);
+                ui.set_browser_removing(s(""));
+                ui.set_browser_replacing(s(""));
             }
             shelf.root = root.clone();
             (shelf.reading, shelf.source.clone(), shelf.refusals.clone(), shelf.checkout.clone())
@@ -434,10 +452,12 @@ impl App {
                 Some(checkout) => update::built(&root, entries, checkout, &refusals),
                 None => Vec::new(),
             };
-            // The catalog has updates for what it installed, and Kerosene for PengVIn's old build of it.
+            // The catalog has updates for what it installed, and for PengVIn's old builds of mods that moved to it.
             let catalogued = !now && entries.iter().any(|entry| {
                 (entry.data.is_some()
-                    && entry.file.split_once('/').is_some_and(|(id, _)| crate::mod_browser::read_record(&root, id).is_some()))
+                    && entry.file.split_once('/').is_some_and(|(id, _)| {
+                        crate::mod_browser::read_record(&root, id).is_some() || crate::mod_browser::left_behind(&root, id)
+                    }))
                     || (entry.kerosene.is_some() && crate::mod_browser::OLD_KEROSENE.contains(&entry.file.as_str()))
             });
             Listed { listing, offers, styles, refusals: Some(refusals), updates, catalogued }
@@ -475,14 +495,54 @@ impl App {
             .chain(offers.into_iter().map(offer::Offer::row))
             .collect();
         self.mods.borrow_mut().updates = updates;
+        self.show_mod_benchmarks();
         self.refresh_shelf(select, None);
         if catalogued && self.mods.borrow().browser.last_source.is_none() {
             self.browser_refresh();
         }
     }
 
+    /// The benchmarks the Benchmarks page offers beside PengVIn's own. The picked one stays picked.
+    fn show_mod_benchmarks(&self) {
+        let ui = self.mods_ui();
+        let picked = self.picked_benchmark();
+        let mut names = vec![s(en("Rush hour"))];
+        let mut rows = Vec::new();
+        for row in self.mods.borrow().all.iter().filter(|row| row.benchmark && row.enabled && row.problem.is_empty()) {
+            names.push(row.title.clone());
+            rows.push(row.clone());
+            for preset in row.presets.iter() {
+                names.push(preset.name);
+                let description = if preset.description.is_empty() { row.description.clone() } else { preset.description };
+                rows.push(ModEntry { preset: preset.id, description, ..row.clone() });
+            }
+        }
+        let at = picked.and_then(|(pick, _)| rows.iter().position(|row| benchmark(row) == pick));
+        ui.set_benchmark_presets(rows.iter().any(|row| !row.preset.is_empty()));
+        ui.set_benchmark_names(view::model(names));
+        ui.set_benchmarks(view::model(rows));
+        let pick = at.map_or(0, |at| count(at + 1));
+        if pick != ui.get_benchmark_pick() {
+            self.pick_benchmark(pick);
+        }
+    }
+
+    pub(super) fn pick_benchmark(&self, pick: i32) {
+        self.mods_ui().set_benchmark_pick(pick);
+        self.app().set_benchmark_status(s(""));
+        self.fill_benchmarks();
+    }
+
+    /// The mod's benchmark picked on the Benchmarks page, and the mod's data folder.
+    pub(super) fn picked_benchmark(&self) -> Option<(Pick, PathBuf)> {
+        let ui = self.mods_ui();
+        let row = ui.get_benchmarks().row_data(usize::try_from(ui.get_benchmark_pick() - 1).ok()?)?;
+        Some((benchmark(&row), PathBuf::from(row.folder.as_str())))
+    }
+
     /// Apply the search, the counts and the chosen row to what was last read.
     fn show_mods(&self, select: Option<String>) {
+        self.stop_listening();
         let ui = self.mods_ui();
         let query = ui.get_query().to_lowercase();
         let starred = ui.get_favorites_only();
@@ -603,7 +663,8 @@ impl App {
         }
         self.app().set_message(SharedString::default());
         let saved = pengvin_runtime::mods::saved_settings(&root, &chosen.id);
-        if saved.len() != chosen.options.row_count() {
+        // The hotkeys come after the settings.
+        if saved.len() != chosen.options.iter().filter(|row| row.kind != ModSettingKind::Hotkey).count() {
             return self.fill_mods(Some(file.to_owned()));
         }
         for (i, setting) in saved.into_iter().enumerate() {
@@ -659,7 +720,7 @@ impl App {
         self.mods_ui().set_build_busy(false);
         self.mods_ui().set_working(s(""));
         match result {
-            Ok(()) if spec.switched_on(root) => {
+            Ok(()) if spec.switched_on(root, crate::install::runs_nightly()) => {
                 self.app().set_message(s(""));
                 self.fill_mods(Some(spec.listed()));
             }
@@ -780,6 +841,8 @@ impl App {
         let me = self.clone();
         ui.on_download_assets(move |row| me.download_assets(&row));
         let me = self.clone();
+        ui.on_download_pack(move |row, at| me.download_pack(&row, at));
+        let me = self.clone();
         ui.on_set_switch(move |file, key, on| me.save_option(&file, &key, |_| SavedValue::Bool(on)));
         let me = self.clone();
         ui.on_set_number(move |file, key, value| me.save_option(&file, &key, |option| number(option, value)));
@@ -787,13 +850,22 @@ impl App {
         ui.on_set_choice(move |file, key, index| {
             me.save_option(&file, &key, |_| SavedValue::Choice(u32::try_from(index).unwrap_or(u32::MAX)));
         });
+        self.wire_hotkeys();
         self.wire_kerosene();
         self.wire_browser();
         self.wire_tidy();
         let me = self.clone();
         ui.on_launch(move |with_mods| {
             let flags = if with_mods { Vec::new() } else { vec![crate::settings::Flag::without_mods()] };
-            me.start_job(Activity::Playing, None, flags, None);
+            me.start_job(Activity::Playing, None, flags, None, None);
+        });
+        let me = self.clone();
+        ui.on_pick_benchmark(move |pick| me.pick_benchmark(pick));
+        ui.on_open_report(|page| open(&page));
+        let me = self.clone();
+        ui.on_benchmark(move || {
+            let Some((pick, _)) = me.picked_benchmark() else { return };
+            me.start_job(Activity::ModBenchmarking, None, Vec::new(), None, Some(pick));
         });
     }
 }

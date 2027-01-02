@@ -91,6 +91,11 @@ export global Lab {
     callback browse();
     in property <bool> profile-confirmed;
     callback confirm-profile() -> bool;
+    in property <int> heat-limit;
+    in property <int> disk-limit;
+    in property <bool> allow-crashes;
+    in property <bool> shared-builds;
+    callback save-limits(int, int, bool, bool) -> bool;
     in property <bool> review-screenshots;
     callback set-review-screenshots(bool);
     in property <[RunOffer]> experiments;
@@ -117,7 +122,24 @@ export global Lab {
     callback command(string, string);
 }
 
+export struct ReportRow { key: string, kind: string, gpu: string, date: string, value: string, version: string, search: string }
+export struct SharedReport { key: string, kind: string, facts: [RunFact], files: [string], body: string }
+
 export global Dashboard {
+    in property <bool> research;
+    in property <bool> public-offline;
+    in property <bool> can-publish;
+    in property <bool> can-read;
+    in property <int> synced;
+    in property <int> pane;
+    in property <bool> publishing;
+    in property <[ReportRow]> reports;
+    in property <SharedReport> report;
+    callback show(int);
+    callback publish(string, string, string, string, int, int);
+    callback read(string);
+    callback save(string, int);
+    pure callback filter([ReportRow], string, int) -> [ReportRow];
     in property <[AdminExperiment]> queue;
     in property <[StudioMachine]> machines;
     in property <bool> available;

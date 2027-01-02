@@ -321,19 +321,23 @@ pub(super) fn runs(opts: &ShaderOptions) -> bool {
     opts.target.nvidia_sm >= 75 && opts.target.tunes(super::FAMILIES)
 }
 
-pub(super) fn apply(mut f: Func, opts: &ShaderOptions, literals: &mut Literals, quads: bool) -> Func {
+pub(super) fn apply(mut f: Func, opts: &ShaderOptions, literals: &mut Literals, quads: bool, code: &[u8]) -> Func {
     let mut covered = Covered::default();
     if opts.stage == ShaderStage::Compute {
         f = coordinated(f, opts);
     }
     match whole(&f, opts, quads, &mut covered) {
-        Some(made) => f = rewoven(made, opts, quads, &mut covered),
+        Some(made) => {
+            drop(f);
+            f = rewoven(made, opts, quads, &mut covered, code);
+        }
         None => {
-            f = rewoven(f, opts, quads, &mut covered);
+            f = rewoven(f, opts, quads, &mut covered, code);
             if !covered.idioms.is_empty()
                 && let Some(made) = whole(&f, opts, quads, &mut covered)
             {
-                f = rewoven(made, opts, quads, &mut covered);
+                drop(f);
+                f = rewoven(made, opts, quads, &mut covered, code);
             }
         }
     }
@@ -488,17 +492,28 @@ impl Spent {
     }
 }
 
-fn rewoven(mut f: Func, opts: &ShaderOptions, quads: bool, covered: &mut Covered) -> Func {
+fn rewoven(mut f: Func, opts: &ShaderOptions, quads: bool, covered: &mut Covered, code: &[u8]) -> Func {
     let all: Vec<&dyn Idiom> = IDIOMS.iter().copied().flatten().copied().collect();
     let mut spent = vec![Spent::default(); all.len()];
     let (mut turn, mut still, mut done) = (0, 0, true);
     while turn < MOST_ROUNDS * all.len() {
+        f.share_values();
         let seen = Seen::of(&f, opts);
         let mut next = None;
         while next.is_none() && still < all.len() {
             let k = turn % all.len();
             if done || spent[k].quiet < MOST_IDLE {
-                next = tried(all[k], &seen, quads, covered, &mut spent[k]);
+                next = match tried(all[k], &seen, quads, covered, &mut spent[k]) {
+                    Ok(next) => next,
+                    Err(bytes) => {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr().lock(),
+                            "shader {:08x}: could not copy {} instructions and {} blocks for {} ({} bytes of data)",
+                            crate::spirv::program_id(code), f.insts.len(), f.blocks.len(), all[k].name(), bytes);
+                        drop(seen);
+                        return if done { f } else { pass::clean(f) };
+                    }
+                };
                 spent[k].quiet = if next.is_some() { 0 } else { spent[k].quiet + 1 };
             }
             turn += 1;
@@ -507,6 +522,7 @@ fn rewoven(mut f: Func, opts: &ShaderOptions, quads: bool, covered: &mut Covered
         drop(seen);
         match next {
             Some(next) => {
+                drop(f);
                 f = pass::rebuild(&next);
                 done = false;
             }
@@ -521,38 +537,40 @@ fn rewoven(mut f: Func, opts: &ShaderOptions, quads: bool, covered: &mut Covered
     if done { f } else { pass::clean(f) }
 }
 
-fn tried(idiom: &dyn Idiom, seen: &Seen, quads: bool, covered: &mut Covered, spent: &mut Spent) -> Option<Func> {
+fn tried(idiom: &dyn Idiom, seen: &Seen, quads: bool, covered: &mut Covered, spent: &mut Spent) -> Result<Option<Func>, usize> {
     if spent.idle >= MOST_IDLE {
-        return None;
+        return Ok(None);
     }
     let sites = idiom.find(seen);
     if sites.is_empty() || !spent.goes_on(&sites) {
-        return None;
+        return Ok(None);
     }
-    let mut next = seen.f.clone();
+    let mut next = seen.f.candidate()?;
     let all = sites.iter().try_for_each(|site| idiom.rewrite(&mut next, site, seen.opts)).and_then(|()| fair(&next, seen, quads));
-    let made = match all {
-        Ok(()) => sites.len(),
-        Err(why) => {
-            covered.refuse(idiom.name(), why);
-            next = seen.f.clone();
-            if sites.len() == 1 { 0 } else { one_by_one(idiom, seen, &sites, quads, &mut next) }
+    match all {
+        Ok(()) => {
+            sites.iter().for_each(|_| covered.count(idiom.name()));
+            Ok(Some(next))
         }
-    };
-    (0..made).for_each(|_| covered.count(idiom.name()));
-    (made != 0).then_some(next)
-}
-
-fn one_by_one(idiom: &dyn Idiom, seen: &Seen, sites: &[Site], quads: bool, f: &mut Func) -> usize {
-    let mut made = 0;
-    for site in sites {
-        let mut next = f.clone();
-        if idiom.rewrite(&mut next, site, seen.opts).and_then(|()| fair(&next, seen, quads)).is_ok() {
-            *f = next;
-            made += 1;
+        Err(why) => {
+            drop(next);
+            covered.refuse(idiom.name(), why);
+            if sites.len() == 1 {
+                return Ok(None);
+            }
+            let mut accepted = None;
+            let mut made = 0;
+            for site in &sites {
+                let mut next = accepted.as_ref().unwrap_or(seen.f).candidate()?;
+                if idiom.rewrite(&mut next, site, seen.opts).and_then(|()| fair(&next, seen, quads)).is_ok() {
+                    accepted = Some(next);
+                    made += 1;
+                }
+            }
+            (0..made).for_each(|_| covered.count(idiom.name()));
+            Ok(accepted)
         }
     }
-    made
 }
 
 pub(super) fn sloped(f: &Func) -> bool {

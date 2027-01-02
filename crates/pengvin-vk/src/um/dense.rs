@@ -2,7 +2,9 @@ use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use pengvin_linux::{mem, sys};
@@ -19,6 +21,30 @@ struct Create {
 }
 
 static UDMABUF_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// The largest buffer the kernel makes of our pages: 64 MiB up to Linux 7.2.
+fn udmabuf_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let limit = std::fs::read_to_string("/sys/module/udmabuf/parameters/size_limit_mb");
+        let mib = limit.ok().and_then(|text| text.trim().parse::<u64>().ok());
+        mib.map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20))
+    })
+}
+
+/// Whether the kernel makes a buffer of `bytes`. Asked before the pages are gathered, which can take seconds. Only for an
+/// Intel card: on others the pages gathered and given back may be what the driver's own heap is then made of.
+fn udmabuf_takes(ctx: &crate::vk::VkContext, bytes: u64) -> bool {
+    if !ctx.host().intel() {
+        return true;
+    }
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    let most = udmabuf_most();
+    if bytes > most && !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(limit_mib = most >> 20, mib = bytes >> 20, "title heap: udmabuf's size_limit_mb is too small to share large pages");
+    }
+    bytes <= most
+}
 
 struct TempMap {
     base: *mut libc::c_void,
@@ -63,17 +89,106 @@ fn populate_large_memfd(fd: i32, total: usize, collapse: bool) -> Option<(mem::L
         return None;
     }
     let began = Instant::now();
-    if unsafe { libc::madvise(got, total, libc::MADV_HUGEPAGE) } != 0
-        || unsafe { libc::madvise(got, total, libc::MADV_POPULATE_WRITE) } != 0
-    {
+    if unsafe { libc::madvise(got, total, libc::MADV_HUGEPAGE) } != 0 {
         return None;
     }
-    let large = if collapse {
-        mem::make_large(aligned..aligned + total)
-    } else {
-        mem::Large::default()
-    };
+    let large = populate(aligned..aligned + total, collapse)?;
     Some((large, began.elapsed().as_millis()))
+}
+
+const FILLERS: usize = 4;
+const TURN: usize = 32 << 20;
+
+fn populate(pages: std::ops::Range<usize>, collapse: bool) -> Option<mem::Large> {
+    let turns: Vec<usize> = pages.clone().step_by(TURN).collect();
+    let next = AtomicUsize::new(0);
+    let fills = || {
+        let mut large = mem::Large::default();
+        while let Some(&at) = turns.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let end = pages.end.min(at + TURN);
+            if unsafe { libc::madvise(at as *mut libc::c_void, end - at, libc::MADV_POPULATE_WRITE) } != 0 {
+                return None;
+            }
+            if collapse {
+                let own = mem::make_large(at..end);
+                large.made += own.made;
+                large.refused += own.refused;
+            }
+        }
+        Some(large)
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..FILLERS.min(turns.len()))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("title heap".into())
+                    .spawn_scoped(scope, || {
+                        let _ = pengvin_linux::cpu::unpin_current();
+                        fills()
+                    })
+                    .ok()
+            })
+            .collect();
+        others.into_iter().fold(fills(), |sum, other| {
+            let (sum, own) = (sum?, other.join().ok().flatten()?);
+            Some(mem::Large { made: sum.made + own.made, refused: sum.refused + own.refused })
+        })
+    })
+}
+
+fn sealed(label: &'static CStr, bytes: u64) -> Option<OwnedFd> {
+    let file = sys::memfd(label, libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC, bytes as usize).ok()?;
+    (unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } == 0).then_some(file.into())
+}
+
+const HEAP: &CStr = c"title heap";
+const HEAP_ROOM: usize = 4 << 30;
+
+type Gathered = Option<(OwnedFd, mem::Large, u128)>;
+
+static GATHERED: Mutex<Vec<(u64, JoinHandle<Gathered>)>> = Mutex::new(Vec::new());
+
+fn gathering() -> MutexGuard<'static, Vec<(u64, JoinHandle<Gathered>)>> {
+    GATHERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn gather_ahead(sizes: &[u64]) {
+    let shares = || {
+        let ctx = crate::vk::VkContext::global().ok()?;
+        (ctx.extensions.dma_buf && ctx.host().provider.shows_device_memory).then_some(())?;
+        OpenOptions::new().read(true).write(true).open("/dev/udmabuf").ok()
+    };
+    if mem::available() < sizes.iter().sum::<u64>() as usize + HEAP_ROOM || shares().is_none() {
+        return;
+    }
+    let Ok(ctx) = crate::vk::VkContext::global() else { return };
+    for &bytes in sizes.iter().filter(|&&bytes| udmabuf_takes(ctx, bytes)) {
+        let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "title heap", 0, move || {
+            let file = sealed(HEAP, bytes)?;
+            let (large, ms) = populate_large_memfd(file.as_raw_fd(), bytes as usize, true)?;
+            Some((file, large, ms))
+        });
+        match spawned {
+            Ok(thread) => gathering().push((bytes, thread)),
+            Err(error) => tracing::debug!(%error, bytes, "title heap: not gathered ahead"),
+        }
+    }
+}
+
+pub fn drop_gathered() {
+    let unasked = std::mem::take(&mut *gathering());
+    if !unasked.is_empty() {
+        tracing::info!(heaps = unasked.len(), "title heap: gathered for nothing, given back");
+    }
+}
+
+fn gathered(bytes: u64) -> Gathered {
+    let own = {
+        let mut own = gathering();
+        let nth = own.iter().position(|(size, _)| *size == bytes)?;
+        own.swap_remove(nth).1
+    };
+    own.join().ok().flatten()
 }
 
 impl Um {
@@ -93,7 +208,11 @@ impl Um {
             return None;
         }
         let total = phase.checked_add(bytes)?.next_multiple_of(GRAIN);
-        if mem::available() < total as usize + headroom {
+        if !udmabuf_takes(self.ctx, bytes) {
+            return None;
+        }
+        let ahead = (phase == 0 && label == HEAP).then(|| gathered(total)).flatten();
+        if ahead.is_none() && mem::available() < total as usize + headroom {
             return None;
         }
         let ram = self.ram?;
@@ -107,10 +226,10 @@ impl Um {
                 return None;
             }
         };
-        let file = sys::memfd(label, libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC, total as usize).ok()?;
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } != 0 {
-            return None;
-        }
+        let (file, ahead) = match ahead {
+            Some((file, large, ms)) => (file, Some((large, ms))),
+            None => (sealed(label, total)?, None),
+        };
         // When `phase != 0`, populate and collapse the 2 MiB shmem folios at file offset 0 before
         // mapping the `window` at `phase`: Linux only installs 2 MiB PMDs when VA and file offset
         // share the same 2 MiB phase (`(va & 0x1fffff) == (off & 0x1fffff)`).
@@ -138,20 +257,14 @@ impl Um {
             } else {
                 let at = cpu as *mut libc::c_void;
                 let began = Instant::now();
-                if unsafe { libc::madvise(at, bytes as usize, libc::MADV_HUGEPAGE) } != 0
-                    || unsafe { libc::madvise(at, bytes as usize, libc::MADV_POPULATE_WRITE) } != 0
-                {
+                if unsafe { libc::madvise(at, bytes as usize, libc::MADV_HUGEPAGE) } != 0 {
                     return None;
                 }
                 // Boot heaps use `MADV_COLLAPSE`; named pools rely on `MADV_HUGEPAGE` +
                 // `MADV_POPULATE_WRITE` so 2 MiB shmem folios are populated directly under
                 // `shmem_enabled=advise` without forcing synchronous compaction.
-                let large = if collapse {
-                    mem::make_large(cpu..cpu + bytes as usize)
-                } else {
-                    mem::Large::default()
-                };
-                (large, began.elapsed().as_millis())
+                let own = populate(cpu..cpu + bytes as usize, collapse && ahead.is_none())?;
+                ahead.unwrap_or((own, began.elapsed().as_millis()))
             };
             let fd = unsafe { libc::ioctl(device.as_raw_fd(), 0x4018_7542, &raw const create) };
             if fd < 0 {
@@ -198,11 +311,17 @@ impl Um {
     }
 
     pub(super) fn dense_heap(&self, bytes: u64) -> Option<(binds::Name, usize)> {
-        if !(256 << 20..=2 << 30).contains(&bytes) {
+        // The kernel may take a buffer of the xe driver's own out of RAM when it looks for free memory, while every
+        // submission waits: 0.1 to 2.7 s a time. Pages of ours stay, so on Intel smaller heaps count too, and one that
+        // ends inside a large page gets the rest of it.
+        let intel = self.ctx.host().intel();
+        let bytes = if intel { bytes.next_multiple_of(GRAIN) } else { bytes };
+        let least = if intel { 64 << 20 } else { 256 << 20 };
+        if !(least..=2 << 30).contains(&bytes) {
             return None;
         }
         let (name, cpu, store, mem::Large { made, refused }, ms) =
-            self.make_dense_backing(bytes, 0, 4 << 30, c"title heap", true)?;
+            self.make_dense_backing(bytes, 0, HEAP_ROOM, HEAP, true)?;
         tracing::info!(made, refused, ms, "title heap: gathered into large pages");
         stores().insert(name, store);
         tracing::info!(mib = bytes >> 20, "title heap: the card shares the CPU's large-page backing");

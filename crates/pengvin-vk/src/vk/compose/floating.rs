@@ -7,6 +7,8 @@ use std::sync::Arc;
 pub(crate) struct Generated {
     images: Vec<Arc<Target>>,
     presented: [Option<(u64, usize)>; 6],
+    /// The last frame recorded or presented with the images.
+    used: u64,
 }
 
 pub struct Motion {
@@ -35,6 +37,7 @@ impl Motion {
             .get_or_init(Default::default)
             .lock()
             .unwrap();
+        pool.used = crate::frame::current();
         while pool.images.len() < count {
             let mut desc = super::super::image::NativeImageDesc::tex2d(
                 ui.desc.dxgi_format,
@@ -56,6 +59,7 @@ impl Motion {
                 .ok()?;
             pool.images.push(Arc::new(Target { ctx, image, color }));
         }
+        pool.images[..count].iter().for_each(|target| target.image.note_use());
         Some(Self {
             images: pool.images[..count].to_vec(),
         })
@@ -122,6 +126,25 @@ pub fn publish(ui: &NativeImage, frame: u64, count: usize) {
         let mut pool = pool.lock().unwrap();
         let slot = frame as usize % pool.presented.len();
         pool.presented[slot] = Some((frame, count));
+        if count > 0 {
+            pool.used = pool.used.max(frame);
+        }
+    }
+}
+
+/// Whether the card is done by `frame` with what frame `used` recorded.
+pub fn done(used: u64, frame: u64) -> bool {
+    frame >= used.saturating_add(super::super::dlssg::RETIRE_AFTER)
+}
+
+/// With frame generation off, lets go of `ui`'s generated images. Command lists do not hold them, so they stay until
+/// the last frame that used them is done.
+pub fn release(ui: &NativeImage, frame: u64) {
+    if let Some(pool) = ui.generated_hud.get() {
+        let mut pool = pool.lock().unwrap();
+        if !pool.images.is_empty() && done(pool.used, frame) {
+            *pool = Generated::default();
+        }
     }
 }
 

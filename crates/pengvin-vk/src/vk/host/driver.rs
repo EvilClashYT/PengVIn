@@ -1,6 +1,7 @@
 use super::{CompilePolicy, HeadroomRule};
-use crate::vk::ffi::{VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY};
+use crate::vk::ffi::{VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY};
 
+mod anv;
 pub(super) mod nvidia;
 mod nvk;
 pub(super) mod other;
@@ -11,6 +12,7 @@ enum Driver {
     Radv,
     Nvidia,
     Nvk,
+    Anv,
     Other,
 }
 
@@ -20,6 +22,7 @@ impl Driver {
             VK_DRIVER_ID_MESA_RADV => Self::Radv,
             VK_DRIVER_ID_NVIDIA_PROPRIETARY => Self::Nvidia,
             VK_DRIVER_ID_MESA_NVK => Self::Nvk,
+            VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA => Self::Anv,
             _ => Self::Other,
         }
     }
@@ -29,6 +32,8 @@ impl Driver {
 pub(super) struct DriverRules {
     /// The driver's WSI understands `VkSwapchainImagesListedByUsePENGVIN` (patches/mesa.patch).
     pub lists_swapchain_images_by_use: bool,
+    /// Keep graphics submits in order with AMD's presents while an overlay is loaded (`framegen/order.rs`).
+    pub orders_presents_with_overlay: bool,
     pub headroom: HeadroomRule,
     pub mesh_batches: super::MeshBatches,
     pub spills_to_system_only_memory: bool,
@@ -46,6 +51,8 @@ pub(super) struct DriverRules {
     pub probes_f32_flush: bool,
     /// The driver can run the neural reconstruction network (the card still has to qualify).
     pub neural_reconstruction: bool,
+    /// Shaders write RAM one texel at a time, 30 to 60 ms for a 1080p video: a picture that lies there is copied over instead.
+    pub copies_into_ram: bool,
     pub shader: ShaderRules,
     /// Import the dense title heap from RAM through a dma-buf (`VK_EXT_external_memory_dma_buf`).
     pub imports_dma_buf_heap: bool,
@@ -71,6 +78,7 @@ pub(super) const fn rules(driver_id: u32) -> &'static DriverRules {
         Driver::Radv => &radv::RULES,
         Driver::Nvidia => &nvidia::RULES,
         Driver::Nvk => &nvk::RULES,
+        Driver::Anv => &anv::RULES,
         Driver::Other => &other::RULES,
     }
 }

@@ -757,6 +757,10 @@ pub(super) fn has_key(bits: &[u64; 4], vk: u8) -> bool {
     bits[usize::from(vk >> 6)] & (1u64 << (vk & 63)) != 0
 }
 
+pub(super) fn modifiers_from_keys(held: &[u8]) -> u8 {
+    modifiers_from_bits(&key_bits(held))
+}
+
 pub(super) fn modifiers_from_bits(bits: &[u64; 4]) -> u8 {
     let any = |keys: &[u8]| keys.iter().any(|&vk| has_key(bits, vk));
     let mut mods = 0u8;

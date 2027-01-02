@@ -24,6 +24,9 @@
 //! A setting whose key is `<switch>.<name>` belongs to the bool setting `<switch>` of the same
 //! mod, and is switched off with it, or with a switch that one belongs to in turn: the page shows
 //! it greyed out.
+//!
+//! `tv = true` above them says that the mod had a game or channel on the TV, whose hotkey the page
+//! then shows too.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,7 +74,9 @@ fn values_path(folder: &Path, mod_id: &str) -> PathBuf {
         .join(format!("{mod_id}.toml"))
 }
 
-fn record(items: &[ModConfigRow]) -> toml::Table {
+const TV: &str = "tv";
+
+fn record(items: &[ModConfigRow], tv: bool) -> toml::Table {
     let settings = items
         .iter()
         .filter_map(|item| {
@@ -125,20 +130,25 @@ fn record(items: &[ModConfigRow]) -> toml::Table {
         })
         .collect::<Vec<_>>();
     let mut table = toml::Table::new();
-    table.insert("setting".to_owned(), toml::Value::Array(settings));
+    if !settings.is_empty() {
+        table.insert("setting".to_owned(), toml::Value::Array(settings));
+    }
+    if tv {
+        table.insert(TV.to_owned(), true.into());
+    }
     table
 }
 
-/// Records the settings `mod_id` registered at this start, or forgets the ones of an earlier
-/// start when it registered none.
-pub(super) fn write(folder: &Path, mod_id: &str, items: &[ModConfigRow]) {
+/// Records the settings `mod_id` registered at this start and whether it is on the TV, or forgets
+/// what an earlier start recorded when there is neither.
+pub(super) fn write(folder: &Path, mod_id: &str, items: &[ModConfigRow], tv: bool) {
     // The name becomes a file's: one that is no mod's could point out of the folder.
     if !is_valid_mod_id(mod_id) {
         return;
     }
     let path = record_path(folder, mod_id);
-    let record = record(items);
-    if record["setting"].as_array().is_none_or(Vec::is_empty) {
+    let record = record(items, tv);
+    if record.is_empty() {
         if let Err(why) = fs::remove_file(&path)
             && why.kind() != std::io::ErrorKind::NotFound
         {
@@ -146,12 +156,33 @@ pub(super) fn write(folder: &Path, mod_id: &str, items: &[ModConfigRow]) {
         }
         return;
     }
-    let written = toml::to_string_pretty(&record)
+    put_record(&path, mod_id, &record);
+}
+
+fn put_record(path: &Path, mod_id: &str, record: &toml::Table) {
+    let written = toml::to_string_pretty(record)
         .context("serializing")
-        .and_then(|text| write_file_atomic(&path, text.as_bytes()));
+        .and_then(|text| write_file_atomic(path, text.as_bytes()));
     if let Err(why) = written {
         tracing::warn!(path = %path.display(), mod_id, %why, "mods: could not write the settings record");
     }
+}
+
+/// Records that `mod_id` is on the TV, also when it gets there after the title started.
+pub(super) fn note_tv(folder: &Path, mod_id: &str) {
+    if !is_valid_mod_id(mod_id) || used_tv(folder, mod_id) {
+        return;
+    }
+    let path = record_path(folder, mod_id);
+    let mut record = table(&path);
+    record.insert(TV.to_owned(), true.into());
+    put_record(&path, mod_id, &record);
+}
+
+/// Whether `mod_id` had a game or channel on the TV the last time the title started with it.
+pub fn used_tv(folder: &Path, mod_id: &str) -> bool {
+    is_valid_mod_id(mod_id)
+        && table(&record_path(folder, mod_id)).get(TV).and_then(toml::Value::as_bool).unwrap_or(false)
 }
 
 fn setting(recorded: &toml::Table, values: &toml::Table) -> Option<SavedSetting> {

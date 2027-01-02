@@ -40,10 +40,20 @@ const THREAD_INSTANCE: usize = 0x8;
 /// takes it off after (+0x3de20a0).
 const THREAD_CALLS: usize = 0x60;
 const INSTANCE_ID: usize = 0x348;
+/// Keeps what the script made, as its item sets. Null for a script that can make nothing.
+const INSTANCE_KEEPER: usize = 0x378;
 /// Writes the id of the script whose thread is current, or 0 if the title does not find it.
 const THIS_SCRIPT: usize = 0x4f6_1e80;
 const THIS_SCRIPT_HEAD: [u8; 15] = [
     0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x7C, 0x24, 0x2C, 0x48, 0x89, 0xCE,
+];
+/// Returns the running script's resource container (`[scrThread + 0x378]`), or null when the
+/// current script has none. Natives such as `ITEMSETS::CREATE_ITEMSET` dereference it directly.
+const SCRIPT_CONTEXT: usize = 0xa5_4d90;
+const SCRIPT_CONTEXT_HEAD: [u8; 37] = [
+    0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x2C, 0x48, 0x89, 0xF1, 0xE8, 0xDE,
+    0xD0, 0x50, 0x04, 0x8B, 0x0E, 0xE8, 0x87, 0xD1, 0x50, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x0D,
+    0x48, 0x8B, 0x80, 0x78, 0x03, 0x00, 0x00,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +65,7 @@ pub(crate) enum Native {
     RequestCollisionAtCoord,
     HasCollisionLoadedAroundEntity,
     SetMaxWantedLevel,
+    SetEveryoneIgnorePlayer,
     SetEntityInvincible,
     GetGameTimer,
     StartPlayerTeleport,
@@ -125,6 +136,7 @@ pub(crate) enum Native {
     SetCamFov,
     IsCamRendering,
     IsScreenFadedIn,
+    IsPlayerPlaying,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
     IsGameplayCamRendering,
@@ -160,7 +172,17 @@ pub(crate) enum Native {
     Rain,
     GetEntityVelocity,
     NearbyVehicles,
+    CreateItemSet,
+    DestroyItemSet,
+    ClearItemSet,
+    IsItemSetValid,
+    ItemSetSize,
+    ItemInSet,
+    EntityFromItem,
+    EntitiesNearPoint,
+    IsVehicle,
     DoesEntityExist,
+    IsUpsideDown,
     SetFollowView,
     InFollowView,
     ClearFollowView,
@@ -191,6 +213,7 @@ pub(crate) enum Native {
     RemoveWeapon,
     ExplosionNearby,
     LastVehicle,
+    GetVehiclePedIsEntering,
     HaltVehicle,
     ResumeVehicle,
     ModelDimensions,
@@ -211,7 +234,7 @@ pub(crate) enum Native {
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
-pub(crate) const NATIVES: [(Native, &str, u64, usize); 16] = [
+pub(crate) const NATIVES: [(Native, &str, u64, usize); 18] = [
     (
         Native::PlayerPedId,
         "PLAYER_PED_ID",
@@ -253,6 +276,18 @@ pub(crate) const NATIVES: [(Native, &str, u64, usize); 16] = [
         "SET_MAX_WANTED_LEVEL",
         0x11DC_91E6_D75B_42D3,
         0x3e9_0b70,
+    ),
+    (
+        Native::ClearWantedLevel,
+        "CLEAR_PLAYER_WANTED_LEVEL",
+        0x6D73_8559_B1B4_6693,
+        0x3E8_3400,
+    ),
+    (
+        Native::SetEveryoneIgnorePlayer,
+        "SET_EVERYONE_IGNORE_PLAYER",
+        0x76DA_47AD_CB9C_F589,
+        0x3E9_0490,
     ),
     (
         Native::SetEntityInvincible,
@@ -360,7 +395,7 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
         0x3E9_20D0,
     ),
 ];
-const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
+const MENU_NATIVES: [(Native, &str, u64, usize); 38] = [
     (Native::IsWaypointActive, "IS_WAYPOINT_ACTIVE", 0x3954_A11B_DFD4_E440, 0x44C_0DE0),
     (Native::GetWaypointCoords, "_GET_WAYPOINT_COORDS", 0x3C08_78C4_D64C_F2F8, 0x44B_E440),
     (Native::GetEntityModel, "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460),
@@ -373,12 +408,6 @@ const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
         "GET_PLAYER_WANTED_LEVEL",
         0xF674_0262_543A_CD06,
         0x3E8_85A0,
-    ),
-    (
-        Native::ClearWantedLevel,
-        "CLEAR_PLAYER_WANTED_LEVEL",
-        0x6D73_8559_B1B4_6693,
-        0x3E8_3400,
     ),
     (
         Native::AutosaveEnabled,
@@ -504,6 +533,9 @@ const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
     (Native::IsLoadSceneActive, "IS_LOAD_SCENE_ACTIVE", 0x3888_A0D5_30BA_20AF, 0x445_FA10),
 ];
+/// Asked only of a VIrage track.
+const TRACK_NATIVES: [(Native, &str, u64, usize); 1] =
+    [(Native::IsPlayerPlaying, "IS_PLAYER_PLAYING", 0x9355_1A73_4004_CA67, 0x450_3310)];
 const STARTUP_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsGameplayCamRendering, "IS_GAMEPLAY_CAM_RENDERING", 0xB7CB_1BED_799F_158E, 0x3CD_4260),
     (Native::IsCutscenePlaying, "_IS_CUTSCENE_PLAYING", 0x5729_0336_25ED_A6F2, 0x4BF_56C0),
@@ -554,12 +586,22 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 60] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 71] = [
+    (Native::CreateItemSet, "CREATE_ITEMSET", 0xCCDF_F9A5_5E50_E9F7, 0x3E8_3890),
+    (Native::DestroyItemSet, "DESTROY_ITEMSET", 0xEFAB_646D_8ED4_3960, 0x3E8_3B00),
+    (Native::ClearItemSet, "_CLEAR_ITEMSET", 0xF641_1EB9_DF5B_40F1, 0x3E8_3020),
+    (Native::IsItemSetValid, "IS_ITEMSET_VALID", 0xAC10_A389_2CF8_9A2E, 0x3E8_BEB0),
+    (Native::ItemSetSize, "GET_ITEMSET_SIZE", 0x539F_E756_AA0D_1C8A, 0x3E8_5FE0),
+    (Native::ItemInSet, "GET_INDEXED_ITEM_IN_ITEMSET", 0xF054_89ED_D8A5_D1D3, 0x3E8_5C20),
+    (Native::EntityFromItem, "_GET_ENTITY_FROM_ITEM", 0x2B10_50F1_11FB_3F50, 0x3E8_5480),
+    (Native::EntitiesNearPoint, "_GET_ENTITIES_NEAR_POINT", 0xF9AC_E1E1_A64A_83B4, 0x3C0_96B0),
+    (Native::IsVehicle, "IS_ENTITY_A_VEHICLE", 0xA033_13B3_3C26_950B, 0x3C0_D8E0),
     (Native::HaltVehicle, "BRING_VEHICLE_TO_HALT", 0x61CD_95DF_D9F4_170F, 0x4A7_F340),
     (Native::ResumeVehicle, "STOP_BRINGING_VEHICLE_TO_HALT", 0x0225_E7D1_83F9_CCF4, 0x4A9_58C0),
     (Native::ModelDimensions, "GET_MODEL_DIMENSIONS", 0x2FAB_5818_2347_222A, 0x3E8_67B0),
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
+    (Native::GetVehiclePedIsEntering, "GET_VEHICLE_PED_IS_ENTERING", 0x27C8_5A03_06D9_6E51, 0x4BF_4FC0),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
     (Native::PopulationType, "GET_ENTITY_POPULATION_TYPE", 0x4928_47A4_521D_779D, 0x3C0_A5A0),
     (Native::PassengerCapacity, "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", 0xEA19_D1F9_563A_A0E3, 0x4A8_4370),
@@ -612,6 +654,7 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 60] = [
     (Native::GetEntityVelocity, "GET_ENTITY_VELOCITY", 0x2730_6B56_B7FA_2D4E, 0x3C0_AAB0),
     (Native::NearbyVehicles, "GET_PED_NEARBY_VEHICLES", 0x05DE_F27D_3007_9634, 0x4BC_B6A0),
     (Native::DoesEntityExist, "DOES_ENTITY_EXIST", 0xD1F0_E988_2BD4_2914, 0x3C0_7510),
+    (Native::IsUpsideDown, "IS_ENTITY_UPSIDEDOWN", 0xBE55_26B5_EF62_1C25, 0x3C0_E6F0),
     // The on-foot view, 0 to 2 nearest to farthest: set holds it until cleared, and View does not step it.
     (Native::SetFollowView, "SET_FOLLOW_PED_CAM_VIEW_MODE", 0x45F0_6CF4_5EEF_51DA, 0x3CD_7460),
     (Native::InFollowView, "_IS_IN_GAMEPLAY_CAM_VIEW_MODE", 0xBCEC_0400_5EA6_1048, 0x3CD_43A0),
@@ -636,6 +679,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + FLIGHT_NATIVES.len()
     + VIEW_PHASE_NATIVES.len()
     + LOADING_NATIVES.len()
+    + TRACK_NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
     + WORLD_NATIVES.len()
@@ -942,6 +986,7 @@ struct Hook {
     base: usize,
     size: usize,
     script_lock: bool,
+    script_context: bool,
     run_caller: Option<usize>,
     stub: Stub,
     handlers: [usize; TOTAL_NATIVES],
@@ -967,6 +1012,12 @@ impl Hook {
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title has a player right now. It can have one for a moment while it loads.
+pub fn player_exists() -> bool {
+    // SAFETY: the install checked that the image holds this global, and the image stays mapped.
+    HOOK.get().is_some_and(|hook| unsafe { ((hook.base + PLAYER_PED) as *const usize).read_volatile() } != 0)
+}
 
 /// Lets a hook installed held start ticking: a benchmark was asked for.
 pub(crate) fn release_held() {
@@ -1124,6 +1175,23 @@ impl Natives<'_> {
     pub(crate) fn script_thread(&self) -> usize {
         self.1
     }
+    /// Whether the title finds the running script and it can own what a native makes. `CREATE_ITEMSET` checks neither.
+    pub(crate) fn can_own(&self) -> bool {
+        let Some(id) = (unsafe { script_id(self.0.base + THIS_SCRIPT) }) else {
+            return false;
+        };
+        let read = |at: usize| {
+            let mut word = [0u8; 8];
+            pengvin_loader::title_read::read(at as u64, &mut word)
+                .then(|| u64::from_le_bytes(word))
+                .filter(|&word| word != 0)
+        };
+        read(self.1 + THREAD_INSTANCE).is_some_and(|instance| {
+            let instance = instance as usize;
+            read(instance + INSTANCE_ID).is_some_and(|word| word as u32 == id)
+                && read(instance + INSTANCE_KEEPER).is_some()
+        })
+    }
     pub(crate) fn title_base(&self) -> usize {
         self.0.base
     }
@@ -1195,21 +1263,21 @@ extern "win64" fn script_tick(thread: usize, stack: usize) {
     }
 }
 
-/// Whether the title finds the script whose thread is current. While a save loads it may not, and
+/// The id of the script whose thread is current, if the title finds it. While a save loads it may not, and
 /// natives that need that script, as `GET_HASH_OF_THIS_SCRIPT_NAME`, then read through null.
 ///
 /// # Safety
 ///
 /// `this_script` must be [`THIS_SCRIPT`] in the mapped title, or a function of its shape, callable
 /// on this thread.
-unsafe fn script_is_found(this_script: usize) -> bool {
+unsafe fn script_id(this_script: usize) -> Option<u32> {
     let mut id = 0u32;
     // SAFETY: the caller's promise; it writes one `u32`.
     unsafe {
         let this_script: extern "win64" fn(*mut u32) = std::mem::transmute(this_script);
         this_script(&mut id);
     }
-    id != 0
+    (id != 0).then_some(id)
 }
 
 static CHAIN: pengvin_probe::Mutex<String> = pengvin_probe::Mutex::new(String::new());
@@ -1252,9 +1320,10 @@ pub const MOD_ELECT_FRAMES: u32 = 60;
 pub const MOD_LOST_FRAMES: u32 = 90;
 
 /// Single-thread election for `mods::tick`, mirroring `route::downtown`'s election rules:
-/// observe candidate script threads for [`MOD_ELECT_FRAMES`] frames to pick the most consistent
-/// thread, stick to it across frames, and fail over to a fresh election if it goes idle for
-/// [`MOD_LOST_FRAMES`] frames.
+/// observe candidate script threads that carry a valid script resource container for
+/// [`MOD_ELECT_FRAMES`] frames to pick the most consistent thread, stick to it across frames,
+/// and fail over to a fresh election if it goes idle for [`MOD_LOST_FRAMES`] frames or loses
+/// its script resource container.
 #[derive(Debug, Default)]
 pub struct ModThreadElection {
     chosen: Option<(u32, u32)>,
@@ -1273,13 +1342,41 @@ impl ModThreadElection {
         self.chosen.map(|(id, _)| id)
     }
 
-    /// Observes `thread_id` running on `frame`. Returns `true` iff `thread_id` is the elected
-    /// script thread that owns mod ticking.
-    pub fn observe(&mut self, frame: u32, thread_id: u32) -> bool {
+    /// Returns `true` when `observe_with_context` needs to know whether `thread_id` has a valid
+    /// script resource container on `frame`. Returns `false` on the steady-state fast path when
+    /// another thread is elected and still fresh, avoiding per-thread title probes.
+    pub fn needs_context_probe(&self, frame: u32, thread_id: u32) -> bool {
+        match self.chosen {
+            Some((chosen_id, last_seen))
+                if thread_id != chosen_id && frame.wrapping_sub(last_seen) < MOD_LOST_FRAMES =>
+            {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Observes `thread_id` running on `frame`, where `has_context` reports whether the running
+    /// script carries a non-null script resource container (`[scrThread + 0x378]`). Returns
+    /// `true` iff `thread_id` is the elected script thread that owns mod ticking.
+    pub fn observe_with_context(&mut self, frame: u32, thread_id: u32, has_context: bool) -> bool {
         if let Some((chosen_id, last_seen)) = self.chosen {
             if thread_id == chosen_id {
-                self.chosen = Some((chosen_id, frame));
-                return true;
+                if has_context {
+                    self.chosen = Some((chosen_id, frame));
+                    return true;
+                }
+                if frame.wrapping_sub(last_seen) < MOD_LOST_FRAMES {
+                    return false;
+                }
+                tracing::info!(
+                    thread = chosen_id,
+                    frame,
+                    last_seen,
+                    "script hook: elected mod script thread lost script context; electing another"
+                );
+                self.chosen = None;
+                return false;
             }
             if frame.wrapping_sub(last_seen) < MOD_LOST_FRAMES {
                 return false;
@@ -1291,6 +1388,20 @@ impl ModThreadElection {
                 "script hook: elected mod script thread went idle; electing another"
             );
             self.chosen = None;
+        }
+        if !has_context {
+            if let Some((_, seen)) = &mut self.election {
+                seen.retain(|entry| entry.0 != thread_id);
+            }
+            return false;
+        }
+        if let Some((_, seen)) = &self.election
+            && (seen.is_empty()
+                || seen
+                    .iter()
+                    .all(|entry| frame.wrapping_sub(entry.2) >= MOD_ELECT_FRAMES))
+        {
+            self.election = None;
         }
         let (start, seen) = self.election.get_or_insert_with(|| (frame, Vec::new()));
         match seen.iter_mut().find(|entry| entry.0 == thread_id) {
@@ -1306,6 +1417,7 @@ impl ModThreadElection {
         }
         let best = seen
             .iter()
+            .filter(|entry| frame.wrapping_sub(entry.2) < MOD_ELECT_FRAMES)
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
             .map(|entry| (entry.0, entry.1));
         let span = frame.wrapping_sub(*start);
@@ -1328,6 +1440,53 @@ impl ModThreadElection {
 
 static MOD_ELECTION: pengvin_probe::Mutex<ModThreadElection> =
     pengvin_probe::Mutex::new(ModThreadElection::new());
+
+static SCRIPT_CONTEXT_FAULTS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the running script carries a resource container (`[scrThread + 0x378] != 0`).
+/// Returns `true` when the build check did not match at install time or after the probe itself
+/// has faulted [`NATIVE_FAULT_CUTOFF`] times (falling back to unprobed election), and `false`
+/// on an individual probe fault.
+///
+/// # Safety
+/// Must be called on a title script thread with TLS script thread/id populated.
+unsafe fn script_has_context(hook: &Hook) -> bool {
+    if !hook.script_context || SCRIPT_CONTEXT_FAULTS.load(Ordering::Acquire) >= NATIVE_FAULT_CUTOFF
+    {
+        return true;
+    }
+    // SAFETY: install verified SCRIPT_CONTEXT's exact 1.0.2.1 bytes and .pdata entry.
+    match unsafe { call_title_guarded(hook.base + SCRIPT_CONTEXT, &[0; 8]) } {
+        Ok(container) => container != 0,
+        Err(fault) => {
+            let count = SCRIPT_CONTEXT_FAULTS.fetch_add(1, Ordering::AcqRel) + 1;
+            let at = pengvin_loader::crash::locate(fault.rip as usize);
+            let touched = format!(
+                "{:#x} ({})",
+                fault.addr,
+                pengvin_loader::crash::memory_at(fault.addr as usize)
+            );
+            if count == NATIVE_FAULT_CUTOFF {
+                tracing::error!(
+                    sig = fault.sig,
+                    at,
+                    touched,
+                    faults = count,
+                    "script hook: script_context probe disabled after repeated faults; falling back to unprobed election"
+                );
+            } else if count < NATIVE_FAULT_CUTOFF {
+                tracing::warn!(
+                    sig = fault.sig,
+                    at,
+                    touched,
+                    faults = count,
+                    "script hook: script_context probe faulted and was recovered"
+                );
+            }
+            false
+        }
+    }
+}
 
 thread_local! {
     static CURRENT_SCRIPT_THREAD: Cell<usize> = const { Cell::new(0) };
@@ -1665,10 +1824,20 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let mod_owns = if hook.downtown {
             tick_world
         } else if mods_ticking {
-            MOD_ELECTION
+            let needs_probe = MOD_ELECTION
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .observe(frame, thread_id)
+                .needs_context_probe(frame, thread_id);
+            if needs_probe {
+                // Probe without holding MOD_ELECTION across a call into title code.
+                let has_context = script_has_context(hook);
+                MOD_ELECTION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_with_context(frame, thread_id, has_context)
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -1702,7 +1871,7 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         let seat_due = hook.presence && crate::vehicle_seat::due(frame);
         let presence_due = hook.presence && crate::presence::due(frame, ped != 0);
         let player_due = seat_due || presence_due;
-        let player_ready = player_due && script_is_found(hook.base + THIS_SCRIPT);
+        let player_ready = player_due && script_id(hook.base + THIS_SCRIPT).is_some();
         let keep_unlatched = observer_wants_more || mod_spawn_active || (player_due && !player_ready);
         let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
         let flight = hook.flight && crate::route::flight::requested();
@@ -1807,7 +1976,8 @@ pub use crate::route::flight::{
     install_benchmark_present_id_reader, install_benchmark_results_hooks,
     install_benchmark_session_hooks, poll_benchmark_results_keys, request_benchmark,
     request_benchmark_from, restore_after_benchmark, set_benchmark_results_silent,
-    show_benchmark_results, story_save_loaded, story_saves_held, update_benchmark_results_export,
+    show_benchmark_results, story_save_loaded, story_saves_held, take_benchmark_behind_pause,
+    update_benchmark_results_export,
 };
 
 #[derive(Debug, Clone)]
@@ -1864,6 +2034,11 @@ pub(crate) fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
     [up, right, forward]
 }
 
+/// Whether this title flies a VIrage track.
+pub fn track_flight() -> bool {
+    crate::route::virage::boot::installed()
+}
+
 /// # Safety
 /// `image` is the title, mapped, its imports bound, and no title thread runs yet.
 pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: fn() -> u64) {
@@ -1877,6 +2052,14 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     if benchmark_flight && flight.is_none() {
         crate::route::flight::abort_setup();
         return;
+    }
+    if flight.as_ref().is_some_and(crate::route::flight::Flight::is_track) {
+        // SAFETY: the caller's promise; the title's size is its image's.
+        if let Err(why) = unsafe { crate::route::virage::boot::install(base, info.size_of_image as usize) } {
+            tracing::error!("VIrage track: the direct start did not install: {why}");
+            crate::route::flight::abort_setup();
+            return;
+        }
     }
     let tour = (!downtown && flight.is_none())
         .then(crate::route::tour::Switches::asked)
@@ -2138,6 +2321,7 @@ unsafe fn install(
         )
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
         .chain(LOADING_NATIVES.iter().filter(|_| startup))
+        .chain(TRACK_NATIVES.iter().filter(|_| crate::route::virage::boot::installed()))
         .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
         .chain(DRIVING_NATIVES.iter().filter(|n| flight || (seat && matches!(n.0, Native::SeatOccupant))))
@@ -2145,7 +2329,7 @@ unsafe fn install(
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         ((presence || flight) && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
-            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
+            || (flight && matches!(native.0, Native::GetWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
     });
     let active = active.chain(extra_menu)
         .chain(RICO_NATIVES.iter().take(if seat { RICO_NATIVES.len() } else { 0 }));
@@ -2236,7 +2420,7 @@ unsafe fn install(
             }
         }
     }
-    if presence
+    if (presence || flight)
         && (!text_range.contains(&THIS_SCRIPT)
             || bytes.get(THIS_SCRIPT..THIS_SCRIPT + THIS_SCRIPT_HEAD.len())
                 != Some(&THIS_SCRIPT_HEAD))
@@ -2248,6 +2432,17 @@ unsafe fn install(
     };
     let bad_lock = SCRIPT_LOCK_SITES.into_iter().find(mismatch);
     let script_lock = bad_lock.is_none() && SCRIPT_LOCK + 32 <= size;
+    let script_context = text_range.contains(&SCRIPT_CONTEXT)
+        && bytes.get(SCRIPT_CONTEXT..SCRIPT_CONTEXT + SCRIPT_CONTEXT_HEAD.len())
+            == Some(&SCRIPT_CONTEXT_HEAD)
+        && title_functions
+            .binary_search_by_key(&(SCRIPT_CONTEXT as u32), |&(begin, _)| begin)
+            .is_ok();
+    if !script_context {
+        tracing::warn!(
+            "script hook: script_context (+{SCRIPT_CONTEXT:#x}) did not match 1.0.2.1; mod thread election will not check resource containers"
+        );
+    }
     if flight {
         if let Some((name, rva, _)) = bad_lock.or_else(|| crate::route::flight::SITES.into_iter().find(mismatch)) {
             bail!("camera flight: {name} (+{rva:#x}) is not the code 1.0.2.1 has there");
@@ -2303,6 +2498,7 @@ unsafe fn install(
         base,
         size,
         script_lock,
+        script_context,
         run_caller,
         stub,
         handlers,

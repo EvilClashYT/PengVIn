@@ -155,6 +155,11 @@ unsafe extern "win64" fn destroy_shader(
     unsafe { destroy(device, module, alloc) };
 }
 
+/// A shader of a context that failed is destroyed without `destroy_shader`, and a later one may get its handle.
+pub(super) fn forget_shader(device: usize, module: u64) {
+    MODULES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(device, module));
+}
+
 unsafe fn replacement(
     device: VkDevice,
     stage: &VkPipelineShaderStageCreateInfo,

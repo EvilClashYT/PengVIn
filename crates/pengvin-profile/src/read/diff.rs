@@ -26,6 +26,7 @@ pub enum By {
 
 pub struct Ask<'a> {
     pub frames: Option<(u64, u64)>,
+    pub at: Option<&'a str>,
     pub thread: Option<&'a str>,
     pub by: Option<By>,
     pub limit: usize,
@@ -352,8 +353,18 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     let (limit, json, thread) = (ask.limit, ask.json, ask.thread);
     let (route_a, route_b) = (segments(before), segments(after));
     let matched: Vec<(u64, u8)> = route_a.keys().filter(|key| route_b.contains_key(key)).copied().collect();
-    let (frames_a, frames_b) = match ask.frames {
-        Some(frames) => (Some(frames), Some(frames)),
+    let selected = if let Some(at) = ask.at {
+        let a = super::picture::chosen(before, ask.frames, Some(at))?;
+        let b = super::picture::chosen(after, ask.frames, Some(at))?;
+        if a.kind != b.kind || !a.stop.eq_ignore_ascii_case(&b.stop) {
+            return Err(format!("--at {at} matched different stretches: {} before, {} after", a.name, b.name));
+        }
+        Some((a.frames(), b.frames()))
+    } else {
+        ask.frames.map(|frames| (frames, frames))
+    };
+    let (frames_a, frames_b) = match selected {
+        Some((a, b)) => (Some(a), Some(b)),
         None if route_a.is_empty() && route_b.is_empty() => (None, None),
         None => {
             let (a, b) = (aligned(before, &matched, &route_a), aligned(after, &matched, &route_b));
@@ -372,7 +383,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     });
     let (a, b) = (a?, b?);
     let mut checkpoints: Vec<(String, Segment, Segment)> = Vec::new();
-    if ask.frames.is_none() && !matched.is_empty() {
+    if selected.is_none() && !matched.is_empty() {
         let (mask_a, mask_b) = (before.streams(thread)?, after.streams(thread)?);
         let wanted = |mask: &Option<Vec<bool>>, stream: u32| mask.as_ref().is_none_or(|mask| mask.get(stream as usize).copied().unwrap_or(false));
         for key in &matched {
@@ -389,8 +400,12 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     let _ = writeln!(out, "before   run {} · {} · commit {}", a.run, length(a.length), a.commit);
     let _ = writeln!(out, "after    run {} · {} · commit {}", b.run, length(b.length), b.commit);
     let mut of = Vec::new();
-    if let Some((first, last)) = ask.frames {
-        of.push(format!("frames {first}..{last} of each"));
+    if let Some(((first, last), (start, end))) = selected {
+        if (first, last) == (start, end) {
+            of.push(format!("frames {first}..{last} of each"));
+        } else {
+            of.push(format!("frames {first}..{last} before, {start}..{end} after"));
+        }
     }
     if let Some(thread) = thread {
         of.push(format!("thread {thread}"));
@@ -406,7 +421,7 @@ pub fn diff(before: &Recording, after: &Recording, ask: &Ask<'_>) -> Result<Stri
     if !framed {
         let _ = writeln!(out, "! one of them has no frames: everything below is {unit} of the recording");
     }
-    match (ask.frames, matched.len(), route_a.len().max(route_b.len())) {
+    match (selected, matched.len(), route_a.len().max(route_b.len())) {
         (Some(_), ..) | (None, 0, _) => {}
         (None, shared, most) => {
             let _ = writeln!(

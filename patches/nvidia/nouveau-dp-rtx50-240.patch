@@ -1,0 +1,136 @@
+drm/nouveau/dp: 4K 240 Hz over DisplayPort on RTX 50 cards
+
+nouveau-dp-rtx50.patch left out modes with a pixel clock above 2147 MHz, because the methods
+for it only take 31 bits of Hz. RTX 50 cards have two more for the rest
+(HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI and _HI_MAX). Plain Linux sets them from 7.4 on, this does it
+on 7.2 and 7.3 too, as in NVIDIA's EvoSetRasterParams9(). The limit is now what DisplayPort 1.4
+carries with DSC, about 3090 MHz.
+
+GSP-RM is still asked about every such mode, and one it refuses stays out of the list. That
+question also has the right clock now for a monitor that's still on from before the driver loaded.
+
+Tested on an RTX 5090 (GB202, Linux 7.4, KDE) with one monitor at 4K 240 Hz (2316 MHz, DSC with
+eight slices on two tiles), with HDR10 and VRR. Not tested with a second monitor.
+---
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 90bef68..a8beaaa 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2050,9 +2050,12 @@ nv50_sor_dsc_caps(struct nv50_disp *disp, struct nouveau_encoder *outp)
+ 	outp->caps.dsc_tiled = nv50_disp_tiled(outp->base.base.dev);
+ 	outp->caps.dsc_tiles = hweight8(disp->tile.multi) > 1 ? 2 : 1;
+ 	/* The clock is for up to four pixels at once there, so that's no limit for modes.
+-	 * What the head's method takes is, 31 bits of Hz.
++	 * 32 bits of Hz are more than DisplayPort 1.4 can carry, even with DSC. HDMI stays
++	 * at 31 bits, because no card has run a faster mode there yet.
+ 	 */
+-	outp->caps.dsc_clock_max = outp->caps.dsc_tiled ? S32_MAX / 1000 : max;
++	if (outp->caps.dsc_tiled)
++		max = outp->dcb->type == DCB_OUTPUT_DP ? U32_MAX / 1000 : S32_MAX / 1000;
++	outp->caps.dsc_clock_max = max;
+ }
+ 
+ /* Whether two heads can share a picture, an even one and the odd one after it. */
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index 81b2763..b8daeea 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -516,10 +516,42 @@ headca7d_vrr_pace(struct nv50_head *head, struct nv50_head *pair, u32 timeout_us
+ 	return PUSH_KICK(push);
+ }
+ 
++/* From Linux 7.4 on, clca7d.h has these and headca7d_mode() sets them too. */
++#ifndef NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(a)     (0x000020C0 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_HERTZ  3:0
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(a) (0x000020C4 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX_HERTZ 3:0
++#endif
++
++/* The other methods for the clock have its lower 31 bits, up to 2147 MHz. These have
++ * the rest, as in EvoSetRasterParams9().
++ */
++static int
++headca7d_mode_clock(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nvif_push *push = &head->disp->core->chan.push;
++	const u32 hi = ((u64)asyh->mode.clock * 1000) >> 31;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, 3);
++	if (ret)
++		return ret;
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(i),
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, HERTZ, hi),
++
++				HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(i),
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX, HERTZ, hi));
++
++	return headca7d_mode(head, asyh);
++}
++
+ const struct nv50_head_func
+ headca7d = {
+ 	.view = headca7d_view,
+-	.mode = headca7d_mode,
++	.mode = headca7d_mode_clock,
+ 	.olut = headc57d_olut,
+ 	.ilut_check = head907d_ilut_check,
+ 	.olut_identity = true,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+index 220d54f..be068e2 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+@@ -190,10 +190,11 @@ gb202_head_state(struct nvkm_head *head, struct nvkm_head_state *state)
+ 	state->vblanks = (data & 0xffff0000) >> 16;
+ 	state->hblanks = (data & 0x0000ffff);
+ 	/* Bit 31 is ADJ1000DIV1001, not a HERTZ bit. We don't have enough bits
+-	 * to add the full clock in hz on Blackwell (35 bits), but state->hz
+-	 * is unused and obsolete under GSP so this is fine.
++	 * to add the full clock in hz on Blackwell (35 bits), so state->hz_hi
++	 * has the rest, for r570_disp_imp_armed().
+ 	 */
+ 	state->hz = nvkm_rd32(device, 0x68200c + hoff) & 0x7fffffff;
++	state->hz_hi = nvkm_rd32(device, 0x6820c0 + hoff) & 0x0000000f;
+ 
+ 	data = nvkm_rd32(device, 0x682004 + hoff);
+ 	switch ((data & 0x000000f0) >> 4) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
+index 5976498..4841caf 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
+@@ -21,6 +21,7 @@ struct nvkm_head {
+ 		u16 vblanke;
+ 		u16 vblanks;
+ 		u32 hz;
++		u32 hz_hi; /* RTX 50: the bits above the lower 31 */
+ 
+ 		/* Prior to GF119, these are set by the OR. */
+ 		struct {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+index 607b565..20f8cd0 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -460,16 +460,18 @@ r570_disp_imp_armed(struct nvkm_disp *disp, struct nvif_head_dual_check_head *ar
+ {
+ 	struct nvkm_head *head = nvkm_head_find(disp, args->head);
+ 	struct nvkm_head_state *arm;
++	u32 khz;
+ 
+ 	if (!head)
+ 		return false;
+ 
+ 	arm = &head->arm;
+ 	head->func->state(head, arm);
+-	if (arm->hz < 25000000 || !arm->htotal || !arm->vtotal)
++	khz = div_u64(((u64)arm->hz_hi << 31) + arm->hz, 1000);
++	if (khz < 25000 || !arm->htotal || !arm->vtotal)
+ 		return false;
+ 
+-	args->khz = arm->hz / 1000;
++	args->khz = khz;
+ 	args->htotal = arm->htotal;
+ 	args->hblanke = arm->hblanke;
+ 	args->hblanks = arm->hblanks;

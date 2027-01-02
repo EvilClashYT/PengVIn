@@ -147,6 +147,7 @@ fn handle_script_thread(thread: usize, frame: u32) -> bool {
             PINNED.store(0, Relaxed);
             let _ = std::panic::catch_unwind(crate::model_swap::on_save_load);
             crate::probe_logic::reset_lead_session();
+            crate::live::on_save_load();
             crate::garment_rgb::on_save_load();
             let _ = std::panic::catch_unwind(crate::preview_copy::on_save_load);
             let _ = std::panic::catch_unwind(crate::appearance::on_save_load);

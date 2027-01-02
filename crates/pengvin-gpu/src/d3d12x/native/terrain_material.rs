@@ -7,12 +7,14 @@ const PROGRAM: [u8; 32] = [
 ];
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
+    let target = &opts.target;
     code.len() == 2072
-        && opts.target.native_lanes()
-        && opts.target.declares_f32_flush()
-        && (opts.target.gfx != pengvin_shader::HostGfx::Gfx11 || opts.target.gfx11_native_buffers)
-        && opts.target.native_mix_f16
-        && opts.target.rounds_halves_toward_zero
+        && (target.on_nvk()
+            || (target.native_lanes()
+                && target.declares_f32_flush()
+                && (target.gfx != pengvin_shader::HostGfx::Gfx11 || target.gfx11_native_buffers)
+                && target.native_mix_f16
+                && target.rounds_halves_toward_zero))
         && opts.wave64
         && opts.vgprs == 40
         && opts.float_mode == 0xc0

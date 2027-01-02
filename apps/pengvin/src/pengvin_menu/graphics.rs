@@ -8,8 +8,8 @@ use pengvin_game::graphics_settings::Preset;
 use crate::run::failure::Failure;
 use crate::settings::{self, Settings, Written};
 
-/// The row of `KEYS[0]`; the others follow in that order.
-pub(super) const FIRST_SID: u32 = 100;
+/// The row of `KEYS[0]`. Leave the first 128 IDs for fixed controls.
+pub(super) const FIRST_SID: u32 = 128;
 
 pub(super) const PINNED_NOTE: &str = "Launch options override saved settings.";
 
@@ -31,8 +31,8 @@ pub(super) fn impact_help(key: &str, native: &str) -> Option<String> {
     use super::shared;
 
     let impact = graphics_ui::impact::lookup(key)?;
-    // The camera descriptions include this run's measured field of view.
-    let visual = if shared::FOV.contains(&key) {
+    // Keep the measured field of view and the warning about noise in motion.
+    let visual = if shared::FOV.contains(&key) || key == shared::FINE_HAIR {
         native
     } else {
         impact.visual
@@ -89,7 +89,7 @@ pub(super) fn listed() -> &'static [&'static str] {
     static LISTED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     LISTED.get_or_init(|| {
         let rows = settings::layout::sections().flatten();
-        rows.filter(|row| row.ui == settings::layout::Ui::Both && !super::page::placed(row.key)).map(|row| row.key).collect()
+        rows.filter(|row| row.ui == settings::layout::Ui::Both && row.key != crate::graphics_ui::KEYS[0] && !super::page::placed(row.key)).map(|row| row.key).collect()
     })
 }
 
@@ -109,7 +109,7 @@ pub(super) fn offered(key: &str) -> bool {
     let many = fsr && display.frame_generation_frames.get() >= 3;
     let motion = display.fsr_motion_available() && display.fsr_motion != FsrMotion::Off;
     match key {
-        "display.sharp_sun_shadows" => super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration(),
+        "display.smoother_hair" => !draft::fine_hair(),
         "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr && !many && !display.hud && !motion,
         "display.fsr_motion" => display.fsr_motion_available(),
@@ -119,6 +119,46 @@ pub(super) fn offered(key: &str) -> bool {
         "display.frame_warp" => settings.input.keyboard_mouse && display.supports_frame_warp(),
         _ => true,
     }
+}
+
+/// What `key` waits for with what the menu holds now, as in the launcher.
+pub(super) fn waits(key: &str) -> Option<settings::needs::Blocked> {
+    use super::config::draft;
+    use pengvin_game::resolution::Upscaler;
+    let settings = settings::get();
+    let upscalers = super::gpu_caps::supported_upscalers();
+    let mut now = settings::needs::Now::of(settings, super::page::regeneration_offered(), upscalers.contains(&Upscaler::Dlss));
+    now.fsr4 = upscalers.contains(&Upscaler::Fsr4);
+    now.reconstructs = super::page::reconstructs_rays();
+    now.low_sun_shadows = picked_low("graphics.rt_directional_shadows");
+    let display = &mut now.display;
+    display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
+    display.fine_hair = draft::fine_hair();
+    display.heat_haze = draft::heat_haze();
+    display.frame_generation = settings::FrameGeneration::at(draft::frame_gen_backend());
+    display.ray_regeneration = draft::ray_regeneration();
+    display.full_reflections = draft::full_reflections();
+    display.ray_tracing = settings::RayTracing::at(draft::ray_tracing());
+    [display.ray_traced_reflections, display.ray_traced_lighting, display.ray_traced_shadows] = [0, 1, 2].map(draft::ray_traced);
+    now.check(key).err()
+}
+
+/// Whether the row of `key` is set to Low itself, not through its preset.
+fn picked_low(key: &str) -> bool {
+    PAGE.lock().is_ok_and(|page| {
+        page.items.iter().any(|item| item.key == key && item.entry().value.as_ref().and_then(toml::Value::as_str) == Some("low"))
+    })
+}
+
+/// Says that no console runs the title with `key`, a row the tabs place themselves, at `value`.
+pub(super) fn experimental(key: &str, value: f32) -> Option<String> {
+    let page = PAGE.lock().ok()?;
+    let Field::Graphics(row) = &page.items.iter().find(|item| item.key == key)?.field else { return None };
+    row.experimental(&toml::Value::Float(value.into())).then(|| graphics_ui::EXPERIMENTAL.to_owned())
+}
+
+pub(super) fn listed_key(sid: u32) -> Option<&'static str> {
+    listed().get(sid.checked_sub(FIRST_SID + KEYS.len() as u32)? as usize).copied()
 }
 
 pub(super) fn listed_sid(key: &str) -> Option<u32> {
@@ -252,7 +292,7 @@ pub(super) fn applied(key: &str) -> Option<Option<toml::Value>> {
 }
 
 pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
-    if matches!(key, "display.hud_placement" | "display.cutscenes" | "title.achievement_popups" | "input.controller_icons" | "audio.mute" | "input.mouse_invert_y" | "input.background_gamepad" | "input.nintendo_by_label") || key.starts_with("input.buttons.") {
+    if matches!(key, "display.hud_placement" | "display.cutscenes" | "display.phone_navigation" | "title.achievement_popups" | "input.controller_icons" | "audio.mute" | "input.mouse_invert_y" | "input.background_gamepad" | "input.nintendo_by_label") || key.starts_with("input.buttons.") {
         if let Ok(mut applied) = APPLIED.lock() {
             applied.insert(key, value.cloned());
         }
@@ -269,7 +309,12 @@ pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
     }
     let on = value.and_then(toml::Value::as_bool) == Some(true);
     match key {
-        "audio.mute" => pengvin_hle::modules::audio::sink::mute(on),
+        "audio.mute" => {
+            // The main output first: voices that leave the pad's speaker go there.
+            pengvin_hle::modules::audio::sink::mute(on);
+            pengvin_game::haptics::set_audio_muted(on);
+        }
+        "display.phone_navigation" => pengvin_game::phone_navigation::set_enabled(on),
         "input.mouse_invert_y" => rico::mouse_tune::invert_y(on),
         "input.background_gamepad" => pengvin_hle::modules::set_background_gamepad(on),
         "input.nintendo_by_label" => pengvin_linux::input::set_switch_labels(value.and_then(toml::Value::as_bool) != Some(false)),
@@ -447,7 +492,7 @@ impl Item {
             vec![impact_help(self.key, entry.help).unwrap_or_else(|| entry.help.to_owned())];
         if let Field::Graphics(row) = &self.field {
             help.push(row.source_note());
-            help.extend(graphics_ui::warning(self.key, value).map(str::to_owned));
+            help.extend(row.problem().map(str::to_owned));
             if self.pinned && let Some(value) = value {
                 help.push(format!("Launch options override saved settings ({}).", graphics_ui::label(entry, value)));
             }

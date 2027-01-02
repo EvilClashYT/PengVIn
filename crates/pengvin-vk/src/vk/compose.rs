@@ -102,6 +102,7 @@ pub(crate) struct PerfHud<'a> {
 pub(crate) struct Overlays<'a> {
     pub mod_overlay: Option<PerfHud<'a>>,
     pub controls: Option<PerfHud<'a>>,
+    pub preview: Option<PerfHud<'a>>,
     pub perf_hud: Option<PerfHud<'a>>,
     pub layered: Option<PerfHud<'a>>,
     pub banners: &'a [Option<PerfHud<'a>>],
@@ -110,7 +111,7 @@ pub(crate) struct Overlays<'a> {
 impl Overlays<'_> {
     fn is_empty(&self) -> bool {
         self.mod_overlay.is_none() && self.controls.is_none() && self.perf_hud.is_none() && self.layered.is_none()
-            && self.banners.iter().all(Option::is_none)
+            && self.preview.is_none() && self.banners.iter().all(Option::is_none)
     }
 }
 
@@ -198,11 +199,15 @@ fn content(canvas: (f32, f32), extent: VkExtent2D) -> ((f32, f32), (f32, f32)) {
 /// The title's picture in a window of `extent`: left, top, right and bottom as fractions, as
 /// `content` places it. `None` when the first plane has no canvas.
 pub(crate) fn picture_in(base: &Plane, extent: VkExtent2D) -> Option<[f32; 4]> {
-    let (origin, size) = content(canvas(&base.shape())?, extent);
+    let canvas = canvas(&base.shape())?;
+    (extent.width > 0 && extent.height > 0).then(|| canvas_in(canvas, extent))
+}
+
+/// [`picture_in`] for a picture of the shape of `canvas`.
+pub(crate) fn canvas_in(canvas: (f32, f32), extent: VkExtent2D) -> [f32; 4] {
+    let (origin, size) = content(canvas, extent);
     let (w, h) = (extent.width as f32, extent.height as f32);
-    (w > 0.0 && h > 0.0).then(|| {
-        [origin.0 / w, origin.1 / h, (origin.0 + size.0) / w, (origin.1 + size.1) / h]
-    })
+    [origin.0 / w, origin.1 / h, (origin.0 + size.0) / w, (origin.1 + size.1) / h]
 }
 
 /// The title's picture covers a window of `extent` whole, without bars.
@@ -659,6 +664,16 @@ impl Composer {
         }
     }
 
+    /// Lets go of the layers only generated frames are composed from; the next ones make them again.
+    pub(crate) fn release_generated_layers(&self) {
+        let staging = std::mem::take(&mut *self.staging.lock().unwrap_or_else(|e| e.into_inner()));
+        let phases = std::mem::take(&mut *self.phase_layers.lock().unwrap_or_else(|e| e.into_inner()));
+        if staging.held.is_some() || phases.iter().any(|layer| layer.held.is_some()) {
+            let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+            let _ = self.ctx.compute_queue().wait_idle(self.ctx);
+        }
+    }
+
     fn intermediate(&self, grids: &Mutex<Grids>, want: VkExtent2D, format: VkFormat) -> Option<(VkImage, VkImageView, VkExtent2D)> {
         let mut grids = grids.lock().unwrap_or_else(|e| e.into_inner());
         let covers = |g: &Grid| g.extent().width >= want.width && g.extent().height >= want.height;
@@ -942,6 +957,9 @@ impl Composer {
             draw(layer);
         }
         if let Some(layer) = overlays.controls {
+            draw(layer);
+        }
+        if let Some(layer) = overlays.preview {
             draw(layer);
         }
         let hud = overlays.perf_hud.map(draw);

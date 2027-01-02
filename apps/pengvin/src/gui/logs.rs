@@ -9,6 +9,8 @@ use pengvin_gui::locale::en;
 pub const SHOWN: usize = 300;
 const KEPT: usize = 4000;
 const TAIL: u64 = 1 << 20;
+/// The largest file Copy takes whole.
+pub const COPIED: u64 = 4 << 20;
 
 pub const LEVELS: [(&str, Option<Level>); 5] = [
     (en("All"), None),
@@ -56,7 +58,8 @@ pub fn search(path: &Path, query: &str, level: Option<Level>, cancelled: &std::s
     file.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::new(file.take(length - start));
     let mut lines = VecDeque::new();
-    let mut matches = 0;
+    // What comes before the tail counts as one more, so the page can tell that something is missing.
+    let mut matches = usize::from(start != 0);
     let mut bytes = Vec::new();
     if start != 0 { reader.skip_until(b'\n')?; }
     while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -81,6 +84,17 @@ pub fn search(path: &Path, query: &str, level: Option<Level>, cancelled: &std::s
         lines.push_back(text);
     }
     Ok((lines.into(), matches))
+}
+
+/// A whole log as the page shows its lines, or `None` if it has grown too large for that since it was listed.
+pub fn whole(path: &Path) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(COPIED + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > COPIED {
+        return Ok(None);
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&bytes).lines().map(|line| logging::line(line).text).collect();
+    Ok(Some(lines.join("\n")))
 }
 
 #[derive(Default)]
@@ -124,7 +138,7 @@ impl Output {
     }
 }
 
-/// The last lines that match, oldest first, one per text line: the pane shows this text, and Copy copies it.
+/// The last lines that match, oldest first, one per text line: the pane shows this text.
 pub fn shown<'a>(lines: impl DoubleEndedIterator<Item = &'a Line>, query: &str, level: Option<Level>) -> String {
     let query = query.to_lowercase();
     let mut kept: Vec<&str> = lines

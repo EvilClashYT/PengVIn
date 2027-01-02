@@ -1,7 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef PENGVIN_GFX12
+#include "raw_images.glsl"
+#else
 #include "nvk.glsl"
+#endif
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -11,13 +15,26 @@ layout(push_constant, std430) uniform Inputs {
 
 #define pass root.p[5]
 
-const int REACH = 12;
+#ifndef REACH
+#define REACH 12
+#endif
+
+#if REACH == 12
 const uint SIDE = 32u;
 const uint HALF = SIDE / 2u;
 const int WIDTHS[12] = int[](12, 11, 11, 11, 11, 10, 10, 9, 8, 7, 6, 4);
 const vec2 NOTHING = vec2(3.4028235e38, -3.4028235e38);
 
-shared vec2 runs[SIDE * SIDE];
+#ifdef PENGVIN_GFX12
+// Offset adjacent rows so the lanes reading a column use different LDS banks.
+const uint STRIDE = SIDE + 2u;
+#else
+const uint STRIDE = SIDE;
+#endif
+shared vec2 runs[SIDE * STRIDE];
+#elif REACH == 3
+shared vec2 runs[12 * 8];
+#endif
 shared vec2 wide[64];
 shared vec2 own[64];
 
@@ -25,38 +42,71 @@ vec2 both(vec2 a, vec2 b) {
     return vec2(min(a.x, b.x), max(a.y, b.y));
 }
 
+#ifdef PENGVIN_GFX12
+spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 fetch(uint flags, View image, ivec4 pixel, int sampleIndex);
+#define fetch2F(image, pixel) fetch(1u, image, ivec4(pixel, 0, 0), 0)
+#define put(image, pixel, range) store(1u, image, ivec4(pixel, 0, 0), 0, range.xyxx)
+#else
+#define View uint
 void put(uint image, ivec2 at, vec2 range) {
     write2F(image, at, range.xyxx);
 }
+#endif
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
     ivec2 cell = ivec2(gl_LocalInvocationID.xy);
+#ifdef PENGVIN_GFX12
+    Table table = Table(uint64_t(pass & ~3u));
+    ivec2 rows = ivec2(pair(0x80009u, table.data[16], 0u, 0u, 0u, 0u)) >> 3;
+    int last = (int(uintBitsToFloat(word(0x80009u, table.data[18], 0u, 0x150u, 0u, 0u))) >> 3) - 1;
+#else
     ivec2 rows = ivec2(constant2(constantsOf(tableRow(pass, 0x100u)), 0u)) >> 3;
     int last = (int(uintBitsToFloat(constant1(constantsOf(tableRow(pass, 0x120u)), 0x150u))) >> 3) - 1;
+#endif
     ivec2 low = ivec2(0, rows.x), high = ivec2(last, rows.y);
     ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 8 + cell + ivec2(0, rows.x);
-    ivec2 corner = pixel - cell - REACH;
-    uint source = tableImage(pass, 0x0u);
+    View source = tableImage(pass, 0x0u);
 
 #define at(p) fetch2F(source, clamp(p, low, high)).xy
+#if REACH == 12
+    ivec2 corner = pixel - cell - REACH;
     uint row = lane >> 1;
     bool right = (lane & 1u) != 0u;
     vec2 run = NOTHING;
     [[unroll]] for (uint k = 0u; k < HALF; ++k) {
         uint x = right ? HALF + k : HALF - 1u - k;
         run = both(run, at(corner + ivec2(x, row)));
-        runs[row * SIDE + x] = run;
+        runs[row * STRIDE + x] = run;
     }
     vec2 here = at(pixel);
     vec2 range = both(at(pixel - ivec2(0, REACH)), at(pixel + ivec2(0, REACH)));
     barrier();
 
-    int middle = (cell.y + REACH) * int(SIDE) + cell.x + REACH;
+    int middle = (cell.y + REACH) * int(STRIDE) + cell.x + REACH;
     [[unroll]] for (int dy = 1 - REACH; dy < REACH; ++dy) {
-        int line = middle + dy * int(SIDE), reach = WIDTHS[abs(dy)];
+        int line = middle + dy * int(STRIDE), reach = WIDTHS[abs(dy)];
         range = both(range, both(runs[line - reach], runs[line + reach]));
     }
+#else
+    vec2 here = at(pixel);
+    vec2 range = both(at(pixel - ivec2(0, REACH)), at(pixel + ivec2(0, REACH)));
+    range = both(range, both(at(pixel - ivec2(REACH, 0)), at(pixel + ivec2(REACH, 0))));
+#if REACH == 3
+    // A radius-three disc is a 5x5 square plus the four tips above.
+    // Share each horizontal range across up to five output rows.
+    [[unroll]] for (uint i = lane; i < 96u; i += 64u) {
+        ivec2 q = pixel + ivec2(0, int(i / 8u) - cell.y - 2);
+        vec2 line = both(at(q - ivec2(1, 0)), at(q + ivec2(1, 0)));
+        runs[i] = both(both(line, at(q)), both(at(q - ivec2(2, 0)), at(q + ivec2(2, 0))));
+    }
+    barrier();
+    [[unroll]] for (uint y = 0u; y < 5u; ++y)
+        range = both(range, runs[lane + y * 8u]);
+#else
+    range = both(range, here);
+#endif
+#endif
     put(tableImage(pass, 0x20u), pixel, range);
     wide[lane] = range;
     own[lane] = here;

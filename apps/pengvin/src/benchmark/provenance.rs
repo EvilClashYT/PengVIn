@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Provenance, RunId};
+use crate::identity::{WITHHELD, identity_secrets, without_identity};
 use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
@@ -73,7 +74,7 @@ impl MenuGraphics {
                 let rows = Cam::ALL.map(config::fov_degrees);
                 rows.iter().any(|&d| d != 0).then_some(rows)
             },
-            hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
+            hud_scale: boot.map_or_else(config::hud_scale, |b| b.hud_scale),
             minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != crate::settings::MinimapZoom::default().get())
                 .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
@@ -277,6 +278,8 @@ enum Rule {
     Number,
     OptionalNumber,
     NumberPair,
+    Quality,
+    AspectRatio,
     Choice(&'static [&'static str]),
     ChoiceOrSwitch(&'static [&'static str]),
     Graphic(fn(&Value) -> bool),
@@ -381,7 +384,8 @@ impl Rule {
                     })
             }
             Self::Vulkan => {
-                choice(&["auto", "radv", "host"])
+                // Older reports carry "host", which was NVIDIA's own driver.
+                choice(&["auto", "radv", "host", "nvk"])
                     || value.as_object().is_some_and(|map| {
                         map.len() == 2
                             && map.get("family").is_some_and(|value| {
@@ -392,6 +396,8 @@ impl Rule {
                                 .is_some_and(|value| Self::Path.accepts(value))
                     })
             }
+            Self::Quality => serde_json::from_value::<Fsr4Preset>(value.clone()).is_ok(),
+            Self::AspectRatio => value.as_str().is_some_and(|text| text.parse::<crate::settings::AspectRatio>().is_ok()),
             Self::Path => choice(&["set", "unset"]),
             Self::Experiment => {
                 value.is_null()
@@ -429,8 +435,6 @@ fn env_rule(key: &str) -> Option<Rule> {
         _ => return None,
     })
 }
-
-const QUALITIES: [&str; 6] = ["native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"];
 
 fn rules(key: &str) -> impl Iterator<Item = Rule> {
     [setting_rule(key), retired_rule(key)].into_iter().flatten()
@@ -480,7 +484,10 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.full_reflections"
+        | "display.planar_car_mirrors"
         | "display.sharp_sun_shadows"
+        | "display.cleaner_uncovered_ground"
+        | "display.unrepeated_light_noise"
         | "display.smooth_reflection_shadows"
         | "display.sharp_reflection_shadows"
         // Exports from before display.regeneration_quality carry this key; they stay readable.
@@ -488,9 +495,18 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.window_glass"
         | "display.vignette"
         | "display.heat_haze"
+        | "display.clearer_heat_haze"
+        | "display.clearer_rain"
+        | "display.softer_highlights"
+        | "display.smooth_power_cables"
         | "display.colour_filter"
+        | "display.stronger_water_reflections"
         | "display.water_filter"
+        | "display.detailed_clouds"
         | "display.car_paint"
+        | "display.clean_detail_changes"
+        | "display.fine_hair"
+        | "display.smoother_hair"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"
@@ -500,6 +516,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.neural_grade_acceleration"
         | "display.neural_history_f16"
         | "display.neural_rendering"
+        | "display.phone_navigation"
         | "display.hud"
         | "display.hdr"
         | "display.load_ray_tracing"
@@ -508,9 +525,11 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
-        | "title.docked_power"
+        | crate::settings::RAISED_POWER
         | "title.fast_simulation"
         | "title.fast_lighting"
+        | "title.free_roam_rain"
+        | "title.phone_extras"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
@@ -542,14 +561,18 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "profiling.sample_hz"
         | "profiling.deep_every"
         | "profiling.deep_slow_ms"
+        | "profiling.hitch_ms"
+        | "profiling.hitch_before"
+        | "profiling.hitch_after"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
-        "display.neural_intensity"
+        "display.strand_width"
+        | "display.neural_intensity"
         | "display.neural_local_tone"
         | "display.neural_local_structure"
         | "display.neural_skin_structure"
         | "display.neural_history_strength" => Rule::Number,
-        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint_strength" => Rule::Number,
+        "dev.mip_bias" | "title.object_detail" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" | "display.dlss_sharpness" | "display.apex_sharpness" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint_strength" => Rule::Number,
         // Exports from before HDR10 passed through carry this key; they stay readable.
         "display.hdr_paper_white" => Rule::Number,
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
@@ -562,12 +585,13 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.fsr_motion" => Rule::Choice(&["off", "standard", "adaptive"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.apex_ray_reconstruction" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
         "dev.dlss_frame_generation_camera"
         | "dev.benchmark_allow_fg"
+        | "dev.benchmark_frame_limit"
         | "dev.fg_capture_on_measured"
         | "dev.upscaler_capture_on_measured" => Rule::Bool,
         "dev.fg_capture_frames"
@@ -577,12 +601,12 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.upscaler_capture_skip" => Rule::Unsigned,
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
-        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
+        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "apex_nr", "off"]),
         "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag", "reflex"]),
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
-        "display.upscaler_quality" | "display.regeneration_quality" => Rule::Choice(&QUALITIES),
+        "display.upscaler_quality" | "display.regeneration_quality" => Rule::Quality,
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
         crate::settings::RayTracing::KEY => Rule::Choice(crate::settings::RayTracing::NAMES),
         crate::settings::TextureDetail::KEY => Rule::Choice(crate::settings::TextureDetail::NAMES),
@@ -592,15 +616,16 @@ fn setting_rule(key: &str) -> Option<Rule> {
         crate::settings::MenuFrameRate::KEY => Rule::Choice(crate::settings::MenuFrameRate::NAMES),
         crate::settings::FogSmoothing::KEY => Rule::Choice(crate::settings::FogSmoothing::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
-        "display.hud_scale" => Rule::Number,
+        "display.hud_scale" | "title.population" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.cutscenes" => Rule::Choice(&["full_width", "original", "fill"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
-        | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
+        | "display.fov_first_person_foot" | "display.fov_first_person_vehicle"
+        | "title.population_people" | "title.population_traffic" | "title.population_parked" => Rule::OptionalNumber,
         crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
         crate::settings::NeuralLayers::KEY => Rule::Choice(crate::settings::NeuralLayers::NAMES),
         crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
-        crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
+        crate::settings::AspectRatio::KEY => Rule::AspectRatio,
         crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
@@ -613,9 +638,18 @@ fn setting_rule(key: &str) -> Option<Rule> {
             "ultra_performance",
         ]),
         "display.perf_hud" => Rule::Choice(&["off", "mini", "fps", "frame", "full", "ultra"]),
-        "display.perf_hud_corner" => Rule::Choice(&["top_left", "top_right", "bottom_left", "bottom_right"]),
+        "display.perf_hud_corner" => Rule::Choice(&[
+            "top_left",
+            "top_middle",
+            "top_right",
+            "bottom_left",
+            "bottom_middle",
+            "bottom_right",
+        ]),
         "driver.vulkan" => Rule::Vulkan,
         crate::settings::Precompile::KEY => Rule::Choice(crate::settings::Precompile::NAMES),
+        crate::settings::PrecompileCpu::KEY => Rule::Choice(crate::settings::PrecompileCpu::NAMES),
+        crate::settings::POWER_MODE => Rule::Choice(&["default", "aggressive"]),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
         "title.affinity" => Rule::Choice(&["split", "all", "ccd", "title"]),
         "dev.portable" => Rule::Choice(&["off", "descriptors", "structures"]),
@@ -678,8 +712,6 @@ fn fact(text: Option<String>, secrets: &[String]) -> Option<String> {
         .then(|| redacted.replace(WITHHELD, "[withheld]"))
 }
 
-const WITHHELD: char = '\0';
-
 fn merge_withheld(text: &str) -> String {
     let mut merged = String::with_capacity(text.len());
     let mut gap = String::new();
@@ -701,55 +733,6 @@ fn merge_withheld(text: &str) -> String {
         }
     }
     merged + &gap
-}
-
-/// Marks each whole-word, case-insensitive occurrence of a secret as withheld; `zen` in `zen1` stays.
-fn without_identity(text: &str, secrets: &[String]) -> String {
-    let mut text = text.to_owned();
-    let mut secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    // Longest first, so `arch.local` goes whole rather than leaving `.local` after `arch`.
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        loop {
-            let lower = text.to_ascii_lowercase();
-            let bytes = lower.as_bytes();
-            let hit = lower.match_indices(secret).find(|&(start, _)| {
-                (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
-                    && bytes
-                        .get(start + secret.len())
-                        .is_none_or(|next| !next.is_ascii_alphanumeric())
-            });
-            match hit {
-                Some((start, _)) => text.replace_range(start..start + secret.len(), &WITHHELD.to_string()),
-                None => break,
-            }
-        }
-    }
-    text
-}
-
-pub(crate) fn identity_secrets() -> Vec<String> {
-    let mut secrets: Vec<String> = ["USER", "LOGNAME", "HOSTNAME"]
-        .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .collect();
-    if let Ok(hostname) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-        secrets.push(hostname);
-    }
-    let secrets: Vec<String> = secrets.into_iter().map(|text| text.trim().to_ascii_lowercase()).collect();
-    let labels: Vec<String> = secrets
-        .iter()
-        .filter(|name| name.contains('.'))
-        .flat_map(|name| name.split('.').map(str::to_owned))
-        .collect();
-    secrets
-        .into_iter()
-        .chain(labels)
-        .filter(|text| !text.is_empty())
-        .collect()
 }
 
 /// The build's dirty state, baked in beside the revision. Reading the tree here would describe an
@@ -904,11 +887,14 @@ fn driver_fact(
     if identity.contains(['/', '\\']) {
         return None;
     }
-    let identity = if identity.starts_with("library ") {
+    let mut identity = if identity.starts_with("library ") {
         format!("{} {identity}", driver.label(settings))
     } else {
         identity
     };
+    if driver.nvk_on_nvidia(settings, cards) {
+        identity = format!("{identity} on nvidia {}", driver::nvidia_module().unwrap_or_default());
+    }
     fact(Some(identity), secrets)
 }
 
@@ -1025,6 +1011,7 @@ pub(crate) fn upscaler_name(display: &crate::settings::Display, fidelityfx: Opti
     match (fidelityfx, display.upscaler) {
         (Some(preset), Upscaler::Dlss) => format!("{}:{}", display.ray_reconstruction.active().unwrap_or_else(|| display.dlss_preset.active()).tag(), preset.name()),
         (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
+        (Some(preset), Upscaler::ApexNr) => format!("{}:{}", if display.apex_ray_reconstruction { "apex_rr" } else { "apex_nr" }, preset.name()),
         (Some(preset), Upscaler::Fsr3) => format!("fsr3:{}", preset.name()),
         (Some(preset), _) => format!("fsr4:{}", preset.name()),
         (None, Upscaler::Off) => "off".to_owned(),

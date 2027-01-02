@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 
 use pengvin_loader::detour;
 
@@ -13,6 +13,11 @@ const FRAME: Site = Site {
         0xe8, 0x62, 0x37, 0xe0, 0x01, 0x84, 0xc0, 0x75, 0x0d, 0x80, 0x3d, 0x2f, 0x31, 0x92, 0x06, 0x00, 0x0f, 0x84,
         0x03, 0x01, 0x00, 0x00,
     ],
+};
+const MAKE_TARGETS: Site = Site {
+    at: 0x5c8_312c,
+    what: "the making of the reflections' targets",
+    bytes: &[0xe8, 0xaf, 0x78, 0x26, 0xfc, 0xc6, 0x05, 0x00, 0xaf, 0xec, 0x00, 0x01],
 };
 const UPSCALE_READ: Site = Site {
     at: 0x4f9_42d0,
@@ -34,6 +39,10 @@ const SCREEN_SPACE: Site = Site {
 };
 
 const CAMERA_CUT: usize = 0x202_e660;
+const TARGETS: usize = 0x1ee_a9e0;
+/// The rays' tile lists and the whole image's, one of each per layer: the buffers, then their views.
+const TILE_LISTS: [[usize; 2]; 2] = [[0x876_e640, 0x876_e680], [0x876_e660, 0x876_e6a0]];
+const LAYERS: usize = 3;
 const SCREEN_SPACE_AMOUNT: usize = 0xab4_b8bc;
 const ONE: usize = 0x5fc_6ed8;
 const UPSCALE: usize = 0x6b4_df58;
@@ -103,6 +112,24 @@ extern "win64" fn frame() -> u8 {
     }
 }
 
+/// At full size the title uses one buffer for both tile lists. Making the targets again at half size, it frees
+/// that buffer twice and gets one new buffer for both; forgetting the second pointer to it gives each its own.
+extern "win64" fn make_targets(size: usize) {
+    let Some(title) = TITLE.get() else { return };
+    unsafe {
+        for lists in TILE_LISTS {
+            for layer in 0..LAYERS {
+                let [rays, whole] = lists.map(|at| AtomicUsize::from_ptr((title.base + at + 8 * layer) as *mut usize));
+                if rays.load(Ordering::Relaxed) == whole.load(Ordering::Relaxed) {
+                    rays.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        let make: extern "win64" fn(usize) = std::mem::transmute(title.base + TARGETS);
+        make(size)
+    }
+}
+
 fn traces_whole(base: usize) -> bool {
     unsafe {
         let quality = AtomicI32::from_ptr((base + LIGHTING_QUALITY) as *mut i32).load(Ordering::Relaxed);
@@ -125,16 +152,20 @@ pub fn set_grid(full: bool) -> bool {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped for the process and no thread runs its code yet.
 pub unsafe fn install(base: usize, size: usize, full: bool, begin: Begin) -> bool {
-    let code = [&FRAME, &UPSCALE_READ, &FILTERS_READ, &SCREEN_SPACE];
+    let code = [&FRAME, &MAKE_TARGETS, &UPSCALE_READ, &FILTERS_READ, &SCREEN_SPACE];
     let grids = GRIDS.map(|at| Site { at, what: "the reflections' half resolution", bytes: &HALF });
     if let Some(site) = code.into_iter().chain(&grids).find(|site| unsafe { matches(base, size, site) } != Patched::Done) {
         tracing::warn!(what = site.what, "raw reflections: the title's bytes differ, its own reflections stay");
         return false;
     }
-    let (call, _) = FRAME.bytes.split_first_chunk::<5>().expect("a call");
+    let hook = |site: &Site, hook: *const ()| {
+        let (call, _) = site.bytes.split_first_chunk::<5>().expect("a call");
+        unsafe { detour::call_site(base + site.at, call, hook as usize) }
+    };
     let placed = unsafe {
         detour::call_stub(base + SCREEN_SPACE.at, SCREEN_SPACE.bytes, &screen_space(base))
-            .and_then(|()| detour::call_site(base + FRAME.at, call, frame as *const () as usize))
+            .and_then(|()| hook(&FRAME, frame as *const ()))
+            .and_then(|()| hook(&MAKE_TARGETS, make_targets as *const ()))
     };
     if let Err(why) = placed {
         tracing::warn!(%why, "raw reflections: not installed");

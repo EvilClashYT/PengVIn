@@ -41,6 +41,8 @@ struct Runtime {
 static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static STREAM_NEEDED: AtomicU64 = AtomicU64::new(0);
 const NEED_STEP: u64 = 64 << 20;
+const SAVE_STEP_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+const SAVE_STEPS: u32 = 4;
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -190,15 +192,16 @@ impl Runtime {
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
                 "NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
+            let nouveau = pengvin_gpu::nouveau_ram_limit();
             let cpu_in_ram = self.drift == crate::settings::PagerDrift::Off
-                && shared.is_some_and(crate::shared_memory::Machine::tight_gtt)
+                && (shared.is_some_and(crate::shared_memory::Machine::tight_gtt) || nouveau.is_some_and(crate::shared_memory::tight_gtt))
                 && owner.keep_cpu_chunks_out_of_card()
                 && owner.pager.host_mut().keep_cpu_chunks_in_ram();
             super::ledger::set_switches(Switches { vram: true, drift: self.drift });
             println!("pager vram     placed chunks in card memory, the title's writes into them told");
             if cpu_in_ram {
                 tracing::info!(
-                    gtt_mib = shared.map_or(0, |m| m.gtt >> 20),
+                    gtt_mib = nouveau.or_else(|| shared.map(|m| m.gtt)).unwrap_or(0) >> 20,
                     "NV05 pager: placed chunks in card memory at window B, and the CPU's chunks in plain RAM out of the card's GTT"
                 );
             } else {
@@ -329,8 +332,8 @@ fn start_pool_maker() {
             };
             let started = std::time::Instant::now();
             let vram = super::ledger::on();
+            let pager_card = vram && crate::settings::decided().pager_card.is_on();
             if vram {
-                let pager_card = crate::settings::decided().pager_card.is_on();
                 pager_vram::refresh_budget(pager_card);
                 start_vram_reclaimer(runtime, pager_card);
             }
@@ -351,8 +354,14 @@ fn start_pool_maker() {
                         }
                         let full = || vram && !pager_vram::can_pregrow() || super::backing::card_shortage() != 0;
                         if kind == pengvin_game::pager::Kind::Gpu && full() {
-                            stopped[i] = true;
-                            break;
+                            // A reading older than half a second counts as no room: only a new one ends the growing.
+                            if vram {
+                                pager_vram::refresh_budget(pager_card);
+                            }
+                            if !vram || full() {
+                                stopped[i] = true;
+                                break;
+                            }
                         }
                         if until_sample == 0 {
                             if !pager_vram::can_pregrow_pools(runtime.integrated) {
@@ -364,6 +373,9 @@ fn start_pool_maker() {
                         if vram && kind == pengvin_game::pager::Kind::Gpu {
                             pager_vram::refill_if_low();
                         }
+                        // Before the hold: title threads wait for it.
+                        super::pieces::prepare(super::PAGE);
+                        super::pieces::prepare(super::backing::GRAIN);
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
                         if owner.pager.host_mut().pregrow(kind) {
@@ -546,10 +558,10 @@ fn start_trimmer() {
                 let over_cap = over(10);
                 let ram_short = crate::shared_memory::ram_short();
                 let gtt_short = crate::shared_memory::gtt_short();
-                let limit = if over_cap {
-                    0
+                let (limit, ram_short) = if over_cap {
+                    (0, false)
                 } else if ram_short || gtt_short {
-                    pager_vram::SPARE_BLOCKS
+                    (pager_vram::SPARE_BLOCKS, ram_short)
                 } else {
                     pager_vram::cold_pool_limit(runtime.integrated)
                 };
@@ -614,7 +626,16 @@ fn start_trimmer() {
 
 static BACKED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
+/// The buffer a save waits for now, by its place and the frame it gives up at: when the streaming budget
+/// grows for it next, and how often it did.
+#[derive(Default)]
+pub(crate) struct SaveWait {
+    buffer: Option<(usize, u32)>,
+    next: Option<std::time::Instant>,
+    steps: u32,
+}
+
+pub(crate) fn stream(save: &mut SaveWait) -> Option<crate::shared_memory::Stream> {
     let runtime = RUNTIME.get()?;
     let title_budget = runtime.title_budget.load(Ordering::Relaxed);
     if title_budget == 0 {
@@ -625,11 +646,36 @@ pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
     {
         BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
     }
+    make_room_for_a_save(runtime, save);
     Some(crate::shared_memory::Stream {
         backed: BACKED.load(Ordering::Relaxed),
         title_budget,
         needed: STREAM_NEEDED.swap(0, Ordering::Relaxed),
     })
+}
+
+/// The title gives each buffer of a save 100 frames to come and drops the save without it. In a
+/// full pool none comes: the title loads at most 1,984 resources at once, all of them then wait for
+/// memory, and the buffer's request is not among them until some have got theirs.
+fn make_room_for_a_save(runtime: &Runtime, save: &mut SaveWait) {
+    let p = runtime.pager;
+    let buffer = p.save_buffers.iter().enumerate().find_map(|(place, &(gives_up_at, buffer))| {
+        let gives_up_at = unsafe { (runtime.addr(gives_up_at) as *const u32).read_volatile() };
+        (gives_up_at != 0 && runtime.read(buffer) == 0).then_some((place, gives_up_at))
+    });
+    let now = std::time::Instant::now();
+    // One buffer can come and the next be asked for between two looks.
+    if buffer != save.buffer {
+        *save = SaveWait { buffer, next: Some(now + SAVE_STEP_EVERY), steps: 0 };
+    }
+    if buffer.is_none() || save.next.is_some_and(|next| now < next) || save.steps >= SAVE_STEPS {
+        return;
+    }
+    let full = STREAM_LIMIT.load(Ordering::Relaxed).saturating_sub(runtime.read(p.used) as u64) < NEED_STEP;
+    if full && grow_stream(runtime, "a save waits for memory") {
+        save.next = Some(now + SAVE_STEP_EVERY);
+        save.steps += 1;
+    }
 }
 
 extern "win64" fn nothing_to_drop() -> u8 {
@@ -641,12 +687,17 @@ extern "win64" fn nothing_to_drop() -> u8 {
     if paused() <= 1 && loading & 1 == 0 {
         return 0;
     }
+    u8::from(!grow_stream(runtime, "the title has nothing left to drop"))
+}
+
+/// Lets the title stream a step more than it is held to, for a while; false at its own budget.
+fn grow_stream(runtime: &Runtime, why: &str) -> bool {
     let title_budget = runtime.title_budget.load(Ordering::Relaxed);
     let held = STREAM_LIMIT.load(Ordering::Relaxed);
-    let used = runtime.read(p.used) as u64;
+    let used = runtime.read(runtime.pager.used) as u64;
     let needed = held.max(used).saturating_add(NEED_STEP).min(title_budget);
     if needed <= held {
-        return 1;
+        return false;
     }
     STREAM_NEEDED.store(needed, Ordering::Relaxed);
     hold_stream(needed);
@@ -655,9 +706,9 @@ extern "win64" fn nothing_to_drop() -> u8 {
         budget_mib = needed >> 20,
         used_mib = used >> 20,
         title_mib = title_budget >> 20,
-        "NV05 pager: the title has nothing left to drop, its streaming budget grows"
+        "NV05 pager: {why}, its streaming budget grows"
     );
-    0
+    true
 }
 
 pub(crate) fn hold_stream(budget: u64) {
@@ -1267,7 +1318,10 @@ fn prepare(
         (pager.unlock_fn, 1),
         (pager.block_totals[0], 8),
         (pager.block_totals[1], 8),
-    ] {
+    ]
+    .into_iter()
+    .chain(pager.save_buffers.iter().flat_map(|&(gives_up_at, buffer)| [(gives_up_at, 4), (buffer, 8)]))
+    {
         anyhow::ensure!(
             base.checked_add(rva)
                 .and_then(|at| at.checked_add(len))

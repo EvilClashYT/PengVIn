@@ -19,6 +19,12 @@ fn label(runs: upscaler::Runs) -> String {
         .collect()
 }
 
+fn cpu_mhz() -> Option<u64> {
+    let clock = |policy: fs::DirEntry| fs::read_to_string(policy.path().join("scaling_cur_freq")).ok()?.trim().parse::<u64>().ok();
+    let khz = fs::read_dir("/sys/devices/system/cpu/cpufreq").ok()?.flatten().filter_map(clock).max()?;
+    Some(khz / 1000)
+}
+
 impl Sampler {
     pub(super) fn read(&mut self) -> System {
         let pager = crate::console_side::pager();
@@ -33,6 +39,7 @@ impl Sampler {
                 text.lines()
                     .find_map(|line| line.strip_prefix("read_bytes:")?.trim().parse().ok())
             }),
+            cpu_mhz: cpu_mhz(),
             memory_stall_percent: fs::read_to_string("/proc/pressure/memory").ok().and_then(
                 |text| {
                     text.strip_prefix("some avg10=")?

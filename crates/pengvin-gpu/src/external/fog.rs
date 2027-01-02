@@ -3,7 +3,8 @@
 //! title goes on with, not in the one it keeps for the next frame.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use once_cell::sync::OnceCell;
 
 use super::raw::{image, own};
 use crate::d3d12x::{backend, sync};
@@ -32,13 +33,21 @@ struct Between {
 
 static BETWEEN: Mutex<Option<Between>> = Mutex::new(None);
 
+static PASS: OnceCell<Result<Pass, String>> = OnceCell::new();
+
+fn make(ctx: &'static crate::vk::VkContext) -> Result<Pass, String> {
+    Pass::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/fog.raw.spv")), "fog").map_err(|why| why.to_string())
+}
+
+pub(crate) fn warm(ctx: &'static crate::vk::VkContext) {
+    if enabled() {
+        let _ = PASS.get_or_try_init(|| make(ctx).map(Ok));
+    }
+}
+
 fn filter(cmd: VkCommandBuffer, pass: u32, moved: u64) -> Result<(), String> {
-    static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
-    let run = PASS
-        .get_or_init(|| Pass::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/fog.raw.spv")), "fog").map_err(|why| why.to_string()))
-        .as_ref()
-        .map_err(Clone::clone)?;
+    let run = PASS.get_or_init(|| make(ctx)).as_ref().map_err(Clone::clone)?;
     let light = image(pass, 21 + moved, &[42], None).ok_or("its light is not bound")?;
     let size = [light.desc.width, light.desc.height];
     let clear = image(pass, 24 + moved, &[24], Some(size)).ok_or("what it lets through is not bound")?;

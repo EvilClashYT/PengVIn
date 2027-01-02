@@ -7,7 +7,7 @@ use pengvin_linux::thread::collect::Syscall;
 use pengvin_profile::unwind::{RSP, Registers};
 
 use super::modules::{Code, Modules};
-use super::process::{self, Seen, Snapshot};
+use super::process::{Memory, Seen, Snapshot};
 use super::{MAIN_THREAD, placed, queues, traced};
 use crate::run::plan::GAME_EXE;
 
@@ -372,9 +372,9 @@ fn asked(modules: &Modules, thread: &Seen, steps: &[Step]) -> Option<Asked> {
     None
 }
 
+/// Not `process::read`: `process_vm_readv` refuses the card driver's mappings, where the title's heap is.
 fn read(pid: i32, at: u64) -> Option<u64> {
-    let bytes = process::read(pid, at, 8);
-    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    Memory::of(pid)?.u64(at, 0)
 }
 
 fn owned(pid: i32, kind: Kind, word: u64, threads: &[Seen]) -> (Owner, String) {

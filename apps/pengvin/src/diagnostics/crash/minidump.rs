@@ -291,7 +291,7 @@ fn build(
     let at = out.blob(&stream.bytes);
     list(&mut out, SYSTEM_INFO, at);
 
-    let at = out.blob(snapshot.maps.as_bytes());
+    let at = out.blob(&crate::identity::without_home(snapshot.maps.as_bytes()));
     list(&mut out, LINUX_MAPS, at);
     let at = out.blob(snapshot.status.as_bytes());
     list(&mut out, LINUX_PROC_STATUS, at);

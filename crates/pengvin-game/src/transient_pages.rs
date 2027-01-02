@@ -1,4 +1,5 @@
 mod plan;
+mod usual;
 
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::frame_rate::Patched;
 use crate::resolution::{Site, install_sites, matches};
 use plan::{Life, Plan};
+use usual::Sharers;
 
 const PAGE: u64 = 1 << 16;
 const HELD: usize = 0x75eaeb8;
@@ -66,6 +68,13 @@ const MAP: Site = Site {
     bytes: &[0xff, 0x25, 0x5a, 0x3d, 0x85, 0x00],
 };
 
+const SHARED: Site = Site {
+    at: 0x2474202,
+    what: "the search for the render resources that share a page",
+    bytes: &[0x4c, 0x39, 0xee, 0x0f, 0x83, 0xaa, 0x00, 0x00, 0x00],
+};
+const SEARCHED: usize = 0x24742b5;
+
 const RESERVE_RANGE: usize = 0x5eb1fa0;
 const STEP: usize = 256;
 
@@ -74,7 +83,13 @@ static ARRAY: AtomicUsize = AtomicUsize::new(0);
 static GROWING: Mutex<()> = Mutex::new(());
 static PLANS: AtomicBool = AtomicBool::new(false);
 thread_local! {
-    static LAID: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    static LAID: RefCell<Option<Laid>> = const { RefCell::new(None) };
+    static SHARERS: RefCell<Sharers> = RefCell::default();
+}
+
+enum Laid {
+    Large(Plan),
+    Usual(Vec<Life>),
 }
 static LARGE_PAGES: pengvin_core::cuts::Cut = pengvin_core::cuts::Cut::new(68);
 
@@ -161,23 +176,25 @@ fn stub(grow: usize) -> Vec<u8> {
 extern "win64" fn held_for(asked: u64, entries: *const Entry, count: usize, top: *mut u64) -> u64 {
     let _growing = GROWING.lock().unwrap_or_else(|e| e.into_inner());
     let held = grown(asked);
-    let plan = if PLANS.load(Ordering::Acquire) && LARGE_PAGES.on() && asked <= held * PAGE && count != 0 {
+    let laid = if PLANS.load(Ordering::Acquire) && asked <= held * PAGE && count != 0 {
         let entries = unsafe { std::slice::from_raw_parts(entries, count) };
         let numbers = unsafe { std::slice::from_raw_parts(ARRAY.load(Ordering::Acquire) as *const usize, held as usize) };
-        planned(asked, entries, numbers)
+        lives(entries).map(|lives| match LARGE_PAGES.on().then(|| planned(asked, &lives, numbers)).flatten() {
+            Some(plan) => Laid::Large(plan),
+            None => Laid::Usual(lives),
+        })
     } else {
         None
     };
-    if let Some(plan) = &plan {
+    if let Some(Laid::Large(plan)) = &laid {
         unsafe { top.write(plan.top as u64 * PAGE) };
     }
-    LAID.set(plan);
+    LAID.set(laid);
     held
 }
 
-fn planned(asked: u64, entries: &[Entry], numbers: &[usize]) -> Option<Plan> {
-    let began = std::time::Instant::now();
-    let lives: Vec<Life> = entries
+fn lives(entries: &[Entry]) -> Option<Vec<Life>> {
+    entries
         .iter()
         .map(|entry| {
             let resource = unsafe { &*entry.resource };
@@ -187,7 +204,11 @@ fn planned(asked: u64, entries: &[Entry], numbers: &[usize]) -> Option<Plan> {
             }
             Some(Life { first: resource.first, last: resource.last, pages: bytes / PAGE as usize })
         })
-        .collect::<Option<_>>()?;
+        .collect()
+}
+
+fn planned(asked: u64, lives: &[Life], numbers: &[usize]) -> Option<Plan> {
+    let began = std::time::Instant::now();
     let asked = asked.div_ceil(PAGE) as usize;
     let stock = crate::ultrawide::STOCK_POOL_PAGES;
     let near = match (asked + asked / 8).checked_sub(stock) {
@@ -195,9 +216,9 @@ fn planned(asked: u64, entries: &[Entry], numbers: &[usize]) -> Option<Plan> {
         Some(more) => stock + more.next_multiple_of(STEP),
     };
     let plan = if near < numbers.len() {
-        plan::large(&lives, &numbers[..near]).or_else(|| plan::large(&lives, numbers))?
+        plan::large(lives, &numbers[..near]).or_else(|| plan::large(lives, numbers))?
     } else {
-        plan::large(&lives, numbers)?
+        plan::large(lives, numbers)?
     };
     tracing::info!(
         resources = lives.len(),
@@ -214,33 +235,93 @@ fn planned(asked: u64, entries: &[Entry], numbers: &[usize]) -> Option<Plan> {
 
 extern "win64" fn reserve(bytes: u64, recorded: *mut u64) -> usize {
     let title: extern "win64" fn(u64) -> usize = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + RESERVE_RANGE) };
-    let bytes = LAID.with_borrow(|plan| plan.as_ref().map_or(bytes, |plan| (plan.room + plan::LARGE - 1) as u64 * PAGE));
+    let bytes = LAID.with_borrow(|laid| match laid {
+        Some(Laid::Large(plan)) => (plan.room + plan::LARGE - 1) as u64 * PAGE,
+        _ => bytes,
+    });
     unsafe { recorded.write(bytes) };
     title(bytes)
 }
 
 extern "win64" fn fill(marks: *mut u8, value: i32, n: usize, frame: *const usize) -> i32 {
-    let Some(plan) = LAID.take() else {
-        unsafe { marks.write_bytes(value as u8, n) };
-        return 0;
-    };
     let numbers = ARRAY.load(Ordering::Acquire) as *const usize;
-    let map: extern "win64" fn(usize, usize, *const usize) -> usize = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + MAP.at) };
     let (addresses, lists) = unsafe { (frame.add(1).read() as *mut usize, frame.add(2).read() as *const *mut usize) };
-    let base = unsafe { addresses.read() }.next_multiple_of(plan::LARGE * PAGE as usize);
-    for (i, (pages, &at)) in plan.pages.iter().zip(&plan.at).enumerate() {
-        let at = base + at * PAGE as usize;
-        unsafe { addresses.add(i).write(at) };
-        let list = unsafe { lists.add(i).read() };
-        for (slot, page) in pages.clone().enumerate() {
-            unsafe { list.add(slot).write(page) };
+    match LAID.take() {
+        Some(Laid::Large(plan)) => {
+            let base = unsafe { addresses.read() }.next_multiple_of(plan::LARGE * PAGE as usize);
+            for (i, (pages, &at)) in plan.pages.iter().zip(&plan.at).enumerate() {
+                let at = base + at * PAGE as usize;
+                unsafe { addresses.add(i).write(at) };
+                let list = unsafe { lists.add(i).read() };
+                for (slot, page) in pages.clone().enumerate() {
+                    unsafe { list.add(slot).write(page) };
+                }
+                show(at, pages.len(), unsafe { numbers.add(pages.start) });
+            }
+            return -1;
         }
-        if map(at, pages.len(), unsafe { numbers.add(pages.start) }) == 0 {
-            tracing::error!(at = format_args!("{at:#x}"), pages = pages.len(), "transient pages: a render resource's pages were not mapped");
-            unsafe { std::arch::asm!("int3") };
+        Some(Laid::Usual(lives)) => {
+            if let Some(chosen) = usual::chosen(&lives, n) {
+                for i in 0..lives.len() {
+                    let pages = chosen.of(i);
+                    unsafe { lists.add(i).read().copy_from_nonoverlapping(pages.as_ptr(), pages.len()) };
+                    let shown: Vec<usize> = pages.iter().map(|&page| unsafe { numbers.add(page).read() }).collect();
+                    show(unsafe { addresses.add(i).read() }, shown.len(), shown.as_ptr());
+                }
+                return -1;
+            }
         }
+        None => {}
     }
-    -1
+    unsafe { marks.write_bytes(value as u8, n) };
+    0
+}
+
+fn show(at: usize, pages: usize, numbers: *const usize) {
+    let map: extern "win64" fn(usize, usize, *const usize) -> usize = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + MAP.at) };
+    if map(at, pages, numbers) == 0 {
+        tracing::error!(at = format_args!("{at:#x}"), pages, "transient pages: a render resource's pages were not mapped");
+        unsafe { std::arch::asm!("int3") };
+    }
+}
+
+extern "win64" fn sharing(
+    entries: *const Entry,
+    lists: *const *const usize,
+    i: usize,
+    count: usize,
+    out: *mut usize,
+    found: usize,
+) -> usize {
+    let entries = unsafe { std::slice::from_raw_parts(entries, count) };
+    let list = |i: usize| match (entries[i].bytes as u64 / PAGE) as usize {
+        0 => &[][..],
+        pages => unsafe { std::slice::from_raw_parts(lists.add(i).read(), pages) },
+    };
+    let mut found = found;
+    SHARERS.with_borrow_mut(|sharers| {
+        if i == 0 {
+            sharers.index(&(0..count).map(list).collect::<Vec<_>>());
+        }
+        sharers.after(i, list(i), |other| {
+            unsafe { out.add(found).write((*entries[other].resource).texture) };
+            found += 1;
+        });
+    });
+    found
+}
+
+fn search(base: usize, stub: usize) -> Option<Vec<u8>> {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x30, 0x89, 0xd2, 0x48, 0x89, 0x54, 0x24, 0x28, 0x48, 0x8b, 0x4d, 0x18, 0x48, 0x89, 0x4c,
+        0x24, 0x20, 0x4c, 0x89, 0xf9, 0x48, 0x8b, 0x55, 0x10, 0x49, 0x89, 0xc0, 0x4d, 0x89, 0xe9, 0x48, 0xb8,
+    ];
+    code.extend((sharing as *const () as u64).to_le_bytes());
+    code.extend([0xff, 0xd0, 0x48, 0x83, 0xc4, 0x30, 0x89, 0xc2]);
+    let end = stub + code.len() + 5;
+    code.push(0xe9);
+    code.extend(i32::try_from((base + SEARCHED) as i64 - end as i64).ok()?.to_le_bytes());
+    Some(code)
 }
 
 fn grown(asked: u64) -> u64 {
@@ -301,6 +382,9 @@ unsafe fn hook_check(base: usize, size: usize) -> Result<bool, pengvin_loader::r
     call[0] = 0xe8;
     let mut check = call.to_vec();
     check.extend([0x66, 0x90]);
+    if let Some(codes) = unsafe { pengvin_loader::near::emit_near_stub(SHARED.what, base + SHARED.at, |stub| search(base, stub)) } {
+        unsafe { install_sites(base, size, "transient sharing", &[(&SHARED, codes.to_vec())]) }?;
+    }
     if let Some(mut codes) = plan_codes(base, size) {
         codes.push((&CHECK, check.clone()));
         if unsafe { install_sites(base, size, "transient plan", &codes) }? {

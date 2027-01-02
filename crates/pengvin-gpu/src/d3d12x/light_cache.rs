@@ -339,7 +339,7 @@ fn mapped(address: u64, bytes: u64) -> Option<u64> {
         .then(|| crate::um::to_gpu_va(address))
 }
 
-fn buffer(table: u32, slot: u32, stride: u32) -> Option<(u64, u32)> {
+pub(super) fn buffer(table: u32, slot: u32, stride: u32) -> Option<(u64, u32)> {
     let (address, [_, high, count, _]) = descriptor(table, slot)?;
     (high >> 16 & 0x3fff == stride).then_some(())?;
     Some((mapped(address, u64::from(count) * u64::from(stride))?, count))

@@ -233,6 +233,11 @@ fn lds_inputs(cfg: &Cfg, wave64: bool, rewrites: &HashSet<usize>) -> Vec<(bool, 
     if hazard { in_state } else { Vec::new() }
 }
 
+/// The leading SGPRs that start equal in every wave of a compute group: the user data and the group's id.
+fn uniform_start_sgprs(rsrc2: u32) -> usize {
+    ((rsrc2 >> 1 & 0x1F) + (rsrc2 >> 7 & 7).count_ones()) as usize
+}
+
 pub(crate) fn has_nonuniform_barrier(cfg: &Cfg) -> bool {
     let n = cfg.blocks.len();
     if n <= 1 {
@@ -4721,6 +4726,15 @@ pub(crate) struct Wave64Vars {
     xfer_var: Option<u32>,
     deferred_rfl_var: Option<u32>,
     deferred_rfl_stride: u32,
+    entry_half: Option<EntryHalf>,
+}
+
+/// Which half of which wave a subgroup is, read once in the entry block ([`super::Target::uniform_halves`]).
+#[derive(Clone, Copy, Debug)]
+struct EntryHalf {
+    half: u32,
+    upper: u32,
+    wave: u32,
 }
 
 /// Whether a 64-lane wave of `stage` can be lowered as a pair of 32-lane waves. The code-address
@@ -4830,7 +4844,10 @@ impl Wave64Vars {
             && !has_harness
             && total_threads > 32
             && has_s_barrier
-            && has_nonuniform_barrier(cfg);
+            && has_nonuniform_barrier(cfg)
+            && !(opts.target.proven_barriers
+                && opts.wave64
+                && super::group_uniform::barriers_are_uniform(cfg, uniform_start_sgprs(opts.compute_rsrc2), total_threads <= 64));
         let active = paired && opts.wave64 && stage_ok && total_threads > 32;
         if !active && !(is_paired_mesh_task && has_s_barrier) && !is_paired_nonuniform_compute_bar {
             return;
@@ -4997,6 +5014,9 @@ impl<'a> LoweringCtx<'a> {
         if self.w64.plan.independent_pairs {
             self.b.paired_waves = true;
         }
+        if self.opts.target.uniform_halves && self.harness.is_none() && !self.w64.folded {
+            self.w64.entry_half = Some(self.w64_read_entry_half());
+        }
         if self.w64.plan.exchanges {
             self.w64.ping_var = Some(self.b.local_var_init(u32_ty, zero));
             if !self.w64.plan.named_pairs() {
@@ -5006,6 +5026,29 @@ impl<'a> LoweringCtx<'a> {
         if self.w64.plan.needs_sync {
             self.w64_init_pair_sync(u32_ty);
         }
+    }
+
+    /// The lanes of a subgroup are one half of a wave, but a compiler sees `LocalInvocationIndex >> 5` as a value of each
+    /// lane, and every mask chosen by it with it. The broadcast says what it is; all lanes are active in the entry block.
+    fn w64_read_entry_half(&mut self) -> EntryHalf {
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM);
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let index = self.warp_index();
+        let sub = self.b.const_u32(SCOPE_SUBGROUP);
+        let c0 = self.b.const_u32(0);
+        let c1 = self.b.const_u32(1);
+        let index = self.b.emit_res(OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, u32_ty, &[sub, index]);
+        let half = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[index, c1]);
+        let upper = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[half, c0]);
+        let wave = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[index, c1]);
+        EntryHalf { half, upper, wave }
+    }
+
+    /// Whether this subgroup is the upper half of its wave, where the entry block read it.
+    pub(super) fn w64_entry_upper(&self) -> Option<u32> {
+        self.w64.entry_half.map(|entry| entry.upper)
     }
 
     fn w64_init_pair_sync(&mut self, u32_ty: u32) {
@@ -5110,6 +5153,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn w64_half_index(&mut self) -> u32 {
+        if let Some(entry) = self.w64.entry_half {
+            return entry.half;
+        }
         if self.w64.folded {
             let half = self.lane_half();
             return self.b.const_u32(half);
@@ -5121,6 +5167,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(crate) fn w64_wave_id(&mut self) -> u32 {
+        if let Some(entry) = self.w64.entry_half {
+            return entry.wave;
+        }
         if self.w64.folded {
             if self.opts.nvk_ir() {
                 return self.physical_subgroup();
@@ -5146,6 +5195,15 @@ impl<'a> LoweringCtx<'a> {
     pub(crate) fn w64_lane_bit_from_mask(&mut self, lo: u32, hi: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
+        if let Some(upper) = self.w64_entry_upper() {
+            // Lane `n` of a half is lane `n` of its subgroup, as the ballots of `w64_ballot` take it to be.
+            let word = self.b.select(u32_ty, upper, hi, lo);
+            let zero = self.b.const_u32(0);
+            let uvec4_ty = self.b.ty_uvec4();
+            let mask = self.b.composite_construct(uvec4_ty, &[word, zero, zero, zero]);
+            let scope = self.b.const_u32(SCOPE_SUBGROUP);
+            return self.b.emit_res(OP_GROUP_NON_UNIFORM_INVERSE_BALLOT, bool_ty, &[scope, mask]);
+        }
         let v_lane = self.w64_lane_id();
         let c32 = self.b.const_u32(32);
         let c31 = self.b.const_u32(31);
@@ -6344,7 +6402,10 @@ impl UniformW64Plan {
             (cfg.blocks[header].insts.last()?.offset == mesh.compare).then_some(*idx)
         })?;
         Some((idx, super::task::MeshPlan {
-            counts: Some(super::exact::Counts::Exact(mesh.indices)),
+            counts: Some(match mesh.sent {
+                true => super::exact::Counts::Sent(mesh.indices),
+                false => super::exact::Counts::Exact(mesh.indices),
+            }),
             group: None,
             exports: super::task::mesh_exports(cfg, &self.items)?,
         }))
@@ -7237,6 +7298,7 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         plan: &UniformW64Plan,
         mut mesh: Option<(usize, super::task::MeshPlan<'_>)>,
+        group: Option<[usize; 2]>,
     ) -> Result<(), SpirvError> {
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -7323,6 +7385,10 @@ impl<'a> LoweringCtx<'a> {
                         unreachable!();
                     };
                     self.lower_block_body(&self.cfg.blocks[*header])?;
+                    if let (0, Some(moves)) = (*idx, group) {
+                        self.take_mesh_group(moves, plan.items.get(1))?;
+                        continue;
+                    }
                     if let Some((_, mesh)) = mesh.take_if(|(at, _)| at == idx) {
                         self.export_paired_ngg(mesh)?;
                         self.emit_epilogue_return();
@@ -7433,6 +7499,26 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         self.emit_epilogue_return();
+        Ok(())
+    }
+
+    /// In place of the title's group broadcast: its moves, which every lane's own registers allow, and the number for the
+    /// read behind it.
+    fn take_mesh_group(&mut self, moves: [usize; 2], behind: Option<&Region>) -> Result<(), SpirvError> {
+        let cfg = self.cfg;
+        // The start value of v5 is the same in every lane of the group, and nothing before the broadcast writes it.
+        let ty = self.b.ty_u32();
+        let (first, shift) = (self.read_vgpr(5), self.b.const_u32(7));
+        let group = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[first, shift]);
+        for at in moves {
+            if let Some(inst) = cfg.blocks.iter().flat_map(|b| &b.insts).find(|i| i.offset == at) {
+                self.lower_inst(inst)?;
+            }
+        }
+        self.close_fused_group();
+        self.flush_pending_rfl();
+        self.invalidate_cache();
+        self.group_read = behind.and_then(|region| super::task::group_read(cfg, region)).map(|at| (at, group));
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 //! Pictures of PengVIn's own for the phone: an app's icon becomes a texture the title's picture
 //! store holds under the app's key, and the three places the title asks about a picture answer for
-//! those keys. The title 1.0.2.1 only, every function checked by its bytes.
+//! those keys. The title 1.0.2.1 only, every function checked by how it starts.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,6 +9,9 @@ use std::sync::{LazyLock, RwLock};
 use pengvin_loader::title_read;
 
 use super::title::{self, Code, Fault, Title};
+use crate::mods::start::Start;
+
+pub(crate) mod native;
 
 const STORE: usize = 0xAB4_2E88;
 const STORE_VTABLE: usize = 0x61C_F7C0;
@@ -29,88 +32,61 @@ const FUNCTIONS: [Code; 14] = [
     (
         "texture create",
         CREATE_TEXTURE,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
-            0xEC, 0x68,
-        ],
+        Start::new(16, 0xB6DB_6EC7_262F_1D70),
     ),
     (
         "dictionary",
         MAKE_DICTIONARY,
-        &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8],
+        Start::new(9, 0x07D6_F98E_ED48_1384),
     ),
     (
         "dictionary arrays",
         MAKE_DICTIONARY + 0x2E,
-        &[
-            0x48, 0x89, 0x46, 0x20, 0x89, 0x46, 0x28, 0x48, 0x89, 0x46, 0x30, 0x89, 0x46, 0x38,
-        ],
+        Start::new(14, 0x2DE4_F220_2BA9_B394),
     ),
     (
         "texture add",
         ADD_TEXTURE,
-        &[
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCF, 0x89, 0x54, 0x24, 0x24,
-            0x4C, 0x89, 0xC6, 0x48, 0x83, 0xC1, 0x20, 0x31, 0xDB, 0x0F, 0xB7, 0x47, 0x28,
-        ],
+        Start::new(27, 0x00B2_74C0_0F35_5BBA),
     ),
     (
         "texture array",
         ADD_TEXTURE + 0x2B,
-        &[
-            0x48, 0x83, 0xC7, 0x30, 0x4C, 0x8D, 0x44, 0x24, 0x28, 0x89, 0xDA, 0x48, 0x89, 0xF9,
-            0x49, 0x89, 0x30,
-        ],
+        Start::new(17, 0xD2F6_EC88_0436_DC8E),
     ),
     (
         "dictionary register",
         REGISTER_DICTIONARY,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89,
-            0xCF, 0x48, 0x8B, 0x09,
-        ],
+        Start::new(18, 0xEA64_F796_DD08_B26D),
     ),
     (
         "key check",
         KEY_EXISTS,
-        &[
-            0x44, 0x8B, 0x91, 0x98, 0x00, 0x00, 0x00, 0x49, 0x89, 0xD0, 0x48, 0x89, 0xD0, 0x31,
-            0xD2,
-        ],
+        Start::new(15, 0xDB99_C6E1_3CE6_B141),
     ),
     (
         "texture release",
         RELEASE_TEXTURE,
-        &[
-            0x56, 0x48, 0x83, 0xEC, 0x20, 0x66, 0xB8, 0xFF, 0xFF, 0x66, 0xF0, 0x0F, 0xC1, 0x41,
-            0x46,
-        ],
+        Start::new(15, 0xC9EE_1A5A_C8E2_E225),
     ),
-    ("allocate", ALLOCATE, &[0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9]),
+    ("allocate", ALLOCATE, Start::new(6, 0x46F0_018B_94FD_F928)),
     (
         "store lookup",
         STORE_LOOKUP,
-        &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60],
+        Start::new(10, 0x5798_D7FD_67D0_8DFA),
     ),
     (
         "store lookup wrap",
         STORE_LOOKUP + 0x128,
-        &[0xE8, 0x23, 0x6F, 0x60, 0x02],
+        Start::new(5, 0xA419_78CA_01FB_A626),
     ),
-    ("asset", ASSET, &ASSET_BYTES),
-    ("ready", READY, &READY_BYTES),
-    ("size", SIZE, &SIZE_BYTES),
+    ("asset", ASSET, ASSET_START),
+    ("ready", READY, READY_START),
+    ("size", SIZE, SIZE_START),
 ];
-const ASSET_BYTES: [u8; 15] = [
-    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
-];
-const READY_BYTES: [u8; 19] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C,
-    0x8B, 0x79, 0x08,
-];
-const SIZE_BYTES: [u8; 15] = [
-    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2,
-];
+const ASSET_START: Start = Start::new(15, 0xCF10_3E07_E405_9149);
+const READY_START: Start = Start::new(19, 0x3540_473A_6AB5_695D);
+const SIZE_START: Start = Start::new(15, 0x1237_609B_4DA4_B408);
 
 /// The largest side of an icon.
 pub const MAX_SIDE: u32 = 512;
@@ -177,28 +153,23 @@ pub(super) fn key_of(number: u32) -> Option<u64> {
 pub(super) fn install(base: usize) -> Result<(), String> {
     (Title { base }).known(&FUNCTIONS)?;
     BASE.store(base, Ordering::Release);
-    let questions: [(usize, &[u8], usize, &AtomicUsize); 3] = [
+    let questions: [(usize, Start, usize, &AtomicUsize); 3] = [
         (
             ASSET,
-            &ASSET_BYTES,
+            ASSET_START,
             asset as *const () as usize,
             &ASSET_ORIGINAL,
         ),
         (
             READY,
-            &READY_BYTES,
+            READY_START,
             ready as *const () as usize,
             &READY_ORIGINAL,
         ),
-        (
-            SIZE,
-            &SIZE_BYTES,
-            size as *const () as usize,
-            &SIZE_ORIGINAL,
-        ),
+        (SIZE, SIZE_START, size as *const () as usize, &SIZE_ORIGINAL),
     ];
-    for (rva, bytes, detour, original) in questions {
-        crate::mods::chain_builtin_detour(base + rva, bytes, detour, original)?;
+    for (rva, start, detour, original) in questions {
+        crate::mods::start::chain_known_detour(base + rva, start, detour, original)?;
     }
     Ok(())
 }
@@ -368,6 +339,9 @@ struct Rect([f32; 4]);
 
 /// The title asks for the picture of `key` to draw at `place`: one of ours comes from the store.
 unsafe extern "win64" fn asset(context: usize, data: usize, key: u64, place: usize) -> usize {
+    if native::issued(key) {
+        return native::asset(context, data, key, place).unwrap_or(0);
+    }
     if let Some((hash, ..)) = ours(key)
         && let Some(found) = lookup(context, data, key, hash, place)
     {
@@ -405,9 +379,14 @@ fn lookup(context: usize, data: usize, key: u64, hash: u32, place: usize) -> Opt
 /// Whether the picture a reference names is ready: one of ours always is.
 unsafe extern "win64" fn ready(reference: usize) -> u8 {
     if reference != 0
-        && title::read::<u64>(reference as u64 + 8).is_some_and(|key| ours(key).is_some())
+        && let Some(key) = title::read::<u64>(reference as u64 + 8)
     {
-        return 1;
+        if native::issued(key) {
+            return u8::from(native::size(key).is_some());
+        }
+        if ours(key).is_some() {
+            return 1;
+        }
     }
     // SAFETY: as in `asset`.
     let original: extern "win64" fn(usize) -> u8 =
@@ -417,8 +396,13 @@ unsafe extern "win64" fn ready(reference: usize) -> u8 {
 
 /// The natural size of the picture of `key`.
 unsafe extern "win64" fn size(out: *mut f32, key: u64) {
+    let dimensions = if native::issued(key) {
+        Some(native::size(key).unwrap_or_default())
+    } else {
+        ours(key).map(|(_, width, height)| (width, height))
+    };
     if !out.is_null()
-        && let Some((_, width, height)) = ours(key)
+        && let Some((width, height)) = dimensions
     {
         // SAFETY: the title's two floats.
         unsafe {

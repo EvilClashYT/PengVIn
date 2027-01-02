@@ -1,0 +1,1473 @@
+drm/nouveau/dp: add DSC on one head
+Author: Venican
+
+Compress a DisplayPort SST stream when a mode does not fit the link in the monitor's
+colour depth, 10 bits per colour at most.
+nouveau.dsc=0 turns that off, and 2 compresses whenever possible.
+
+Needs Turing to Ada display and GSP-RM 570. One head only, so the mode's
+pixel clock is limited by the head: no 4K240. Not for MST, HDMI or adapters.
+
+nouveau.edp=1 adds the built-in screen of a laptop (eDP), if it's wired to this card,
+here and for two heads, HDR10 and VRR. That's off by default, as no laptop has run it
+yet. As in NVIDIA's driver, DSC works without FEC there too, which leaves a little more
+of the link. A panel that gets 8 bits per color without DSC stays as it is, as a laptop
+has no other screen to fall back to.
+
+diff --git a/drivers/gpu/drm/nouveau/Kbuild b/drivers/gpu/drm/nouveau/Kbuild
+index 385d24530d1e..9e3585b6ae60 100644
+--- a/drivers/gpu/drm/nouveau/Kbuild
++++ b/drivers/gpu/drm/nouveau/Kbuild
+@@ -55,6 +55,7 @@ nouveau-y += nouveau_bios.o
+ nouveau-y += nouveau_connector.o
+ nouveau-y += nouveau_display.o
+ nouveau-y += nouveau_dp.o
++nouveau-y += nouveau_dp_dsc.o
+ include $(src)/dispnv04/Kbuild
+ include $(src)/dispnv50/Kbuild
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index c34a42ea9ac4..549458fad4e1 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -3,6 +3,7 @@
+ #define nv50_atom(p) container_of((p), struct nv50_atom, state)
+ #include <drm/drm_atomic.h>
+ #include "crc.h"
++#include "nouveau_dp_dsc.h"
+ 
+ struct nouveau_encoder;
+ 
+@@ -130,6 +131,8 @@ struct nv50_head_atom {
+ 		u8 tu:6;
+ 	} dp;
+ 
++	struct nouveau_dp_dsc dsc;
++
+ 	union nv50_head_atom_mask {
+ 		struct {
+ 			bool olut:1;
+@@ -143,6 +146,7 @@ struct nv50_head_atom {
+ 			bool procamp:1;
+ 			bool crc:1;
+ 			bool or:1;
++			bool dsc:1;
+ 		};
+ 		u16 mask;
+ 	} set, clr;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index aa9f42996c67..76dc29c1372b 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -381,13 +381,32 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 	struct nouveau_encoder *nv_encoder = nouveau_encoder(encoder);
+ 	struct drm_display_mode *mode = &asyh->state.adjusted_mode;
+ 	unsigned int max_rate, mode_rate;
++	u8 bpc;
++
++	memset(&asyh->dsc, 0, sizeof(asyh->dsc));
+ 
+ 	switch (nv_encoder->dcb->type) {
+ 	case DCB_OUTPUT_DP:
+ 		max_rate = nv_encoder->dp.link_nr * nv_encoder->dp.link_bw;
+ 
+-		/* we don't support more than 10 anyway */
+-		asyh->or.bpc = min_t(u8, asyh->or.bpc, 10);
++		/* It's 0 while the monitor is unplugged, and if it doesn't report its depth,
++		 * until nouveau_connector_detect_depth() makes that 8. We don't support more
++		 * than 10 anyway.
++		 */
++		asyh->or.bpc = min_t(u8, asyh->or.bpc ?: 8, 10);
++
++		/* Compress rather than drop to a lower bpc. A laptop has no other screen to fall
++		 * back to, so leave the ones alone that get 8 bpc without.
++		 */
++		bpc = asyh->or.bpc;
++		if (nv_encoder->conn->base.connector_type == DRM_MODE_CONNECTOR_eDP)
++			bpc = min_t(u8, bpc, 8);
++		mode_rate = DIV_ROUND_UP(mode->clock * bpc * 3, 8);
++		if ((mode_rate > max_rate || nouveau_dsc == NOUVEAU_DSC_FORCE) &&
++		    nouveau_dp_dsc_prepare(nv_encoder, mode, asyh->or.bpc, &asyh->dsc)) {
++			asyh->or.bpc = asyh->dsc.bpc;
++			break;
++		}
+ 
+ 		/* reduce the bpc until it works out */
+ 		while (asyh->or.bpc > 6) {
+@@ -978,6 +997,8 @@ nv50_msto_atomic_check(struct drm_encoder *encoder,
+ 	if (ret)
+ 		return ret;
+ 
++	memset(&asyh->dsc, 0, sizeof(asyh->dsc));
++
+ 	if (!drm_atomic_crtc_needs_modeset(crtc_state))
+ 		return 0;
+ 
+@@ -1051,7 +1072,7 @@ nv50_msto_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 
+ 	if (!mstm->links++) {
+ 		nvif_outp_acquire_sor(&mstm->outp->outp, false /*TODO: MST audio... */);
+-		nouveau_dp_train(mstm->outp, true, 0, 0);
++		nouveau_dp_train(mstm->outp, true, 0, 0, NULL);
+ 	}
+ 
+ 	if (head->func->display_id) {
+@@ -1826,8 +1847,18 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		nvif_outp_lvds(&nv_encoder->outp, lvds_dual, lvds_8bpc);
+ 		break;
+ 	case DCB_OUTPUT_DP:
+-		nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc);
+-		nv50_sor_dp_watermark_sst(nv_encoder, head, asyh);
++		nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc, asyh->dsc.enable ? &asyh->dsc : NULL);
++		if (asyh->dsc.enable) {
++			NV_INFO(drm, "%s: DSC %dx%d@%d kHz, %d bpc to %d bpp, %d slices of %d lines\n",
++				nv_connector->base.name, mode->hdisplay, mode->vdisplay,
++				mode->clock, asyh->dsc.bpc, asyh->dsc.bpp_x16 / 16,
++				asyh->dsc.slices, asyh->dsc.slice_height);
++			nvif_outp_dp_sst(&nv_encoder->outp, head->base.index,
++					 asyh->dsc.watermark, asyh->dsc.hblanksym,
++					 asyh->dsc.vblanksym);
++		} else {
++			nv50_sor_dp_watermark_sst(nv_encoder, head, asyh);
++		}
+ 		depth = nv50_dp_bpc_to_depth(asyh->or.bpc);
+ 
+ 		if (nv_encoder->outp.or.link & 1)
+@@ -1881,6 +1912,27 @@ nv50_sor_func = {
+ 	.destroy = nv50_sor_destroy,
+ };
+ 
++/* The highest clock every head can do, or 0 if they can't do DSC. */
++static u32
++nv50_sor_dsc_clock_max(struct nv50_disp *disp, struct nouveau_encoder *outp)
++{
++	u32 max = 0;
++
++	if (!disp->core->func->head->dsc)
++		return 0;
++
++	for (int i = 0; i < 8; i++) {
++		if (outp->dcb->heads & BIT(i)) {
++			/* NVC573_HEAD_CLK_CAP_PCLK_MAX, in units of 10 MHz */
++			u32 khz = (nvif_rd32(&disp->caps, 0x0005e8 + i * 4) & 0xff) * 10000;
++
++			max = max ? min(max, khz) : khz;
++		}
++	}
++
++	return max;
++}
++
+ static int
+ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ {
+@@ -1915,6 +1967,7 @@ nv50_sor_create(struct nouveau_encoder *nv_encoder)
+ 	nv50_outp_dump_caps(drm, nv_encoder);
+ 
+ 	if (dcbe->type == DCB_OUTPUT_DP) {
++		nv_encoder->caps.dsc_clock_max = nv50_sor_dsc_clock_max(disp, nv_encoder);
+ 		mutex_init(&nv_encoder->dp.hpd_irq_lock);
+ 
+ 		if (disp->disp->object.oclass < GF110_DISP) {
+@@ -2011,7 +2064,7 @@ nv50_pior_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 		break;
+ 	case DCB_OUTPUT_DP:
+ 		ctrl |= NVDEF(NV507D, PIOR_SET_CONTROL, PROTOCOL, EXT_TMDS_ENC);
+-		nouveau_dp_train(nv_encoder, false, asyh->state.adjusted_mode.clock, 6);
++		nouveau_dp_train(nv_encoder, false, asyh->state.adjusted_mode.clock, 6, NULL);
+ 		break;
+ 	default:
+ 		BUG();
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 1affa0378bd0..98239381a90f 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -75,6 +75,8 @@ nv50_head_flush_set(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	if (asyh->set.core   ) head->func->core_set(head, asyh);
+ 	if (asyh->set.base   ) head->func->base    (head, asyh);
+ 	if (asyh->set.ovly   ) head->func->ovly    (head, asyh);
++	if (asyh->set.dsc && head->func->dsc)
++		head->func->dsc(head, asyh);
+ 	if (asyh->set.dither ) head->func->dither  (head, asyh);
+ 	if (asyh->set.procamp) head->func->procamp (head, asyh);
+ 	if (asyh->set.crc    ) nv50_crc_atomic_set (head, asyh);
+@@ -326,6 +328,7 @@ nv50_head_atomic_check_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	asyh->or.nhsync = !!(mode->flags & DRM_MODE_FLAG_NHSYNC);
+ 	asyh->or.nvsync = !!(mode->flags & DRM_MODE_FLAG_NVSYNC);
+ 	asyh->set.or = head->func->or != NULL;
++	asyh->set.dsc = head->func->dsc != NULL;
+ 	asyh->set.mode = true;
+ }
+ 
+@@ -486,6 +489,7 @@ nv50_head_atomic_duplicate_state(struct drm_crtc *crtc)
+ 	asyh->crc = armh->crc;
+ 	asyh->or = armh->or;
+ 	asyh->dp = armh->dp;
++	asyh->dsc = armh->dsc;
+ 	asyh->clr.mask = 0;
+ 	asyh->set.mask = 0;
+ 	return &asyh->state;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.h b/drivers/gpu/drm/nouveau/dispnv50/head.h
+index 8bd2fcb1eff5..6a9d57439b0a 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.h
+@@ -52,6 +52,7 @@ struct nv50_head_func {
+ 	int (*or)(struct nv50_head *, struct nv50_head_atom *);
+ 	void (*static_wndw_map)(struct nv50_head *, struct nv50_head_atom *);
+ 	int (*display_id)(struct nv50_head *, u32 display_id);
++	int (*dsc)(struct nv50_head *, struct nv50_head_atom *);
+ };
+ 
+ extern const struct nv50_head_func head507d;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+index 3f8ba495de8f..27393db338e5 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+@@ -75,6 +75,53 @@ headc57d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+ 
++static int
++headc57d_dsc(struct nv50_head *head, struct nv50_head_atom *asyh)
++{
++	struct nvif_push *push = &nv50_disp(head->base.base.dev)->core->chan.push;
++	struct nouveau_dp_dsc *dsc = &asyh->dsc;
++	const int i = head->base.index;
++	int ret;
++
++	if (nouveau_dsc == NOUVEAU_DSC_OFF)
++		return 0;
++
++	if ((ret = PUSH_WAIT(push, 4 + 2 + 1 + ARRAY_SIZE(dsc->pps))))
++		return ret;
++
++	if (!dsc->enable) {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_CONTROL(i),
++			  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, ENABLE, FALSE));
++		PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_PPS_CONTROL(i),
++			  NVDEF(NVC57D, HEAD_SET_DSC_PPS_CONTROL, ENABLE, FALSE));
++		return 0;
++	}
++
++	PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_CONTROL(i),
++		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, ENABLE, TRUE) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, MODE, SINGLE) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, AUTO_RESET, DISABLE) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, FULL_ICH_ERR_PRECISION, ENABLE) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_CONTROL, FORCE_ICH_RESET, TRUE) |
++		  NVVAL(NVC57D, HEAD_SET_DSC_CONTROL, FLATNESS_DET_THRESH, 2 << (dsc->bpc - 8)));
++
++	/* The PPS goes out as an SDP every frame, SIZE is dwords minus one. */
++	PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_PPS_CONTROL(i),
++		  NVDEF(NVC57D, HEAD_SET_DSC_PPS_CONTROL, ENABLE, TRUE) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_PPS_CONTROL, LOCATION, VSYNC) |
++		  NVVAL(NVC57D, HEAD_SET_DSC_PPS_CONTROL, SIZE, ARRAY_SIZE(dsc->pps) - 1) |
++		  NVDEF(NVC57D, HEAD_SET_DSC_PPS_CONTROL, FREQUENCY, EVERY_FRAME),
++
++				HEAD_SET_DSC_PPS_HEAD(i),
++		  NVVAL(NVC57D, HEAD_SET_DSC_PPS_HEAD, BYTE0, 0x00) |
++		  NVVAL(NVC57D, HEAD_SET_DSC_PPS_HEAD, BYTE1, DP_SDP_PPS) |
++		  NVVAL(NVC57D, HEAD_SET_DSC_PPS_HEAD, BYTE2, sizeof(dsc->pps) - 1) |
++		  NVVAL(NVC57D, HEAD_SET_DSC_PPS_HEAD, BYTE3, 0x00));
++
++	PUSH_MTHD(push, NVC57D, HEAD_SET_DSC_PPS_DATA0(i), dsc->pps, ARRAY_SIZE(dsc->pps));
++	return 0;
++}
++
+ static int
+ headc57d_procamp(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -264,4 +311,5 @@ headc57d = {
+ 	/* TODO: flexible window mappings */
+ 	.static_wndw_map = headc37d_static_wndw_map,
+ 	.display_id = headc57d_display_id,
++	.dsc = headc57d_dsc,
+ };
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+index d4bad2da3e56..9086356c129d 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc57d.h
+@@ -352,4 +352,40 @@
+ #define NVC57D_HEAD_SET_CONTEXT_DMA_OLUT_HANDLE                                 31:0
+ #define NVC57D_HEAD_SET_OFFSET_OLUT(a)                                          (0x0000228C + (a)*0x00000400)
+ #define NVC57D_HEAD_SET_OFFSET_OLUT_ORIGIN                                      31:0
++#define NVC57D_HEAD_SET_DSC_CONTROL(a)                                          (0x000022D4 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_DSC_CONTROL_ENABLE                                      0:0
++#define NVC57D_HEAD_SET_DSC_CONTROL_ENABLE_FALSE                                (0x00000000)
++#define NVC57D_HEAD_SET_DSC_CONTROL_ENABLE_TRUE                                 (0x00000001)
++#define NVC57D_HEAD_SET_DSC_CONTROL_MODE                                        2:1
++#define NVC57D_HEAD_SET_DSC_CONTROL_MODE_SINGLE                                 (0x00000000)
++#define NVC57D_HEAD_SET_DSC_CONTROL_MODE_DUAL                                   (0x00000001)
++#define NVC57D_HEAD_SET_DSC_CONTROL_MODE_QUAD                                   (0x00000002)
++#define NVC57D_HEAD_SET_DSC_CONTROL_MODE_DROP                                   (0x00000003)
++#define NVC57D_HEAD_SET_DSC_CONTROL_AUTO_RESET                                  3:3
++#define NVC57D_HEAD_SET_DSC_CONTROL_AUTO_RESET_DISABLE                          (0x00000000)
++#define NVC57D_HEAD_SET_DSC_CONTROL_AUTO_RESET_ENABLE                           (0x00000001)
++#define NVC57D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION                      4:4
++#define NVC57D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION_DISABLE              (0x00000000)
++#define NVC57D_HEAD_SET_DSC_CONTROL_FULL_ICH_ERR_PRECISION_ENABLE               (0x00000001)
++#define NVC57D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET                             5:5
++#define NVC57D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET_FALSE                       (0x00000000)
++#define NVC57D_HEAD_SET_DSC_CONTROL_FORCE_ICH_RESET_TRUE                        (0x00000001)
++#define NVC57D_HEAD_SET_DSC_CONTROL_FLATNESS_DET_THRESH                         15:6
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL(a)                                      (0x000022D8 + (a)*0x00000400)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_ENABLE                                  0:0
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_ENABLE_FALSE                            (0x00000000)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_ENABLE_TRUE                             (0x00000001)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_LOCATION                                1:1
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_LOCATION_VSYNC                          (0x00000000)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_LOCATION_VBLANK                         (0x00000001)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_SIZE                                    9:2
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY                               10:10
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY_EVERY_FRAME                   (0x00000000)
++#define NVC57D_HEAD_SET_DSC_PPS_CONTROL_FREQUENCY_ONCE                          (0x00000001)
++#define NVC57D_HEAD_SET_DSC_PPS_HEAD(a)                                         (0x000022DC + (a)*0x00000400)
++#define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE0                                      7:0
++#define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE1                                      15:8
++#define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE2                                      23:16
++#define NVC57D_HEAD_SET_DSC_PPS_HEAD_BYTE3                                      31:24
++#define NVC57D_HEAD_SET_DSC_PPS_DATA0(a)                                        (0x000022E0 + (a)*0x00000400)
+ #endif // _clC57d_h
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+index bde9bfae8d11..792d5e1e6f28 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -36,6 +36,9 @@ union nvif_outp_args {
+ 				__u8  increased_wm;
+ 				__u8  link_nr;
+ 				__u32 link_bw;
++				__u8  dsc_slices; /* 0 if no DSC or no FEC */
++				__u8  dsc_line_depth;
++				__u16 dsc_line_kb;
+ 			} dp;
+ 		};
+ 	} v0;
+@@ -69,6 +72,7 @@ union nvif_outp_args {
+ #define NVIF_OUTP_V0_DP_MST_ID_GET 0x76
+ #define NVIF_OUTP_V0_DP_MST_ID_PUT 0x77
+ #define NVIF_OUTP_V0_DP_MST_VCPI   0x78
++#define NVIF_OUTP_V0_DP_FEC        0x79
+ 
+ union nvif_outp_detect_args {
+ 	struct nvif_outp_detect_v0 {
+@@ -241,6 +245,15 @@ union nvif_outp_dp_train_args {
+ 		__u8  link_nr;
+ 		__u32 link_bw;
+ 		__u8 dpcd[DP_RECEIVER_CAP_SIZE];
++		__u8 fec;
++	} v0;
++};
++
++union nvif_outp_dp_fec_args {
++	struct nvif_outp_dp_fec_v0 {
++		__u8  version;
++		__u8  enable;
++		__u8  pad02[6];
+ 	} v0;
+ };
+ 
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/outp.h b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+index bc122a5ba7df..5c9d591d507e 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/outp.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+@@ -45,6 +45,9 @@ struct nvif_outp {
+ 				bool increased_wm;
+ 				u8   link_nr;
+ 				u32  link_bw;
++				u8   dsc_slices;
++				u8   dsc_line_depth;
++				u16  dsc_line_kb;
+ 			} dp;
+ 		};
+ 	} info;
+@@ -106,7 +109,8 @@ struct nvif_outp_dp_rate {
+ int nvif_outp_dp_rates(struct nvif_outp *, struct nvif_outp_dp_rate *rate, int rate_nr);
+ int nvif_outp_dp_train(struct nvif_outp *, u8 dpcd[DP_RECEIVER_CAP_SIZE],
+ 		       u8 lttprs, u8 link_nr, u32 link_bw, bool mst, bool post_lt_adj,
+-		       bool retrain);
++		       bool fec, bool retrain);
++int nvif_outp_dp_fec(struct nvif_outp *, bool enable);
+ int nvif_outp_dp_drive(struct nvif_outp *, u8 link_nr, u8 pe[4], u8 vs[4]);
+ int nvif_outp_dp_sst(struct nvif_outp *, int head, u32 watermark, u32 hblanksym, u32 vblanksym);
+ int nvif_outp_dp_mst_id_get(struct nvif_outp *, u32 *id);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.h b/drivers/gpu/drm/nouveau/nouveau_connector.h
+index 0608cabed058..3c3709a315cb 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.h
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.h
+@@ -150,6 +150,18 @@ struct nouveau_connector {
+ 	struct nouveau_conn_atom properties_state;
+ };
+ 
++extern bool nouveau_edp;
++
++/* Whether it may have DSC, VRR and HDR10. A DisplayPort monitor may, but a laptop's own screen
++ * only if somebody asks for it, as no laptop has tested that yet.
++ */
++static inline bool
++nouveau_connector_dp_extras(struct drm_connector *connector)
++{
++	return connector->connector_type == DRM_MODE_CONNECTOR_DisplayPort ||
++	       (connector->connector_type == DRM_MODE_CONNECTOR_eDP && nouveau_edp);
++}
++
+ static inline struct nouveau_connector *nouveau_connector(
+ 						struct drm_connector *con)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index 55691ec44aba..c31ec213d9db 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -28,6 +28,7 @@
+ #include "nouveau_connector.h"
+ #include "nouveau_encoder.h"
+ #include "nouveau_crtc.h"
++#include "nouveau_dp_dsc.h"
+ 
+ #include <nvif/if0011.h>
+ 
+@@ -35,6 +36,14 @@ MODULE_PARM_DESC(mst, "Enable DisplayPort multi-stream (default: enabled)");
+ static int nouveau_mst = 1;
+ module_param_named(mst, nouveau_mst, int, 0400);
+ 
++MODULE_PARM_DESC(edp, "DSC, VRR and HDR10 on a laptop's built-in screen (default: disabled, as no laptop has tested them)");
++bool nouveau_edp;
++module_param_named(edp, nouveau_edp, bool, 0400);
++
++MODULE_PARM_DESC(dsc, "DisplayPort DSC (0: off, 1: when a mode needs it (default), 2: whenever possible)");
++int nouveau_dsc = NOUVEAU_DSC_AUTO;
++module_param_named(dsc, nouveau_dsc, int, 0400);
++
+ static bool
+ nouveau_dp_has_sink_count(struct drm_connector *connector,
+ 			  struct nouveau_encoder *outp)
+@@ -57,6 +66,102 @@ nouveau_dp_probe_lttpr(struct nouveau_encoder *outp)
+ 	return true;
+ }
+ 
++/* Whether the sink is new enough for DSC. An eDP panel has a version of its own, and may have
++ * an older one for the rest of DisplayPort.
++ */
++static bool
++nouveau_dp_dsc_version(struct nouveau_connector *nv_connector, const u8 *dpcd)
++{
++	u8 rev;
++
++	if (!nouveau_connector_dp_extras(&nv_connector->base))
++		return false;
++
++	switch (nv_connector->base.connector_type) {
++	case DRM_MODE_CONNECTOR_DisplayPort:
++		return dpcd[DP_DPCD_REV] >= DP_DPCD_REV_14;
++	case DRM_MODE_CONNECTOR_eDP:
++		return drm_dp_dpcd_readb(&nv_connector->aux, DP_EDP_DPCD_REV, &rev) == 1 &&
++		       rev >= DP_EDP_14;
++	default:
++		return false;
++	}
++}
++
++static void
++nouveau_dp_probe_dsc(struct nouveau_connector *nv_connector, struct nouveau_encoder *outp)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	struct drm_dp_aux *aux = &nv_connector->aux;
++	const bool edp = nv_connector->base.connector_type == DRM_MODE_CONNECTOR_eDP;
++	u8 dpcd[DP_DSC_RECEIVER_CAP_SIZE], fec;
++	bool sink = false;
++
++	if (nouveau_dsc == NOUVEAU_DSC_OFF || !outp->caps.dsc_clock_max ||
++	    !outp->outp.info.dp.dsc_slices ||
++	    drm_dp_is_branch(outp->dp.dpcd) ||
++	    !nouveau_dp_dsc_version(nv_connector, outp->dp.dpcd))
++		goto done;
++
++	if (drm_dp_dpcd_read(aux, DP_DSC_SUPPORT, dpcd, sizeof(dpcd)) != sizeof(dpcd))
++		goto done;
++
++	/* eDP can do DSC without FEC, and many panels don't have it. */
++	if (drm_dp_dpcd_readb(aux, DP_FEC_CAPABILITY, &fec) != 1) {
++		if (!edp)
++			goto done;
++		fec = 0;
++	}
++
++	outp->dp.dsc.fec = drm_dp_sink_supports_fec(fec);
++	sink = drm_dp_sink_supports_dsc(dpcd) && (outp->dp.dsc.fec || edp);
++
++	if (sink != outp->dp.dsc.sink || memcmp(outp->dp.dsc.dpcd, dpcd, sizeof(dpcd)))
++		NV_INFO(drm, "%s: DSC sink caps %*ph fec %02x, GPU slices:%d line:%dK/%dbit clock:%d\n",
++			nv_connector->base.name, (int)sizeof(dpcd), dpcd, fec,
++			outp->outp.info.dp.dsc_slices, outp->outp.info.dp.dsc_line_kb,
++			outp->outp.info.dp.dsc_line_depth, outp->caps.dsc_clock_max);
++	memcpy(outp->dp.dsc.dpcd, dpcd, sizeof(dpcd));
++done:
++	outp->dp.dsc.sink = sink;
++}
++
++/* Find DSC settings for a mode, for the fastest link the sink can do. */
++bool
++nouveau_dp_dsc_prepare(struct nouveau_encoder *outp, const struct drm_display_mode *mode,
++		       u8 bpc, struct nouveau_dp_dsc *dsc)
++{
++	const struct nouveau_dp_dsc_link link = {
++		.gpu_slices = outp->outp.info.dp.dsc_slices,
++		.gpu_line_depth = outp->outp.info.dp.dsc_line_depth,
++		.gpu_line_width = outp->outp.info.dp.dsc_line_kb * 1024,
++		.head_clock_max = outp->caps.dsc_clock_max,
++		.increased_wm = outp->outp.info.dp.increased_wm,
++		.dpcd = outp->dp.dsc.dpcd,
++		.nr = outp->dp.link_nr,
++		.bw = outp->dp.link_bw,
++		.ef = outp->dp.dpcd[DP_MAX_LANE_COUNT] & DP_ENHANCED_FRAME_CAP,
++		.fec = outp->dp.dsc.fec,
++	};
++
++	memset(dsc, 0, sizeof(*dsc));
++
++	if (nouveau_dsc == NOUVEAU_DSC_OFF || !outp->dp.dsc.sink ||
++	    (outp->dp.mstm && outp->dp.mstm->is_mst) ||
++	    (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
++			    DRM_MODE_FLAG_3D_MASK)))
++		return false;
++
++	if (nouveau_dp_dsc_calc(&link, mode->clock, mode->hdisplay, mode->htotal,
++				mode->vdisplay, bpc, dsc))
++		return false;
++
++	dsc->link_nr = link.nr;
++	dsc->link_bw = link.bw;
++	dsc->fec = link.fec;
++	return true;
++}
++
+ static enum drm_connector_status
+ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 		      struct nouveau_encoder *outp)
+@@ -165,6 +270,8 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	if (ret < 0)
+ 		goto out;
+ 
++	nouveau_dp_probe_dsc(nv_connector, outp);
++
+ 	if (nouveau_mst) {
+ 		mstm = outp->dp.mstm;
+ 		if (mstm)
+@@ -306,7 +413,19 @@ nouveau_dp_power_down(struct nouveau_encoder *outp)
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+ 
+-	ret = drm_dp_dpcd_readb(aux, DP_SET_POWER, &pwr);
++	if (outp->dp.lt.dsc) {
++		drm_dp_dpcd_writeb(aux, DP_DSC_ENABLE, 0);
++		outp->dp.lt.dsc = false;
++	}
++
++	/* An eDP panel has to be awake to see FEC end with the link. NVIDIA doesn't put it to
++	 * sleep then either, but lets its power go off after that.
++	 */
++	if (outp->dp.lt.fec && outp->conn->base.connector_type == DRM_MODE_CONNECTOR_eDP)
++		ret = 0;
++	else
++		ret = drm_dp_dpcd_readb(aux, DP_SET_POWER, &pwr);
++	outp->dp.lt.fec = false;
+ 	if (ret == 1) {
+ 		pwr &= ~DP_SET_POWER_MASK;
+ 		pwr |=  DP_SET_POWER_D3;
+@@ -317,6 +436,53 @@ nouveau_dp_power_down(struct nouveau_encoder *outp)
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ }
+ 
++/* Once the link is up: start FEC, and tell the sink whether to expect DSC. */
++static int
++nouveau_dp_train_dsc(struct nouveau_encoder *outp)
++{
++	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	u8 fec = 0;
++	int ret;
++
++	if (outp->dp.lt.fec) {
++		ret = nvif_outp_dp_fec(&outp->outp, true);
++		if (ret) {
++			NV_ERROR(drm, "%s: failed to start FEC: %d\n",
++				 outp->conn->base.name, ret);
++			return ret;
++		}
++	}
++
++	if (outp->dp.dsc.sink) {
++		ret = drm_dp_dpcd_writeb(aux, DP_DSC_ENABLE,
++					 outp->dp.lt.dsc ? DP_DECOMPRESSION_EN : 0);
++		if (ret != 1) {
++			NV_ERROR(drm, "%s: failed to set DSC in the sink: %d\n",
++				 outp->conn->base.name, ret);
++			if (outp->dp.lt.dsc)
++				return ret < 0 ? ret : -EIO;
++		}
++	}
++
++	if (outp->dp.lt.fec) {
++		/* Only for the log. Some monitors take a moment to notice FEC. */
++		for (int i = 0; i < 10; i++) {
++			if (drm_dp_dpcd_readb(aux, DP_FEC_STATUS, &fec) != 1 ||
++			    (fec & DP_FEC_DECODE_EN_DETECTED))
++				break;
++			msleep(10);
++		}
++		NV_INFO(drm, "%s: DSC link up, %dx%d, sink FEC status %02x\n",
++			outp->conn->base.name, outp->dp.lt.nr, outp->dp.lt.bw, fec);
++	} else if (outp->dp.lt.dsc) {
++		NV_INFO(drm, "%s: DSC link up, %dx%d, without FEC\n",
++			outp->conn->base.name, outp->dp.lt.nr, outp->dp.lt.bw);
++	}
++
++	return 0;
++}
++
+ static bool
+ nouveau_dp_train_link(struct nouveau_encoder *outp, bool retrain)
+ {
+@@ -335,6 +501,7 @@ retry:
+ 					      outp->dp.lt.bw,
+ 					      outp->dp.lt.mst,
+ 					      post_lt,
++					      outp->dp.lt.fec,
+ 					      retrain);
+ 	if (ret)
+ 		return false;
+@@ -398,11 +565,15 @@ retry:
+ 	if (ret == 1 && retries++ < 3)
+ 		goto retry;
+ 
++	if (ret == 0)
++		ret = nouveau_dp_train_dsc(outp);
++
+ 	return ret == 0;
+ }
+ 
+ bool
+-nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
++nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc,
++		 const struct nouveau_dp_dsc *dsc)
+ {
+ 	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+@@ -412,6 +583,8 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 
+ 	if (mst)
+ 		min_rate = outp->dp.link_nr * outp->dp.rate[0].rate;
++	else if (dsc) /* the settings only hold for the link they're made for */
++		min_rate = dsc->link_nr * dsc->link_bw;
+ 	else
+ 		min_rate = DIV_ROUND_UP(khz * bpc * 3, 8);
+ 
+@@ -419,6 +592,8 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 		 outp->base.base.name, mst, min_rate);
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
++	outp->dp.lt.dsc = dsc != NULL;
++	outp->dp.lt.fec = dsc && dsc->fec;
+ 
+ 	if (drm_dp_dpcd_readb(aux, DP_SET_POWER, &pwr) == 1) {
+ 		if ((pwr & DP_SET_POWER_MASK) != DP_SET_POWER_D0) {
+@@ -430,7 +605,8 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 
+ 	for (int nr = outp->dp.link_nr; nr; nr >>= 1) {
+ 		for (int rate = 0; rate < outp->dp.rate_nr; rate++) {
+-			if (outp->dp.rate[rate].rate * nr >= min_rate) {
++			if (dsc ? nr == dsc->link_nr && outp->dp.rate[rate].rate == dsc->link_bw :
++				  outp->dp.rate[rate].rate * nr >= min_rate) {
+ 				outp->dp.lt.nr = nr;
+ 				outp->dp.lt.bw = outp->dp.rate[rate].rate;
+ 				outp->dp.lt.mst = mst;
+@@ -440,6 +616,8 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 		}
+ 	}
+ 
++	if (dsc)
++		NV_ERROR(drm, "%s: link training for DSC failed\n", outp->conn->base.name);
+ 	ret = false;
+ done:
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+@@ -544,8 +722,12 @@ nv50_dp_mode_valid(struct nouveau_encoder *outp,
+ 
+ 	max_rate = outp->dp.link_nr * outp->dp.link_bw;
+ 	mode_rate = DIV_ROUND_UP(clock * bpp, 8);
+-	if (mode_rate > max_rate)
+-		return MODE_CLOCK_HIGH;
++	if (mode_rate > max_rate) {
++		struct nouveau_dp_dsc dsc;
++
++		if (!nouveau_dp_dsc_prepare(outp, mode, 8, &dsc))
++			return MODE_CLOCK_HIGH;
++	}
+ 
+ 	ds_max_dotclock = drm_dp_downstream_max_dotclock(outp->dp.dpcd, outp->dp.downstream_ports);
+ 	if (ds_max_dotclock && clock > ds_max_dotclock)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+new file mode 100644
+index 000000000000..3e07cd406e8d
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.c
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: MIT
++/*
++ * DisplayPort DSC on one head, for an 8b/10b single-stream link.
++ *
++ * The limits, the choice of slices and the watermarks follow NVIDIA's
++ * open-gpu-kernel-modules (nvt_dsc_pps.c, dp_watermark.cpp and
++ * nvkms-evo3.c). The PPS itself comes from the DRM helpers.
++ */
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/string.h>
++
++#include <drm/display/drm_dp.h>
++#include <drm/display/drm_dsc.h>
++#include <drm/display/drm_dsc_helper.h>
++
++#include "nouveau_dp_dsc.h"
++
++#define SINK(reg) link->dpcd[(reg) - DP_DSC_SUPPORT]
++
++/* What's left of a link: FEC and downspread take 3% of it, downspread alone 0.6%. */
++static u64
++nouveau_dp_dsc_usable(const struct nouveau_dp_dsc_link *link, u64 rate)
++{
++	return rate - div_u64((link->fec ? 30 : 6) * rate, 1000);
++}
++
++/* FEC parity symbols in x link clocks, at most. */
++static u32
++fec_parity(const struct nouveau_dp_dsc_link *link, u8 nr, u32 x)
++{
++	const u32 block = nr == 1 ? 512 : 256;
++	const u32 parity = nr == 1 ? 12 : 6;
++
++	if (!link->fec)
++		return 0;
++
++	return min(x % block, parity) + x / block * parity + parity + 1;
++}
++
++/* Port of isModePossibleSSTWithFEC(), with DSC on. */
++static int
++nouveau_dp_dsc_watermark(const struct nouveau_dp_dsc_link *link, u32 clock,
++			 u32 hdisplay, u32 htotal, struct nouveau_dp_dsc *dsc)
++{
++	const u32 adjust = link->increased_wm ? 8 : 2;
++	const u32 minimum = link->increased_wm ? 22 : 20;
++	const u32 prec = 100000, tu = 64, nr = link->nr, depth = dsc->bpp_x16;
++	const u64 pclk = (u64)clock * 1000;
++	const u64 peak = (u64)link->bw * 1000;
++	const u64 rate = nouveau_dp_dsc_usable(link, peak);
++	const s32 slack = !link->fec ? 3 - (s32)(8 / nr) : nr == 1 ? 15 : 10;
++	const u32 hblank = htotal - hdisplay;
++	u32 slice_width, chunk, bits, syms, fec, min_hblank, total;
++	s32 hsym, vsym, squeezed;
++	u64 ratio, wm;
++
++	if (pclk * depth >= 8 * rate * nr * 16)
++		return -ENOSPC;
++
++	/* A TU with no active symbols may hang the hardware. */
++	if (pclk * depth < div_u64(8 * rate * nr * 16, 64))
++		return -ERANGE;
++
++	ratio = div64_u64(div_u64(pclk * depth * prec, 16), 8 * rate * nr);
++	if (ratio > prec)
++		return -ENOSPC;
++
++	wm = div_u64(ratio * tu * (prec - ratio), prec);
++	wm = adjust + div_u64(3 * (depth * prec / (8 * nr * 16)) + wm, prec) +
++	     8 / nr + 3;
++	wm += (s32)ratio * slack / (s32)prec;
++	if (wm > hdisplay * depth / (8 * nr * 16))
++		return -ERANGE;
++	dsc->watermark = max_t(u32, wm, minimum);
++
++	/* NVIDIA assumes four slices here, whatever the PPS says. */
++	slice_width = DIV_ROUND_UP(hdisplay, 4);
++	chunk = DIV_ROUND_UP(depth * slice_width, 8 * 16);
++	bits = 3 * 8 * 4 + 2 * 8 * nr;
++	if ((u64)(chunk + 1) * 4 * pclk < rate * nr * hdisplay) {
++		bits += 8 * nr;
++		bits += chunk * 8 - slice_width * depth / 16;
++		bits += 4 * 8 * (roundup(chunk, nr) - chunk);
++	} else {
++		bits += 4 * 8 * nr;
++		bits += 4 * (roundup(chunk, nr) * 8 - slice_width * depth / 16);
++	}
++
++	syms = DIV_ROUND_UP(bits, 8 * nr) + (link->ef ? 3 : 0);
++	fec = fec_parity(link, nr, syms);
++	syms += fec;
++
++	min_hblank = div64_u64(syms * pclk + peak - 1, peak) + 3;
++	if (min_hblank > hblank || hdisplay <= 60)
++		return -ERANGE;
++
++	total = div64_u64(hblank * peak + pclk - 1, pclk);
++	hsym = div64_u64((hblank - min_hblank) * peak, pclk);
++	hsym -= fec_parity(link, nr, total);
++	hsym += fec;
++	hsym -= 1 + 3 + 3;
++	dsc->hblanksym = max(hsym, 0);
++
++	vsym = div64_u64((hdisplay - 3) * peak, pclk);
++	squeezed = max_t(s32, tu * 3 / 2 - hsym, 0);
++	vsym -= squeezed + 36 / nr + 3;
++	if (vsym <= 0)
++		return -ERANGE;
++	vsym -= fec_parity(link, nr, vsym);
++	vsym -= 3;
++
++	/* The PPS has to fit in the first line of vblank. */
++	if (vsym < (nr == 1 ? 183 : nr == 2 ? 89 : 47))
++		return -ERANGE;
++	dsc->vblanksym = vsym;
++	return 0;
++}
++
++/* Most pixels per second one of the sink's slices can decode, in MHz. */
++static u32
++nouveau_dp_dsc_throughput(const struct nouveau_dp_dsc_link *link)
++{
++	u8 mode = SINK(DP_DSC_PEAK_THROUGHPUT) & DP_DSC_THROUGHPUT_MODE_0_MASK;
++
++	switch (mode) {
++	case 0:  return 0;
++	case 1:  return 340;
++	case 15: return 170;
++	default: return 400 + (mode - 2) * 50;
++	}
++}
++
++static int
++nouveau_dp_dsc_slices(const struct nouveau_dp_dsc_link *link, u32 clock,
++		      u32 hdisplay)
++{
++	static const struct { u8 nr, cap; } slices[] = {
++		{ 1, DP_DSC_1_PER_DP_DSC_SINK },
++		{ 2, DP_DSC_2_PER_DP_DSC_SINK },
++		{ 4, DP_DSC_4_PER_DP_DSC_SINK },
++	};
++	const u32 mhz = nouveau_dp_dsc_throughput(link);
++	u32 width = SINK(DP_DSC_MAX_SLICE_WIDTH) * DP_DSC_SLICE_WIDTH_MULTIPLIER;
++
++	width = min(width ?: DP_DSC_MIN_SLICE_WIDTH_VALUE, link->gpu_line_width);
++
++	for (int i = 0; i < ARRAY_SIZE(slices); i++) {
++		const u8 nr = slices[i].nr;
++
++		if (nr <= link->gpu_slices &&
++		    (SINK(DP_DSC_SLICE_CAP_1) & slices[i].cap) &&
++		    DIV_ROUND_UP(hdisplay, nr) <= width &&
++		    clock <= mhz * 1000 * nr)
++			return nr;
++	}
++
++	return -ERANGE;
++}
++
++/* The helper stores this in 16 bits without checking that it fits. */
++static bool
++nouveau_dp_dsc_scale_fits(const struct drm_dsc_config *cfg)
++{
++	const u32 scale = cfg->rc_model_size * 8 /
++			  (cfg->rc_model_size - cfg->final_offset);
++
++	if (scale <= 9)
++		return true;
++
++	return ((u32)cfg->final_offset << 11) /
++	       ((cfg->nfl_bpg_offset + cfg->slice_bpg_offset) * (scale - 9)) <= U16_MAX;
++}
++
++static int
++nouveau_dp_dsc_pps(const struct nouveau_dp_dsc_link *link, u32 hdisplay,
++		   u32 vdisplay, struct nouveau_dp_dsc *dsc)
++{
++	const u8 rev = SINK(DP_DSC_REV);
++	const u8 depth = SINK(DP_DSC_LINE_BUF_BIT_DEPTH) & DP_DSC_LINE_BUF_BIT_DEPTH_MASK;
++	struct drm_dsc_picture_parameter_set pps;
++	struct drm_dsc_config cfg = {};
++	int ret;
++
++	BUILD_BUG_ON(sizeof(pps) != sizeof(dsc->pps));
++
++	if (depth > DP_DSC_LINE_BUF_BIT_DEPTH_8)
++		return -EINVAL;
++
++	cfg.dsc_version_major = (rev & DP_DSC_MAJOR_MASK) >> DP_DSC_MAJOR_SHIFT;
++	cfg.dsc_version_minor = min((rev & DP_DSC_MINOR_MASK) >> DP_DSC_MINOR_SHIFT, 2);
++	if (cfg.dsc_version_major != 1 || !cfg.dsc_version_minor)
++		return -EINVAL;
++
++	cfg.line_buf_depth = min_t(u8, link->gpu_line_depth,
++				   depth == DP_DSC_LINE_BUF_BIT_DEPTH_8 ? 8 : depth + 9);
++	/* The PPS has 16 as 0, which the helper doesn't know. */
++	cfg.line_buf_depth = min_t(u8, cfg.line_buf_depth, cfg.dsc_version_minor == 1 ? 13 : 15);
++	if (cfg.line_buf_depth < 8)
++		return -EINVAL;
++
++	cfg.bits_per_component = dsc->bpc;
++	cfg.bits_per_pixel = dsc->bpp_x16;
++	cfg.convert_rgb = true;
++	cfg.block_pred_enable = SINK(DP_DSC_BLK_PREDICTION_SUPPORT) &
++				DP_DSC_BLK_PREDICTION_IS_SUPPORTED;
++	cfg.pic_width = hdisplay;
++	cfg.pic_height = vdisplay;
++	cfg.slice_count = dsc->slices;
++	cfg.slice_width = DIV_ROUND_UP(hdisplay, dsc->slices);
++
++	drm_dsc_set_const_params(&cfg);
++	drm_dsc_set_rc_buf_thresh(&cfg);
++	ret = drm_dsc_setup_rc_params(&cfg, cfg.dsc_version_minor == 1 ?
++				      DRM_DSC_1_1_PRE_SCR : DRM_DSC_1_2_444);
++	if (ret)
++		return ret;
++
++	/* As few slices down the screen as the rate control allows. */
++	for (int i = 1; i <= 16; i++) {
++		if (vdisplay % i)
++			continue;
++
++		cfg.slice_height = vdisplay / i;
++		cfg.initial_scale_value = drm_dsc_initial_scale_value(&cfg);
++
++		ret = drm_dsc_compute_rc_parameters(&cfg);
++		if (!ret && !nouveau_dp_dsc_scale_fits(&cfg))
++			ret = -ERANGE;
++		if (!ret)
++			break;
++	}
++	if (ret)
++		return ret;
++
++	/* The raster generator takes no more than this per line. */
++	if (DIV_ROUND_UP(cfg.slice_chunk_size, 4) * dsc->slices > hdisplay)
++		return -ERANGE;
++
++	dsc->slice_height = cfg.slice_height;
++	drm_dsc_pps_payload_pack(&pps, &cfg);
++	for (int i = 0; i < ARRAY_SIZE(dsc->pps); i++)
++		dsc->pps[i] = le32_to_cpup((__le32 *)&pps + i);
++	return 0;
++}
++
++/*
++ * With a short hblank there may be no room to pad each chunk. The slice count
++ * here is NVIDIA's estimate at 340 MHz a slice, not the one in the PPS.
++ */
++static bool
++nouveau_dp_dsc_padding_fits(const struct nouveau_dp_dsc_link *link, u32 clock,
++			    u32 hdisplay, u32 hblank, u16 bpp_x16)
++{
++	const u32 overhead = link->nr == 1 ? 42 : link->nr == 2 ? 24 : 21;
++	u32 slices = DIV_ROUND_UP(clock, 340000);
++
++	if (slices == 3)
++		slices = 4;
++	else if (slices > 4)
++		slices = 8;
++
++	if (hblank >= 100 ||
++	    div_u64((u64)hblank * link->bw, clock) >= overhead + slices * 2 + 3)
++		return true;
++
++	return !(bpp_x16 * DIV_ROUND_UP(hdisplay, slices) %
++		 (8 * slices * link->nr * 16));
++}
++
++/*
++ * Find DSC settings for a mode, at the best quality the link has room for.
++ * Returns 0 with *dsc filled in, or an error if the mode can't be done.
++ */
++int
++nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *link, u32 clock,
++		    u32 hdisplay, u32 htotal, u32 vdisplay, u8 bpc,
++		    struct nouveau_dp_dsc *dsc)
++{
++	/* The rates DRM has rate control tables for. */
++	static const u8 bpps[] = { 15, 12, 10, 8 };
++	const u8 depths = SINK(DP_DSC_DEC_COLOR_DEPTH_CAP);
++	u32 sink_bpp, bpp_max;
++	u64 bps;
++	int ret;
++
++	memset(dsc, 0, sizeof(*dsc));
++
++	if (!clock || !hdisplay || !vdisplay || htotal <= hdisplay ||
++	    !link->nr || !link->bw || clock > link->head_clock_max)
++		return -EINVAL;
++
++	/* The largest picture a head can compress. NVIDIA's DSC_GeneratePPS() has the
++	 * same limits. The helpers for the PPS don't check them, and overflow if it's
++	 * much higher.
++	 */
++	if (hdisplay > 5120 || vdisplay < 8 || vdisplay > 8192)
++		return -ERANGE;
++
++	if (!(SINK(DP_DSC_SUPPORT) & DP_DSC_DECOMPRESSION_IS_SUPPORTED) ||
++	    !(SINK(DP_DSC_DEC_COLOR_FORMAT_CAP) & DP_DSC_RGB))
++		return -EOPNOTSUPP;
++
++	if (bpc >= 10 && (depths & DP_DSC_10_BPC))
++		dsc->bpc = 10;
++	else if (depths & DP_DSC_8_BPC)
++		dsc->bpc = 8;
++	else
++		return -EOPNOTSUPP;
++
++	ret = nouveau_dp_dsc_slices(link, clock, hdisplay);
++	if (ret < 0)
++		return ret;
++	dsc->slices = ret;
++
++	/* Stay 1/8 bpp below what the link can take, as going too close to it hangs the
++	 * hardware.
++	 */
++	bps = nouveau_dp_dsc_usable(link, (u64)link->bw * 1000 * 8 * link->nr);
++	if (link->nr == 1)
++		bps = div_u64(96 * bps, 100);
++	bpp_max = div_u64(div_u64(bps * 16, clock), 1000);
++	if (bpp_max < 2)
++		return -ENOSPC;
++	bpp_max -= 2;
++
++	sink_bpp = SINK(DP_DSC_MAX_BITS_PER_PIXEL_LOW) |
++		   (SINK(DP_DSC_MAX_BITS_PER_PIXEL_HI) &
++		    DP_DSC_MAX_BITS_PER_PIXEL_HI_MASK) << 8;
++	if (sink_bpp)
++		bpp_max = min(bpp_max, sink_bpp);
++
++	ret = -ENOSPC;
++	for (int i = 0; i < ARRAY_SIZE(bpps); i++) {
++		dsc->bpp_x16 = bpps[i] << 4;
++		if (dsc->bpp_x16 > bpp_max ||
++		    !nouveau_dp_dsc_padding_fits(link, clock, hdisplay,
++						 htotal - hdisplay, dsc->bpp_x16))
++			continue;
++
++		ret = nouveau_dp_dsc_watermark(link, clock, hdisplay, htotal, dsc);
++		if (!ret)
++			ret = nouveau_dp_dsc_pps(link, hdisplay, vdisplay, dsc);
++		if (!ret) {
++			dsc->enable = true;
++			return 0;
++		}
++	}
++
++	return ret;
++}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+new file mode 100644
+index 000000000000..646a4e5cf9ea
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_dp_dsc.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef __NOUVEAU_DP_DSC_H__
++#define __NOUVEAU_DP_DSC_H__
++#include <linux/types.h>
++
++/* What the DSC calculation depends on, apart from the mode. */
++struct nouveau_dp_dsc_link {
++	/* GPU */
++	u8  gpu_slices;		/* most slices one head can encode */
++	u8  gpu_line_depth;	/* line buffer depth, bits */
++	u32 gpu_line_width;	/* line buffer width, pixels */
++	u32 head_clock_max;	/* kHz */
++	bool increased_wm;
++
++	/* sink, DPCD 0x60 to 0x6f */
++	const u8 *dpcd;
++
++	/* link */
++	u8  nr;
++	u32 bw;			/* symbol clock per lane, kHz */
++	bool ef;
++	bool fec;		/* always there with DSC, except on eDP */
++};
++
++struct nouveau_dp_dsc {
++	bool enable;
++	u8  bpc;
++	u8  slices;
++	u16 slice_height;
++	u16 bpp_x16;
++	u32 watermark;
++	u32 hblanksym;
++	u32 vblanksym;
++	u32 pps[32];
++
++	/* the link it's made for */
++	u8  link_nr;
++	u32 link_bw;
++	bool fec;
++};
++
++int nouveau_dp_dsc_calc(const struct nouveau_dp_dsc_link *, u32 clock,
++			u32 hdisplay, u32 htotal, u32 vdisplay, u8 bpc,
++			struct nouveau_dp_dsc *);
++#endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 4422c6185d49..193284bc53f5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -38,6 +38,7 @@
+ 
+ struct nv50_head_atom;
+ struct nouveau_connector;
++struct nouveau_dp_dsc;
+ 
+ #define NV_DPMS_CLEARED 0x80
+ 
+@@ -94,8 +95,17 @@ struct nouveau_encoder {
+ 				bool mst;
+ 				u8   nr;
+ 				u32  bw;
++				bool dsc;
++				bool fec;
+ 			} lt;
+ 
++			struct {
++				/* sink can do DSC, and FEC if it isn't eDP */
++				bool sink;
++				bool fec;
++				u8   dpcd[DP_DSC_RECEIVER_CAP_SIZE];
++			} dsc;
++
+ 			/* Protects DP state that needs to be accessed outside
+ 			 * connector reprobing contexts
+ 			 */
+@@ -110,6 +120,7 @@ struct nouveau_encoder {
+ 
+ 	struct {
+ 		bool dp_interlace : 1;
++		u32 dsc_clock_max; /* kHz on one head, 0 if no DSC */
+ 	} caps;
+ 
+ 	void (*enc_save)(struct drm_encoder *encoder);
+@@ -156,7 +167,17 @@ enum nouveau_dp_status {
+ };
+ 
+ int nouveau_dp_detect(struct nouveau_connector *, struct nouveau_encoder *);
+-bool nouveau_dp_train(struct nouveau_encoder *, bool mst, u32 khz, u8 bpc);
++bool nouveau_dp_train(struct nouveau_encoder *, bool mst, u32 khz, u8 bpc,
++		      const struct nouveau_dp_dsc *dsc);
++
++enum nouveau_dsc_mode {
++	NOUVEAU_DSC_OFF = 0,
++	NOUVEAU_DSC_AUTO = 1,	/* when the link is too slow without it */
++	NOUVEAU_DSC_FORCE = 2,	/* whenever possible, for testing */
++};
++extern int nouveau_dsc;
++bool nouveau_dp_dsc_prepare(struct nouveau_encoder *, const struct drm_display_mode *,
++			    u8 bpc, struct nouveau_dp_dsc *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
+ bool nouveau_dp_link_check(struct nouveau_connector *);
+ void nouveau_dp_irq(struct work_struct *);
+diff --git a/drivers/gpu/drm/nouveau/nvif/outp.c b/drivers/gpu/drm/nouveau/nvif/outp.c
+index 8cf4775a0a1e..beff39a37610 100644
+--- a/drivers/gpu/drm/nouveau/nvif/outp.c
++++ b/drivers/gpu/drm/nouveau/nvif/outp.c
+@@ -111,7 +111,8 @@ nvif_outp_dp_drive(struct nvif_outp *outp, u8 link_nr, u8 pe[4], u8 vs[4])
+ 
+ int
+ nvif_outp_dp_train(struct nvif_outp *outp, u8 dpcd[DP_RECEIVER_CAP_SIZE], u8 lttprs,
+-		   u8 link_nr, u32 link_bw, bool mst, bool post_lt_adj, bool retrain)
++		   u8 link_nr, u32 link_bw, bool mst, bool post_lt_adj, bool fec,
++		   bool retrain)
+ {
+ 	struct nvif_outp_dp_train_v0 args;
+ 	int ret;
+@@ -123,13 +124,28 @@ nvif_outp_dp_train(struct nvif_outp *outp, u8 dpcd[DP_RECEIVER_CAP_SIZE], u8 ltt
+ 	args.post_lt_adj = post_lt_adj;
+ 	args.link_nr = link_nr;
+ 	args.link_bw = link_bw;
++	args.fec = fec;
+ 	memcpy(args.dpcd, dpcd, sizeof(args.dpcd));
+ 
+ 	ret = nvif_object_mthd(&outp->object, NVIF_OUTP_V0_DP_TRAIN, &args, sizeof(args));
+ 	NVIF_ERRON(ret, &outp->object,
+-		   "[DP_TRAIN retrain:%d mst:%d lttprs:%d post_lt_adj:%d nr:%d bw:%d]",
++		   "[DP_TRAIN retrain:%d mst:%d lttprs:%d post_lt_adj:%d nr:%d bw:%d fec:%d]",
+ 		   args.retrain, args.mst, args.lttprs, args.post_lt_adj, args.link_nr,
+-		   args.link_bw);
++		   args.link_bw, args.fec);
++	return ret;
++}
++
++int
++nvif_outp_dp_fec(struct nvif_outp *outp, bool enable)
++{
++	struct nvif_outp_dp_fec_v0 args = {};
++	int ret;
++
++	args.version = 0;
++	args.enable = enable;
++
++	ret = nvif_object_mthd(&outp->object, NVIF_OUTP_V0_DP_FEC, &args, sizeof(args));
++	NVIF_ERRON(ret, &outp->object, "[DP_FEC enable:%d]", args.enable);
+ 	return ret;
+ }
+ 
+@@ -540,6 +556,9 @@ nvif_outp_ctor(struct nvif_disp *disp, const char *name, int id, struct nvif_out
+ 		outp->info.dp.increased_wm = args.dp.increased_wm;
+ 		outp->info.dp.link_nr = args.dp.link_nr;
+ 		outp->info.dp.link_bw = args.dp.link_bw;
++		outp->info.dp.dsc_slices = args.dp.dsc_slices;
++		outp->info.dp.dsc_line_depth = args.dp.dsc_line_depth;
++		outp->info.dp.dsc_line_kb = args.dp.dsc_line_kb;
+ 		break;
+ 	default:
+ 		WARN_ON(1);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+index ebd2f499b4b1..035cab22fdc5 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+@@ -37,6 +37,11 @@ struct nvkm_outp {
+ 			u8 version;
+ 			bool mst;
+ 			bool increased_wm;
++			struct {
++				u8 slices;
++				u8 line_depth;
++				u16 line_kb;
++			} dsc;
+ 
+ 			struct nvkm_i2c_aux *aux;
+ 
+@@ -59,6 +64,7 @@ struct nvkm_outp {
+ 				u8 bw;
+ 				bool mst;
+ 				bool post_adj;
++				bool fec;
+ 			} lt;
+ 		} dp;
+ 	};
+@@ -110,6 +116,7 @@ struct nvkm_outp_func {
+ 		int (*aux_xfer)(struct nvkm_outp *, u8 type, u32 addr, u8 *data, u8 *size);
+ 		int (*rates)(struct nvkm_outp *);
+ 		int (*train)(struct nvkm_outp *, bool retrain);
++		int (*fec)(struct nvkm_outp *, bool enable);
+ 		int (*drive)(struct nvkm_outp *, u8 lanes, u8 pe[4], u8 vs[4]);
+ 		int (*mst_id_get)(struct nvkm_outp *, u32 *id);
+ 		int (*mst_id_put)(struct nvkm_outp *, u32 id);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+index 9887b3898505..ebd23c56fe19 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -121,11 +121,25 @@ nvkm_uoutp_mthd_dp_train(struct nvkm_outp *outp, void *argv, u32 argc)
+ 		outp->dp.lt.bw = args->v0.link_bw / 27000;
+ 		outp->dp.lt.mst = args->v0.mst;
+ 		outp->dp.lt.post_adj = args->v0.post_lt_adj;
++		outp->dp.lt.fec = args->v0.fec;
+ 	}
+ 
+ 	return outp->func->dp.train(outp, args->v0.retrain);
+ }
+ 
++static int
++nvkm_uoutp_mthd_dp_fec(struct nvkm_outp *outp, void *argv, u32 argc)
++{
++	union nvif_outp_dp_fec_args *args = argv;
++
++	if (argc != sizeof(args->v0) || args->v0.version != 0)
++		return -ENOSYS;
++	if (!outp->func->dp.fec)
++		return -EINVAL;
++
++	return outp->func->dp.fec(outp, args->v0.enable);
++}
++
+ static int
+ nvkm_uoutp_mthd_dp_rates(struct nvkm_outp *outp, void *argv, u32 argc)
+ {
+@@ -505,6 +519,7 @@ nvkm_uoutp_mthd_acquired(struct nvkm_outp *outp, u32 mthd, void *argv, u32 argc)
+ 	case NVIF_OUTP_V0_INFOFRAME    : return nvkm_uoutp_mthd_infoframe    (outp, argv, argc);
+ 	case NVIF_OUTP_V0_HDA_ELD      : return nvkm_uoutp_mthd_hda_eld      (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_TRAIN     : return nvkm_uoutp_mthd_dp_train     (outp, argv, argc);
++	case NVIF_OUTP_V0_DP_FEC       : return nvkm_uoutp_mthd_dp_fec       (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_DRIVE     : return nvkm_uoutp_mthd_dp_drive     (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_SST       : return nvkm_uoutp_mthd_dp_sst       (outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_ID_GET: return nvkm_uoutp_mthd_dp_mst_id_get(outp, argv, argc);
+@@ -639,6 +654,9 @@ nvkm_uoutp_new(const struct nvkm_oclass *oclass, void *argv, u32 argc, struct nv
+ 			args->v0.dp.increased_wm = outp->dp.increased_wm;
+ 			args->v0.dp.link_nr = outp->info.dpconf.link_nr;
+ 			args->v0.dp.link_bw = outp->info.dpconf.link_bw * 27000;
++			args->v0.dp.dsc_slices = outp->dp.dsc.slices;
++			args->v0.dp.dsc_line_depth = outp->dp.dsc.line_depth;
++			args->v0.dp.dsc_line_kb = outp->dp.dsc.line_kb;
+ 			break;
+ 		default:
+ 			WARN_ON(1);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 05a16425d2e6..75b4fefa925a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -972,6 +972,10 @@ r535_dp_train_target(struct nvkm_outp *outp, u8 target, bool mst, u8 link_nr, u8
+ 	if (mst)
+ 		cmd |= NVDEF(NV0073_CTRL, DP_CMD, SET_FORMAT_MODE, MULTI_STREAM);
+ 
++	/* RM sets FEC_READY in the sink. FEC itself starts in r535_dp_fec(). */
++	if (outp->dp.lt.fec && link_nr)
++		cmd |= NVDEF(NV0073_CTRL, DP_CMD, ENABLE_FEC, TRUE);
++
+ 	if (outp->dp.dpcd[DPCD_RC02] & DPCD_RC02_ENHANCED_FRAME_CAP)
+ 		cmd |= NVDEF(NV0073_CTRL, DP_CMD, SET_ENHANCED_FRAMING, TRUE);
+ 
+@@ -1030,6 +1034,17 @@ r535_dp_train(struct nvkm_outp *outp, bool retrain)
+ 	return 0;
+ }
+ 
++static int
++r535_dp_fec(struct nvkm_outp *outp, bool enable)
++{
++	const struct nvkm_rm_api *rmapi = outp->disp->rm.objcom.client->gsp->rm->api;
++
++	if (!rmapi->disp->dp.fec)
++		return -ENODEV;
++
++	return rmapi->disp->dp.fec(outp, enable);
++}
++
+ static int
+ r535_dp_set_indexed_link_rates(struct nvkm_outp *outp)
+ {
+@@ -1138,6 +1153,7 @@ r535_dp_release(struct nvkm_outp *outp)
+ 	}
+ 
+ 	outp->dp.lt.nr = 0;
++	outp->dp.lt.fec = false;
+ 
+ 	r535_dp_train_target(outp, 0, outp->dp.lt.mst, outp->dp.lt.nr, outp->dp.lt.bw);
+ 	r535_outp_release(outp);
+@@ -1167,6 +1183,7 @@ r535_dp = {
+ 	.dp.mst_id_put = r535_dp_mst_id_put,
+ 	.dp.rates = r535_dp_rates,
+ 	.dp.train = r535_dp_train,
++	.dp.fec = r535_dp_fec,
+ 	.dp.drive = r535_dp_drive,
+ };
+ 
+@@ -1359,6 +1376,15 @@ r535_outp_new(struct nvkm_disp *disp, u32 id)
+ 
+ 		outp->dp.mst = mst;
+ 		outp->dp.increased_wm = wm;
++
++		/* No DSC on GB202 and newer yet, see headca7d. Firmware 580 on
++		 * GB206 and GB207 also has other caps than r570 reads here.
++		 */
++		if (rmapi->disp->dp.get_dsc_caps && disp->engine.subdev.device->card_type < GB20x) {
++			ret = rmapi->disp->dp.get_dsc_caps(outp);
++			if (ret)
++				OUTP_ERR(outp, "no DSC caps: %d", ret);
++		}
+ 	}
+ 
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+index 8a23837f356e..495e72fa4b83 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -307,6 +307,54 @@ r570_disp_get_static_info(struct nvkm_disp *disp)
+ 	return 0;
+ }
+ 
++static int
++r570_dp_fec(struct nvkm_outp *outp, bool enable)
++{
++	struct nvkm_disp *disp = outp->disp;
++	NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS *ctrl;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
++				    NV0073_CTRL_CMD_DP_CONFIGURE_FEC, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->subDeviceInstance = 0;
++	ctrl->displayId = BIT(outp->index);
++	ctrl->bEnableFec = enable;
++
++	/* nvkm_gsp_rm_ctrl_wr() doesn't say if RM refuses. */
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	return ret;
++}
++
++static int
++r570_dp_get_dsc_caps(struct nvkm_outp *outp)
++{
++	struct nvkm_disp *disp = outp->disp;
++	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
++				    NV0073_CTRL_CMD_DP_GET_CAPS, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->sorIndex = ~0;
++
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	if (!ret && ctrl->bFECSupported && ctrl->DSC.bDscSupported &&
++	    (ctrl->DSC.encoderColorFormatMask & BIT(0) /* RGB */)) {
++		outp->dp.dsc.slices = ctrl->DSC.maxNumHztSlices;
++		outp->dp.dsc.line_depth = ctrl->DSC.lineBufferBitDepth;
++		outp->dp.dsc.line_kb = ctrl->DSC.lineBufferSizeKB;
++	}
++
++	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	return ret;
++}
++
+ const struct nvkm_rm_api_disp
+ r570_disp = {
+ 	.get_static_info = r570_disp_get_static_info,
+@@ -316,6 +364,8 @@ r570_disp = {
+ 	.bl_ctrl = r570_bl_ctrl,
+ 	.dp = {
+ 		.get_caps = r570_dp_get_caps,
++		.get_dsc_caps = r570_dp_get_dsc_caps,
++		.fec = r570_dp_fec,
+ 		.set_indexed_link_rates = r570_dp_set_indexed_link_rates,
+ 		.sst = r570_dp_sst,
+ 		.vcpi = r570_dp_vcpi,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+index 742b25a2a12d..0b5eaaf06e51 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+@@ -256,6 +256,14 @@ typedef struct NV0073_CTRL_DP_CTRL_PARAMS {
+     NvU32 eightLaneDpcdBaseAddr;
+ } NV0073_CTRL_DP_CTRL_PARAMS;
+ 
++#define NV0073_CTRL_CMD_DP_CONFIGURE_FEC (0x73137aU) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS_MESSAGE_ID" */
++
++typedef struct NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS {
++    NvU32  subDeviceInstance;
++    NvU32  displayId;
++    NvBool bEnableFec;
++} NV0073_CTRL_CMD_DP_CONFIGURE_FEC_PARAMS;
++
+ #define NV0073_CTRL_CMD_DP_CONFIG_STREAM                   (0x731362U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS_MESSAGE_ID" */
+ 
+ typedef struct NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 56e2a0ac14c7..006c81ded592 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -96,6 +96,9 @@ struct nvkm_rm_api {
+ 		struct {
+ 			int (*get_caps)(struct nvkm_disp *, int *link_bw, bool *mst, bool *wm);
+ 			int (*set_indexed_link_rates)(struct nvkm_outp *);
++			/* optional, no DSC without them */
++			int (*get_dsc_caps)(struct nvkm_outp *);
++			int (*fec)(struct nvkm_outp *, bool enable);
+ 			int (*sst)(struct nvkm_ior *, int head, bool ef,
+ 				   u32 watermark, u32 hblanksym, u32 vblanksym);
+ 			int (*vcpi)(struct nvkm_ior *, int head,

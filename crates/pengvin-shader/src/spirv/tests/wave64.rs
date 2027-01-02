@@ -143,6 +143,89 @@ fn paired_ngg_publishes_proven_counts_before_allocating_mesh_outputs() {
     }
 }
 
+/// A group that takes its number from the card draws what it draws when its first wave sends the number to the second.
+#[test]
+fn a_known_mesh_group_draws_what_a_sent_one_does() {
+    use super::super::ops::*;
+    use Item::{Br, I, L};
+    let barrier = sopp(10, 0);
+    let wait = sopp(12, 0);
+    let dep = sopp(0x23, 0);
+    let first = sop1(4, 126, 129);
+    let all = sop1(4, 126, 193);
+    let write = |v: u32, offset: u32| vec![0xd834_0000 | offset, v << 8 | 1];
+    let read = |v: u32, offset: u32| vec![0xd8d8_0000 | offset, v << 24 | 1];
+    let zero = vop1(1, 1, 128);
+    let code = words_to_bytes(&link(&[
+        I(vec![first, sop2(0xe, 10, 3, 255), 0x0f00_0000]), Br(5, "reader"),
+        I(vec![vop2(0x16, 5, 135, 5), zero]), I(write(5, 8)), I(vec![dep, barrier]), Br(2, "counts"),
+        L("reader"), I(vec![barrier, zero]), I(read(5, 8)),
+        // s11 = 65 vertices, one of them in the second wave, and s12 = 2 primitives.
+        L("counts"), I(vec![
+            vop1(2, 14, 261),
+            sop2(0x27, 10, 3, 255), 0x40018, sop2(0x1e, 13, 10, 134),
+            sop2(0xe, 11, 192, 255), 127, sop2(0, 11, 11, 129),
+            sop2(0xe, 12, 129, 255), 127, sop2(0, 12, 12, 129), all,
+        ]),
+        I(asm("v_mbcnt_lo_u32_b32", Some(Arg::V(0)), &[Arg::Code(193), Arg::S(13)])),
+        I(asm("v_mbcnt_hi_u32_b32", Some(Arg::V(0)), &[Arg::Code(193), Arg::V(0)])),
+        I(vec![vop1(1, 4, 129), vop1(1, 5, 130), vop1(1, 6, 135), vop1(1, 7, 14)]),
+        // v7 is the group's number, 0, and 2.0 in the first 3 lanes. The second wave takes the branch.
+        I(vec![vopc(0x94, 131, 0)]), Br(8, "joined"),
+        I(vec![vop1(1, 7, 244)]),
+        L("joined"), I(vec![all]),
+        Br(2, "exchange"),
+        L("exchange"), I(vec![barrier, sopc(0, 10, 128)]), Br(4, "receive"),
+        I(vec![first, vop1(1, 2, 12), zero, vop1(1, 3, 11)]),
+        I(write(2, 0)), I(write(3, 4)),
+        I(vec![all, dep, barrier, sop2(0x1e, 8, 12, 140), sop2(0x10, 124, 8, 11), sopp(16, 9)]),
+        Br(2, "vertices"),
+        L("receive"), I(vec![barrier, first, zero]), I(read(2, 0)), I(read(3, 4)),
+        I(vec![wait, vop1(2, 12, 258), wait, vop1(2, 11, 259), all]),
+        L("vertices"), I(vec![vopc(0x94, 11, 0)]), Br(8, "primitives"),
+        I(vec![0xf800_08cf, 0x0707_0707]),
+        L("primitives"), I(vec![all, vopc(0x94, 12, 0)]), Br(8, "end"),
+        I(vec![sop2(0, 11, 11, 193), vop2(0x13, 4, 11, 4), vop2(0x13, 5, 11, 5), vop2(0x13, 6, 11, 6)]),
+        I(asm("v_lshl_or_b32", Some(Arg::V(4)), &[Arg::V(5), Arg::Code(138), Arg::V(4)])),
+        I(asm("v_lshl_or_b32", Some(Arg::V(4)), &[Arg::V(6), Arg::Code(148), Arg::V(4)])),
+        I(vec![0xf800_0141, 4]), L("end"),
+    ]));
+    let sent = ShaderOptions {
+        target: Target { proven_mesh_counts: true, sent_mesh_counts: true, cull_by_area: true, ..paired_target() },
+        ngg_es_verts: 128,
+        lds_bytes: 12,
+        ..mesh_opts(128)
+    };
+    let known = ShaderOptions { target: Target { known_mesh_group: true, ..sent.target }, ..sent.clone() };
+    let [sent, known] = [sent, known].map(|opts| {
+        let module = checked(&code, &opts);
+        super::validate_spirv(&module.as_bytes(), "vulkan1.4").unwrap();
+        module
+    });
+    for group in [0, 1, 2, 77, 65535] {
+        simt::GROUP.set(group);
+        let [want, got] = [&sent, &known]
+            .map(|module| simt::run(&simt::prepare(&module.words), Some(128), &[], 0, &mut HashMap::new()));
+        let sorted = |trace: &simt::Trace, builtin| {
+            let mut stores = trace.mesh_stores[&builtin].clone();
+            stores.sort();
+            stores
+        };
+        let position = sorted(&want, BUILTIN_POSITION);
+        assert_eq!(position.len(), 65);
+        for (lane, _, words) in &position {
+            assert_eq!(words, &[if *lane < 3 { 2.0f32.to_bits() } else { group as u32 }; 4], "group {group}, lane {lane}");
+        }
+        for builtin in [BUILTIN_POSITION, BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT] {
+            assert_eq!(sorted(&got, builtin), sorted(&want, builtin), "group {group}, builtin {builtin}");
+        }
+        assert_eq!(got.mesh_outputs, want.mesh_outputs);
+    }
+    simt::GROUP.set(0);
+    let meetings = |words: &[u32]| super::spirv_ops(words).filter(|&(op, _)| op == OP_CONTROL_BARRIER).count();
+    assert_eq!(meetings(&known.words) + 2, meetings(&sent.words), "two meetings of the halves less");
+}
+
 #[test]
 fn paired_mesh_observes_both_halves_at_branches_and_loop_exits() {
     use Item::{Br, I, L};

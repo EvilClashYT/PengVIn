@@ -16,6 +16,7 @@
 #include "water.h"
 #include "glass.h"
 #include "reflection.h"
+#include "clear.h"
 #include "mark.h"
 #include "dull.h"
 #include "wavy.h"
@@ -52,7 +53,7 @@ struct Frame {
     VkImageView glare;
     u64 weight;
     // What bringing half size reflections to full size reads besides: the depth, and the title's own light. For indirect
-    // light the last is that in thin surfaces, if the title has it.
+    // light the last is what rough surfaces under a layer reflect, if the title has it.
     VkImageView sceneDepth, title;
     // How strong the look of real glass is, 0 for none, and from how many meters on what it shows gets all of it.
     float strength, meters;
@@ -134,7 +135,7 @@ struct Context {
     ffxContext context{};
     FfxApiDimensions2D full;
     Pipeline prepare, compose, mark, spread, list, pick, frost, haze, glazing, window, bare, paint;
-    Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{};
+    Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{}, *reflected[2]{};
     // The ray, depth, distance and light of one pixel of each four.
     Resource *picked[4]{};
     // What glass shows at an eighth of the size, and two to spread it with.
@@ -184,9 +185,10 @@ struct Context {
         compose.bindings.resize(diffuse ? 3 : shadows ? 4 : 5, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
         compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
         if (diffuse) {
-            for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
+            for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
                 compose.bindings.push_back({type});
             lit = image(57);
+            for (auto &last : reflected) last = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             for (auto &picture : pictures) picture = device.allocate({3, 0, full.width, full.height, 1, 1, 54, 1, 0, 0, 4});
         }
         if (sparse) {
@@ -200,6 +202,7 @@ struct Context {
                 for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             compose.bindings.push_back({enlarged() ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+            if (signal == Signal::Glass) compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             for (u32 i = 0; i < 6; ++i) prepare.bindings.push_back({i != 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             if (half()) {
@@ -254,7 +257,7 @@ struct Context {
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
             if (diffuse)
-                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
+                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}) prepare.bindings.push_back({type});
         }
         if (diffuse) {
             prepare.init(diffuse_spv, sizeof(diffuse_spv), 32, sizeof(Geometry));
@@ -275,6 +278,7 @@ struct Context {
             else if (parted()) compose.init(stretch_spv, sizeof(stretch_spv), 0, sizeof(Traced));
             else if (signal == Signal::Picked) compose.init(whole_spv, sizeof(whole_spv), 32, sizeof(Traced));
             else if (signal == Signal::Panes) compose.init(unveil_spv, sizeof(unveil_spv), 32, sizeof(Traced));
+            else if (signal == Signal::Glass) compose.init(clear_spv, sizeof(clear_spv), 0, sizeof(Compose));
             else compose.init(reflection_spv, sizeof(reflection_spv), 0, sizeof(Compose));
         }
         Backend backend{{2, nullptr}, &device};
@@ -604,7 +608,7 @@ struct Context {
         guides.images[at] = {nullptr, kept ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
         if (kept) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
         if (lit)
-            for (auto *r : {lit, filtered}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
+            for (auto *r : {lit, filtered, reflected[!now], reflected[now]}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) {
             guides.images[++at] = {nullptr, frame.glare, VK_IMAGE_LAYOUT_GENERAL};
             for (u32 i = 0; i < 4; ++i) guides.images[++at] = {nullptr, commands.first->resources[i]->view, VK_IMAGE_LAYOUT_GENERAL};
@@ -651,6 +655,7 @@ struct Context {
             show(pictures[now]->view);
             show(frame.inputs[3]);
             show(lit->view);
+            show(reflected[now]->view);
         }
         if (device.sparse) {
             const bool kept = signal == Signal::Rays;
@@ -662,6 +667,7 @@ struct Context {
             show(frame.glare);
             if (enlarged()) show(frame.inputs[2]);
             else result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
+            if (signal == Signal::Glass) show(frame.inputs[1]);
             if (half())
                 for (auto view : {signal == Signal::Panes ? frame.inputs[5] : frame.title, frame.inputs[3]}) show(view);
             if (enlarged()) result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};

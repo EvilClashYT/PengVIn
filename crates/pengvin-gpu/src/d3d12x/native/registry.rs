@@ -22,6 +22,12 @@ macro_rules! variants {
             (".module", ["-DPENGVIN_NVK"], None, Plain) => [("", None)],
         }
     };
+    (Mesh(Arc, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            (".arc", [], Some(Wave64::Paired), Plain) => [("", Some(true))],
+        }
+    };
     (Mesh(Grid, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -38,6 +44,12 @@ macro_rules! variants {
         $emit! {
             $($shader)*;
             (".module", ["-DPENGVIN_NVK"], None, Plain) => [("", None)],
+        }
+    };
+    (Pixel(Arc, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            (".arc", [], None, Plain) => [("", Some(true))],
         }
     };
     (Compute(Raw, Integer), $emit:ident, $($shader:tt)*) => {
@@ -65,6 +77,18 @@ macro_rules! variants {
             (".rows", ["-DPENGVIN_NVK", "-DPENGVIN_ROWS"], None, DispatchRows) => [("", None)],
         }
     };
+    (Compute(Arc, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            (".arc", [], None, Plain) => [("", Some(false)), (".ftz", Some(true))],
+        }
+    };
+    (Compute(ArcPaired, Integer), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            (".arc", [], Some(Wave64::Paired), Plain) => [("", None)],
+        }
+    };
     (Compute(Raw, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -75,6 +99,28 @@ macro_rules! variants {
         }
     };
 }
+
+const FOG_MARCH_SAMPLERS: &[[u32; 4]] = &[
+    [0x0092, 0x00c0_0000, 0x1450_0000, 0],
+    [0x0092, 0x00c0_0000, 0x1850_0000, 0],
+    [0x0180, 0x00c0_0000, 0x1450_0000, 0],
+    [0x0000, 0x00c0_0000, 0x1450_0000, 0],
+    [0x0000, 0x00c0_0000, 0x1850_0000, 0],
+    [0x01b6, 0x00c0_0000, 0x1850_0000, 0],
+    [0x0092, 0x00c0_0000, 0x1400_0000, 0],
+    [0x3092, 0x00c0_0000, 0x1850_0000, 0],
+];
+
+// Without clouds there is no layer sampler, and the title's programs reach the ground before the noise.
+const FOG_MARCH_CLEAR_SAMPLERS: &[[u32; 4]] = &[
+    [0x0092, 0x00c0_0000, 0x1450_0000, 0],
+    [0x0092, 0x00c0_0000, 0x1850_0000, 0],
+    [0x0000, 0x00c0_0000, 0x1450_0000, 0],
+    [0x01b6, 0x00c0_0000, 0x1850_0000, 0],
+    [0x0000, 0x00c0_0000, 0x1850_0000, 0],
+    [0x0092, 0x00c0_0000, 0x1400_0000, 0],
+    [0x3092, 0x00c0_0000, 0x1850_0000, 0],
+];
 
 shaders! {
     cascade("cascade.mesh", ["-g0"]) {
@@ -249,39 +295,30 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    fluid_projection("fluid_projection.comp", []) {
+    jump_flood("jump_flood.comp", []) {
         stage: Compute(Raw, F32),
-        matches: fluid_projection::matches,
-        architectures: &[Architecture::Rdna2, Architecture::Rdna3, Architecture::Rdna4],
-        lds_dwords: 216,
-        uses_raw_desc: true,
-    }
-
-    temporal_resolve_fast("temporal_resolve.comp", ["-DTEMPORAL_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
+        matches: compute::JUMP_FLOOD,
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
     }
 
-    temporal_resolve_fast_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103", "-DTEMPORAL_FAST"]) {
+    wind_field("wind_field.comp", []) {
         stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
+        matches: compute::WIND_FIELD,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 216,
         uses_raw_desc: true,
         automatic: true,
     }
 
-    temporal_resolve_fast_gfx11("temporal_resolve.comp", ["-DPENGVIN_GFX11", "-DTEMPORAL_FAST"]) {
+    fluid_projection("fluid_projection.comp", []) {
         stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
+        matches: fluid_projection::matches,
+        architectures: &[Architecture::Rdna2, Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 216,
         uses_raw_desc: true,
-        automatic: true,
     }
 
     temporal_resolve("temporal_resolve.comp", []) {
@@ -343,64 +380,10 @@ shaders! {
         automatic: true,
     }
 
-    screen_probes_fast_gfx103("screen_probes.comp", ["-DSCREEN_PROBES_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
     screen_probes_gfx103("screen_probes.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::SCREEN_PROBES,
         architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    probe_gather_primary_fast_gfx103("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    probe_gather_cache_fast_gfx103("probe_gather.comp", ["-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx103("ray_binning.comp", ["-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11", "-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    ray_binning_fast_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12", "-DRAY_BINNING_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
@@ -415,6 +398,15 @@ shaders! {
         automatic: true,
     }
 
+    ray_binning_mirrors_gfx103("ray_binning.comp", ["-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     ray_binning_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11"]) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
@@ -423,12 +415,30 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    ray_binning_mirrors_gfx11("ray_binning.comp", ["-DRAY_BINNING_GFX11", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     ray_binning_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12"]) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+    }
+
+    ray_binning_mirrors_gfx12("ray_binning.comp", ["-DRAY_BINNING_GFX12", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
     }
 
     rigid_skinning_velocity_gfx103("rigid_skinning_velocity.comp", ["-DPENGVIN_GFX103"]) {
@@ -470,6 +480,24 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        uses_demote: true,
+    }
+
+    terrain_material_nvk("terrain_material.frag", []) {
+        stage: Pixel(Module, Card),
+        matches: terrain_material::matches,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        uses_demote: true,
+    }
+
+    terrain_material_nvk_heap("terrain_material.frag", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Pixel(Module, Card),
+        matches: terrain_material::matches,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
         uses_demote: true,
     }
 
@@ -517,60 +545,6 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
-    }
-
-    final_gather_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx103("final_gather.comp", ["-DPENGVIN_GFX103", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna2],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx11("final_gather.comp", ["-DPENGVIN_GFX11", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::GATHER_FAST,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
-    }
-
-    final_gather_transmission_fast_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_TRANSMISSION", "-DFINAL_GATHER_FAST"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TRANSMISSION_FAST,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        automatic: true,
     }
 
     final_gather_gfx103("final_gather.comp", ["-DPENGVIN_GFX103"]) {
@@ -2120,6 +2094,114 @@ shaders! {
         samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1450_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0], [0x3092, 0x00c0_0000, 0x1850_0000, 0], [0x1b6, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
+    fog_march_nvk("fog_march.comp", ["-DLIST=2", "-DCLOUDS"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_SAMPLERS,
+    }
+
+    fog_march_nvk_heap("fog_march.comp", ["-DLIST=2", "-DCLOUDS", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_SAMPLERS,
+    }
+
+    fog_march_local_nvk("fog_march.comp", ["-DLIST=3", "-DCLOUDS", "-DLOCAL_FOG"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_LOCAL,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_SAMPLERS,
+    }
+
+    fog_march_local_nvk_heap("fog_march.comp", ["-DLIST=3", "-DCLOUDS", "-DLOCAL_FOG", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_LOCAL,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_SAMPLERS,
+    }
+
+    fog_march_clear_nvk("fog_march.comp", ["-DLIST=0"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_nvk_heap("fog_march.comp", ["-DLIST=0", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_local_nvk("fog_march.comp", ["-DLIST=1", "-DLOCAL_FOG"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_LOCAL,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_local_nvk_heap("fog_march.comp", ["-DLIST=1", "-DLOCAL_FOG", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_LOCAL,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_16_nvk("fog_march.comp", ["-DLIST=16"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_16,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_16_nvk_heap("fog_march.comp", ["-DLIST=16", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_16,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_local_17_nvk("fog_march.comp", ["-DLIST=17", "-DLOCAL_FOG"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_LOCAL_17,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
+    fog_march_clear_local_17_nvk_heap("fog_march.comp", ["-DLIST=17", "-DLOCAL_FOG", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: compute::FOG_MARCH_CLEAR_LOCAL_17,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 1016,
+        uses_raw_desc: false,
+        samplers: FOG_MARCH_CLEAR_SAMPLERS,
+    }
+
     ped_skinning_nvk("ped_skinning.comp", []) {
         stage: Compute(Module, Rows),
         matches: compute::SKINNING,
@@ -2134,6 +2216,122 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_base_nvk("ped_standard_skinning.comp", []) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_BASE,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_base_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_BASE,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_dq_nvk("ped_standard_skinning.comp", ["-DPED_STANDARD_DQ"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_DQ,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_dq_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP", "-DPED_STANDARD_DQ"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_DQ,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_delta_nvk("ped_standard_skinning.comp", ["-DPED_STANDARD_DELTA"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_DELTA,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_delta_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP", "-DPED_STANDARD_DELTA"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_DELTA,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_morph_nvk("ped_standard_skinning.comp", ["-DPED_STANDARD_MORPH"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_MORPH,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_morph_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP", "-DPED_STANDARD_MORPH"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_MORPH,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+    }
+
+    ped_standard_skinning_wind_dq_nvk("ped_standard_skinning.comp", ["-DPED_STANDARD_WIND", "-DPED_STANDARD_DQ"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_WIND_DQ,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    ped_standard_skinning_wind_dq_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP", "-DPED_STANDARD_WIND", "-DPED_STANDARD_DQ"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_WIND_DQ,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    ped_standard_skinning_wind_morph_nvk("ped_standard_skinning.comp", ["-DPED_STANDARD_WIND", "-DPED_STANDARD_MORPH"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_WIND_MORPH,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    ped_standard_skinning_wind_morph_nvk_heap("ped_standard_skinning.comp", ["-DPENGVIN_NVK_HEAP", "-DPED_STANDARD_WIND", "-DPED_STANDARD_MORPH"]) {
+        stage: Compute(Module, Rows),
+        matches: compute::PED_STANDARD_WIND_MORPH,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+        ],
     }
 
     rigid_skinning_velocity_nvk("rigid_skinning_velocity.comp", []) {
@@ -2184,22 +2382,6 @@ shaders! {
         uses_raw_desc: false,
     }
 
-    screen_probes_fast_nvk("screen_probes.comp", ["-DSCREEN_PROBES_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
-    screen_probes_fast_nvk_heap("screen_probes.comp", ["-DSCREEN_PROBES_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::SCREEN_PROBES_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
     screen_probes_nvk("screen_probes.comp", []) {
         stage: Compute(Module, Card),
         matches: compute::SCREEN_PROBES,
@@ -2216,24 +2398,6 @@ shaders! {
         uses_raw_desc: false,
     }
 
-    probe_gather_primary_fast_nvk("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_primary_fast_nvk_heap("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_PRIMARY_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
     probe_gather_primary_nvk("probe_gather.comp", ["-DPRIMARY"]) {
         stage: Compute(Module, Card),
         matches: compute::PROBE_GATHER_PRIMARY,
@@ -2246,24 +2410,6 @@ shaders! {
     probe_gather_primary_nvk_heap("probe_gather.comp", ["-DPRIMARY", "-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
         matches: compute::PROBE_GATHER_PRIMARY,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_cache_fast_nvk("probe_gather.comp", ["-DPROBE_GATHER_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
-    }
-
-    probe_gather_cache_fast_nvk_heap("probe_gather.comp", ["-DPROBE_GATHER_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::PROBE_GATHER_CACHE_FAST,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
@@ -2288,24 +2434,6 @@ shaders! {
         samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
     }
 
-    ray_binning_fast_nvk("ray_binning.comp", ["-DRAY_BINNING_FAST"]) {
-        stage: Compute(Module, Card),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::Nvk],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
-    }
-
-    ray_binning_fast_nvk_heap("ray_binning.comp", ["-DRAY_BINNING_FAST", "-DPENGVIN_NVK_HEAP"]) {
-        stage: Compute(Module, Card),
-        matches: compute::RAY_BINNING_FAST,
-        architectures: &[Architecture::NvkHeap],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
-    }
-
     ray_binning_nvk("ray_binning.comp", []) {
         stage: Compute(Module, Card),
         matches: compute::RAY_BINNING,
@@ -2315,12 +2443,32 @@ shaders! {
         samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
+    ray_binning_mirrors_nvk("ray_binning.comp", ["-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Module, Card),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
     ray_binning_nvk_heap("ray_binning.comp", ["-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
         matches: compute::RAY_BINNING,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    ray_binning_mirrors_nvk_heap("ray_binning.comp", ["-DPENGVIN_NVK_HEAP", "-DPLANAR_CAR_MIRRORS"]) {
+        stage: Compute(Module, Card),
+        matches: compute::RAY_BINNING_MIRRORS,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
         samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -2444,6 +2592,22 @@ shaders! {
         samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0], [0x92, 0x00c0_0000, 0x1450_0000, 0]],
     }
 
+    ray_bin_offsets_nvk("ray_bin_offsets.comp", []) {
+        stage: Compute(Module, Card),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 3 * 64 * 8 + 2 * 8 + 1,
+        uses_raw_desc: false,
+    }
+
+    ray_bin_offsets_nvk_heap("ray_bin_offsets.comp", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Compute(Module, Card),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 3 * 64 * 8 + 2 * 8 + 1,
+        uses_raw_desc: false,
+    }
+
     radix_scatter_nvk("radix_scatter.comp", ["-DAHEAD=16"]) {
         stage: Compute(Module, Card),
         matches: radix_scatter::matches,
@@ -2460,9 +2624,36 @@ shaders! {
         uses_raw_desc: false,
     }
 
+    shadow_dilate_3_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12", "-DREACH=3"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_3,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 448,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    shadow_dilate_1_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12", "-DREACH=1"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_1,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 256,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    shadow_dilate_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_5,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 2432,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     shadow_dilate_nvk("shadow_dilate.comp", []) {
         stage: Compute(Module, Card),
-        matches: shadow_dilate::matches,
+        matches: compute::SHADOW_DILATE_5,
         architectures: &[Architecture::Nvk],
         lds_dwords: 2304,
         uses_raw_desc: false,
@@ -2470,7 +2661,7 @@ shaders! {
 
     shadow_dilate_nvk_heap("shadow_dilate.comp", ["-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
-        matches: shadow_dilate::matches,
+        matches: compute::SHADOW_DILATE_5,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 2304,
         uses_raw_desc: false,
@@ -2490,6 +2681,26 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 216,
         uses_raw_desc: false,
+    }
+
+    transform_skin_d_nvk("transform_skin_d.mesh", []) {
+        stage: Mesh(Module, Card),
+        matches: transform_skin_d::matches,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    transform_skin_d_nvk_heap("transform_skin_d.mesh", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: transform_skin_d::matches,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     transmission_blur_across_nvk("transmission_blur.comp", []) {
@@ -2522,6 +2733,46 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 387,
         uses_raw_desc: false,
+    }
+
+    linear_depth_skin_nvk("linear_depth_skin.mesh", []) {
+        stage: Mesh(Module, Card),
+        matches: linear_depth_skin::matches,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    linear_depth_skin_nvk_heap("linear_depth_skin.mesh", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: linear_depth_skin::matches,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    linear_depth_skin_alpha_clip_nvk("linear_depth_skin.mesh", ["-DPENGVIN_ALPHA_CLIP"]) {
+        stage: Mesh(Module, Card),
+        matches: linear_depth_skin::alpha_clip,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    linear_depth_skin_alpha_clip_nvk_heap("linear_depth_skin.mesh", ["-DPENGVIN_ALPHA_CLIP", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: linear_depth_skin::alpha_clip,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 1536,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     vehicle_nvk("vehicle.mesh", []) {
@@ -2576,6 +2827,1109 @@ shaders! {
         workgroup_size: [32, 1, 1],
         lds_dwords: 384,
         uses_raw_desc: false,
+    }
+
+    exposure_grid_arc("exposure_grid.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::EXPOSURE_GRID,
+        architectures: &[Architecture::Arc],
+        workgroup_size: [128, 1, 1],
+        lds_dwords: 2432,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    cache_copy_rays_arc("cache_copy.comp", ["-DRAYS"]) {
+        stage: Compute(Arc, F32),
+        matches: cache_copy::rays,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cache_copy_primary_rays_arc("cache_copy.comp", ["-DPRIMARY_RAYS"]) {
+        stage: Compute(Arc, F32),
+        matches: cache_copy::primary_rays,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cache_copy_light_arc("cache_copy.comp", ["-DLIGHT"]) {
+        stage: Compute(Arc, F32),
+        matches: cache_copy::light,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cache_copy_primary_light_arc("cache_copy.comp", ["-DPRIMARY_LIGHT"]) {
+        stage: Compute(Arc, F32),
+        matches: cache_copy::primary_light,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    depth_processing_arc("depth_processing.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: depth_processing::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 25,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    disocclusion_arc("disocclusion.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: disocclusion::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 200,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    matmul_arc("matmul.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: matmul::aligned,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 1024,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    matmul_transposed_arc("matmul.comp", ["-DTRANSPOSED"]) {
+        stage: Compute(Arc, F32),
+        matches: matmul::transposed,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 1024,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    material_tiles_arc("material_tiles.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: material_tiles::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 16,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    temporal_resolve_arc("temporal_resolve.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::TEMPORAL,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    ray_bin_offsets_arc("ray_bin_offsets.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(ArcPaired, Integer),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 8 * (2 * 2 + 1),
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    ped_skinning_arc("ped_skinning.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::SKINNING,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    rigid_skinning_velocity_arc("rigid_skinning_velocity.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::RIGID,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    s13_arc("s13.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: s13::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cascade_arc("cascade.mesh", ["-DPENGVIN_ARC", "-g0"]) {
+        stage: Mesh(Arc, F32),
+        matches: cascade::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    fluid_projection_arc("fluid_projection.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: fluid_projection::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 216,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    sky_camera_arc("sky_radiance.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::SKY_CAMERA,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    sky_cache_arc("sky_radiance.comp", ["-DCACHE"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::SKY_CACHE,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    raster_tile_counts_arc("raster_tiles.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::RASTER_TILE_COUNTS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 25 * 32,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    raster_tile_lists_arc("raster_tiles.comp", ["-DWRITE"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::RASTER_TILE_LISTS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 25 * 32,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    fog_march_0_arc("fog_march_arc.comp", ["-DEXACT", "-DCLASS=0u"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::FOG_MARCH_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    fog_march_1_arc("fog_march_arc.comp", ["-DEXACT", "-DCLASS=1u"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::FOG_MARCH_1,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    fog_march_2_arc("fog_march_arc.comp", ["-DEXACT", "-DCLASS=2u"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::FOG_MARCH_2,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    fog_march_3_arc("fog_march_arc.comp", ["-DEXACT", "-DCLASS=3u"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::FOG_MARCH_3,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    tiled_sun_shadow_arc("tiled_sun_shadow.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::TILED_SUN_SHADOW,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 4,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1450_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0], [0x3092, 0x00c0_0000, 0x1850_0000, 0], [0x1b6, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    tiled_sun_shadow_checkered_arc("tiled_sun_shadow.comp", ["-DPENGVIN_ARC", "-DCHECKERED"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::TILED_SUN_SHADOW_CHECKERED,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 4,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1450_0000, 0], [0x92, 0x00c0_0000, 0x1400_0000, 0], [0x3092, 0x00c0_0000, 0x1850_0000, 0], [0x1b6, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    final_gather_arc("final_gather.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::GATHER,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    final_gather_transmission_arc("final_gather.comp", ["-DPENGVIN_ARC", "-DFINAL_GATHER_TRANSMISSION"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::TRANSMISSION,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    strands_centered_0_arc("hair_strands.comp", ["-DSTRAND_CENTER"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_centered_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_centered_nodes_0_arc("hair_strands.comp", ["-DSTRAND_CENTER", "-DSTRAND_NODES"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_centered_nodes_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_clustered_0_arc("hair_strands.comp", ["-DSTRAND_CLUSTER"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_clustered_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_clustered_nodes_0_arc("hair_strands.comp", ["-DSTRAND_CLUSTER", "-DSTRAND_NODES"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_clustered_nodes_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_guided_0_arc("hair_strands.comp", ["-DSTRAND_GUIDE"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_guided_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_guided_2_arc("hair_strands.comp", ["-DSTRAND_GUIDE", "-DSTRAND_PAINTED"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_guided_2,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_guided_nodes_0_arc("hair_strands.comp", ["-DSTRAND_GUIDE", "-DSTRAND_NODES"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_guided_nodes_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_scattered_0_arc("hair_strands.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_scattered_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_scattered_2_arc("hair_strands.comp", ["-DSTRAND_PAINTED"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_scattered_2,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    strands_scattered_nodes_0_arc("hair_strands.comp", ["-DSTRAND_NODES"]) {
+        stage: Compute(Arc, F32),
+        matches: people::strands_scattered_nodes_0,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    precision_volume_arc("precision_volume.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: precision_volume::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0180, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    probe_filter_arc("probe_filter.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::PROBE_FILTER,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 257,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1450_0000, 0]],
+    }
+
+    probe_inject_arc("probe_inject.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::PROBE_INJECT,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 1029,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0], [0x92, 0x00c0_0000, 0x1450_0000, 0], [0x3092, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    temporal_mirror_arc("temporal_mirror.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: temporal_mirror::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 257,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    density_shadow_arc("density_shadow.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::DENSITY_SHADOW,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 256,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x180, 0x00c0_0000, 0x1450_0000, 0], [0, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    bloom_karis_arc("bloom.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::BLOOM_KARIS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 2048,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    bloom_optical_arc("bloom.comp", ["-DLENS"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::BLOOM_OPTICAL,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 2048,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1850_0000, 0]],
+    }
+
+    cull_clusters_arc("meshlet_cull.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::CULL_CLUSTERS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cull_clusters_previous_arc("meshlet_cull.comp", []) {
+        stage: Compute(Arc, F32),
+        matches: compute::CULL_CLUSTERS_PREVIOUS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cull_clusters_shadows_arc("meshlet_cull.comp", ["-DPARABOLOID"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::CULL_CLUSTERS_SHADOWS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    cull_batched_clusters_arc("meshlet_cull.comp", ["-DBATCH"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::CULL_BATCHED_CLUSTERS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    output_composite_arc("output_composite.frag", []) {
+        stage: Pixel(Arc, F32),
+        matches: output_composite::matches,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+        ],
+    }
+
+    tiled_plain_arc("tiled_lighting.frag", ["-DPENGVIN_ARC"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::PLAIN,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_plain_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_PLAIN,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_leaf_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DTRANSLUCENT"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::LEAF,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_leaf_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DTRANSLUCENT", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_LEAF,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_cloth_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DSHEEN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::CLOTH,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_cloth_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DSHEEN", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_CLOTH,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_lacquer_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DLACQUER"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::LACQUER,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_lacquer_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DLACQUER", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_LACQUER,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_hair_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DHAIR", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_HAIR,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_ground_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DGLINTS", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_GROUND,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_grass_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DGLINTS", "-DTRANSLUCENT", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_GRASS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_plain_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_PLAIN,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_plain_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_PLAIN,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_leaf_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DTRANSLUCENT", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_LEAF,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_leaf_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DTRANSLUCENT"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_LEAF,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_ground_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DGLINTS", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_GROUND,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_ground_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DGLINTS"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_GROUND,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_grass_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DGLINTS", "-DTRANSLUCENT", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_GRASS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_grass_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DGLINTS", "-DTRANSLUCENT"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_GRASS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_grass_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DGLINTS", "-DTRANSLUCENT"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::GRASS,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_glowing_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DEMISSIVE"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::GLOWING,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_glowing_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DEMISSIVE", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_GLOWING,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_glowing_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DEMISSIVE", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_GLOWING,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_glowing_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DEMISSIVE"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_GLOWING,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_sunlit_wet_cloth_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DSHEEN", "-DSUN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::SUNLIT_WET_CLOTH,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    tiled_wet_cloth_arc("tiled_lighting.frag", ["-DPENGVIN_ARC", "-DWET", "-DSHEEN"]) {
+        stage: Pixel(Arc, F32),
+        matches: tiled_lighting::WET_CLOTH,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    irradiance_cache_shade_verify_arc("irradiance_cache_shade_verify.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::SHADE_VERIFY,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    irradiance_cache_shade_arc("irradiance_cache_shade_verify.comp", ["-DPENGVIN_ARC", "-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::SHADE,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 8,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    primary_shade_arc("primary_shade.comp", ["-DPENGVIN_ARC"]) {
+        stage: Compute(Arc, F32),
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Arc],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+        samplers: &[
+            [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0],
+        ],
+    }
+
+    deferred_textured_terrain_normal_tint_mesh_nvk("deferred_textured_terrain_normal_tint.mesh", []) {
+        stage: Mesh(Module, Card),
+        matches: deferred_textured_terrain_normal_tint_mesh::matches,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    deferred_textured_terrain_normal_tint_mesh_nvk_heap("deferred_textured_terrain_normal_tint.mesh", ["-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: deferred_textured_terrain_normal_tint_mesh::matches,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    deferred_textured_terrain_normal_tint_sway_mesh_nvk("deferred_textured_terrain_normal_tint.mesh", ["-DPENGVIN_SWAY_ONLY"]) {
+        stage: Mesh(Module, Card),
+        matches: deferred_textured_terrain_normal_tint_mesh::matches_sway,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    deferred_textured_terrain_normal_tint_sway_mesh_nvk_heap("deferred_textured_terrain_normal_tint.mesh", ["-DPENGVIN_SWAY_ONLY", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: deferred_textured_terrain_normal_tint_mesh::matches_sway,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    world_transform_wind_nvk("world_transform.mesh", ["-DPENGVIN_PALETTE", "-DPENGVIN_TEXTURED", "-DPENGVIN_WORN", "-DPENGVIN_WIND"]) {
+        stage: Mesh(Module, Card),
+        matches: world_transform_mesh::matches_wind,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
+    }
+
+    world_transform_wind_nvk_heap("world_transform.mesh", ["-DPENGVIN_PALETTE", "-DPENGVIN_TEXTURED", "-DPENGVIN_WORN", "-DPENGVIN_WIND", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Module, Card),
+        matches: world_transform_mesh::matches_wind,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 384,
+        uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
 }

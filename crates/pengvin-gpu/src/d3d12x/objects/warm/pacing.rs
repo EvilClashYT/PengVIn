@@ -180,3 +180,11 @@ pub(in crate::d3d12x) fn keep_binary(save: impl FnOnce() + Send + 'static) {
         save();
     }
 }
+
+pub(in crate::d3d12x) fn flush_saved(timeout: Duration) -> bool {
+    let (tx, rx) = mpsc::sync_channel(1);
+    keep_binary(move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}

@@ -56,6 +56,9 @@ impl CommandList {
             return;
         }
         let mut held = std::mem::take(&mut self.hits);
+        for one in &held {
+            self.binds.bound(false, self.draws_recorded, one.programs());
+        }
         if let Some(vk) = backend::get()
             && !self.shade_together(vk, &held)
         {

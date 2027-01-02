@@ -61,7 +61,7 @@ fn fill(t: &At, index: usize) -> Done<()> {
             get::<usize>(t.addr(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
         let (layout, texels) = match loaded_handle(t, texture, Reader::Fill, function)? {
-            Some(handle) => loaded_view(t, texture, handle, title_layout, function)?,
+            Some(handle) => loaded_view(t, view, texture, handle, title_layout, function)?,
             None => (
                 title_layout,
                 t.call2(
@@ -82,6 +82,7 @@ fn fill(t: &At, index: usize) -> Done<()> {
 /// The title's texture and its layout object (or 0).
 unsafe fn loaded_view(
     t: &At,
+    view: usize,
     texture: usize,
     handle: u64,
     title_layout: usize,
@@ -145,10 +146,23 @@ unsafe fn loaded_view(
                 reader: Reader::Fill,
             });
         }
-        let texels = plain.as_ptr() as u64;
-        locked(&t.state.view_images).push(plain);
-        Ok((layout, texels))
+        Ok((layout, keep_view_image(t, view, plain)))
     }
+}
+
+/// The title says nothing when its readers are done with an image, so none handed out is freed.
+/// A refill of a view with the same bytes gets the image it was given before.
+fn keep_view_image(t: &At, view: usize, plain: Box<[u8]>) -> u64 {
+    let mut kept = locked(&t.state.view_images);
+    if let Some((_, image)) = kept
+        .iter()
+        .find(|(of, image)| *of == view && *image == plain)
+    {
+        return image.as_ptr() as u64;
+    }
+    let texels = plain.as_ptr() as u64;
+    kept.push((view, plain));
+    texels
 }
 
 /// Title ABI: array/cube readback items name one slice, whereas 3D items cover a whole volume (`depth`).

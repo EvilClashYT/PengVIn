@@ -7,7 +7,13 @@ const DEFERRED_TEXTURED_TERRAIN_NORMAL_TINT_MS: [u8; 32] = [
     0xd2, 0x10, 0x00, 0xfe, 0xc0, 0x73, 0x17, 0x89, 0xec, 0x99, 0xf7, 0xc5, 0xfd, 0x3c, 0xbc, 0x46,
 ];
 
-pub(super) fn supported(opts: &ShaderOptions) -> bool {
+/// The plants that only sway: no pivots, flutter or collisions.
+const DEFERRED_TEXTURED_TERRAIN_NORMAL_TINT_SWAY_MS: [u8; 32] = [
+    0xd7, 0xdd, 0x5c, 0x9c, 0x9c, 0x42, 0x41, 0x2d, 0xd7, 0xef, 0x79, 0x34, 0xf3, 0x5f, 0x22, 0xaf,
+    0xfe, 0x01, 0x16, 0x37, 0x1d, 0xe4, 0x4c, 0xc8, 0x25, 0x9b, 0xc9, 0xe8, 0xb5, 0x2f, 0x8a, 0xbd,
+];
+
+pub(super) fn supported(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
     (target.on_nvk()
         || target.native_lanes()
@@ -16,7 +22,7 @@ pub(super) fn supported(opts: &ShaderOptions) -> bool {
             && target.turns
             && target.f2i_sat)
         && opts.wave64
-        && opts.vgprs == 128
+        && opts.vgprs == vgprs
         && opts.float_mode == 0xc0
         && opts.user_sgpr_count == 17
         && opts.user_sgpr_base == 0
@@ -42,6 +48,12 @@ pub(super) fn supported(opts: &ShaderOptions) -> bool {
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
     code.len() == 21_912
-        && supported(opts)
+        && supported(opts, 128)
         && Sha256::digest(code)[..] == DEFERRED_TEXTURED_TERRAIN_NORMAL_TINT_MS
+}
+
+pub(super) fn matches_sway(code: &[u8], opts: &ShaderOptions) -> bool {
+    code.len() == 14_232
+        && supported(opts, 80)
+        && Sha256::digest(code)[..] == DEFERRED_TEXTURED_TERRAIN_NORMAL_TINT_SWAY_MS
 }

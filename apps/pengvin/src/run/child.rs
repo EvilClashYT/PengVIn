@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::identity::for_log;
 use crate::logging;
 use serde::Serialize;
 
@@ -20,10 +21,10 @@ static SIGNALLED: AtomicBool = AtomicBool::new(false);
 static STOPS: AtomicI32 = AtomicI32::new(0);
 static WATCHES: AtomicUsize = AtomicUsize::new(0);
 const WATCHED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-const MAX_LOG_LINE: usize = 1 << 20;
+pub(super) const MAX_LOG_LINE: usize = 1 << 20;
 
-/// Writes the title's output to the run log a line at a time with the colour codes removed,
-/// so a code cut by the end of one read is not left half in the file.
+/// Writes the title's output to the run log a line at a time without the colour codes, the home folder's path and addresses,
+/// so one cut by the end of one read is not left half in the file.
 struct PlainLog<W: Write> {
     out: W,
     pending: Vec<u8>,
@@ -44,12 +45,12 @@ impl<W: Write> PlainLog<W> {
         } else {
             end
         };
-        let _ = self.out.write_all(&logging::without_codes(&self.pending[..end]));
+        let _ = self.out.write_all(&for_log(&logging::without_codes(&self.pending[..end])));
         self.pending.drain(..end);
     }
 
     fn finish(mut self) -> W {
-        let _ = self.out.write_all(&logging::without_codes(&self.pending));
+        let _ = self.out.write_all(&for_log(&logging::without_codes(&self.pending)));
         self.out
     }
 }
@@ -305,7 +306,11 @@ pub(super) fn supervise<H: Serialize>(
         return Ok(None);
     }
     if let Some(held) = &held {
-        let original_mask = held.0;
+        let mut original_mask = held.0;
+        if spec.command == "step" {
+            // A step ends with its launcher by this signal, also when the launcher itself was started with it blocked.
+            unsafe { libc::sigdelset(&mut original_mask, libc::SIGTERM) };
+        }
         // The parent blocks stop signals until CHILD is set. The child needs its original mask at exec.
         // SAFETY: sigprocmask is async-signal-safe and the mask is owned by this closure.
         unsafe {
@@ -368,6 +373,7 @@ pub(super) fn supervise<H: Serialize>(
                             super::emit(pengvin_core::measurement::Event::Readings { data })
                         }
                         Message::Progress(progress) => reporter.event(Event::Shaders(progress)),
+                        Message::FirstFrame => reporter.first_frame(),
                         Message::BenchmarkRun { .. } | Message::Performance { .. } | Message::Round(_) => {}
                         other => heard.push(other),
                     }

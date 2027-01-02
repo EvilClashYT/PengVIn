@@ -27,6 +27,58 @@ component ExperimentCache inherits Action {
     }
 }
 
+component RunLimits inherits Action {
+    label: Locale.t("Run limits");
+    activate => {
+        root.heat = Lab.heat-limit;
+        root.disk = Lab.disk-limit;
+        root.risk = Lab.allow-crashes;
+        root.builds = Lab.shared-builds;
+        menu.show();
+    }
+    property <int> heat;
+    property <int> disk;
+    property <bool> risk;
+    property <bool> builds;
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        width: 414px;
+        x: root.width - self.width; y: root.height + Ink.space-2;
+        Panel {
+            VerticalLayout { padding: Ink.space-5; spacing: Ink.space-4;
+                HorizontalLayout { spacing: Ink.space-2;
+                    SectionTitle { text: Locale.t("Run limits"); vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: Locale.t("Close run limits"); activate => { menu.close(); } }
+                }
+                VerticalLayout { spacing: Ink.space-2;
+                    BodyText { text: Locale.t("Stop at this GPU temperature"); }
+                    Segmented { label: Locale.t("GPU temperature"); model: [Locale.t("Off"), "70 °C", "80 °C", "85 °C", "90 °C"]; current: root.heat; picked(i) => { root.heat = i; } }
+                }
+                VerticalLayout { spacing: Ink.space-2;
+                    BodyText { text: Locale.t("Keep free on disk"); }
+                    Segmented { label: Locale.t("Free disk space"); model: [Locale.t("Off"), "10 GiB", "25 GiB", "50 GiB"]; current: root.disk; picked(i) => { root.disk = i; } }
+                }
+                Rule {}
+                HorizontalLayout { spacing: Ink.space-3;
+                    BodyText { text: Locale.t("Allow runs that try to reproduce crashes"); vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                    VerticalLayout { alignment: center;
+                        Toggle { checked: root.risk; label: "Allow runs that try to reproduce crashes"; toggled(on) => { root.risk = on; } }
+                    }
+                }
+                HorizontalLayout { spacing: Ink.space-3;
+                    BodyText { text: Locale.t("Use builds signed by the study author"); vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                    VerticalLayout { alignment: center;
+                        Toggle { checked: root.builds; label: "Use builds signed by the study author"; toggled(on) => { root.builds = on; } }
+                    }
+                }
+                Action { label: Locale.t("Save limits"); kind: ActionKind.primary;
+                    activate => { if Lab.save-limits(root.heat, root.disk, root.risk, root.builds) { menu.close(); Lab.command("refresh", ""); } }
+                }
+            }
+        }
+    }
+}
+
 component AutomaticRuns inherits Action {
     in property <length> panel-width;
     callback allow(string);
@@ -85,10 +137,10 @@ component OfferRow inherits Rectangle {
     in property <bool> show-card;
     callback select();
     callback run();
-    min-height: 72px;
+    min-height: max(72px, content.min-height);
     if root.selected: Selection {}
     if !root.selected && pick.hovered: Rectangle { background: Ink.control; border-radius: Ink.control-radius; }
-    HorizontalLayout { spacing: Ink.space-2; padding-right: Ink.space-3;
+    content := HorizontalLayout { spacing: Ink.space-2; padding-right: Ink.space-3;
         pick := Pressable { horizontal-stretch: 1; min-width: 0px; enabled: !root.starting; feedback: false;
             accessible-role: button; accessible-label: Locale.t(root.entry.title);
             activate => { root.select(); }
@@ -396,11 +448,12 @@ export component ExperimentsPage inherits Rectangle {
             if root.available && root.show-index && !Lab.working: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 0; alignment: end;
                 if root.gpus.length > 1: HorizontalLayout { spacing: Ink.space-2;
                     VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
-                    Select { width: 300px; model: root.gpus; current-index: root.gpu-index; enabled: root.free && !Lab.starting && !Lab.session.automatic;
+                    Select { width: min(300px, max(154px, root.width - 1120px)); model: root.gpus; current-index: root.gpu-index; enabled: root.free && !Lab.starting && !Lab.session.automatic;
                         accessible-label: Locale.t("Graphics Card"); picked(i) => { root.pick-gpu(i); } }
                 }
-                if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: Locale.t("Checking availability…"); vertical-alignment: center; }
+                if Lab.checking && Lab.ready && Lab.experiments.length > 0 && (root.gpus.length <= 1 || root.width > 1480px): Caption { text: Locale.t("Checking availability…"); vertical-alignment: center; }
                 if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: Locale.t("Check availability"); enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }
+                if Lab.ready: RunLimits { enabled: root.can-browse && !Lab.starting; }
                 if Lab.ready: AutomaticRuns { panel-width: root.settings-width + Ink.space-3; enabled: root.can-run; allow(seconds) => { root.start("automatic", seconds, true); } }
             }
             if root.available && root.show-index && Lab.ready && Lab.experiments.length > 0 && !Lab.session.running && Lab.error == "" && (Lab.working || !root.free): Caption {

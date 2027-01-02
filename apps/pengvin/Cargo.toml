@@ -12,6 +12,7 @@ schemars = "1"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 zstd = { version = "0.13", default-features = false }
 pengvin-link = { workspace = true, features = ["ring"] }
+pengvin-mesh.workspace = true
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "fs"] }
 base64 = "0.22"
 pengvin-core.workspace = true
@@ -26,13 +27,14 @@ pengvin-win32.workspace = true
 pengvin-linux.workspace = true
 pengvin-probe.workspace = true
 pengvin-profile.workspace = true
+pengvin-title-jobs.workspace = true
 pengvin-gui = { workspace = true, optional = true }
 pengvin-dist = { workspace = true, optional = true }
 pengvin-experiments = { workspace = true, optional = true }
 anyhow.workspace = true
 blake3.workspace = true
 object = { workspace = true, features = ["elf"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "param", "process"] }
 # A mod's README on the Mods page.
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 # The New Year show draws in the launcher's own OpenGL context.
@@ -44,6 +46,8 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 libc.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client"] }
 memchr.workspace = true
 libdeflater.workspace = true
 rustc-demangle = { workspace = true, optional = true }

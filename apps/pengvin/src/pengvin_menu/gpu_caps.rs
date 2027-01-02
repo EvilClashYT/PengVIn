@@ -39,6 +39,7 @@ pub struct GpuCaps {
     pub fsr3_verdict: Verdict,
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
+    pub apex_nr_verdict: Verdict,
     pub native_verdict: Verdict,
     amd_frames: bool,
 }
@@ -48,14 +49,19 @@ static CAPS: OnceLock<GpuCaps> = OnceLock::new();
 pub(super) fn neural_gpu() -> bool {
     use pengvin_gpu::vk::{VkContext, host::driver_runs_neural_reconstruction};
     VkContext::global().is_ok_and(|ctx| {
-        driver_runs_neural_reconstruction(ctx.driver_id) && ctx.host().menu.rdna == Rdna::Rdna4
+        let card = &ctx.host().card;
+        driver_runs_neural_reconstruction(ctx.driver_id) && MenuFacts::runs_neural(card.vendor, card.device)
     })
 }
 
 pub(super) fn neural_issue() -> Option<super::shared::NeuralIssue> {
     use pengvin_gpu::vk::{VkContext, dlssnr};
-    let installed = dlssnr::configured();
-    let supported = neural_gpu() && (!installed || VkContext::global().is_ok_and(|ctx| ctx.extensions.dlssnr));
+    let ctx = VkContext::global().ok();
+    let installed = ctx.is_some_and(|ctx| {
+        let card = &ctx.host().card;
+        dlssnr::configured_for(MenuFacts::rdna3(card.vendor, card.device))
+    });
+    let supported = neural_gpu() && (!installed || ctx.is_some_and(|ctx| ctx.extensions.dlssnr));
     super::shared::neural_issue(supported, installed)
 }
 
@@ -128,6 +134,23 @@ fn probe() -> GpuCaps {
         Dp4a::Present => Verdict::ok(),
     };
 
+    let apex_installed = if fidelityfx::switching() {
+        pengvin_gpu::vk::dlssg::apex::installed()
+    } else {
+        settings.verified_apex_nr()
+    };
+    let apex_hw = pengvin_gpu::vk::VkContext::global()
+        .is_ok_and(pengvin_gpu::vk::dlssg::apex::device_supported);
+    let apex_nr_verdict = if !apex_installed {
+        Verdict::no("Install Apex NR in Graphics Components.")
+    } else if !apex_hw {
+        Verdict::no("Apex NR upscaling is not supported by this GPU or driver.")
+    } else if fidelityfx::switching() && !pengvin_gpu::vk::dlssg::apex::sr_available() {
+        Verdict::no("Apex NR upscaling is unavailable on this GPU.")
+    } else {
+        Verdict::ok()
+    };
+
     let native_verdict = Verdict::ok();
 
     let caps = GpuCaps {
@@ -140,6 +163,7 @@ fn probe() -> GpuCaps {
         fsr3_verdict,
         fsr4_verdict,
         xess_verdict,
+        apex_nr_verdict,
         native_verdict,
         amd_frames: settings.paths.fsr4().join(fidelityfx::FRAMEGEN_DLL).is_file(),
     };
@@ -172,11 +196,12 @@ pub fn backend_verdict(b: Upscaler) -> &'static Verdict {
         Upscaler::Fsr3 => &c.fsr3_verdict,
         Upscaler::Fsr4 => &c.fsr4_verdict,
         Upscaler::Xess => &c.xess_verdict,
+        Upscaler::ApexNr => &c.apex_nr_verdict,
     }
 }
 
 pub fn supported_upscalers() -> Vec<Upscaler> {
-    let all = [Upscaler::Off, Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::Title];
+    let all = [Upscaler::Off, Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::ApexNr, Upscaler::Title];
     all.into_iter()
         .filter(|&b| backend_verdict(b).supported)
         .collect()

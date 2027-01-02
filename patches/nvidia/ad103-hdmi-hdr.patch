@@ -1,0 +1,221 @@
+HDR over HDMI for the hdmi-frl profile, on top of ad103-hdmi.patch by Fufunatorious.
+
+nouveau-dp-hdr.patch refuses HDR on every output that isn't DisplayPort, before the check for HDMI in
+nv50_outp_atomic_check() gets its turn. KDE turns on no screen at all if HDR is refused while it starts.
+
+- HDMI connectors now only have their own check. DVI and passive DisplayPort adapters stay refused.
+- HDR also works where the link has no 10 bits, as on HDMI 2.0 screens or below 475.2 MHz: with 8 bits and
+  dithering. Desktops offer it there, but the driver refused it.
+- If the FRL link can't be set up, HDR up to 594 MHz falls back to that too, found by tupacfan04. If that
+  fails as well, the desktop is asked for another mode, found by igotinfected.
+- 4K at 24, 25 and 30 Hz has its number in the AVI InfoFrame with HDR, because the vendor InfoFrame that
+  normally has it isn't sent then. Found by 3SHY.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index ad8a7ed..f23b036 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -45,7 +45,7 @@ struct nv50_head_atom {
+ 		bool hdmi;
+ 		bool bt2020;
+ 		bool yuv420;
+-		bool pq420;
++		bool pq8; /* HDR10 with 8 bits, over HDMI without FRL */
+ 		bool rgb10;
+ 		u8 frl_rates;
+ 		struct nv50_hdmi_dsc dsc;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 9a13a5d..6212597 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -571,7 +571,7 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 		 * A property-only commit does not retrain the link.
+ 		 */
+ 		if (!drm_atomic_crtc_needs_modeset(crtc_state) &&
+-		    asyh->mode.yuv420 && !asyh->mode.rgb10)
++		    (asyh->mode.yuv420 || asyh->mode.pq8) && !asyh->mode.rgb10)
+ 			rgb10 = false;
+ 		asyh->mode.bt2020 = hdr_requested ||
+ 				  conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
+@@ -586,8 +586,11 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 		if (hdr_requested) {
+ 			struct hdmi_drm_infoframe hdr;
+ 
+-			if (!connector->max_bpc_property || !(rgb10 || yuv420) ||
+-			    !info->hdmi.scdc.supported ||
++			/* Without FRL it goes out with 8 bits and dithering. A desktop offers HDR
++			 * on every screen that has it, and KDE turns on no screen at all if that's
++			 * refused while it starts.
++			 */
++			if (!connector->max_bpc_property || !info->is_hdmi ||
+ 			    !(info->hdr_sink_metadata.hdmi_type1.eotf & BIT(HDMI_EOTF_SMPTE_ST2084)) ||
+ 			    !(info->hdr_sink_metadata.hdmi_type1.metadata_type & BIT(HDMI_STATIC_METADATA_TYPE1)) ||
+ 			    drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn_state) ||
+@@ -611,8 +614,8 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 		}
+ 	}
+ 	asyh->mode.yuv420 = yuv420;
+-	asyh->mode.pq420 = yuv420 && !rgb10 && !nv50_hdmi_sdr(conn_state);
+-	if (rgb10 || yuv420)
++	asyh->mode.pq8 = asyh->mode.hdmi && !rgb10 && !nv50_hdmi_sdr(conn_state);
++	if (rgb10 || yuv420 || asyh->mode.pq8)
+ 		asyh->or.bpc = rgb10 ? 10 : 8;
+ 
+ 	/* Without a modeset, the link and the heads stay as they are. */
+@@ -1001,6 +1004,19 @@ static unsigned int hdmi_game;
+ module_param(hdmi_game, uint, 0444);
+ MODULE_PARM_DESC(hdmi_game, "HDMI FRL RGB10: 0=off, 1=AVI Game, 2=also request ALLM at fixed refresh");
+ 
++/* DRM leaves the number of 4K modes at 24, 25 and 30 Hz to the vendor InfoFrame. The HDR one
++ * takes its place, and FRL links don't send it. Then it belongs in the AVI InfoFrame.
++ */
++static void nv50_hdmi_avi_vic(struct hdmi_avi_infoframe *avi,
++			      const struct drm_connector *connector,
++			      const struct drm_display_mode *mode)
++{
++	struct hdmi_vendor_infoframe vendor;
++
++	if (!drm_hdmi_vendor_infoframe_from_display_mode(&vendor, connector, mode) && vendor.vic)
++		avi->video_code = drm_match_cea_mode(mode);
++}
++
+ static bool ga102_frl_enable(struct nouveau_encoder *encoder,
+ 			     struct drm_connector_state *conn,
+ 			     const struct nv50_head_atom *asyh)
+@@ -1017,6 +1033,7 @@ static bool ga102_frl_enable(struct nouveau_encoder *encoder,
+ 
+ 	if (drm_hdmi_avi_infoframe_from_display_mode(&avi, conn->connector, mode))
+ 		return false;
++	nv50_hdmi_avi_vic(&avi, conn->connector, mode);
+ 	avi.colorspace = HDMI_COLORSPACE_RGB;
+ 	drm_hdmi_avi_infoframe_quant_range(&avi, conn->connector, mode,
+ 					   HDMI_QUANTIZATION_RANGE_FULL);
+@@ -1153,7 +1170,9 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 	const u8 data_len = __member_size(args->data);
+ 	struct nv50_head *output = nv50_head(&nv_crtc->base);
+ 	struct drm_connector_state *conn = drm_atomic_get_new_connector_state(state, &nv_connector->base);
+-	const bool pq420 = yuv420 && conn && !nv50_hdmi_sdr(conn);
++	const bool pq8 = asyh->mode.hdmi && conn && !nv50_hdmi_sdr(conn);
++	const struct drm_display_info *info = &nv_connector->base.display_info;
++	const int limit = hdmi->scdc.scrambling.supported ? 594000 : 340000;
+ 	int ret, size;
+ 
+ 	if (asyh->mode.hdmi && nvkm_disp_hdmi_blackwell(nvxx_device(drm)))
+@@ -1174,19 +1193,26 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 		if (output->frl)
+ 			goto enabled;
+ 
+-		/* Only the CTA 4:2:0 modes have a TMDS form to fall back to. */
+-		if (!yuv420) {
++		/* The CTA 4:2:0 modes have a TMDS form to fall back to, and so does HDR up to
++		 * 594 MHz, with 8 bits and dithering.
++		 */
++		if (!yuv420 && (asyh->mode.dsc.active || mode->clock > limit ||
++				(info->max_tmds_clock && mode->clock > info->max_tmds_clock))) {
+ 			NV_ERROR(drm, "HDMI FRL unavailable, no TMDS form of this mode\n");
+ 			return;
+ 		}
+ 		NV_ERROR(drm, "HDMI FRL unavailable, reverting to TMDS\n");
+ 		asyh->mode.rgb10 = false;
+-		asyh->mode.pq420 = pq420;
++		asyh->mode.pq8 = pq8;
+ 		asyh->or.bpc = 8;
+-		asyh->dither.enable = pq420;
+-		asyh->dither.bits = pq420;
+-		asyh->dither.mode = pq420 ? 2 : 0;
++		asyh->dither.enable = pq8;
++		asyh->dither.bits = pq8;
++		asyh->dither.mode = pq8 ? 2 : 0;
+ 		asyh->set.dither = true;
++		if (!yuv420) {
++			asyh->mode.vrr_capable = false;
++			asyh->set.vrr = false;
++		}
+ 	}
+ 
+ 	max_ac_packet  = mode->htotal - mode->hdisplay;
+@@ -1241,6 +1267,8 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 			infoframe.avi.colorimetry = HDMI_COLORIMETRY_EXTENDED;
+ 			infoframe.avi.extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
+ 		}
++		if (pq8)
++			nv50_hdmi_avi_vic(&infoframe.avi, &nv_connector->base, mode);
+ 
+ 		size = hdmi_infoframe_pack(&infoframe, args->data, data_len);
+ 	} else {
+@@ -1251,7 +1279,7 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 
+ 	/* Vendor InfoFrame. */
+ 	memset(args->data, 0, data_len);
+-	if (pq420) {
++	if (pq8) {
+ 		struct hdmi_drm_infoframe hdr;
+ 
+ 		size = drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn) ? 0 :
+@@ -1267,7 +1295,7 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 		size = 0;
+ 
+ 	ret = nvif_outp_infoframe(&nv_encoder->outp, NVIF_OUTP_INFOFRAME_V0_VSI, args, size);
+-	if (pq420 && ret)
++	if (pq8 && ret)
+ 		NV_ERROR(drm, "HDMI HDR metadata update failed: %d\n", ret);
+ 
+ enabled:
+@@ -2302,11 +2330,12 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		    nv_connector->base.display_info.is_hdmi)
+ 			nv50_hdmi_enable(encoder, nv_crtc, nv_connector, state, mode, asyh);
+ 
+-		if ((asyh->mode.rgb10 || asyh->mode.yuv420) && !nv_encoder->hdmi.enabled) {
++		if ((requested_frl || asyh->mode.yuv420) && !nv_encoder->hdmi.enabled) {
+ 			head->hdmi_failed = true;
+ 			if (asyh->mode.yuv420 && !asyh->mode.rgb10)
+ 				WRITE_ONCE(nv_connector->hdmi_420_failed, true);
+ 			/* nv50_hdmi_enable drops rgb10 when it retries over TMDS. */
++			asyh->mode.rgb10 = requested_frl;
+ 			if (requested_frl)
+ 				nv50_hdmi_frl_block(nv_connector, asyh->mode.frl_rates);
+ 			schedule_work(&nv_connector->hdmi_retry_work);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 47ab45d..46fcef5 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -662,7 +662,7 @@ nv50_head_atomic_check_dither(struct nv50_head_atom *armh,
+ 		asyh->set.dither = true;
+ 		return;
+ 	}
+-	if (asyh->mode.pq420) {
++	if (asyh->mode.pq8) {
+ 		mode = DITHERING_MODE_DYNAMIC2X2 | DITHERING_DEPTH_8BPC;
+ 	} else if (asyc->dither.mode) {
+ 		if (asyc->dither.mode == DITHERING_MODE_AUTO) {
+@@ -1053,11 +1053,11 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 				asyh->mode.rgb10 = false;
+ 				asyh->mode.frl_rates = 0;
+ 				asyh->mode.dsc.active = 0;
+-				asyh->mode.pq420 = false;
++				asyh->mode.pq8 = false;
+ 				asyh->mode.vrr_capable = false;
+ 			}
+ 			if (asyc && asyh->mode.hdmi && (armh->or.bpc != asyh->or.bpc ||
+-				     armh->mode.pq420 != asyh->mode.pq420 ||
++				     armh->mode.pq8 != asyh->mode.pq8 ||
+ 				     armh->mode.rgb10 != asyh->mode.rgb10))
+ 				asyc->set.dither = true;
+ 			if (asyh->mode.yuv420 || armh->mode.yuv420)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index 064635a..d5f72c0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -1650,8 +1650,11 @@ nouveau_connector_atomic_check(struct drm_connector *connector, struct drm_atomi
+ 	if (conn_state->crtc &&
+ 	    (conn_state->colorspace != old_conn_state->colorspace ||
+ 	     hdr != nouveau_dp_hdr_wanted(old_conn_state))) {
+-		/* Only DisplayPort does HDR, and a passive adapter makes this HDMI. */
++		/* A passive adapter makes this HDMI, which can't do it here. HDMI connectors have
++		 * their own check in nv50_outp_atomic_check().
++		 */
+ 		if ((conn_state->colorspace || hdr) &&
++		    connector->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
+ 		    conn_state->best_encoder &&
+ 		    nouveau_encoder(conn_state->best_encoder)->dcb->type != DCB_OUTPUT_DP)
+ 			return -EINVAL;

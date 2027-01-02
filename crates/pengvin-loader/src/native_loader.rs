@@ -304,13 +304,19 @@ unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<Nati
 }
 
 unsafe fn map_file(path: &Path, data: &[u8]) -> Result<NativeLoadedImage> {
-    let info = pengvin_pe::ImageInfo::parse(data)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let info = parse_named(&name, data)?;
     // SAFETY: the caller's contract.
     unsafe { map_bytes(name, data, info, None) }
+}
+
+/// Names the file and its size in a parse error, without the folders above it.
+fn parse_named(name: &str, data: &[u8]) -> Result<ImageInfo> {
+    pengvin_pe::ImageInfo::parse(data)
+        .with_context(|| format!("parsing {name} ({} bytes)", data.len()))
 }
 
 fn find_in(dir: &Path, dll: &str) -> Option<PathBuf> {
@@ -542,15 +548,15 @@ fn collect_pending(
 ) -> Result<()> {
     let data = std::fs::read(path)
         .with_context(|| format!("failed to read PE file: {}", path.display()))?;
-    let info = pengvin_pe::ImageInfo::parse(&data)?;
-    const MACHINE_AMD64: u16 = 0x8664;
-    if info.machine != MACHINE_AMD64 {
-        bail!("{}: only AMD64 PE32+ images are supported", path.display());
-    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let info = parse_named(&name, &data)?;
+    const MACHINE_AMD64: u16 = 0x8664;
+    if info.machine != MACHINE_AMD64 {
+        bail!("{}: only AMD64 PE32+ images are supported", path.display());
+    }
     for module in info.imports.iter().chain(&info.delay_imports) {
         let key = module.dll.to_ascii_lowercase();
         if !seen.insert(key) || !wanted(&module.dll) {

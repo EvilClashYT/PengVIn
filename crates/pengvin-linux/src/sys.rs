@@ -25,6 +25,20 @@ pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
+/// The bytes free to an unprivileged writer on the file system holding `dir`, or `u64::MAX`.
+pub fn disk_free(dir: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return u64::MAX;
+    };
+    // SAFETY: a zeroed out-struct and a NUL-terminated path.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+        return u64::MAX;
+    }
+    (vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64)
+}
+
 pub fn uid() -> u32 {
     // SAFETY: no arguments; cannot fail.
     unsafe { libc::getuid() }
@@ -98,6 +112,18 @@ pub fn rlimit(resource: libc::__rlimit_resource_t) -> io::Result<(u64, u64)> {
         return Err(io::Error::last_os_error());
     }
     Ok((limit.rlim_cur, limit.rlim_max))
+}
+
+pub fn allow_open_files(wanted: u64) -> io::Result<(u64, u64)> {
+    let (before, hard) = rlimit(libc::RLIMIT_NOFILE)?;
+    let after = before.max(wanted.min(hard));
+    if after > before {
+        let limit = libc::rlimit { rlim_cur: after, rlim_max: hard };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((before, after))
 }
 
 pub fn timer_slack() -> io::Result<u64> {
@@ -332,7 +358,7 @@ pub fn register_exit_flush(f: fn()) {
 pub fn flush_before_exit() {
     crate::input::pad::stop_active_hid_rumble();
     crate::input::pad::free_held_triggers();
-    crate::input::steam::grips::stop();
+    crate::input::steam::grips::shutdown();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].
@@ -348,6 +374,22 @@ pub fn exit_now(code: i32) -> ! {
     write_profile();
     // SAFETY: `_exit` takes an integer and does not return.
     unsafe { libc::_exit(code) }
+}
+
+static STOP_TOLD: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Registers who hears why [`stop`] ends the process. `told` may not wait without a limit: the caller of [`stop`]
+/// can hold the lock of the title's memory table.
+pub fn on_stop(told: fn(&str)) {
+    let _ = STOP_TOLD.set(told);
+}
+
+/// Ends the process now with code 1, and passes on `why`.
+pub fn stop(why: &str) -> ! {
+    if let Some(told) = STOP_TOLD.get() {
+        told(why);
+    }
+    exit_now(1)
 }
 
 /// Flushes any registered log writer, then terminates the process with `abort(3)`.

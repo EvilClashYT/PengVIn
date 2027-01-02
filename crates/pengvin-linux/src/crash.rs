@@ -2,19 +2,28 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use libc::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, c_int, siginfo_t, ucontext_t};
 
 use crate::fault::{self, Order, SIGNALS};
 
 pub mod external;
+mod own_code;
 
 const MAX_PATH: usize = 4096;
 
 const STACK_DUMP_BYTES: usize = 4096;
 
 const STACK_ROW_BYTES: usize = 32;
+
+/// What a `ret` or a `pop` just left behind, below the stack pointer.
+const STACK_LEFT_BYTES: usize = 128;
+
+const MOST_CALLS: usize = 64;
+
+/// How long another thread that crashes lets the first one write its dump.
+const DUMP_PATIENCE_MS: usize = 10_000;
 
 static mut LOG_PATH_BUF: [u8; MAX_PATH] = [0; MAX_PATH];
 
@@ -23,8 +32,16 @@ static LOG_PATH_LEN: AtomicUsize = AtomicUsize::new(0);
 /// Serialises [`install`] path publication outside signal context.
 static INSTALL_LOCK: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
 
-/// Ensures concurrent or nested crashes do not interleave or recurse in the signal handler.
-static REPORTING: AtomicBool = AtomicBool::new(false);
+/// The thread that writes the dump, 0 before a crash: concurrent or nested crashes do not interleave or recurse in
+/// the signal handler.
+static REPORTER: AtomicI32 = AtomicI32::new(0);
+
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Threads that crashed while the dump was being written: id, `rip` and `rsp`.
+static OTHERS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+static OTHER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// `/proc/self/maps`, opened at [`install`]: a dump does not depend on an `open` in the signal handler,
 /// which came back empty in the dumps of #2172 (no errno was written then).
@@ -80,7 +97,6 @@ extern "C" fn on_abort(sig: c_int, info: *mut siginfo_t, uc: *mut std::ffi::c_vo
 /// Async-signal-safe bounded wait (<= 50 ms) for the background log writer thread to finish
 /// flushing queued lines to stderr before the crash dump is written.
 ///
-/// Loops on `EINTR` with `nanosleep`'s remaining time so signal interrupts cannot shorten the wait.
 /// Returns `(still_pending, queued_bytes)`.
 unsafe fn drain_async_log() -> (bool, usize) {
     let ptr = LOG_PENDING.load(Ordering::Acquire);
@@ -92,21 +108,7 @@ unsafe fn drain_async_log() -> (bool, usize) {
         if !unsafe { &*ptr }.load(Ordering::Acquire) {
             return (false, 0);
         }
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 1_000_000,
-        };
-        let mut rem = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `nanosleep(2)` is async-signal-safe per POSIX.
-        while unsafe { libc::nanosleep(&ts, &mut rem) } == -1 {
-            if errno() != libc::EINTR as i64 {
-                break;
-            }
-            ts = rem;
-        }
+        sleep_1_ms();
     }
     // SAFETY: `ptr` and `bytes_ptr` point to `'static` atomics published with `Release`.
     let still_pending = unsafe { &*ptr }.load(Ordering::Acquire);
@@ -120,6 +122,41 @@ unsafe fn drain_async_log() -> (bool, usize) {
     (still_pending, queued_bytes)
 }
 
+/// Loops on `EINTR` with `nanosleep`'s remaining time so signal interrupts cannot shorten the wait.
+fn sleep_1_ms() {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let mut rem = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `nanosleep(2)` is async-signal-safe per POSIX.
+    while unsafe { libc::nanosleep(&ts, &mut rem) } == -1 {
+        if errno() != libc::EINTR as i64 {
+            break;
+        }
+        ts = rem;
+    }
+}
+
+/// What handles the signal after us ends the process, and the other thread's dump with it.
+fn wait_for_the_dump(tid: i32, uc: &ucontext_t) {
+    let g = &uc.uc_mcontext.gregs;
+    if let Some(other) = OTHERS.get(OTHER_COUNT.fetch_add(1, Ordering::AcqRel)) {
+        other[1].store(g[libc::REG_RIP as usize] as u64, Ordering::Relaxed);
+        other[2].store(g[libc::REG_RSP as usize] as u64, Ordering::Relaxed);
+        other[0].store(tid as u64, Ordering::Release);
+    }
+    for _ in 0..DUMP_PATIENCE_MS {
+        if REPORTED.load(Ordering::Acquire) {
+            return;
+        }
+        sleep_1_ms();
+    }
+}
+
 pub fn install(log_path: Option<&Path>) -> Result<(), String> {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = log_path {
@@ -130,6 +167,7 @@ pub fn install(log_path: Option<&Path>) -> Result<(), String> {
         let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         MAPS_FD.store(fd, Ordering::Release);
     }
+    own_code::prepare();
     fault::register(Order::Crash, &SIGNALS, on_crash)
 }
 
@@ -345,7 +383,10 @@ fn errno() -> i64 {
 
 /// Streams `/proc/self/maps` from a stack buffer (async-signal-safe): from the descriptor opened at
 /// [`install`] when it rewinds, else from a fresh `open`; a failure is written as its errno.
-fn stream_maps(sink: &mut RawSink, kept: c_int) {
+///
+/// The title has thousands of mappings, so when the crash log has them all, stderr only gets those with one of
+/// `registers` in them. Players share that output, so it has the name of a file without its folder.
+fn stream_maps(sink: &mut RawSink, kept: c_int, registers: &[i64]) {
     // SAFETY: `lseek` is async-signal-safe; `kept` is ours and never closed.
     let fd = if kept >= 0 && unsafe { libc::lseek(kept, 0, libc::SEEK_SET) } == 0 {
         kept
@@ -362,7 +403,14 @@ fn stream_maps(sink: &mut RawSink, kept: c_int) {
         }
         fd
     };
-    let mut chunk = [0u8; 1024];
+    if sink.log_fd >= 0 {
+        write_all_fd(libc::STDERR_FILENO, b"(only those a register points into, all are in the crash log)\n");
+    }
+    let mut chunk = [0u8; 512];
+    let mut line = [0u8; 352];
+    // What `line` holds, where the name starts in it, and the field of the mapping being read: range, permissions,
+    // offset, device, inode, path.
+    let (mut len, mut name, mut field) = (0, 0, 0);
     let mut wrote = 0usize;
     loop {
         // SAFETY: reading into our own stack buffer.
@@ -384,13 +432,57 @@ fn stream_maps(sink: &mut RawSink, kept: c_int) {
             break;
         }
         let slice = &chunk[..n as usize];
-        write_all_fd(if sink.log_fd >= 0 { sink.log_fd } else { libc::STDERR_FILENO }, slice);
         wrote += n as usize;
+        if sink.log_fd < 0 {
+            write_all_fd(libc::STDERR_FILENO, slice);
+            continue;
+        }
+        write_all_fd(sink.log_fd, slice);
+        for &byte in slice {
+            match byte {
+                b'\n' => {
+                    if holds_any(&line[..len], registers) {
+                        line[len] = byte;
+                        write_all_fd(libc::STDERR_FILENO, &line[..=len]);
+                    }
+                    (len, name, field) = (0, 0, 0);
+                }
+                b' ' if field < 5 => {
+                    field += 1;
+                    if field <= 3 {
+                        line[len] = byte;
+                        len += 1;
+                        name = len;
+                    }
+                }
+                b' ' if len == name => {}
+                b'/' => len = name,
+                _ if (field < 3 || field == 5) && len < line.len() - 1 => {
+                    line[len] = byte;
+                    len += 1;
+                }
+                _ => {}
+            }
+        }
     }
     if fd != kept {
         // SAFETY: `fd` was opened above.
         unsafe { libc::close(fd) };
     }
+}
+
+/// Whether one of `registers` is in the `start-end` a line of the maps begins with.
+fn holds_any(line: &[u8], registers: &[i64]) -> bool {
+    let mut range = [0usize; 2];
+    let mut at = 0;
+    for &byte in line {
+        match byte {
+            b' ' => break,
+            b'-' => at = 1,
+            digit => range[at] = range[at] << 4 | (digit as char).to_digit(16).unwrap_or(0) as usize,
+        }
+    }
+    registers.iter().any(|&register| range[0] <= register as usize && (register as usize) < range[1])
 }
 
 fn write_all_fd(fd: c_int, mut data: &[u8]) {
@@ -419,7 +511,12 @@ fn signal_name(sig: c_int) -> &'static str {
 }
 
 unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
-    if REPORTING.swap(true, Ordering::AcqRel) {
+    // SAFETY: `SYS_gettid` is async-signal-safe.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    if let Err(reporter) = REPORTER.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire) {
+        if reporter != tid {
+            wait_for_the_dump(tid, uc);
+        }
         return false;
     }
     external::signalled(sig, info, uc);
@@ -442,17 +539,15 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     };
 
     let mut sink = RawSink::new(log_fd);
-    // SAFETY: `getpid` and `SYS_gettid` are async-signal-safe.
+    // SAFETY: `getpid` is async-signal-safe.
     let pid = unsafe { libc::getpid() } as i64;
-    // SAFETY: as above.
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i64;
     // SAFETY: `si_addr` is valid for synchronous fault signals (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`).
     let fault_addr = unsafe { info.si_addr() } as usize as u64;
 
     sink.str("--- pengvin crash dump ---\npid=");
     sink.i64_dec(pid);
     sink.str(" tid=");
-    sink.i64_dec(tid);
+    sink.i64_dec(i64::from(tid));
     sink.str(" signal=");
     sink.i64_dec(i64::from(sig));
     sink.str(" (");
@@ -461,6 +556,19 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     sink.i64_dec(i64::from(info.si_code));
     sink.str(" si_addr=");
     sink.hex64(fault_addr);
+    sink.str("\n");
+    sink.str("thread=");
+    let mut name = [0u8; 16];
+    // SAFETY: the kernel writes at most 16 bytes, NUL included.
+    unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr()) };
+    for &byte in name.iter().take_while(|&&byte| byte != 0) {
+        sink.bytes(&[if byte.is_ascii_graphic() || byte == b' ' { byte } else { b'?' }]);
+    }
+    let program = own_code::program();
+    if let Some(program) = program {
+        sink.str(" program=");
+        sink.hex64(program.base as u64);
+    }
     sink.str("\n");
     if log_still_pending {
         sink.str("async_log: still pending (");
@@ -525,13 +633,21 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     }
     sink.str("\n");
 
+    if let Some(program) = program {
+        print_calls(&mut sink, program, rsp as usize);
+    }
+
     let mut offset = 0usize;
     let mut row = [0u8; STACK_ROW_BYTES];
-    while offset < STACK_DUMP_BYTES {
-        let Some(addr) = (rsp as usize).checked_add(offset) else {
+    while offset < STACK_LEFT_BYTES + STACK_DUMP_BYTES {
+        let Some(addr) = (rsp as usize).wrapping_sub(STACK_LEFT_BYTES).checked_add(offset) else {
             break;
         };
         if !fault::read(addr, &mut row) {
+            if offset < STACK_LEFT_BYTES {
+                offset += STACK_ROW_BYTES;
+                continue;
+            }
             break;
         }
         sink.str("stack ");
@@ -547,10 +663,26 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     sink.str("maps:\n");
     sink.flush();
 
-    stream_maps(&mut sink, MAPS_FD.load(Ordering::Acquire));
+    stream_maps(&mut sink, MAPS_FD.load(Ordering::Acquire), g);
 
+    if let Some(program) = program {
+        program.compare(&mut sink);
+    }
+    for other in &OTHERS {
+        let tid = other[0].load(Ordering::Acquire);
+        if tid != 0 {
+            sink.str("also crashed: tid=");
+            sink.u64_dec(tid);
+            sink.str(" rip=");
+            sink.hex64(other[1].load(Ordering::Relaxed));
+            sink.str(" rsp=");
+            sink.hex64(other[2].load(Ordering::Relaxed));
+            sink.str("\n");
+        }
+    }
     sink.str("--- end crash dump ---\n");
     sink.flush();
+    REPORTED.store(true, Ordering::Release);
 
     if log_fd >= 0 {
         // SAFETY: `log_fd` was opened above.
@@ -558,6 +690,36 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     }
 
     false
+}
+
+/// Each word of the stack that points into the program's code, with the 8 bytes before the place it points to: the
+/// call, when it is a return address.
+fn print_calls(sink: &mut RawSink, program: &own_code::Program, rsp: usize) {
+    let mut shown = 0;
+    for offset in (0..STACK_LEFT_BYTES + STACK_DUMP_BYTES).step_by(8) {
+        let at = rsp.wrapping_sub(STACK_LEFT_BYTES).wrapping_add(offset);
+        let (mut word, mut before) = ([0u8; 8], [0u8; 8]);
+        if shown == MOST_CALLS || !fault::read(at, &mut word) {
+            continue;
+        }
+        let word = usize::from_le_bytes(word);
+        let Some(address) = program.code_at(word) else {
+            continue;
+        };
+        if !fault::read(word.wrapping_sub(8), &mut before) {
+            continue;
+        }
+        shown += 1;
+        sink.str("call ");
+        sink.hex64(at as u64);
+        sink.str(": program+");
+        sink.hex64(address as u64);
+        sink.str(" after ");
+        for byte in before {
+            sink.hex_byte(byte);
+        }
+        sink.str("\n");
+    }
 }
 
 const CORE_FILTER: &str = "/proc/self/coredump_filter";

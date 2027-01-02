@@ -22,7 +22,7 @@ use crate::vk::ffi::{
 mod adapter;
 pub(crate) mod guides;
 mod ngx;
-pub use crate::vk::ngx::Quality;
+pub use crate::vk::ngx::{Cause, Quality, Refused};
 pub use crate::settings::Dlss;
 pub use crate::upscaler::presets::{Active, Arithmetic, Preset, Reconstruction};
 
@@ -251,7 +251,7 @@ static MODELS: Mutex<Vec<(PathBuf, Arc<Model>)>> = Mutex::new(Vec::new());
 /// Engine recording is serialized: upscalers share a model, whose weights the first frame uploads.
 static RECORD: Mutex<()> = Mutex::new(());
 
-fn model(dir: &Path) -> Result<Arc<Model>, String> {
+fn model(dir: &Path, network: Network) -> Result<Arc<Model>, String> {
     let mut models = MODELS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, m)) = models.iter().find(|(d, _)| d == dir) {
         return Ok(Arc::clone(m));
@@ -261,7 +261,6 @@ fn model(dir: &Path) -> Result<Arc<Model>, String> {
     let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     let mut raw = std::ptr::null_mut();
     let started = std::time::Instant::now();
-    let network = check_device(vk.ctx)?;
     // SAFETY: the device lives for the process and supports the selected stages.
     if let Some(why) = error(unsafe {
         (lib.model_create)(
@@ -303,20 +302,27 @@ fn select_network(fp8: bool, dot2: bool, forced: Option<&str>) -> Result<Network
     }
 }
 
+/// What d4r's engine and the adapter both need of the device.
+fn needs(ctx: &crate::vk::VkContext) -> [(&'static str, bool); 5] {
+    [
+        ("32-lane subgroups", (ctx.subgroups.min..=ctx.subgroups.max).contains(&32)),
+        ("requiredSubgroupSizeStages for compute", ctx.subgroups.stages & crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT != 0),
+        ("subgroupSizeControl", ctx.subgroups.control),
+        ("computeFullSubgroups", ctx.subgroups.full),
+        ("vulkanMemoryModel", ctx.vulkan_memory_model),
+    ]
+}
+
+fn missing(needs: impl IntoIterator<Item = (&'static str, bool)>) -> Vec<&'static str> {
+    needs.into_iter().filter_map(|(name, on)| (!on).then_some(name)).collect()
+}
+
+fn missing_for_adapter(ctx: &crate::vk::VkContext) -> Vec<&'static str> {
+    missing(ctx.extensions.dlss_needs.into_iter().chain(needs(ctx)))
+}
+
 fn check_device(ctx: &crate::vk::VkContext) -> Result<Network, String> {
-    let needs = [
-        (
-            ctx.subgroups.supports(crate::vk::ffi::VK_SHADER_STAGE_COMPUTE_BIT, 32),
-            "32-lane compute subgroups",
-        ),
-        (ctx.subgroups.control, "subgroupSizeControl"),
-        (ctx.subgroups.full, "computeFullSubgroups"),
-        (ctx.vulkan_memory_model, "vulkanMemoryModel"),
-    ];
-    let missing: Vec<_> = needs
-        .iter()
-        .filter_map(|&(on, name)| (!on).then_some(name))
-        .collect();
+    let missing = missing(needs(ctx));
     if missing.is_empty() {
         select_network(
             ctx.extensions.fp8_cooperative_matrix,
@@ -410,7 +416,7 @@ enum Resolution {
 }
 
 impl Resolution {
-    fn d4r(files: &Files, flags: u32, render: [u32; 2], output: [u32; 2]) -> Result<Self, String> {
+    fn d4r(files: &Files, flags: u32, render: [u32; 2], output: [u32; 2]) -> Result<Self, Refused> {
         let preset = files.preset.active();
         if matches!(preset, Active::M | Active::L) {
             Transformer::new(files, flags, render, output).map(Self::Transformer)
@@ -435,14 +441,21 @@ impl Upscaler {
         context_flags: u32,
         max_render: [u32; 2],
         max_output: [u32; 2],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Refused> {
         if context_flags & FFX_DISPLAY_RESOLUTION_MOTION != 0 {
             return Err("DLSS needs render-resolution motion vectors".into());
         }
         let preset = files.preset.active();
         let sr = match quality.and_then(|mode| ngx::Slot::new(files, mode)) {
             Some(slot) => Resolution::Native(slot),
-            None => Resolution::d4r(files, context_flags, max_render, max_output)?,
+            // With NVIDIA's libraries set up, why they did not start is what matters, not what d4r lacks as well.
+            None => Resolution::d4r(files, context_flags, max_render, max_output).map_err(|d4r| {
+                if !files.native {
+                    return d4r;
+                }
+                let ngx = crate::vk::ngx::stopped().unwrap_or_else(|| Refused::files("NVIDIA's files were not ready".into()));
+                Refused { why: format!("{ngx}; d4r: {d4r}"), ..ngx }
+            })?,
         };
         let rr = files.reconstruction.active()
             .filter(|&active| !matches!(&sr, Resolution::Native(slot) if slot.handles(active)))
@@ -555,16 +568,17 @@ impl Transformer {
         context_flags: u32,
         max_render: [u32; 2],
         max_output: [u32; 2],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Refused> {
+        let network = check_device(backend::get().ok_or("no Vulkan device")?.ctx).map_err(Refused::device)?;
         let native = engine_path(files.folder(), files.preset.active());
-        load(&if native.is_file() { native } else { files.folder().join(LEGACY) })?;
+        load(&if native.is_file() { native } else { files.folder().join(LEGACY) }).map_err(Refused::files)?;
         let dir = model_folder(
             &files.folder().join(files.preset.active().folder()),
             context_flags,
         );
-        let model = model(&dir)?;
+        let model = model(&dir, network).map_err(|why| if dir.is_dir() { why.into() } else { Refused::files(why) })?;
         if (model.flags & MODEL_PRESET_L != 0) != (files.preset == Preset::L) {
-            return Err(format!("{} holds the wrong DLSS preset", dir.display()));
+            return Err(Refused::files(format!("{} holds the wrong DLSS preset", dir.display())));
         }
         let capacity = [
             max_render[0].min(max_output[0]),

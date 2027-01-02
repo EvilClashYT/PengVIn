@@ -1,4 +1,5 @@
-//! ABI v1.6 `window`: the title window's pointer and the picture it shows.
+//! ABI v1.6 `window`: the title window's pointer and the picture it shows. v1.12 `presents`: how many
+//! pictures it was sent.
 
 /// The most points one `sample_shown` call reads.
 pub const SAMPLE_SHOWN_MAX: u32 = 64;
@@ -47,5 +48,27 @@ impl WindowApi {
             false
         }
         Self { ctx, set_cursor_hidden, sample_shown }
+    }
+}
+
+/// Raw C-ABI v1.12 table; laid out as `pengvin_presents_api_t`. Any thread.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PresentsApi {
+    pub ctx: usize,
+    /// How many pictures were sent to the screen since launch: the title's own frames and those frame
+    /// generation makes. Frame Warp's repeats do not count. It only grows; the difference between two
+    /// reads is what was sent between them. The screen may skip a picture that a newer one replaces. 0
+    /// before the first, and when PengVIn is older.
+    pub sent: unsafe extern "C" fn(ctx: usize) -> u64,
+}
+
+impl PresentsApi {
+    /// A table that counts nothing; hosts fill the real one.
+    pub fn unsupported(ctx: usize) -> Self {
+        unsafe extern "C" fn sent(_: usize) -> u64 {
+            0
+        }
+        Self { ctx, sent }
     }
 }

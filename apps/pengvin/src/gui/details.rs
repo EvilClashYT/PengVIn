@@ -2,7 +2,10 @@
 //! export has no summary field for come from its measured intervals through pengvin_core::bench_stats.
 
 use pengvin_core::bench_stats::{self, Segment};
+use pengvin_core::measurement::rush_hour::Failure;
+use pengvin_game::frame_rate::Interval;
 use pengvin_gui::locale::en;
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -71,6 +74,10 @@ pub struct RunDetails {
     pub work: Vec<Fact>,
     pub system: Vec<Fact>,
     pub settings: Vec<Fact>,
+    /// The route stopped before its end, so the figures cover only the part measured until then.
+    pub stopped: bool,
+    /// What went wrong on the route, if the player did not stop it.
+    pub failure: Option<&'static str>,
 }
 
 /// A read or parse failure that the page shows instead of a report.
@@ -84,6 +91,7 @@ pub fn read(path: &Path) -> Result<RunDetails, String> {
 /// Reads anything shaped like a benchmark export; missing or malformed parts show as not recorded.
 pub fn parse(export: &Value) -> RunDetails {
     let (measurements, graph) = measurements_and_graph(export);
+    let aborted = export["evidence"]["events"].as_array().and_then(|events| events.iter().find(|event| event["event"] == "route_aborted"));
     RunDetails {
         rush_hour: export.pointer("/diagnosis/rush_hour").and_then(|v| serde_json::from_value(v.clone()).ok()),
         measurements,
@@ -92,6 +100,12 @@ pub fn parse(export: &Value) -> RunDetails {
         work: measured_work(export),
         system: system(export),
         settings: settings(export),
+        stopped: aborted.is_some(),
+        failure: aborted.and_then(|event| {
+            let failure: Failure = serde_json::from_value(event["failure"].clone()).ok()?;
+            let frames = measured(&export["evidence"]).map_or(Vec::new(), |(_, _, frames)| frames);
+            Some(failure.text(frames.iter().rev().map(|frame| frame.frame_ns)))
+        }),
     }
 }
 
@@ -325,6 +339,8 @@ pub(super) fn upscaler(value: &str) -> String {
         "dlss" => "DLSS Preset M",
         tag if tag.starts_with("dlss_") => pengvin_gpu::external::dlss::Active::ALL.into_iter().find(|p| p.tag() == tag).map_or(tag, |p|p.name()),
         "xess" => "XeSS",
+        "apex_nr" => "Apex NR",
+        "apex_rr" => "Apex RR",
         "fsr3" => "FSR 3.1",
         "title" => en("Built-in TAAU"),
         "off" => en("Native"),
@@ -341,6 +357,12 @@ pub(super) fn upscaler(value: &str) -> String {
         other => other,
     };
     format!("{} {}", said(family, &[]), said(quality, &[]))
+}
+
+/// The Frame Rate Limit of a launcher run that `kept` it on.
+pub(super) fn kept_limit(kept: &Value, limit: &Value) -> Option<Interval> {
+    let limit = Interval::deserialize(limit).ok()?;
+    (kept == true && limit != Interval::Ms(0.)).then_some(limit)
 }
 
 fn settings(export: &Value) -> Vec<Fact> {
@@ -374,6 +396,10 @@ fn settings(export: &Value) -> Vec<Fact> {
                 .unwrap_or_else(not_recorded),
         },
     ];
+    let ran = &export["evidence"]["launch_snapshot"]["settings"];
+    if let Some(limit) = kept_limit(&ran["dev.benchmark_frame_limit"]["value"], &ran["display.frame_interval"]["value"]) {
+        facts.push(Fact { label: en("Frame Rate Limit"), value: said(&crate::pengvin_menu::shared::rate_name(limit), &[]) });
+    }
     let menu = &export["evidence"]["launch_snapshot"]["menu"]["enabled"];
     if let Some(fov) = menu["fov_scale"].as_f64() {
         facts.push(Fact { label: en("Field of view"), value: format!("{:.0}%", fov * 100.0) });

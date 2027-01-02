@@ -1372,6 +1372,21 @@ impl Lane<'_> {
         }
     }
 
+    /// `v_fma` rounds once, `v_mad` rounds its product too.
+    fn sum_of_product(&mut self, ty: Ty, base: &str, [a, b, c]: [V; 3]) -> V {
+        if base.ends_with("_legacy") {
+            return self.legacy(ty, a, b, Some(c));
+        }
+        if !base.starts_with("ma") {
+            return self.f.pure(Op::Fma, ty, &[a, b, c]);
+        }
+        let was = std::mem::replace(&mut self.f.exact, true);
+        let product = self.f.pure(Op::FMul, ty, &[a, b]);
+        let sum = self.f.pure(Op::FAdd, ty, &[product, c]);
+        self.f.exact = was;
+        sum
+    }
+
     fn fraction(&mut self, ty: Ty, a: V) -> V {
         let r = self.f.pure(Op::Fract, ty, &[a]);
         let most = if ty == Ty::Half { self.f.half(half_value(0x3bff)) } else { self.f.float_bits(0x3f7f_ffff) };
@@ -1483,7 +1498,7 @@ impl Lane<'_> {
             "fma" | "mad" | "mad_legacy" | "fma_legacy" => {
                 let (a, b, c) = (self.source(v, 0, kind)?, self.source(v, 1, kind)?, self.source(v, 2, kind)?);
                 let b = if base == "fma" { self.sun_mask(v, b, false) } else { b };
-                if base.ends_with("_legacy") { self.legacy(ty, a, b, Some(c)) } else { self.f.pure(Op::Fma, ty, &[a, b, c]) }
+                self.sum_of_product(ty, base, [a, b, c])
             }
             "fmac" | "mac" | "fmac_legacy" | "mac_legacy" => {
                 let (a, b) = (self.source(v, 0, kind)?, self.source(v, 1, kind)?);
@@ -1499,11 +1514,11 @@ impl Lane<'_> {
                         }
                     }
                 };
-                if base.ends_with("_legacy") { self.legacy(ty, a, b, Some(c)) } else { self.f.pure(Op::Fma, ty, &[a, b, c]) }
+                self.sum_of_product(ty, base, [a, b, c])
             }
             "fmamk" | "fmaak" | "madmk" | "madak" => {
                 let (a, b, c) = (self.source(v, 0, kind)?, self.source(v, 1, kind)?, self.source(v, 2, kind)?);
-                self.f.pure(Op::Fma, ty, &[a, b, c])
+                self.sum_of_product(ty, base, [a, b, c])
             }
             "min3" | "max3" => {
                 let op = if base == "min3" { Op::FMin } else { Op::FMax };

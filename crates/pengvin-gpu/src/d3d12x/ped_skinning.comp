@@ -10,7 +10,7 @@
 #define PED_NATIVE_TYPED
 #endif
 
-#if defined(PED_NATIVE_TYPED) || defined(PED_NATIVE_RAW)
+#if defined(PED_NATIVE_TYPED) || defined(PED_NATIVE_RAW) || defined(PENGVIN_ARC)
 #extension GL_EXT_spirv_intrinsics : require
 #endif
 
@@ -37,6 +37,13 @@ spirv_instruction(set = "RADV.raw_desc", id = 7) uint load1(uint flags, uvec4 de
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load2(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load3(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load4(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+#endif
+
+#ifdef PENGVIN_ARC
+#include "turns.glsl"
+
+// DenormPreserve for 16 bits, as the translated program has it: without it the card takes a half under 6.1e-5 for 0.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
 #endif
 
 #define COMPACT [[dont_unroll]]
@@ -215,6 +222,10 @@ void sincosRad(float angRad, out float sa, out float ca) {
     float turns = fMul(uintBitsToFloat(0x3e22f983u), angRad);
     sa = sinTurns(turns);
     ca = cosTurns(turns);
+#elif defined(PENGVIN_ARC)
+    float turns = fMul(uintBitsToFloat(0x3e22f983u), angRad);
+    sa = sine_turns(turns);
+    ca = cosine_turns(turns);
 #else
     sa = sin(angRad);
     ca = cos(angRad);

@@ -8,11 +8,11 @@ pub(super) fn candidate(
     extensions: &HashMap<String, u32>,
 ) -> bool {
     super::super::host::driver_runs_neural_reconstruction(driver)
-        && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna
-            == super::super::host::Rdna::Rdna4
+        && MenuFacts::runs_neural(props.vendor_id, props.device_id)
         && extensions.contains_key("VK_KHR_workgroup_memory_explicit_layout")
         && extensions.contains_key("VK_KHR_cooperative_matrix")
-        && extensions.contains_key("VK_EXT_shader_float8")
+        && (MenuFacts::rdna3(props.vendor_id, props.device_id)
+            || extensions.contains_key("VK_EXT_shader_float8"))
 }
 
 pub(super) fn matrix_features(
@@ -26,16 +26,18 @@ pub(super) fn matrix_features(
     (matrix, matrix && float8.enabled != 0 && float8.second != 0)
 }
 
+/// `matrix` is what the card's network multiplies with: FP16 on RDNA 3, FP8 on RDNA 4.
 pub(super) fn supported(
-    have_float8: bool,
+    matrix: bool,
     features: &VkPhysicalDeviceFeatures,
     v11: &vk::PhysicalDeviceVulkan11Features<'_>,
     v12: &vk::PhysicalDeviceVulkan12Features<'_>,
     v13: &vk::PhysicalDeviceVulkan13Features<'_>,
     workgroup: &vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'_>,
 ) -> bool {
-    have_float8
+    matrix
         && features.shader_storage_image_extended_formats != 0
+        && features.shader_int16 != 0
         && v11.storage_buffer16_bit_access != 0
         && v12.storage_buffer8_bit_access != 0
         && v12.shader_float16 != 0
@@ -95,9 +97,10 @@ impl Selection {
             features: VkPhysicalDeviceFeatures::default(),
         };
         unsafe { (self.inst.get_physical_device_features2)(device, &mut features) };
-        let (_, have_float8) = matrix_features(&v11, &coop, &float8);
+        let (matrix, have_float8) = matrix_features(&v11, &coop, &float8);
+        let rdna3 = MenuFacts::rdna3(self.card.props.vendor_id, self.card.props.device_id);
         Ok(supported(
-            have_float8,
+            if rdna3 { matrix } else { have_float8 },
             &features.features,
             &v11,
             &v12,

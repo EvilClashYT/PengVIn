@@ -642,7 +642,7 @@ fn main() {
                 .iter()
                 .any(|i| i.name() == Some("global_store_dwordx4"))
     );
-    let options = card::compute(RAY_IO, true, 32, ctx.host().shader_facts.target(host));
+    let options = card::compute(RAY_IO, true, 32, bvh::target(ctx, host));
     let compiled = translate_gfx10_to_spirv(&code, &options).expect("the test program translates");
     let pipeline = runner
         .pipeline(&compiled.words, true)

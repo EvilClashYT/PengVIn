@@ -27,17 +27,20 @@ impl PipelineState {
         scan: &mut Inspection,
     ) -> bool {
         let Some(template) = self.graphics_template() else { return false };
-        let staging = template.staging(targets);
-        let plan = staging.plan(vk);
-        let mut ready = !plan.is_empty();
-        for stage in plan {
-            let program = match stage.source {
-                Source::Title(at) | Source::MeshVertex(at) => staging.staged[at].recipe.id,
-                Source::Rect { .. } => 0,
-            };
-            ready &= scan.revalidate(vk, &stage.input, program, || {
-                planned_spirv(&staging.staged, stage.source).unwrap_or_else(|_| objects::Spirv::plain(Err(String::new())))
-            });
+        let mut ready = true;
+        // To the last one: only what the scan has seen gets built.
+        for staging in template.stagings(targets) {
+            let plan = staging.plan(vk);
+            ready &= !plan.is_empty();
+            for stage in plan {
+                let program = match stage.source {
+                    Source::Title(at) | Source::MeshVertex(at) => staging.staged[at].recipe.id,
+                    Source::Rect { .. } => 0,
+                };
+                ready &= scan.revalidate(vk, &stage.input, program, || {
+                    planned_spirv(&staging.staged, stage.source).unwrap_or_else(|_| objects::Spirv::plain(Err(String::new())))
+                });
+            }
         }
         ready
     }

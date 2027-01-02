@@ -1,9 +1,11 @@
 mod bench;
+pub mod benchmark_mod;
 pub mod bus;
 pub mod channel;
 pub mod child;
 pub mod clock;
 pub mod console;
+mod desktop;
 pub mod driver;
 pub mod failure;
 pub mod hung;
@@ -20,18 +22,21 @@ pub(crate) mod restart;
 pub(crate) mod scene;
 pub(crate) mod session;
 pub(crate) mod spec;
+mod surroundings;
 mod vkbasalt;
 
 use std::fs::File;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
+use crate::identity::for_log;
+use crate::settings::{Flag, Precompile, PrecompileCpu, Settings, SettingsLayer};
 use bench::{Bench, Benched};
+use benchmark_mod::ModBenchmarked;
 use channel::Message;
 use failure::{At, Failure};
 use plan::Plan;
@@ -142,6 +147,7 @@ impl Config {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Capture {
     Normal,
+    Sampled,
     Full,
 }
 
@@ -163,13 +169,22 @@ pub struct Args {
     /// the run's own folder beside its log, and the run fails unless every step ran.
     #[arg(long, value_name = "SCENE", value_parser = scene::parse)]
     scene: Option<pengvin_runtime::route::Text<pengvin_runtime::route::Scenes>>,
+    /// A benchmark run by a mod that has one: the title starts muted, with every shader compiled first, the
+    /// mod runs its benchmark with its own settings, and the title closes when it ends. The run exits with the
+    /// mod's code. Your saves are not touched. MOD is its folder in the mods folder.
+    #[arg(long, value_name = "MOD", conflicts_with_all = ["bench", "scene"])]
+    benchmark_mod: Option<String>,
+    /// One of the presets the mod of --benchmark-mod brings. Its settings hold for this run only, and lie under
+    /// the other flags, which still change them.
+    #[arg(long, value_name = "PRESET", requires = "benchmark_mod")]
+    benchmark_preset: Option<String>,
     /// Show the resolved config, where each value came from and the command, and run nothing.
     #[arg(long)]
     dry_run: bool,
     /// Events as one JSON object per line on stdout; the title's output goes to the log only.
     #[arg(long)]
     json: bool,
-    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "normal", help = "Record a profile. =full adds hardware counters and alternates stamped and bare frames; deep frames disturb timing.")]
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "normal", help = "Record a profile. =sampled times GPU commands on deep frames only (every 12 frames by default). =full alternates stamped and bare windows. GPU queries disturb timing.")]
     profiling: Option<Capture>,
     #[arg(long, help = "Keep 60 seconds of performance history. Shift+F3 captures another 30 seconds.")]
     light: bool,
@@ -207,12 +222,18 @@ pub struct TitleHandoff {
     /// See [`plan::Plan::sharing_mib`]; 0 where nothing holds the title to its memory.
     #[serde(default)]
     pub sharing_mib: u64,
+    /// The card runs an older Nouveau module, and the player did not pick the driver.
+    #[serde(default)]
+    pub old_module: bool,
     #[serde(default)]
     pub shaders_beside: bool,
     #[serde(default)]
     pub(crate) benchmark: Option<session::TitleBenchmark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) round: Option<crate::benchmark::round::Handoff>,
+    /// The mod whose benchmark this run is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_mod: Option<benchmark_mod::Pick>,
 }
 
 pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
@@ -249,9 +270,11 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             profile: resolved.profile.clone(),
             probes,
             sharing_mib: if plan.scope { plan.sharing_mib } else { 0 },
+            old_module: !plan.settings.driver.picked() && plan.notes.iter().any(|note| matches!(note, plan::Note::Module(_))),
             shaders_beside: false,
             benchmark: None,
             round: None,
+            benchmark_mod: None,
         },
         channel: true,
         inherit: probes.into_iter().collect(),
@@ -263,13 +286,36 @@ pub(crate) fn benchmark_profile(
     plan: &Plan,
     child: &mut TitleHandoff,
 ) -> Result<tempfile::TempDir, Failure> {
+    temporary_saves(child, |into| {
+        benchmark_saves(plan.game.path(), &plan.settings.paths.saves, into).map(drop)
+    })
+}
+
+fn temporary_saves(
+    child: &mut TitleHandoff,
+    fill: impl FnOnce(&std::path::Path) -> Result<(), Failure>,
+) -> Result<tempfile::TempDir, Failure> {
     let temp = tempfile::Builder::new()
         .prefix("pengvin-benchmark-")
         .tempdir()
         .at("benchmark saves")?;
-    benchmark_saves(plan.game.path(), &plan.settings.paths.saves, temp.path())?;
+    fill(temp.path())?;
     child.settings.paths.saves = pengvin_core::paths::Place::new(temp.path());
     Ok(temp)
+}
+
+/// The shared benchmark save when it is on this computer, else no save. Never the player's own autosave.
+fn shared_profile(plan: &Plan, child: &mut TitleHandoff) -> Result<tempfile::TempDir, Failure> {
+    #[cfg(feature = "launcher")]
+    let save = pengvin_experiments::BenchmarkSave::local();
+    #[cfg(feature = "launcher")]
+    let story = save.as_ref().map(|save| save.blobs());
+    #[cfg(not(feature = "launcher"))]
+    let story = None;
+    tracing::info!(has_save = story.is_some(), "mod benchmark: temporary saves");
+    temporary_saves(child, |into| {
+        pengvin_hle::modules::install_experiment_profile(plan.game.path(), into, story).at("benchmark profile")
+    })
 }
 
 pub(crate) fn benchmark_saves(game: &std::path::Path, saves: &std::path::Path, into: &std::path::Path) -> Result<bool, Failure> {
@@ -302,6 +348,21 @@ pub(crate) fn benchmark_saves(game: &std::path::Path, saves: &std::path::Path, i
     Ok(own)
 }
 
+/// A profile and no story save: the title starts a new game.
+pub(crate) fn storyless_profile(
+    plan: &Plan,
+    child: &mut TitleHandoff,
+) -> Result<tempfile::TempDir, Failure> {
+    let temp = tempfile::Builder::new()
+        .prefix("pengvin-benchmark-")
+        .tempdir()
+        .at("benchmark saves")?;
+    pengvin_hle::modules::install_experiment_profile(plan.game.path(), temp.path(), None)
+        .at("benchmark profile")?;
+    child.settings.paths.saves = pengvin_core::paths::Place::new(temp.path());
+    Ok(temp)
+}
+
 #[derive(Default)]
 struct Wanted<'a> {
     evidence: bool,
@@ -313,6 +374,14 @@ struct Wanted<'a> {
     bench: Option<Bench>,
     scene: Option<pengvin_runtime::route::Text<pengvin_runtime::route::Scenes>>,
     round: Option<&'a crate::benchmark::round::launcher::Watching<'a>>,
+    benchmark_mod: Option<&'a benchmark_mod::Pick>,
+}
+
+impl Wanted<'_> {
+    /// Not a `--bench`, `--scene` or `--benchmark-mod` run.
+    fn plays(&self) -> bool {
+        self.bench.is_none() && self.scene.is_none() && self.benchmark_mod.is_none()
+    }
 }
 
 static HELD: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
@@ -397,6 +466,7 @@ pub(crate) fn measure(
         asked.flags.insert(0, scene::flag(scene));
     }
     let mut layer = SettingsLayer::default();
+    layer.audio.mute = Some(true);
     layer.run.performance_history = Some(true);
     layer.title.mods = Some(None);
     asked.flags.insert(0, Flag::new("measurement", layer));
@@ -413,6 +483,7 @@ pub(crate) fn measure(
             bench,
             scene,
             round: None,
+            benchmark_mod: None,
         },
         &reporter,
     ))
@@ -425,10 +496,17 @@ pub fn run(args: Args) -> ExitCode {
         Err(failure) => return refused(&reporter, &[failure]),
     };
     let layers = &args.config.layers;
-    asked.profile = chosen(layers.profile.as_deref(), layers.config.is_some(), args.bench.is_some(), last_picked);
+    let benched = args.bench.is_some() || args.benchmark_mod.is_some();
+    asked.profile = chosen(layers.profile.as_deref(), layers.config.is_some(), benched, last_picked);
     if let Some(scene) = &args.scene {
         // First, so that --set and the rest still change what it sets.
         asked.flags.insert(0, scene::flag(scene));
+    }
+    let picked = args.benchmark_mod.clone().map(|id| benchmark_mod::Pick { id, preset: args.benchmark_preset.clone() });
+    if let Some(pick) = &picked
+        && let Err(failure) = benchmark_mod::set_up(&mut asked, pick)
+    {
+        return refused(&reporter, &[failure]);
     }
     if args.light {
         let mut layer = SettingsLayer::default();
@@ -436,20 +514,24 @@ pub fn run(args: Args) -> ExitCode {
         asked.flags.insert(0, Flag::new("--light", layer));
     }
     let profiling = args.profiling.is_some();
-    if matches!(args.profiling, Some(Capture::Full)) {
+    if matches!(args.profiling, Some(Capture::Full | Capture::Sampled)) {
         let mut layer = SettingsLayer::default();
         layer.profiling.ops = Some(true);
         layer.profiling.stack_bytes = Some(crate::settings::StackBytes::new(32768).unwrap());
-        layer.profiling.deep_every = Some(240);
-        layer.profiling.bare_every = Some(60);
-        asked.flags.insert(0, Flag::new("--profiling=full", layer));
+        let flag = if matches!(args.profiling, Some(Capture::Sampled)) {
+            layer.profiling.gpu = Some(pengvin_gpu::settings::CardDetail::Sampled);
+            layer.profiling.deep_every = Some(12);
+            layer.profiling.bare_every = Some(0);
+            "--profiling=sampled"
+        } else {
+            layer.profiling.deep_every = Some(240);
+            layer.profiling.bare_every = Some(60);
+            "--profiling=full"
+        };
+        asked.flags.insert(0, Flag::new(flag, layer));
     }
     if profiling && let Err(failure) = recording::probed() {
         return refused(&reporter, &[failure]);
-    }
-    if args.dry_run {
-        let play = args.bench.is_none() && args.scene.is_none();
-        return dry_run(&asked, &args.title_args, args.json, profiling, play);
     }
     let wanted = Wanted {
         evidence: false,
@@ -461,19 +543,29 @@ pub fn run(args: Args) -> ExitCode {
         bench: args.bench,
         scene: args.scene.clone(),
         round: None,
+        benchmark_mod: picked.as_ref(),
     };
+    if args.dry_run {
+        return dry_run(&asked, &args.title_args, args.json, profiling, wanted.plays());
+    }
     started(&asked, "pengvin run", &wanted, &reporter)
 }
 
-/// The launcher's Play: its config file, profile and one-run flags, on the picked card.
-pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
+/// The launcher's Play: its config file, profile and one-run flags, on the picked card. With
+/// `benchmark_mod`, that mod's benchmark from start to close, as `--benchmark-mod` runs it.
+pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, benchmark_mod: Option<&benchmark_mod::Pick>, reporter: &Reporter) -> ExitCode {
     if let Some(card) = gpu {
         match gpu_flag(card) {
             Ok(flag) => asked.flags.push(flag),
             Err(failure) => return refused(reporter, &[failure]),
         }
     }
-    started(&asked, "pengvin gui", &Wanted::default(), reporter)
+    if let Some(pick) = benchmark_mod
+        && let Err(failure) = benchmark_mod::set_up(&mut asked, pick)
+    {
+        return refused(reporter, &[failure]);
+    }
+    started(&asked, "pengvin gui", &Wanted { benchmark_mod, ..Wanted::default() }, reporter)
 }
 
 pub(crate) fn gpu_flag((vendor, device): (u32, u32)) -> Result<Flag, Failure> {
@@ -481,7 +573,7 @@ pub(crate) fn gpu_flag((vendor, device): (u32, u32)) -> Result<Flag, Failure> {
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
-    let play = !wanted.evidence && wanted.bench.is_none() && wanted.scene.is_none();
+    let play = !wanted.evidence && wanted.plays();
     let mut step = pengvin_core::diagnostics::StartupStep::Settings;
     let opened = if wanted.evidence {
         Session::measurement(asked)
@@ -551,10 +643,30 @@ fn played(
         use std::io::Write;
         let _ = writeln!(&log, "pcie           {}", link.summary());
     }
+    let card = plan.driver.selected_gpu(&plan.settings, &plan.gpus);
+    // With several cards and none named, the bus can be another card's than the driver's.
+    if card.is_some()
+        && (plan.settings.driver.gpu.is_some() || plan.gpus.len() == 1)
+        && let Some(bus) = &plan.bus
+    {
+        use std::io::Write;
+        let _ = writeln!(&log, "bar            {} MiB", bus.window >> 20);
+    }
+    let module = card.map(nouveau::of).and_then(|module| module.name());
+    if let Some(module) = module {
+        use std::io::Write;
+        let _ = writeln!(&log, "nouveau        {module} module");
+    }
     for note in &plan.notes {
-        if let plan::Note::Files(_, text) | plan::Note::Bink(text) = note {
+        if let plan::Note::Files(_, text)
+        | plan::Note::DamagedFiles(_, text)
+        | plan::Note::Bink(text)
+        | plan::Note::Runtime(_, _, text)
+        | plan::Note::SlowClock(_, text)
+        | plan::Note::MemoryRefused(text) = note
+        {
             use std::io::Write;
-            let _ = writeln!(&log, "{text}");
+            let _ = (&log).write_all(&for_log(format!("{text}\n").as_bytes()));
         }
     }
     record::link(&log_path, "last.log");
@@ -572,17 +684,20 @@ fn played(
             reporter.note(&note);
         }
     }
-    let mut diagnostics = if !wanted.evidence && wanted.bench.is_none() && wanted.scene.is_none() {
+    let mut diagnostics = if !wanted.evidence && wanted.plays() {
         crate::diagnostics::Recorder::start(session)
     } else {
         None
     };
     let _awake = record::keep_gpus_awake(&plan.gpus);
     let lost_before = plan.gpus.iter().any(nouveau::lost_work);
-    let steps = plan.steps();
+    let mut steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let preparing = diagnostics.as_ref().map(|_| std::time::Instant::now());
-    let counts = wanted.bench.is_none() && wanted.scene.is_none();
+    let counts = wanted.plays();
+    if !counts || wanted.evidence {
+        steps.settings.run.precompile_cpu = PrecompileCpu::Full;
+    }
     let splits = counts
         && !wanted.evidence
         && plan.settings.run.precompile == Precompile::All
@@ -607,15 +722,29 @@ fn played(
         .then(|| launcher.reserve(plan.game.path(), &plan.settings.paths.saves))
         .transpose();
     let instance = told(&mut diagnostics, instance)?;
+    let clean_crash_log = || {
+        if let Some((lock, dir)) = &instance
+            && let Err(error) = record::clean_crash_log(lock, dir)
+        {
+            tracing::warn!(%error, "Could not remove private data from crashes.log");
+        }
+    };
+    clean_crash_log();
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
+    let surroundings = surroundings::Surroundings::note(plan.game.path());
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling.then_some(Sampling::Throughout), reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
-    spec.inherit.extend(instance);
-    let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
-        .then(|| benchmark_profile(plan, &mut spec.handoff))
-        .transpose()?;
+    spec.inherit.extend(instance.as_ref().map(|(lock, _)| lock.as_raw_fd()));
+    let _saves = if wanted.benchmark_mod.is_some() {
+        Some(shared_profile(plan, &mut spec.handoff)?)
+    } else if wanted.bench == Some(Bench::RushHour) && !wanted.evidence {
+        Some(benchmark_profile(plan, &mut spec.handoff)?)
+    } else {
+        None
+    };
+    spec.handoff.benchmark_mod = wanted.benchmark_mod.cloned();
     spec.handoff.allocations = wanted.allocations;
     spec.handoff.study_gpu = wanted.study_gpu;
     spec.handoff.measurement = wanted.evidence;
@@ -724,6 +853,7 @@ fn played(
         title()
     };
     drop(counting);
+    clean_crash_log();
     if title_pid.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         if let Some(recorder) = &mut diagnostics {
             recorder.ended(result.as_ref().ok().and_then(Option::as_ref).map(|ran| ran.exit));
@@ -750,7 +880,12 @@ fn played(
         0 => None,
         pid => Some(pid),
     };
-    let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")));
+    let kernel = record::kernel_log(
+        &clock::journal(started),
+        &logs.join(format!("{run}.kernel.log")),
+        title_pid,
+        &surroundings.told(),
+    );
     let kernel_report = record::scan_kernel(kernel.as_deref(), title_pid, &plan.gpus);
     if kernel_report.compute_dead {
         hung::compute_lost();
@@ -770,7 +905,14 @@ fn played(
         })
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
-    let last_words = (ran.said.is_empty() && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
+    let explained = ran.said.iter().any(|message| {
+        matches!(
+            message,
+            Message::Failed { .. } | Message::OutOfMemory { .. } | Message::FileFault { .. } | Message::MapLimit { .. }
+        )
+    });
+    let shown = diagnostics.as_ref().is_some_and(crate::diagnostics::Recorder::shown);
+    let last_words = (!explained && !shown && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
         .then(|| last_words(&log_path))
         .flatten();
     let why = ran.said.iter().find_map(|message| match message {
@@ -825,6 +967,7 @@ fn played(
         let verdict = bench::Verdict::heard(&ran.said);
         *round.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::benchmark::round::launcher::Ended {
             done: verdict == bench::Verdict::Done,
+            route_lost: ran.said.iter().any(|message| matches!(message, Message::RouteLost { .. })),
             why: match verdict {
                 bench::Verdict::Lost { why } => Some(why),
                 bench::Verdict::Unfinished => Some(format!("the title closed with exit code {}", exit.code())),
@@ -838,6 +981,7 @@ fn played(
     }
     let benched = wanted.bench.map(|bench| Benched::new(bench, &ran.said));
     let scened = wanted.scene.as_ref().zip(shots.as_deref()).map(|(scene, shots)| Scened::new(scene, &ran.said, shots));
+    let mod_benchmarked = wanted.benchmark_mod.map(|pick| ModBenchmarked::new(pick, &ran.said));
     let record_path = logs.join(format!("{run}.json"));
     let record = json!({
         "run": run,
@@ -854,6 +998,7 @@ fn played(
             "family": plan.driver.family,
             "reason": plan.driver.reason,
             "icd": plan.driver.icd,
+            "module": module,
         },
         "session_locked": record::session_locked(),
         "settings": plan.settings,
@@ -869,9 +1014,21 @@ fn played(
         "profiling": profiled,
         "bench": benched,
         "scene": scened,
+        "benchmark_mod": mod_benchmarked,
     });
-    std::fs::write(&record_path, format!("{record:#}\n")).at(record_path.display())?;
+    std::fs::write(&record_path, for_log(format!("{record:#}\n").as_bytes())).at(record_path.display())?;
     record::link(&record_path, "last.json");
+    if let Some(pick) = wanted.benchmark_mod {
+        let settings = &plan.settings;
+        let compared = json!({
+            "console": settings.title.console,
+            "graphics": settings.graphics,
+            "display": settings.display,
+            "experiments": plan.decided,
+            "card": plan.driver.card(settings, &plan.gpus),
+        });
+        benchmark_mod::keep(&pick.id, &run, &ran.said, compared)?;
+    }
     let ends_first = outcome == Outcome::DeviceLost;
     if let Some(benched) = benched.as_ref().filter(|_| !ends_first) {
         reporter.event(Event::Bench(benched.clone()));
@@ -881,6 +1038,9 @@ fn played(
             scene::pictures(scened).map_err(|e| Failure::Tool(format!("scene captures: {e}")))?;
         }
         reporter.event(Event::Scene(scened.clone()));
+    }
+    if let Some(benchmarked) = &mod_benchmarked {
+        reporter.event(Event::ModBenchmark(benchmarked.clone()));
     }
     reporter.event(Event::Ended {
         code: exit.code(),
@@ -893,9 +1053,10 @@ fn played(
         reporter.event(Event::Bench(benched.clone()));
     }
 
-    let code = match (scened, benched) {
-        (Some(scene), _) => scene.exit(exit),
-        (_, Some(bench)) => bench.exit(exit),
+    let code = match (scened, benched, mod_benchmarked) {
+        (Some(scene), ..) => scene.exit(exit),
+        (_, Some(bench), _) => bench.exit(exit),
+        (.., Some(benchmarked)) => benchmarked.exit(exit),
         _ => exit.into(),
     };
     if !child::stopped()
@@ -1067,7 +1228,7 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
             let wanted = if first_uses { Precompile::First } else { Precompile::All };
             precompile::pass(&steps, wanted, Some(&unit), &reporter, None, true).map(|passed| match passed {
                 Passed::Done => ExitCode::SUCCESS,
-                Passed::Failed => ExitCode::FAILURE,
+                Passed::Failed(_) => ExitCode::FAILURE,
                 Passed::Interrupted => ExitCode::from(130),
             })
         }

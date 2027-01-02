@@ -709,21 +709,49 @@ pub(crate) fn mesh_plan<'a>(
 pub(super) struct PairedMesh {
     pub compare: usize,
     pub indices: [Operand; 3],
+    pub sent: bool,
+    /// The two moves of the group broadcast: the group's number and the address.
+    pub group: Option<[usize; 2]>,
 }
 
 // Splitting at barriers breaks up both sides of the exchange. Keep its proof
 // and the guest compare offset, then borrow the unchanged exports after splitting.
 pub(super) fn paired_mesh(cfg: &Cfg, opts: &ShaderOptions) -> Option<PairedMesh> {
-    if !(opts.nvk_mesh() || opts.target.nvidia_shapes && opts.target.uniform_mesh_outputs)
+    if !(opts.nvk_mesh() || opts.target.proven_mesh_counts || opts.target.nvidia_shapes && opts.target.uniform_mesh_outputs)
         || opts.target.mesh_via_compute || opts.probe.is_some() || opts.ngg_es_verts == 0
     {
         return None;
     }
     let Region::Seq(items) = cfg.structure().ok()? else { return None };
     let plan = mesh_plan(cfg, &items, opts)?;
-    let super::exact::Counts::Exact(indices) = plan.counts? else { return None };
+    let (indices, sent) = match plan.counts? {
+        super::exact::Counts::Exact(indices) => (indices, false),
+        super::exact::Counts::Sent(indices) => (indices, true),
+        super::exact::Counts::Shared(_) => return None,
+    };
     let [.., Region::If { header, .. }, _, _, _] = items.as_slice() else { return None };
-    Some(PairedMesh { compare: cfg.blocks[*header].insts.last()?.offset, indices })
+    let group = match plan.group {
+        Some([shift, zero]) if opts.target.known_mesh_group && opts.ngg_es_verts == 128 => Some([shift.offset, zero.offset]),
+        _ => None,
+    };
+    Some(PairedMesh { compare: cfg.blocks[*header].insts.last()?.offset, indices, sent, group })
+}
+
+/// The `v_readfirstlane_b32` that takes the broadcast group number out of the first lane, at the start of the block behind
+/// the broadcast. Lane 0 is on there, by the broadcast's own mask or by all lanes.
+pub(super) fn group_read(cfg: &Cfg, behind: &Region) -> Option<usize> {
+    let id = Operand::Vector { reg: 5, dwords: 1 };
+    for inst in &cfg.blocks[super::wave64::region_entry_block(behind)?].insts {
+        let fields = inst.fields(true);
+        if inst.name()? == "v_readfirstlane_b32" && matches!(&fields, Fields::Valu(v) if v.src == [id]) {
+            return Some(inst.offset);
+        }
+        let e = crate::gfx10::effects::Effects::of(inst, &fields, true);
+        if e.vgpr.relative || e.vgpr.write.contains(5) || e.exec.write && !exec_move(inst, 193) {
+            return None;
+        }
+    }
+    None
 }
 
 pub(crate) struct ExportGuard<'a> {

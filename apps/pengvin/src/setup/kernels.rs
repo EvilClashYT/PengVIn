@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -32,9 +33,40 @@ fn options(architecture: Architecture) -> &'static [&'static str] {
     }
 }
 
+/// Counts up when [`in_smaller_steps`] changes, so an RTX 20 gets its kernels anew.
+const SMALLER_STEPS: u32 = 2;
+
 fn list_of(library: &str, architecture: Architecture) -> String {
-    let raw = if options(architecture).is_empty() { "" } else { "-raw" };
-    format!("{}{raw}.txt", &library[..16])
+    format!("{}{UNROLLED}", plain_list_of(library, architecture))
+}
+
+const UNROLLED: &str = "-unrolled.txt";
+
+fn plain_list_of(library: &str, architecture: Architecture) -> String {
+    let made = match architecture {
+        Architecture::Turing => format!("-steps{SMALLER_STEPS}"),
+        _ if options(architecture).is_empty() => String::new(),
+        _ => "-raw".to_owned(),
+    };
+    format!("{}{made}", &library[..16])
+}
+
+/// PengVIn from before Dec 29 2026 looks for the list under a name without `UNROLLED`. It runs the same kernels, and
+/// experiments start such versions beside the current one, which cannot write here themselves.
+pub fn list_for_older(dir: &Path, architecture: Architecture, library: &str) -> Result<(), Failure> {
+    let folder = compiled_in(dir, architecture);
+    let old = folder.join(format!("{}.txt", plain_list_of(library, architecture)));
+    let Ok(list) = fs::read(folder.join(list_of(library, architecture))) else {
+        return Ok(());
+    };
+    if fs::read(&old).is_ok_and(|had| had == list) {
+        return Ok(());
+    }
+    // A version that starts meanwhile reads the whole list or none.
+    let mut part = tempfile::NamedTempFile::new_in(&folder).at(folder.display())?;
+    part.write_all(&list).at(part.path().display())?;
+    part.persist(&old).map_err(|why| why.error).at(old.display())?;
+    Ok(())
 }
 
 pub fn download() -> Download {
@@ -76,15 +108,97 @@ fn sources(library: &Path, architecture: Architecture) -> Result<Vec<Kernel>, Fa
             source = retarget(source, written_for, sm).ok_or_else(unreadable)?;
         }
         source.truncate(source.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1));
+        let source = unroll(source).ok_or_else(unreadable)?;
         kernels.push(Kernel { name, source });
     }
     Ok(kernels)
 }
 
 fn retarget(source: Vec<u8>, from: u32, to: u32) -> Option<Vec<u8>> {
-    let text = String::from_utf8(source).ok()?;
+    let mut text = String::from_utf8(source).ok()?;
     let target = format!(".target sm_{from}");
-    text.contains(&target).then(|| text.replacen(&target, &format!(".target sm_{to}"), 1).into_bytes())
+    if !text.contains(&target) {
+        return None;
+    }
+    if to < 80 {
+        text = text
+            .lines()
+            .map(|line| in_smaller_steps(line).unwrap_or_else(|| line.to_owned()) + "\n")
+            .collect();
+    }
+    Some(
+        text.replacen(&target, &format!(".target sm_{to}"), 1)
+            .into_bytes(),
+    )
+}
+
+/// Split the wide matrix step (which may round the last bit differently) and packed conversions on Turing.
+/// Widen each half exactly for min/max. Comparing and selecting instead loses the number when the second
+/// operand is NaN and can choose the wrong sign of zero.
+fn in_smaller_steps(line: &str) -> Option<String> {
+    const WIDE: [&str; 4] = [
+        "mma.sync.aligned.m16n8k16.",
+        "max.f16",
+        "min.f16",
+        "cvt.rn.f16x2.f32",
+    ];
+    let code = line.split_once("//").map_or(line, |(code, _)| code);
+    let (before, rest) = line.split_at(WIDE.iter().find_map(|name| code.find(name))?);
+    // A predicate guards each instruction, never the scope or its register declarations.
+    let (before, guard) = match before.rfind('@') {
+        Some(at) if !before[at..].trim_end().contains(char::is_whitespace) => before.split_at(at),
+        _ => (before, ""),
+    };
+    let (statement, after) = rest.split_once(';')?;
+    let (name, operands) = statement.split_once(char::is_whitespace)?;
+    let operands: Vec<&str> = operands
+        .split(|c: char| c.is_whitespace() || "{},".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let min_max = |to: &str, a: &str, b: &str| {
+        let op = if name.starts_with("max") {
+            "max"
+        } else {
+            "min"
+        };
+        format!(
+            "{guard}cvt.f32.f16 %wide0, {a}; {guard}cvt.f32.f16 %wide1, {b}; \
+             {guard}{op}.f32 %wide0, %wide0, %wide1; {guard}cvt.rn.f16.f32 {to}, %wide0;"
+        )
+    };
+    let steps = match (name, operands.as_slice()) {
+        (
+            "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16",
+            [d0, d1, a0, a1, a2, a3, b0, b1, c0, c1],
+        ) => {
+            let step = "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16";
+            format!(
+                ".reg .b32 %half<2>; {guard}{step} {{%half0,%half1}}, {{{a0},{a1}}}, {{{b0}}}, {{{c0},{c1}}}; \
+                 {guard}{step} {{{d0},{d1}}}, {{{a2},{a3}}}, {{{b1}}}, {{%half0,%half1}};"
+            )
+        }
+        ("max.f16" | "min.f16", [to, a, b]) => format!(".reg .f32 %wide<2>; {}", min_max(to, a, b)),
+        ("max.f16x2" | "min.f16x2", [to, a, b]) => format!(
+            ".reg .f32 %wide<2>; .reg .b16 %part<4>; \
+             {guard}mov.b32 {{%part0,%part1}}, {a}; {guard}mov.b32 {{%part2,%part3}}, {b}; \
+             {} {} {guard}mov.b32 {to}, {{%part0,%part1}};",
+            min_max("%part0", "%part0", "%part2"),
+            min_max("%part1", "%part1", "%part3"),
+        ),
+        ("cvt.rn.f16x2.f32", [to, high, low]) => format!(
+            ".reg .b16 %part<2>; {guard}cvt.rn.f16.f32 %part0, {low}; {guard}cvt.rn.f16.f32 %part1, {high}; \
+             {guard}mov.b32 {to}, {{%part0,%part1}};"
+        ),
+        _ => return None,
+    };
+    Some(format!("{before}{{ {steps} }}{after}"))
+}
+
+/// Frame generation's convolutions fetch their weights in loops of four steps, marked to stay loops. The compiler then
+/// passes every weight through scratch memory, which takes half the time of the largest one. Without the mark it unrolls
+/// them and keeps the weights in registers, with the same result.
+fn unroll(source: Vec<u8>) -> Option<Vec<u8>> {
+    Some(String::from_utf8(source).ok()?.replace(".pragma \"nounroll\";", "").into_bytes())
 }
 
 fn compiler(work: &Path, reporter: &Reporter) -> Result<(), Failure> {
@@ -96,6 +210,17 @@ fn compiler(work: &Path, reporter: &Reporter) -> Result<(), Failure> {
         reporter,
     )
     .map_err(Failure::Build)
+}
+
+/// Keeps the compiler itself, for kernels whose source only shows up while the title runs.
+pub fn keep_compiler(to: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    tool::require("Apex NR", &NEEDS)?;
+    reporter.installing(en("Downloading NVIDIA's kernel compiler…"));
+    let folder = to.parent().unwrap();
+    let work = tempfile::tempdir_in(folder).at(folder.display())?;
+    compiler(work.path(), reporter)?;
+    fs::rename(work.path().join("LICENSE"), to.with_extension("LICENSE")).at(to.display())?;
+    fs::rename(work.path().join("bin/ptxas"), to).at(to.display())
 }
 
 pub fn build(
@@ -152,6 +277,7 @@ pub fn build(
         }
         let list = list.into_inner().unwrap().concat();
         fs::write(to.join(list_of(library.sha256, architecture)), list).at(to.display())?;
+        list_for_older(dir, architecture, library.sha256)?;
     }
     Ok(())
 }

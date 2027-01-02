@@ -366,6 +366,15 @@ impl Lane<'_> {
                         parts[2 * half] = low;
                         parts[2 * half + 1] = high;
                     }
+                } else if nibble == 3 {
+                    if let Some(op) = &src[0] {
+                        let word = self.scalar32(op)?;
+                        parts[0] = self.f.cast(word, ty);
+                    }
+                    if let Some(op) = &src[1] {
+                        let word = self.scalar32(op)?;
+                        parts[3] = self.f.cast(word, ty);
+                    }
                 } else {
                     for (part, op) in parts.iter_mut().zip(src) {
                         if let Some(op) = op {

@@ -13,15 +13,19 @@ pub(crate) mod bound;
 pub(crate) mod last_binds;
 mod reached;
 mod standstill;
+mod empty_lists;
 mod stood;
 mod fault;
 mod lost;
+mod wind_copy;
 pub use lost::on_lost_measured;
 pub use fault::{on_device_fault, on_fault_note};
 pub mod marks;
 pub(crate) mod capture;
 mod c2;
 pub use c2::{SunMaps, configure_sun_maps};
+pub mod cables;
+pub mod cloud_detail;
 pub mod command_stats;
 pub(crate) mod compiler;
 mod console_side;
@@ -52,20 +56,38 @@ pub use list::{pictures, witness, work};
 mod native;
 pub(crate) mod object_store;
 pub(crate) mod objects;
+mod facts;
+pub use facts::load_is_over;
+
+pub use object_store::is_opened as shader_catalog_opened;
+
+pub fn open_shader_catalog() {
+    object_store::open_ahead();
+    facts::read_ahead();
+}
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
 pub mod loop_cap;
+pub mod fine_hair;
+pub mod haze_detail;
+pub mod highlights;
+pub mod raindrops;
+mod ray_light;
+pub mod road_detail;
 pub use crate::vk::warps::on_told as on_trail;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
+pub use sample_mask::clean_detail_changes;
 mod screen_look;
 pub(crate) mod screens;
 pub mod sky;
+#[cfg(feature = "frame-work")]
+pub mod chain;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;
-pub mod texture_layers;
-pub mod texture_override;
+pub use pengvin_vk::texture_layers;
+pub use pengvin_vk::texture_override;
 pub(crate) mod kernels;
 mod warm_plans;
 pub(crate) mod pipeline;
@@ -77,6 +99,9 @@ pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
 pub mod pro_shadows;
+mod skin_tiles;
+mod wet_skin;
+mod sun_levels;
 pub mod sun_rays;
 mod rt_shadow_denoise;
 pub(crate) mod slot_map;
@@ -84,6 +109,8 @@ pub(crate) mod ui_layouts;
 pub(crate) mod code_layouts;
 mod twins;
 pub(crate) mod views;
+mod water_detail;
+pub use descriptors::world_samplers::follow_upscaler as samplers_follow_upscaler;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
 #[cfg(test)]
@@ -92,10 +119,10 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
+pub use compiler::{Building, building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
-    DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
+    DumpCompile, DumpStage, IsaStats, PooledPso, census_shipped_stencil_back_masks,
     compile_dump_pso_radv, measure_compute_object, set_translate_only,
     compile_shipped_compute_indices_radv, create_dump_pso,
 };
@@ -270,6 +297,7 @@ pub(crate) fn on_failure(report: fn(&str) -> !) {
 
 static ON_DEVICE_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 static ON_CARD_STOPPED: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
+static ON_FIRST_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 pub fn on_shader_object_cache_opened(report: fn(pengvin_core::bench_stats::ShaderObjectCache)) {
     object_store::on_cache_opened(report);
@@ -281,6 +309,11 @@ pub fn shader_object_cache() -> Option<pengvin_core::bench_stats::ShaderObjectCa
 
 pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
+}
+
+/// Called once, when the title's first frame is on its way to the screen.
+pub fn on_first_present(tell: fn()) {
+    let _ = ON_FIRST_PRESENT.set(tell);
 }
 
 pub fn on_card_stopped(tell: fn(String)) {
@@ -348,6 +381,7 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     }
     loop_cap::report();
     if device_lost {
+        pipeline::hits::closed();
         marks::lost();
         crate::vk::warps::lost(marks::oldest_programs());
         crate::vk::warps::queue_report(&sync::told_at_loss());

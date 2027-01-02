@@ -10,7 +10,13 @@ layout(location = 0) out vec4 lit;
 layout(location = 1) out uint diffuseLight;
 
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
+#ifdef PENGVIN_ARC
+#include "tiled_lighting_arc.glsl"
+#else
 #include "nvk.glsl"
+#define heldBy(view) (view).z
+#define gatherBits(table, offset, filtering, at) floatBitsToUint(gather2(tableImage(table, offset), filtering, at))
+#endif
 
 #if defined(SHEEN) || defined(TRANSLUCENT) || defined(EMISSIVE)
 #define THIN
@@ -37,8 +43,10 @@ layout(constant_id = 5) const uint nearestBorder = 0u;
 
 #define bits(x) uintBitsToFloat(x)
 
+#ifndef PENGVIN_ARC
 spirv_instruction(set = "RADV.alu", id = 1) float sineOfTurns(float x);
 spirv_instruction(set = "RADV.alu", id = 2) float cosineOfTurns(float x);
+#endif
 float turnsOf(float x) { x *= bits(0x3e22f983u); return x - roundEven(x); }
 
 #define blockAt(table, offset) constantsOf(tableRow(table, offset))
@@ -49,7 +57,7 @@ float turnsOf(float x) { x *= bits(0x3e22f983u); return x - roundEven(x); }
 #define rowAt(c, at) bits(constantRow(c, at))
 
 Constants wholeRows(uvec4 view, uint rows) {
-    return Constants(packUint2x32(uvec2(view.x & ~15u, titleHigh(view.y))), min(view.z * rows, 4096u));
+    return Constants(packUint2x32(uvec2(view.x & ~15u, titleHigh(view.y))), min(heldBy(view) * rows, 4096u));
 }
 
 struct Records {
@@ -58,7 +66,7 @@ struct Records {
 };
 
 Records recordsOf(uvec4 view) {
-    return Records(packUint2x32(uvec2(view.x & ~3u, titleHigh(view.y))), view.z);
+    return Records(packUint2x32(uvec2(view.x & ~3u, titleHigh(view.y))), heldBy(view));
 }
 
 #define recordsAt(table, offset) recordsOf(tableRow(table, offset))
@@ -194,8 +202,6 @@ struct Strand {
 struct Light {
     vec3 at;
     vec3 axis;
-    vec3 up;
-    vec3 side;
     vec3 way;
     float distance2;
     float radius;
@@ -208,11 +214,8 @@ struct Light {
     uvec4 row3;
     uvec4 row4;
     uvec4 row5;
-    uvec4 row7;
-    bool masks;
-    bool tints;
-    uint mask;
-    uint tint;
+    uint maskId;
+    uint tintId;
 };
 
 struct Sample {
@@ -336,7 +339,12 @@ float four(float v) {
 #define LIT(v) (0.0 < (v))
 #endif
 
-void cone(Light l, Surface s, vec3 toLight, float dimmed, float edge, float levels, float lod, inout Sample r) {
+vec3 lightUp(Light l) {
+    vec3 up = vec3(low(l.row2.x), high(l.row2.x), low(l.row2.y));
+    return up * inverseLength(up);
+}
+
+void cone(Constants entry, Light l, Surface s, vec3 toLight, float dimmed, float edge, float levels, float lod, inout Sample r) {
     float offset = byte(l.row4.x, 24) * bits(0x3b808081u);
     vec3 from = fma(vec3(offset), l.axis, toLight);
     float distance2 = against(from, from);
@@ -374,19 +382,24 @@ void cone(Light l, Surface s, vec3 toLight, float dimmed, float edge, float leve
     r.coatWay = q * inversesqrt(against(q, q) + bits(0x358637bdu));
     if (s.fromCoat) hit = other;
 #endif
-    if (l.masks) {
+    if ((l.maskId | l.tintId) == 0u) return;
+    uvec4 mapping = constantRow(entry, 0x70u);
+    vec3 up = lightUp(l);
+    vec3 side = cross(l.axis, up);
+    if (l.maskId != 0u) {
         float scale = 1.0 / (high(l.row2.z) * against(l.way, l.axis));
-        vec2 uv = vec2(low(l.row2.z) * against(l.way, l.side), low(l.row2.z) * against(l.way, l.up)) * scale;
-        r.mask = maskAt(l.mask, smoothBorder, fma(vec2(0.5 * low(l.row7.x), -0.5 * high(l.row7.x)), uv, vec2(0.5)));
+        vec2 uv = vec2(low(l.row2.z) * against(l.way, side), low(l.row2.z) * against(l.way, up)) * scale;
+        r.mask = maskAt(heapImage(TEXTURES, l.maskId), smoothBorder, fma(vec2(0.5 * low(mapping.x), -0.5 * high(mapping.x)), uv, vec2(0.5)));
     }
-    if (l.tints) {
-        vec2 scale = vec2(low(l.row7.y), high(l.row7.y));
-        vec2 center = vec2(low(l.row7.z), high(l.row7.z));
+    if (l.tintId != 0u) {
+        uint tint = heapImage(TEXTURES, l.tintId);
+        vec2 scale = vec2(low(mapping.y), high(mapping.y));
+        vec2 center = vec2(low(mapping.z), high(mapping.z));
         float near = 1.0 / (1.0 + gap);
-        vec2 a = vec2(-against(from, l.side), against(from, l.up)) * scale;
-        vec2 b = vec2(against(hit, l.side), -against(hit, l.up));
-        r.diffuseTint = maskLevel(l.tint, smoothClamp, fma(a, vec2(near), center), sat(gap * low(l.row5.x)) * levels);
-        r.specularTint = maskLevel(l.tint, smoothClamp, fma(b, scale, center), lod);
+        vec2 a = vec2(-against(from, side), against(from, up)) * scale;
+        vec2 b = vec2(against(hit, side), -against(hit, up));
+        r.diffuseTint = maskLevel(tint, smoothClamp, fma(a, vec2(near), center), sat(gap * low(l.row5.x)) * levels);
+        r.specularTint = maskLevel(tint, smoothClamp, fma(b, scale, center), lod);
     }
 }
 
@@ -396,7 +409,9 @@ vec3 leaves(vec3 way, vec3 toLight, float radius, vec3 from) {
     return fma(vec3(inside), way, from);
 }
 
-vec3 localWay(Light l, vec3 p) { return vec3(against(p, l.side), against(p, l.up), against(p, l.axis)); }
+vec3 localWay(vec3 p, vec3 side, vec3 up, vec3 axis) {
+    return vec3(against(p, side), against(p, up), against(p, axis));
+}
 
 vec3 nearestOf(vec3 toLight, vec3 mirror, Light l) {
     vec3 p = fma(vec3(against(toLight, mirror)), mirror, -toLight);
@@ -428,12 +443,16 @@ void ball(Light l, Surface s, vec3 toLight, float dimmed, float lod, inout Sampl
         rough = s.coatRough;
     }
 #endif
-    vec3 way = localWay(l, l.way);
-    if (l.masks) r.mask = cubeAt(l.mask, linearClamp, vec3(way.x, -way.y, way.z));
-    if (l.tints) {
-        r.diffuseTint = cubeLevel(l.tint, smoothWrap, vec3(way.x, -way.y, way.z), 40.0 * l.size);
-        vec3 leaving = localWay(l, leaves(fma(l.way - seen, vec3(rough), seen), toLight, l.radius, -toLight));
-        r.specularTint = cubeLevel(l.tint, smoothWrap, vec3(-leaving.x, leaving.y, -leaving.z), lod);
+    if ((l.maskId | l.tintId) == 0u) return;
+    vec3 up = lightUp(l);
+    vec3 side = cross(l.axis, up);
+    vec3 way = localWay(l.way, side, up, l.axis);
+    if (l.maskId != 0u) r.mask = cubeAt(heapImage(TEXTURES, l.maskId), linearClamp, vec3(way.x, -way.y, way.z));
+    if (l.tintId != 0u) {
+        uint tint = heapImage(TEXTURES, l.tintId);
+        r.diffuseTint = cubeLevel(tint, smoothWrap, vec3(way.x, -way.y, way.z), 40.0 * l.size);
+        vec3 leaving = localWay(leaves(fma(l.way - seen, vec3(rough), seen), toLight, l.radius, -toLight), side, up, l.axis);
+        r.specularTint = cubeLevel(tint, smoothWrap, vec3(-leaving.x, leaving.y, -leaving.z), lod);
     }
 }
 
@@ -491,12 +510,16 @@ void tube(Light l, Surface s, vec3 position, float dimmed, float lod, inout Samp
         rough = s.coatRough;
     }
 #endif
-    vec3 way = localWay(l, fma(vec3(byte(l.row3.x, 24) * bits(0x3b808081u)), l.at - middle, toMiddle));
-    if (l.masks) r.mask = cubeAt(l.mask, linearClamp, vec3(way.x, -way.y, way.z));
-    if (l.tints) {
-        r.diffuseTint = cubeLevel(l.tint, smoothWrap, vec3(way.x, -way.y, way.z), 40.0 * l.size);
-        vec3 leaving = localWay(l, leaves(fma(p - sum, vec3(rough), sum) * inverse, p, l.radius, position - l.at));
-        r.specularTint = cubeLevel(l.tint, smoothWrap, vec3(-leaving.x, leaving.y, -leaving.z), lod);
+    if ((l.maskId | l.tintId) == 0u) return;
+    vec3 up = lightUp(l);
+    vec3 side = cross(l.axis, up);
+    vec3 way = localWay(fma(vec3(byte(l.row3.x, 24) * bits(0x3b808081u)), l.at - middle, toMiddle), side, up, l.axis);
+    if (l.maskId != 0u) r.mask = cubeAt(heapImage(TEXTURES, l.maskId), linearClamp, vec3(way.x, -way.y, way.z));
+    if (l.tintId != 0u) {
+        uint tint = heapImage(TEXTURES, l.tintId);
+        r.diffuseTint = cubeLevel(tint, smoothWrap, vec3(way.x, -way.y, way.z), 40.0 * l.size);
+        vec3 leaving = localWay(leaves(fma(p - sum, vec3(rough), sum) * inverse, p, l.radius, position - l.at), side, up, l.axis);
+        r.specularTint = cubeLevel(tint, smoothWrap, vec3(-leaving.x, leaving.y, -leaving.z), lod);
     }
 }
 
@@ -518,24 +541,26 @@ float panelEdge(vec3 toLight, float along, vec3 across, float offAcross, vec3 wi
     return sat(fma(past ? -c : c, scale, bias));
 }
 
-void panel(Light l, Surface s, vec3 toLight, float dimmed, float levels, float lod, inout Sample r) {
+void panel(Constants entry, Light l, Surface s, vec3 toLight, float dimmed, float levels, float lod, inout Sample r) {
 #ifdef GLINTS
     Sample unseen = r;
 #else
     if (!(0.0 > l.along)) return;
 #endif
+    vec3 up = lightUp(l);
+    vec3 side = cross(l.axis, up);
     vec2 extent = vec2(l.size, high(l.row2.w));
-    vec2 off = vec2(-against(toLight, l.up), -against(toLight, l.side));
-    float a = panelEdge(toLight, l.along, l.side, off.y, l.up, extent.x, off.x, low(l.row1.w), high(l.row1.w));
-    float b = panelEdge(toLight, l.along, l.up, off.x, l.side, extent.y, off.y, low(l.row2.z), high(l.row2.z));
+    vec2 off = vec2(-against(toLight, up), -against(toLight, side));
+    float a = panelEdge(toLight, l.along, side, off.y, up, extent.x, off.x, low(l.row1.w), high(l.row1.w));
+    float b = panelEdge(toLight, l.along, up, off.x, side, extent.y, off.y, low(l.row2.z), high(l.row2.z));
     float reach = low(l.row0.w) * l.distance2;
     float shape = ((starting(l, l.distance2) * dimmed) * ease(a) * ease(b)) * square((sat(fma(-reach, reach, 1.0)) * a) * b);
 #ifdef GLINTS
     if (!(0.0 > l.along)) shape = 0.0;
 #endif
     if (!LIT(shape)) return;
-    vec3 wide = l.up * extent.x;
-    vec3 tall = l.side * extent.y;
+    vec3 wide = up * extent.x;
+    vec3 tall = side * extent.y;
     vec3 start = pointing(toLight - wide - tall);
     vec3 corner = pointing((wide - tall) + toLight);
     vec3 firstEdge = pointing(cross(start, corner));
@@ -565,36 +590,40 @@ void panel(Light l, Surface s, vec3 toLight, float dimmed, float levels, float l
     r.throughFade = (bits(0x3da2f983u) * r.gate) * back;
     if (PASSES(s)) {
         vec3 p = meetPlane(s.view, l, l.along, -toLight, bits(0x3f8ccccdu), bits(0x3e4ccccdu));
-        vec2 at = clamp(vec2(against(p, l.up), against(p, l.side)), -extent, extent);
-        vec3 q = fma(vec3(at.y), l.side, fma(vec3(at.x), l.up, toLight));
+        vec2 at = clamp(vec2(against(p, up), against(p, side)), -extent, extent);
+        vec3 q = fma(vec3(at.y), side, fma(vec3(at.x), up, toLight));
         r.throughWay = q * inverseLength(q);
     }
     vec3 hit = meetPlane(s.mirror, l, l.along, -toLight, 1.0, 0.0);
-    vec2 on = vec2(against(hit, l.up), against(hit, l.side));
+    vec2 on = vec2(against(hit, up), against(hit, side));
     vec2 at = clamp(on, -extent, extent);
-    vec3 q = fma(vec3(at.y), l.side, fma(vec3(at.x), l.up, toLight));
+    vec3 q = fma(vec3(at.y), side, fma(vec3(at.x), up, toLight));
     r.specularInverse = inversesqrt(against(q, q) + bits(0x358637bdu));
     r.specularWay = q * r.specularInverse;
     r.specularFade = (square(r.specularInverse) * shape) * sat(-against(l.axis, r.specularWay));
 #ifdef COAT
     hit = meetPlane(s.coatMirror, l, l.along, -toLight, 1.0, 0.0);
-    vec2 other = vec2(against(hit, l.up), against(hit, l.side));
+    vec2 other = vec2(against(hit, up), against(hit, side));
     at = clamp(other, -extent, extent);
-    q = fma(vec3(at.y), l.side, fma(vec3(at.x), l.up, toLight));
+    q = fma(vec3(at.y), side, fma(vec3(at.x), up, toLight));
     r.coatWay = q * inversesqrt(against(q, q) + bits(0x358637bdu));
     if (s.fromCoat) on = other;
 #endif
-    if (l.masks) {
-        vec2 uv = vec2((off.y * high(l.row5.x)) * low(l.row7.x), -((off.x * low(l.row5.x)) * high(l.row7.x)));
-        r.mask = maskAt(l.mask, linearClamp, fma(uv, vec2(0.5 / (1.0 - l.along)), vec2(0.5)));
-    }
-    if (l.tints) {
-        vec2 scale = vec2(low(l.row7.y), high(l.row7.y));
-        vec2 center = vec2(low(l.row7.z), high(l.row7.z));
-        vec2 uv = vec2(off.y, -off.x) * scale;
-        float level = sat(0.5 * (-l.along * (high(l.row5.x) + low(l.row5.x)))) * levels;
-        r.diffuseTint = maskLevel(l.tint, smoothClamp, fma(uv, vec2(1.0 / (1.0 - l.along)), center), level);
-        r.specularTint = maskLevel(l.tint, smoothClamp, fma(vec2(on.y, -on.x), scale, center), lod);
+    if ((l.maskId | l.tintId) != 0u) {
+        uvec4 mapping = constantRow(entry, 0x70u);
+        if (l.maskId != 0u) {
+            vec2 uv = vec2((off.y * high(l.row5.x)) * low(mapping.x), -((off.x * low(l.row5.x)) * high(mapping.x)));
+            r.mask = maskAt(heapImage(TEXTURES, l.maskId), linearClamp, fma(uv, vec2(0.5 / (1.0 - l.along)), vec2(0.5)));
+        }
+        if (l.tintId != 0u) {
+            uint tint = heapImage(TEXTURES, l.tintId);
+            vec2 scale = vec2(low(mapping.y), high(mapping.y));
+            vec2 center = vec2(low(mapping.z), high(mapping.z));
+            vec2 uv = vec2(off.y, -off.x) * scale;
+            float level = sat(0.5 * (-l.along * (high(l.row5.x) + low(l.row5.x)))) * levels;
+            r.diffuseTint = maskLevel(tint, smoothClamp, fma(uv, vec2(1.0 / (1.0 - l.along)), center), level);
+            r.specularTint = maskLevel(tint, smoothClamp, fma(vec2(on.y, -on.x), scale, center), lod);
+        }
     }
 #ifdef GLINTS
     if (!(0.0 > l.along)) r = unseen;
@@ -1162,8 +1191,8 @@ vec2 split(float packed) {
 float seenBySun(ivec2 pixel, float raw, float own) {
     uint masks = sceneImage(0xbe0u);
     uint depths = sceneImage(0xdc0u);
-    vec2 wide = 1.0 / vec2(moduleSize(DIM_2D, masks, 0).xy);
-    vec2 deep = 1.0 / vec2(moduleSize(DIM_2D, depths, 0).xy);
+    vec2 wide = 1.0 / vec2(moduleSize(DIM_2D | PLACED, masks, 0).xy);
+    vec2 deep = 1.0 / vec2(moduleSize(DIM_2D | PLACED, depths, 0).xy);
     vec2 at = vec2(pixel);
     float far = abs(raw);
     float slack = bits(0x3b343958u) * far;
@@ -1330,8 +1359,13 @@ void main() {
     bool sunny = wordAt(tune, 0x30u) != 0u;
     float mask = texel(0xbe0u, pixel).x;
     uvec2 blocks = (uvec2(screen.xy) + 15u) >> 4;
+#ifdef PENGVIN_ARC
+    uint block = (2u * blocks.y + uint(pixel.y >> 4)) * blocks.x + uint(pixel.x >> 4);
+    uint soft = wholeAt(tableRow(SCENE, 0x80u), block);
+#else
     uvec4 marks = tableRow(SCENE, 0x80u + 16u);
     uint soft = texelU(uvec3(marks.w == 1u ? marks.x : 0u, marks.yz), (2u * blocks.y + uint(pixel.y >> 4)) * blocks.x + uint(pixel.x >> 4)).x;
+#endif
 #endif
 
     vec4 toRay = rowAt(camera, 0x10u);
@@ -1615,7 +1649,7 @@ void main() {
     float sparkle = 0.0;
     float shimmer = 0.0;
     if (0.0 < max(glitter.x, glitter.y)) {
-        uvec4 four_ = floatBitsToUint(gather2(tableImage(PASS, 0x120u), linearClamp, screen.zw * (at + 1.0)));
+        uvec4 four_ = gatherBits(PASS, 0x120u, linearClamp, screen.zw * (at + 1.0));
         vec4 a = sat4(bits(0x3d042108u) * vec4(four_ >> 6 & 31u));
         vec4 b = sat4(bits(0x3d042108u) * vec4(four_ >> 11 & 31u));
         if (!(0.0 >= max(max(max(b.z, b.w), max(b.x, b.y)), max(max(a.z, a.w), max(a.x, a.y))))) {
@@ -1754,7 +1788,7 @@ void main() {
     if (sunny && (soft & 0x4000u) != 0u) seen = seenBySun(pixel, raw, mask);
 #endif
 #ifdef SUN
-    if (0.0 < max(seen, sparkle)) {
+    if (LIT(max(seen, sparkle))) {
 #else
     if (0.0 < sparkle) {
 #endif
@@ -1845,7 +1879,6 @@ void main() {
                 Constants entry = Constants(lights.base + index * 512u, index < most_light ? 32u : 0u);
                 Light l;
                 l.row1 = constantRow(entry, 0x10u);
-                l.row5 = constantRow(entry, 0x50u);
                 uint kind = l.row1.z;
                 l.kind = kind >> 30;
                 bool takes = (mine & 1u << which) != 0u && !(moving && bit(kind, 26u)) && (moving || !bit(kind, 17u));
@@ -1858,23 +1891,16 @@ void main() {
                 l.row2 = constantRow(entry, 0x20u);
                 l.row3 = constantRow(entry, 0x30u);
                 l.row4 = constantRow(entry, 0x40u);
-                l.row7 = constantRow(entry, 0x70u);
+                l.row5 = constantRow(entry, 0x50u);
                 float veil = byte(wordAt(entry, 0x60u), 24);
                 uint shadow = l.row5.y & 0x1ffu;
-                uint tile = 255u;
-                if (shadow != NOTHING) tile = fetch2U(keptTiles, eighth(ivec2(record2(shades, shadow * 8u, shadow < shades.count, 0u)) + pixel)).x;
-                l.masks = (l.row3.x & 0xffffffu) != 0u;
-                l.tints = (l.row4.w & 0xffffffu) != 0u;
-                l.mask = l.masks ? heapImage(TEXTURES, l.row3.x & 0xffffffu) : 0u;
-                l.tint = l.tints ? heapImage(TEXTURES, l.row4.w & 0xffffffu) : 0u;
+                l.maskId = l.row3.x & 0xffffffu;
+                l.tintId = l.row4.w & 0xffffffu;
                 l.at = bits(l.row0.xyz);
                 l.size = low(l.row2.w);
                 l.radius = square(l.size);
                 vec3 axis = vec3(low(l.row1.y), high(l.row1.y), low(l.row1.z));
                 l.axis = axis * inverseLength(axis);
-                vec3 up = vec3(low(l.row2.x), high(l.row2.x), low(l.row2.y));
-                l.up = up * inverseLength(up);
-                l.side = cross(l.axis, l.up);
 
                 vec3 toLight = fma(vec3(-away), s.view, l.at);
                 float dimmed = bit(kind, 22u) ? inside : 1.0;
@@ -1935,12 +1961,14 @@ void main() {
                 r.mask = vec3(1.0);
                 r.diffuseTint = vec3(1.0);
                 r.specularTint = vec3(1.0);
-                if (l.kind == CONE) cone(l, m, toLight, dimmed, bits(record1(edges, index * 8u, index < edges.count, 0u)), levels, lod, r);
+                if (l.kind == CONE) cone(entry, l, m, toLight, dimmed, bits(record1(edges, index * 8u, index < edges.count, 0u)), levels, lod, r);
                 else if (l.kind == BALL) ball(l, m, toLight, dimmed, lod, r);
                 else if (l.kind == TUBE) tube(l, m, away * s.view, dimmed, lod, r);
-                else panel(l, m, toLight, dimmed, levels, lod, r);
+                else panel(entry, l, m, toLight, dimmed, levels, lod, r);
                 if (!LIT(r.gate)) continue;
                 if (shadow != NOTHING) {
+                    ivec2 tileOrigin = ivec2(record2(shades, shadow * 8u, shadow < shades.count, 0u));
+                    uint tile = fetch2U(keptTiles, eighth(tileOrigin + pixel)).x;
                     float shaded = fma(bits(0x3b808081u) * (shadowOf(tile, pixel) - 1.0), veil, 1.0);
                     r.diffuseFade *= shaded;
                     r.throughFade *= shaded;
@@ -1955,7 +1983,7 @@ void main() {
                 r.specularTint = fma(r.diffuseTint - r.specularTint, vec3(fma(bits(0x3f0f5c28u), s.rough, bits(0x3eae147bu))), r.specularTint);
 #endif
                 float bounce = low(l.row4.z << 5 & 0x7fe0u);
-                if (l.masks) {
+                if (l.maskId != 0u) {
                     uint wash = l.row4.x & 0xffffffu;
                     if (wash != 0u) r.mask = sat(fma(vec3(wash & 255u, wash >> 8 & 255u, wash >> 16), vec3(bits(0x3b808081u)), vec3(1.0 - r.mask.y))) * r.mask.x;
                     r.mask = fma(vec3(sat(fma(low(l.row3.y), r.distance2, scalarAt(entry, 0x64u)))), 1.0 - r.mask, r.mask);
@@ -1970,7 +1998,7 @@ void main() {
                 vec3 specularTone = tone;
 #ifdef COAT
                 vec3 coatTone = tone;
-                if (l.tints) {
+                if (l.tintId != 0u) {
                     float picked = s.fromCoat ? m.coatRough : m.rough;
                     diffuseTone *= r.diffuseTint;
                     specularTone *= fma(vec3(sat(10.0 * (abs(picked - m.rough) + bits(0xbdcccccdu)))), 1.0 - r.specularTint, r.specularTint);
@@ -1978,7 +2006,7 @@ void main() {
                 }
                 coatTone = dulled(coatTone, dull);
 #else
-                if (l.tints) {
+                if (l.tintId != 0u) {
                     diffuseTone *= r.diffuseTint;
                     specularTone *= r.specularTint;
                 }

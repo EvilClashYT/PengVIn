@@ -54,8 +54,7 @@ const EXIT_EVENT_HASH: u32 = 0x45584954;
 const EXIT_ID_XOR: u32 = 0x45584954;
 const ACCOUNT_PICKER_COMP_HASH: u32 = 0x250caea6;
 const LANDING_EXIT_COMP_HASH: u32 = 0x5056_4558;
-/// The boot screen's Account Picker hotkey opens the Saves tab instead.
-#[cfg(feature = "launcher")]
+/// The boot screen's Account Picker hotkey opens the saves picker instead.
 const SAVES_EVENT_HASH: u32 = 0x5056_5356;
 /// The title's native `IB_EXIT` hold-B / hold-Circle / hold-Cancel UI action hash (`.data` +0x6969b10).
 const LANDING_EXIT_INPUT_HASH: u32 = 0x9304_938d;
@@ -86,6 +85,7 @@ pub static PENGVIN_LABEL_CSTR: &[u8] = b"PengVIn\0";
 pub static EXIT_LABEL_CSTR: &[u8] = b"Exit Game\0";
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_ATTACH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_DETACH: AtomicUsize = AtomicUsize::new(0);
 static PAGE_DETACH_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -221,13 +221,19 @@ pub fn note_settings_text(node: usize, disp: usize) {
     ));
 }
 
+/// Whether `addr` can be in the title's memory, within the limits `sys::peek` reads in. Any field's offset can be added
+/// to such an address without overflowing.
+fn in_title(addr: usize) -> bool {
+    (0x10000..1 << 47).contains(&addr)
+}
+
 fn child_slot(node: usize, i: usize) -> Option<usize> {
     let nch = read32(node + 0x16c).unwrap_or(0) as usize;
     let ch_arr = read64(node + 0x170).unwrap_or(0);
-    if i >= nch || nch > 64 || ch_arr < 0x10000 {
+    if i >= nch || nch > 64 || !in_title(ch_arr) {
         return None;
     }
-    read64(ch_arr + i * 8).filter(|&ch| ch >= 0x10000)
+    read64(ch_arr + i * 8).filter(|&ch| in_title(ch))
 }
 
 /// The children of an attached `node` that name it as their parent, with their slots. `+0x168` (cap),
@@ -236,6 +242,9 @@ fn child_slot(node: usize, i: usize) -> Option<usize> {
 /// other rows. Attaching a child writes its parent to the child's `+0x70` (`+0x669d40`), which no
 /// node reached that way carries.
 fn children(node: usize) -> Vec<(usize, usize)> {
+    if !in_title(node) {
+        return Vec::new();
+    }
     let nch = read32(node + 0x16c).unwrap_or(0) as usize;
     (0..nch.min(64))
         .filter_map(|i| child_slot(node, i).map(|ch| (i, ch)))
@@ -264,7 +273,7 @@ fn text_draw_gate(node: usize) -> String {
 }
 
 fn find_node_dfs(root: usize, want_vt_rva: usize, want_id: u64, max_depth: usize, visited: &mut usize) -> Option<usize> {
-    if root < 0x10000 || *visited >= 512 {
+    if !in_title(root) || *visited >= 512 {
         return None;
     }
     *visited += 1;
@@ -318,12 +327,12 @@ fn customize_clone(node: usize, id_xor: u32, out_images: &mut Vec<(usize, u8)>) 
 
 fn accept_behavior(item: usize) -> Option<(usize, usize)> {
     let bag = read64(item + 0x78)?;
-    if bag < 0x10000 {
+    if !in_title(bag) {
         return None;
     }
     let arr = read64(bag).unwrap_or(0);
     let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
-    if arr < 0x10000 || cnt == 0 || cnt > 32 {
+    if !in_title(arr) || cnt == 0 || cnt > 32 {
         return None;
     }
     for i in 0..cnt {
@@ -449,7 +458,7 @@ fn inject_pengvin_entry(page: usize, open_gen: u64) {
 
     let mut settings_found: Option<(usize, usize)> = None;
     for i in 0..nch {
-        let Some(item) = read64(ch_arr + i * 8) else { continue };
+        let Some(item) = child_slot(grid, i) else { continue };
         let vt = read64(item).and_then(rva_if_image).unwrap_or(0);
         let id = read64(item + 0x80).unwrap_or(0) as u64;
         if vt != VT_FWUI_LIST_ITEM_RVA {
@@ -596,12 +605,11 @@ fn report_page_attach(page: usize, id: u64) {
 }
 
 /// Turns the boot screen's Account Picker hotkey into SAVES, which opens the saves picker.
-#[cfg(feature = "launcher")]
 fn retarget_account_picker(page: usize) {
-    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else { return };
+    let Some(bag) = read64(page + 0x78).filter(|&b| in_title(b)) else { return };
     let ptr = read64(bag).unwrap_or(0);
     let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
-    if ptr < 0x10000 || cnt > 32 {
+    if !in_title(ptr) || cnt > 32 {
         return;
     }
     for i in 0..cnt {
@@ -630,7 +638,7 @@ fn inject_landing_exit_prompt(page: usize) {
     if base == 0 || page < 0x10000 {
         return;
     }
-    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else {
+    let Some(bag) = read64(page + 0x78).filter(|&b| in_title(b)) else {
         super::log(&format!("menu: landing page {page:#x} has no component bag"));
         return;
     };
@@ -640,7 +648,7 @@ fn inject_landing_exit_prompt(page: usize) {
     let old_ptr = read64(bag).unwrap_or(0);
     let old_cnt_cap = read32(bag + 8).unwrap_or(0);
     let old_cnt = (old_cnt_cap & 0xffff) as usize;
-    if old_ptr < 0x10000 || old_cnt == 0 || old_cnt > 32 {
+    if !in_title(old_ptr) || old_cnt == 0 || old_cnt > 32 {
         super::log(&format!("menu: landing component bag {bag:#x} unexpected cnt={old_cnt}"));
         return;
     }
@@ -822,6 +830,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     if id == LANDING_PAGE_ID && PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
         let settings = crate::settings::get();
         let skip = settings.title.skip_press_play
+            && !super::boot_screen::is_settled()
             && settings.dev.script.benchmark_flight.is_none()
             && settings.dev.keys.menu.is_none()
             && settings.dev.keys.always.is_none();
@@ -837,7 +846,6 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         rico::prompts::set_control_scheme_page(true);
     }
     if id == LANDING_PAGE_ID {
-        #[cfg(feature = "launcher")]
         retarget_account_picker(page);
         inject_landing_exit_prompt(page);
     }
@@ -945,6 +953,7 @@ unsafe extern "win64" fn hk_page_on_detach(page: usize) {
     }
     let is_landing = id == LANDING_PAGE_ID;
     if is_landing {
+        pengvin_core::save_picker::dismiss();
         pengvin_gpu::splash::set_modal_open(false);
         tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
     }
@@ -1282,32 +1291,145 @@ unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize
     }
 }
 
+/// Visible rows above Exit Game in the stock + PengVIn pause sidebar
+/// (`Map`, `Game`, `Help`, `Photo Studio`, `Settings`, `PengVIn`; `Store` is hidden).
+const STOCK_ROWS_ABOVE_EXIT: f32 = 6.0;
+
+fn read_node_layout_y(node: usize) -> Option<f32> {
+    if !in_title(node) {
+        return None;
+    }
+    let y = f32::from_bits(read32(node + 0x124)?);
+    y.is_finite().then_some(y)
+}
+
+#[derive(Default)]
+struct GridRowLayout {
+    first_y: Option<f32>,
+    stride: Option<f32>,
+    has_row_below_exit: bool,
+}
+
+/// Inspects the live sibling list-item rows of `exit_node`'s parent `fwuiGrid`.
+///
+/// Reading the live grid avoids stale cached row pointers if a mod prepends rows before `Map`,
+/// inserts between `Settings` and `PengVIn`, or appends rows after `Exit Game`.
+fn inspect_grid_rows(
+    grid: usize,
+    exit_node: usize,
+    exit_y: Option<f32>,
+    cur_y: f32,
+    eff_item_h: f32,
+) -> GridRowLayout {
+    let mut out = GridRowLayout::default();
+    if !in_title(grid) {
+        return out;
+    }
+    let nch = read32(grid + 0x16c).unwrap_or(0) as usize;
+    let ch_arr = read64(grid + 0x170).unwrap_or(0);
+    if nch == 0 || nch > 64 || !in_title(ch_arr) {
+        return out;
+    }
+    let store_node = STORE_ITEM_NODE.load(Ordering::Acquire);
+    let store_hidden = STORE_HIDDEN.load(Ordering::Relaxed);
+    let valid_exit_y = exit_y.filter(|&ey| ey.is_finite() && !(ey == 0.0 && cur_y > 1.0));
+    let mut ys = [0.0f32; 64];
+    let mut len = 0usize;
+    for i in 0..nch {
+        let Some(ch) = read64(ch_arr + i * 8).filter(|&p| in_title(p)) else { continue };
+        if store_hidden && ch == store_node {
+            continue;
+        }
+        if read64(ch).and_then(rva_if_image) != Some(VT_FWUI_LIST_ITEM_RVA) {
+            continue;
+        }
+        let Some(y) = read_node_layout_y(ch) else { continue };
+        if y == 0.0 && cur_y > 1.0 {
+            continue;
+        }
+        if let Some(ey) = valid_exit_y
+            && ch != exit_node
+            && y > ey + eff_item_h * 0.25
+        {
+            out.has_row_below_exit = true;
+        }
+        ys[len] = y;
+        len += 1;
+    }
+    if len == 0 {
+        return out;
+    }
+    let slice = &mut ys[..len];
+    slice.sort_by(f32::total_cmp);
+    out.first_y = Some(slice[0]);
+    let min_stride = eff_item_h * 0.5;
+    let max_stride = eff_item_h * 1.75;
+    for pair in slice.windows(2) {
+        let d = pair[1] - pair[0];
+        if d.is_finite() && d >= min_stride && d <= max_stride {
+            out.stride = Some(out.stride.map_or(d, |prev| prev.min(d)));
+        }
+    }
+    out
+}
+
+/// Computes the parent display-object Y returned by `0x140593e40` for the injected `Exit Game` row.
+///
+/// The caller (`0x140593c00`) places each display object at `(node_pos - parent_pos) / parent_scale`,
+/// where `node_pos.y` (`node + 0x124`) increases downward by one row stride per visible row.
+/// Lowering `parent_pos.y` below `cur_y` therefore shifts `Exit Game` downward by `cur_y - target_y`
+/// on top of its natural `exit_y`. Returning a fixed `-0.45 * item_h` shifted `Exit Game` by a
+/// constant `+489.6` regardless of how many mod rows sat above it, pushing it off-screen once mods
+/// added 3+ pause entries.
+///
+/// Pin `Exit Game` to the same bottom position it occupies with no mod rows, shrinking the extra
+/// downward shift as mod rows fill the gap and clamping to `[0, base_shift]` so it never overlaps
+/// rows above it or gets pushed past the bottom once the list reaches the pin. If a visible row
+/// sits below `Exit Game`, suppress the extra shift so `Exit Game` cannot overlap it.
+fn exit_layout_parent_y(
+    cur_y: f32,
+    eff_item_h: f32,
+    exit_y: Option<f32>,
+    rows: &GridRowLayout,
+) -> f32 {
+    if !cur_y.is_finite() || rows.has_row_below_exit {
+        return cur_y;
+    }
+    let base_target = (-eff_item_h * 0.45).min(cur_y);
+    let base_shift = (cur_y - base_target).max(0.0);
+    let stride = rows
+        .stride
+        .filter(|&s| s.is_finite() && s >= eff_item_h * 0.5 && s <= eff_item_h * 1.75)
+        .unwrap_or(eff_item_h);
+    let valid_exit_y = exit_y.filter(|&ey| ey.is_finite() && !(ey == 0.0 && cur_y > 1.0));
+    let origin_y = rows
+        .first_y
+        .filter(|&fy| fy.is_finite() && !(fy == 0.0 && cur_y > 1.0))
+        .unwrap_or(cur_y);
+    let stock_exit_y = origin_y + STOCK_ROWS_ABOVE_EXIT * stride;
+    let shift = match valid_exit_y {
+        Some(ey) => (base_shift - (ey - stock_exit_y)).clamp(0.0, base_shift),
+        None => base_shift,
+    };
+    cur_y - shift
+}
+
 unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) {
     let orig: extern "win64" fn(usize, *mut [f32; 2]) =
         unsafe { std::mem::transmute(ORIG_GET_LAYOUT_POS.load(Ordering::Acquire)) };
     orig(node, out_pos);
     if node != 0 && !out_pos.is_null() && node == EXIT_ITEM_NODE.load(Ordering::Acquire) {
-        let page = PAUSE_PAGE_NODE.load(Ordering::Acquire);
         let item_h = f32::from_bits(read32(node + 0x11c).unwrap_or(0));
+        let eff_item_h = if item_h.is_finite() && item_h > 10.0 { item_h } else { 128.0 };
         let cur_y = unsafe { (*out_pos)[1] };
-        let mut parent_abs_y = 0.0f32;
-        let mut cur = read64(node + 0x70).unwrap_or(0);
-        for _ in 0..8 {
-            if cur < 0x10000 || cur == page {
-                break;
-            }
-            let mut ppos = [0.0f32; 2];
-            orig(cur, &mut ppos);
-            parent_abs_y += ppos[1];
-            cur = read64(cur + 0x70).unwrap_or(0);
-        }
-        // `GetLayoutPos` is Y-up in `fwuiGrid` (`y=0` is the bottom, `cur_y` decreases); `-0.45 * item_h` puts "Exit Game"
-        // at the bottom and `.min(cur_y)` keeps it below the other items.
-        let eff_item_h = if item_h > 10.0 { item_h } else { 128.0 };
-        let target_y = (-eff_item_h * 0.45).min(cur_y);
+        let exit_y = read_node_layout_y(node);
+        let grid = read64(node + 0x70).unwrap_or(0);
+        let rows = inspect_grid_rows(grid, node, exit_y, cur_y, eff_item_h);
+        let target_y = exit_layout_parent_y(cur_y, eff_item_h, exit_y, &rows);
         if !LOGGED_EXIT_LAYOUT.swap(true, Ordering::Relaxed) {
             super::log(&format!(
-                "menu: exit_layout parent_abs_y={parent_abs_y:.1} item_h={eff_item_h:.1} cur_y={cur_y:.1} -> target_y={target_y:.1}"
+                "menu: exit_layout item_h={eff_item_h:.1} cur_y={cur_y:.1} first_y={:?} stride={:?} exit_y={exit_y:?} below={} -> target_y={target_y:.1}",
+                rows.first_y, rows.stride, rows.has_row_below_exit
             ));
         }
         unsafe {
@@ -1788,7 +1910,6 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
             let settings_hash = SETTINGS_EVENT_HASH;
             (orig(&settings_hash, flow_ctx, flags), true)
         }
-        #[cfg(feature = "launcher")]
         (Some(h), true) if h == SAVES_EVENT_HASH => {
             super::log(&format!("[PengVIn] Boot screen SAVES selected (flags={flags:#x}) -> opening the saves picker"));
             super::save_names::pick_at_boot();
@@ -1820,6 +1941,8 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
 }
 
 pub(super) fn install_page_hooks(base: usize) {
+    PAGE_BASE.store(base, Ordering::Relaxed);
+    super::boot_screen::install(base);
     let detached = hook_vtable_slot(
         "fwuiPage::OnDetachFromTree",
         base + VT_FWUI_PAGE_RVA,
@@ -1916,7 +2039,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     super::display::install();
     super::icon::install(base);
     super::theme::install(base, cave_cursor);
-    super::ultrawide::install(base, cave_cursor);
+    super::ultrawide::install(base);
     super::engine::install(base);
     let page = super::page::install(base, cave_cursor);
     restart::enable(actions && page);

@@ -1,5 +1,11 @@
 # Third-party notices
 
+## Achievement artwork and text
+
+The supplied archive credits Asymm for the 55 icons, names and descriptions in
+`crates/pengvin-win32/assets/achievements/`. Permission to include them in
+PengVIn was given on Discord. The supplied files contained no license terms.
+
 ## ViceHook
 
 Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's
@@ -587,7 +593,7 @@ Copyright (C) Valve Corporation
 
 ## DLSSNR-AMD
 
-Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
+Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. `apps/pengvin/src/setup/dlssnr/rdna3.patch`, which adds RDNA 3, is adapted from DLSSNR-RDNA3 by mauri870 and upstream's Windows runtime, both under the same license. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
 
 ## lobo claus
 
@@ -659,6 +665,24 @@ commit `d4e4040e2c9a9aeb26aa9022571a32876c5b9371`, GPL-3.0-or-later, on
 `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main with the one conflict
 against the host-window rework resolved by keeping both guards.
 
+## Intel Arc compute shaders (Larp On Arc)
+
+`crates/pengvin-gpu/src/d3d12x/depth_processing.comp` (program 1146defa) and
+`crates/pengvin-gpu/src/d3d12x/matmul.comp` (programs 85bf0134 and 8228eb4c) are adapted from
+`shaders/replace/2f03a2df10503cef.compute.hlsl` and `shaders/replace/b22a16a178976e1b.compute.hlsl`
+of Larp On Arc, version 17 (GPL-3.0-or-later, the `larp-on-arc` branch of
+<https://gitgud.io/limapalon/victory-intelgarcha>), the Intel Arc port of larp that began as the
+`intel-arc` branch of <https://github.com/gamingwithhomie/larp>. Rewritten in GLSL in December 2026
+for the descriptors and root words used here, with the plain and the transposed matrix program in
+one file.
+
+## VIrage benchmark tracks and runner
+
+`config/routes/virage/` holds the track files of VIrage v0.7.3 (commit `1e32ffd`,
+GPL-3.0), unchanged. `crates/pengvin-core/src/virage.rs`
+is ported from its `virage/track_config.py`, `crates/pengvin-runtime/src/route/virage.rs` and
+`route/virage/boot.rs` from `crates/virage/src/{flight,boot}.rs`, and the track statistics, load
+limits and run files of `apps/pengvin/src/benchmark/track.rs` from `virage/record.py`.
 ## Experimental FP8 frame generation on GFX11.0 (sn0w's Radicle patch)
 
 The FP8 emulation for ML frame generation on RDNA 3 in `patches/mesa.patch`
@@ -674,3 +698,17 @@ GFX11.0 with patched RADV", latest commit
 `23376d0` and ported onto current main here: the host conflicts are resolved as unions with
 main's swapchain hooks and model reporting, and the six Mesa files' sections in
 `patches/mesa.patch` are regenerated from the merged Mesa tree.
+
+## NVK on NVIDIA's kernel driver (Conduit by Ole Algoritme)
+
+The NVK backend for NVIDIA's own kernel driver in `patches/mesa.patch` (`src/nouveau/vulkan/nvkmd/rm/` and its
+client library `rmclient/`) starts from Conduit (repository `olealgoritme/conduit` on GitHub, commit
+`3ee9caef671e63b9958966addeb5e2f13f303409`, `guest/nvk-rm` and `guest/rmclient`), MIT License,
+Copyright (c) 2026 Ole Algoritme and the Conduit contributors. It is adapted here to PengVIn's title memory and to
+driver 620.85.02.
+
+`nvrm/nvrm_api.h`, `rmclient/nv_ioctl_defs.h` and `rmclient/nv_status_codes.inc` hold definitions copied from
+NVIDIA's open-gpu-kernel-modules 610.57.04 (repository of that name by NVIDIA on GitHub), MIT License,
+Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Both license texts are in the patch, in `rmclient/LICENSE` and at the top of `nvrm_api.h`.

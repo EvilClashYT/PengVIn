@@ -459,8 +459,15 @@ fn lookup() -> Option<&'static Mutex<mpsc::Sender<Closed>>> {
 fn used(w: &Window, images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut sampled = Vec::new();
     for s in 0..STAGES {
-        for &(at, bytes) in w.ranges[s].iter().flatten() {
-            crate::um::used("a bound table, root descriptor, index or vertex buffer", at, bytes);
+        for (kind, ranges) in w.ranges[s].iter().enumerate() {
+            // Of a buffer without a size, only its start is known to be the title's.
+            let is_unsized = kind == Kind::Unsized as usize;
+            for &(at, bytes) in ranges {
+                crate::um::used("a bound table, root descriptor, index or vertex buffer", at, if is_unsized { SLOT } else { bytes });
+                if is_unsized {
+                    crate::um::stamp(at, bytes);
+                }
+            }
         }
         for &base in &w.images[s] {
             if let Some((at, bytes)) = image_at(images, base) {

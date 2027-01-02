@@ -1,23 +1,24 @@
-//! The NVIDIA preview: what stands between an NVIDIA card and the title, and how its last session ended.
+//! What stands between an NVIDIA card and the title, and how its last session ended.
 
 use std::path::PathBuf;
 
 use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_gpu::vk::cuda::Architecture;
 
-use super::driver::{Driver, Gpu};
+use super::driver::{Driver, Gpu, kernel_driver};
 use super::nouveau;
 use crate::settings::{Family, Settings};
+use crate::setup::firmware::Firmware;
 use crate::setup::mesa::{Installed, Mesa};
 use crate::setup::nouveau::{Module, supported};
 
 /// What the player does next, in the order it is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// The build is a stable one, which leaves NVIDIA out.
-    Nightly,
     Card,
     Kernel,
+    /// The card needs newer firmware, which comes under NVIDIA's license.
+    Firmware,
     /// NVK or its Nouveau module is not built yet.
     Setup,
     /// The Nouveau module was set up by another PengVIn, of other patches.
@@ -26,27 +27,34 @@ pub enum Stage {
     Switch,
     /// The card runs the module, and goes back to its driver unless the player keeps it.
     Keep,
+    /// A setting keeps the title on NVIDIA's own driver, so nothing leads to NVK.
+    Picked,
     Ready,
 }
 
 /// `None` where the title runs on an AMD card. A driver picked in the settings is the player's to try: it skips the
-/// steps that lead to NVK, not the stable build's.
-pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -> Option<Stage> {
+/// steps that lead to NVK.
+pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu]) -> Option<Stage> {
     if driver.family != Family::Nvidia {
         return None;
     }
-    if stable {
-        return Some(Stage::Nightly);
-    }
     if settings.driver.picked() {
-        return Some(Stage::Ready);
+        return Some(if driver.is_proprietary_nvidia(settings) { Stage::Picked } else { Stage::Ready });
     }
-    let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);
+    let gpu = driver.selected_gpu(settings, gpus);
+    let card = gpu.and_then(Gpu::device_id).and_then(Architecture::of_device);
     if !matches!(card, Some(Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {
         return Some(Stage::Card);
     }
+    // Whatever the module: one to test is of other patches, and may run where this build has none.
+    if gpu.and_then(kernel_driver).as_deref() == Some("nouveau") && nouveau::pending() {
+        return Some(Stage::Keep);
+    }
     if !supported() {
         return Some(Stage::Kernel);
+    }
+    if Firmware::of(settings).asks() {
+        return Some(Stage::Firmware);
     }
     let module = Module::of(settings);
     let nvk = Mesa::for_driver(settings, MesaDriver::Nvk);
@@ -55,11 +63,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     if !built || !module.current() {
         return Some(if built && module.outdated() { Stage::Update } else { Stage::Setup });
     }
-    Some(match nouveau::current() {
-        true if nouveau::pending() => Stage::Keep,
-        true => Stage::Ready,
-        false => Stage::Switch,
-    })
+    Some(if nouveau::current() { Stage::Ready } else { Stage::Switch })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,7 +23,7 @@ pub(crate) mod xg;
 pub(crate) mod xgame;
 pub(crate) mod xgameruntime;
 pub mod xgamesave;
-pub use xgamesave::benchmark::{benchmark_autosave, install_experiment_profile};
+pub use xgamesave::benchmark::{benchmark_autosave, copy_title_settings, install_experiment_profile};
 pub use xgamesave::import::{ImportedSaves, import_saves};
 pub(crate) mod xgameui;
 pub(crate) mod xmem;
@@ -65,6 +65,9 @@ fn all_for(host_structures: bool) -> Vec<HleModule> {
     if fidelityfx::serving() {
         all.push(if fidelityfx::xess::requested() && !fidelityfx::switching() { fidelityfx::xess::module() } else { fidelityfx::module() });
         all.push(gdi32::module());
+    }
+    if fidelityfx::xess::igdext::served() {
+        all.push(fidelityfx::xess::igdext::module());
     }
     // Answers XboxBvhBuilder.dll whole, so the title's own is never loaded.
     if host_structures {

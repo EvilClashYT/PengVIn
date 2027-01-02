@@ -33,31 +33,50 @@ crate::choices!(rows Level {
     Level::Ultra => "Ultra",
 });
 
-/// The corner of the picture the performance HUD sits in.
+/// Where the performance HUD sits: a corner of the picture, or the middle of its top or bottom edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Corner {
     #[default]
     TopLeft,
+    TopMiddle,
     TopRight,
     BottomLeft,
+    BottomMiddle,
     BottomRight,
 }
 
+/// Where the performance HUD sits from left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Across {
+    Left,
+    Middle,
+    Right,
+}
+
 impl Corner {
-    pub fn right(self) -> bool {
-        matches!(self, Corner::TopRight | Corner::BottomRight)
+    pub fn across(self) -> Across {
+        match self {
+            Corner::TopLeft | Corner::BottomLeft => Across::Left,
+            Corner::TopMiddle | Corner::BottomMiddle => Across::Middle,
+            Corner::TopRight | Corner::BottomRight => Across::Right,
+        }
     }
 
     pub fn bottom(self) -> bool {
-        matches!(self, Corner::BottomLeft | Corner::BottomRight)
+        matches!(
+            self,
+            Corner::BottomLeft | Corner::BottomMiddle | Corner::BottomRight
+        )
     }
 }
 
 crate::choices!(rows Corner {
     Corner::TopLeft => "Top Left",
+    Corner::TopMiddle => "Top Middle",
     Corner::TopRight => "Top Right",
     Corner::BottomLeft => "Bottom Left",
+    Corner::BottomMiddle => "Bottom Middle",
     Corner::BottomRight => "Bottom Right",
 });
 

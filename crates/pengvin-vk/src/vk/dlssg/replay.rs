@@ -291,7 +291,10 @@ pub fn run_backend(
         )?;
 
         let first_flags = frames.first().map_or(0, |f| f.meta.values.upscaler_flags);
-        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, header.pq, header.color_format);
+        // A capture holds the whole window; the title's picture in it has the shape of its depth.
+        let window = VkExtent2D { width: w, height: h };
+        let picture = g.picture([w, h], Some(crate::vk::compose::canvas_in((rw as f32, rh as f32), window)));
+        let ready_res = g.ready([w, h], picture.size, header.color_format, [rw, rh], first_flags, header.pq, header.color_format);
         let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
         ready_res.map_err(|why| format!("{} feature creation failed: {why}", spec.display_name()))?;
 
@@ -314,7 +317,7 @@ pub fn run_backend(
                 prev_prepare = None;
             }
             values.reset = reset;
-            let camera = g.ngx_camera(&values, prev_prepare.as_ref(), [w, h]);
+            let camera = g.ngx_camera(&values, prev_prepare.as_ref(), picture.size);
             prev_prepare = Some(values);
 
             let generation = Generation {
@@ -325,6 +328,7 @@ pub fn run_backend(
                 values,
                 camera,
                 pq: header.pq,
+                picture,
             };
             let planes = [frame.color.as_slice(), &frame.depth, &frame.motion];
             let (all, gpu_ms) = replay.submit(step, planes, |cmd| {

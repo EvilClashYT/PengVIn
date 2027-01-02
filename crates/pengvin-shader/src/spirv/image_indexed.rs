@@ -464,9 +464,10 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn has_wide_atomics(&self) -> bool {
-        self.opts.target.nvk_ir
-            && !self.opts.strip_custom_ext_for_validation
-            && (self.opts.texture_mirror() || self.opts.target.image_handles)
+        self.opts.target.wide_atomics
+            || self.opts.target.nvk_ir
+                && !self.opts.strip_custom_ext_for_validation
+                && (self.opts.texture_mirror() || self.opts.target.image_handles)
     }
 
     pub(super) fn indexed_wide_atomic(
@@ -483,6 +484,18 @@ impl<'a> LoweringCtx<'a> {
         let (word, wide) = (self.b.ty_u32(), self.b.ty_u64());
         let zero = self.b.const_u64(0);
         let udim = gfx10_dim_to_udim(bound.dim);
+        if self.opts.target.wide_atomics {
+            let (flag, none) = (self.b.ty_bool(), self.b.const_u32(0));
+            let shown = self.b.emit_res(OP_I_NOT_EQUAL, flag, &[bound.decoded.atomic_slot, none]);
+            let old = self.b.temp_var(wide, zero);
+            self.emit_guarded(|ctx| {
+                let end = ctx.open_if(shown);
+                let value = ctx.indexed_emit_wide_atomic(udim, &bound.decoded, bound.non_uniform, coord_arr, op_kind, data0, data1);
+                ctx.b.store(old, value);
+                ctx.close_if(end);
+            });
+            return old;
+        }
         let (index, flags) = if let Some(index) = bound.decoded.heap {
             (index, if bound.non_uniform { APART } else { 0 })
         } else {
@@ -656,6 +669,11 @@ impl<'a> LoweringCtx<'a> {
         fn_id
     }
 
+    /// Whether storage texels are read and written coherently here: a helper made for the one does not serve the other.
+    fn coherent_texels(&self) -> bool {
+        !self.b.texel_operands(self.coherent, None).is_empty()
+    }
+
     fn get_or_emit_indexed_img_load_fn(
         &mut self,
         dim_kind: u8,
@@ -668,7 +686,8 @@ impl<'a> LoweringCtx<'a> {
         let is_ms = matches!(dim_kind, 6 | 7);
         let storage = if has_mip || is_ms { Some(false) } else { storage };
         let wide = wide && storage != Some(false);
-        let key = (dim_kind, has_mip, non_uniform, storage, joined || wide);
+        let coherent = storage != Some(false) && self.coherent_texels();
+        let key = (dim_kind, has_mip, non_uniform, storage, joined, wide, coherent);
         if let Some(&fn_id) = self.indexed_img_load_fns.get(&key) {
             return fn_id;
         }
@@ -780,7 +799,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn get_or_emit_indexed_img_store_fn(&mut self, udim: u32, is_ms: bool, non_uniform: bool, joined: bool, wide: bool) -> u32 {
-        let key = (udim, is_ms, non_uniform, joined || wide);
+        let key = (udim, is_ms, non_uniform, joined, wide, self.coherent_texels());
         if let Some(&fn_id) = self.indexed_img_store_fns.get(&key) {
             return fn_id;
         }
@@ -1995,6 +2014,30 @@ impl<'a> LoweringCtx<'a> {
 
         let scope = self.b.const_u32(SCOPE_DEVICE);
         let sem = self.b.const_u32(MEM_SEM_NONE);
+        // How the operand must stand to the texel for the atomic to change it.
+        let changes = match op_kind {
+            RAW_DESC_ATOMIC_UMIN => Some(OP_U_LESS_THAN),
+            RAW_DESC_ATOMIC_UMAX => Some(OP_U_GREATER_THAN),
+            RAW_DESC_ATOMIC_SMIN => Some(OP_S_LESS_THAN),
+            RAW_DESC_ATOMIC_SMAX => Some(OP_S_GREATER_THAN),
+            _ => None,
+        };
+        if self.skips_settled && let Some(changes) = changes {
+            // An atomic read, which no core's cache answers: it sees what the minimum would see. Where that minimum
+            // would leave the texel as it is, the two are the same.
+            let held = self.b.emit_res(OP_ATOMIC_LOAD, elem_ty, &[texel_ptr, scope, sem]);
+            let held = if elem_ty == u32_ty { held } else { self.b.bitcast(u32_ty, held) };
+            let needed = self.b.emit_res(changes, bool_ty, &[data0_u, held]);
+            let end = self.open_if(needed);
+            self.skips_settled = false;
+            self.indexed_emit_uav_atomic_typed(
+                ufam, elem_ty, udim, image, non_uniform, coord_arr, sample_u, op_kind, data0_u, data1_u,
+            );
+            self.skips_settled = true;
+            self.close_if(end);
+            let zero_u = self.b.const_u32(0);
+            return if elem_ty == u32_ty { zero_u } else { self.b.bitcast(elem_ty, zero_u) };
+        }
         let to_elem = |ctx: &mut Self, u: u32| {
             if elem_ty == u32_ty { u } else { ctx.b.bitcast(elem_ty, u) }
         };
@@ -2055,20 +2098,35 @@ impl<'a> LoweringCtx<'a> {
                 &[texel_ptr, scope, sem, sem, d1, d0],
             );
         }
-        let spv_op = match op_kind {
-            RAW_DESC_ATOMIC_SWAP => OP_ATOMIC_EXCHANGE,
-            RAW_DESC_ATOMIC_ADD => OP_ATOMIC_I_ADD,
-            RAW_DESC_ATOMIC_SUB => OP_ATOMIC_I_SUB,
-            RAW_DESC_ATOMIC_SMIN => OP_ATOMIC_S_MIN,
-            RAW_DESC_ATOMIC_UMIN => OP_ATOMIC_U_MIN,
-            RAW_DESC_ATOMIC_SMAX => OP_ATOMIC_S_MAX,
-            RAW_DESC_ATOMIC_UMAX => OP_ATOMIC_U_MAX,
-            RAW_DESC_ATOMIC_AND => OP_ATOMIC_AND,
-            RAW_DESC_ATOMIC_OR => OP_ATOMIC_OR,
-            RAW_DESC_ATOMIC_XOR => OP_ATOMIC_XOR,
-            _ => OP_ATOMIC_I_ADD,
-        };
-        self.b.emit_res(spv_op, elem_ty, &[texel_ptr, scope, sem, d0])
+        self.b.emit_res(core_atomic(op_kind), elem_ty, &[texel_ptr, scope, sem, d0])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexed_emit_wide_atomic(
+        &mut self,
+        udim: u32,
+        image: &DecodedImgHandle,
+        non_uniform: bool,
+        coord_arr: [u32; 4],
+        op_kind: u32,
+        value: u32,
+        swap: u32,
+    ) -> u32 {
+        let wide = self.b.ty_u64();
+        let (img_ptr, _) = self.indexed_storage_image_ptr(UFAM_R64UI, udim, image.atomic_slot, non_uniform);
+        let at = self.indexed_pack_ivec(&coord_arr[..udim_coord_count(udim)]);
+        let texel_ptr_ty = self.b.ty_ptr(SC_IMAGE, wide);
+        let sample = self.b.const_u32(0);
+        let texel = self.b.emit_res(OP_IMAGE_TEXEL_POINTER, texel_ptr_ty, &[img_ptr, at, sample]);
+        if non_uniform {
+            self.b.decorate(texel, DEC_NON_UNIFORM, &[]);
+        }
+        let scope = self.b.const_u32(SCOPE_DEVICE);
+        let sem = self.b.const_u32(MEM_SEM_NONE);
+        if op_kind == RAW_DESC_ATOMIC_CMPSWAP {
+            return self.b.emit_res(OP_ATOMIC_COMPARE_EXCHANGE, wide, &[texel, scope, sem, sem, swap, value]);
+        }
+        self.b.emit_res(core_atomic(op_kind), wide, &[texel, scope, sem, value])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2378,5 +2436,21 @@ const fn udim_coord_count(udim: u32) -> usize {
         UDIM_2D | UDIM_1D_ARRAY | UDIM_2DMS => 2,
         UDIM_3D | UDIM_2D_ARRAY | UDIM_2DMS_ARRAY => 3,
         _ => 2,
+    }
+}
+
+fn core_atomic(op_kind: u32) -> u32 {
+    match op_kind {
+        RAW_DESC_ATOMIC_SWAP => OP_ATOMIC_EXCHANGE,
+        RAW_DESC_ATOMIC_ADD => OP_ATOMIC_I_ADD,
+        RAW_DESC_ATOMIC_SUB => OP_ATOMIC_I_SUB,
+        RAW_DESC_ATOMIC_SMIN => OP_ATOMIC_S_MIN,
+        RAW_DESC_ATOMIC_UMIN => OP_ATOMIC_U_MIN,
+        RAW_DESC_ATOMIC_SMAX => OP_ATOMIC_S_MAX,
+        RAW_DESC_ATOMIC_UMAX => OP_ATOMIC_U_MAX,
+        RAW_DESC_ATOMIC_AND => OP_ATOMIC_AND,
+        RAW_DESC_ATOMIC_OR => OP_ATOMIC_OR,
+        RAW_DESC_ATOMIC_XOR => OP_ATOMIC_XOR,
+        _ => OP_ATOMIC_I_ADD,
     }
 }

@@ -2,7 +2,8 @@ mod nouveau;
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -11,10 +12,11 @@ use pengvin_core::diagnostics::FileFault;
 use pengvin_gui::locale::en;
 use pengvin_win32::settings::WindowSystem;
 
-use super::child::Exit;
+use super::child::{Exit, MAX_LOG_LINE};
 use super::driver::{AMD, Gpu};
 use super::plan::sudo;
 use super::report::Outcome;
+use crate::identity::for_log;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Xid {
@@ -196,7 +198,7 @@ pub fn scan_kernel(kernel: Option<&Path>, title_pid: Option<u32>, gpus: &[Gpu]) 
     parse_kernel(&String::from_utf8_lossy(&bytes), title_pid, &gpu_pcis)
 }
 
-fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
+pub(crate) fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
     let mut report = KernelReport::default();
     let mut pending = None;
     let mut stuck = false;
@@ -498,15 +500,81 @@ fn has_entries(log: &[u8]) -> bool {
         .any(|line| !line.is_empty() && !line.starts_with(b"-- "))
 }
 
-pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
-    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
+/// `surroundings` goes first in the file, also when the kernel's own lines can't be read: then the file isn't named,
+/// as it has nothing from the kernel.
+pub fn kernel_log(since: &str, to: &Path, title_pid: Option<u32>, surroundings: &str) -> Option<PathBuf> {
+    let journal = ["journalctl", "-k", "--since", since, "--no-pager", "--no-hostname"];
     let told = |command: &[&str]| printed(command).filter(|log| has_entries(log));
     let bytes = told(&journal)
         .or_else(|| told(&["journalctl", "-k", "-n", "1", "--no-pager"]).map(|_| Vec::new()))
         .or_else(|| printed(&["dmesg", "--time-format", "iso", "--since", since]))
-        .or_else(|| sudo(&journal))?;
-    std::fs::write(to, bytes).ok()?;
-    Some(to.to_path_buf())
+        .or_else(|| sudo(&journal));
+    let read = |log: &str| crate::diagnostics::gpu::read(log, title_pid);
+    // A screen can have any name, and none may look like a fault of the card.
+    let surroundings = if read(surroundings) == read("") { surroundings } else { "" };
+    let log = match &bytes {
+        Some(bytes) => crate::identity::without_private(bytes, read),
+        None => "pengvin: the kernel's own lines could not be read\n".to_owned(),
+    };
+    std::fs::write(to, format!("{surroundings}{log}")).ok()?;
+    bytes.map(|_| to.to_path_buf())
+}
+
+/// Only ordinary play holds the title's save lock across the entire run.
+pub(super) fn clean_crash_log(lock: &File, dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Pin the directory for both the read and the rename, even if the save path changes.
+    let folder = File::options().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
+    let dir = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+    let current = dir.join("instance.lock").symlink_metadata()?;
+    let held = lock.metadata()?;
+    if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+        return Ok(());
+    }
+    let log = dir.join("crashes.log");
+    let file = match File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&log) {
+        Ok(file) => file,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 1 {
+        return Ok(());
+    }
+    let mut from = BufReader::new(file);
+    let mut line = Vec::new();
+    while next_line(&mut from, &mut line)? {
+        if matches!(for_log(&line), Cow::Owned(_)) {
+            return replace_log(&dir, from);
+        }
+    }
+    Ok(())
+}
+
+fn next_line(from: &mut BufReader<File>, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    Ok(from.take(MAX_LOG_LINE as u64).read_until(b'\n', line)? > 0)
+}
+
+fn replace_log(dir: &Path, mut from: BufReader<File>) -> io::Result<()> {
+    from.rewind()?;
+    let mut to = BufWriter::new(tempfile::NamedTempFile::new_in(dir)?);
+    let mut line = Vec::new();
+    while next_line(&mut from, &mut line)? {
+        to.write_all(&for_log(&line))?;
+    }
+    let to = to.into_inner()?;
+    let permissions = from.get_ref().metadata()?.permissions();
+    if to.as_file().metadata()?.permissions() != permissions {
+        to.as_file().set_permissions(permissions.clone())?;
+        if to.as_file().metadata()?.permissions() != permissions {
+            return Err(io::Error::other("could not preserve crash log permissions"));
+        }
+    }
+    to.persist(dir.join("crashes.log"))?;
+    Ok(())
 }
 
 pub fn session_locked() -> &'static str {
@@ -556,7 +624,10 @@ pub struct Last {
 }
 
 pub fn last(logs: &Path) -> Option<Last> {
-    serde_json::from_str(&std::fs::read_to_string(logs.join("last.json")).ok()?).ok()
+    let mut last: Last = serde_json::from_str(&std::fs::read_to_string(logs.join("last.json")).ok()?).ok()?;
+    // The record has the home folder as `~`.
+    last.log = logs.join(last.log.file_name()?);
+    Some(last)
 }
 
 pub fn link(target: &Path, name: &str) {

@@ -168,6 +168,8 @@ pub const UFAM_I32_UNKNOWN: u32 = 2;
 pub const UFAM_R32UI: u32 = 3;
 pub const UFAM_R32I: u32 = 4;
 pub const UFAM_COUNT: u32 = 5;
+/// Views of a texel's two words as one of 64 bits, for atomics. They stand among the `UFAM_R32UI` ones, in the same array.
+pub const UFAM_R64UI: u32 = 5;
 
 #[inline]
 pub const fn sampled_binding(num_class: u32, sdim: u32) -> u32 {
@@ -197,8 +199,7 @@ pub const IMG_SLOT_MASK: u32 = (1 << 30) - 1;
 
 pub const SAMP_MAGIC: u32 = 0x4E53_5052;
 
-pub const HEADER_STAMP: [(usize, u32, u32, u32); 4] = [(1, 25, 6, 0), (3, 24, 3, 6), (4, 29, 3, 9), (7, 24, 8, 12)];
-pub const HEADER_MARK: usize = 1;
+pub use pengvin_shader_abi::{HEADER_MARK, HEADER_STAMP};
 pub const HEADER_PACKED: (usize, u32) = (3, 27);
 pub const HEADER_UNSIGNED: u32 = 6;
 pub const HEADER_SIGNED: u32 = 7;

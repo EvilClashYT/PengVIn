@@ -80,6 +80,7 @@ pub struct Card {
     builds: Quick<u64, Vec<facts::RayBuild>>,
     pub states: Quick<u64, (u64, Vec<u64>)>,
     pub programs: Quick<u64, u64>,
+    pub executables: Quick<u64, facts::Executable>,
     pub pipelines: Quick<u64, (u64, Vec<u64>)>,
     pub shaders: Quick<u64, Shader>,
     pub queues: Quick<u64, String>,
@@ -130,7 +131,7 @@ impl Card {
 
     pub fn read(recording: &Recording) -> Self {
         let mut card = Card::default();
-        const TABLES: [&str; 13] = ["card clock", "lists", "queues", "submits", "recorded", "states", "variants", "pipelines", "shaders", "passes", "pass ends", "card jobs", "ray builds"];
+        const TABLES: [&str; 14] = ["nvk executables", "card clock", "lists", "queues", "submits", "recorded", "states", "variants", "pipelines", "shaders", "passes", "pass ends", "card jobs", "ray builds"];
         const BY_FRAME: [&str; 7] = ["lists", "submits", "recorded", "passes", "pass ends", "card jobs", "ray builds"];
         let (from, to) = recording.asked();
         let near = (from.saturating_sub(2 * LAG), to.saturating_add(2 * LAG));
@@ -223,6 +224,17 @@ impl Card {
             let get = |name: &str| recording.column("variants", &variants, name)[i];
             card.programs.insert(get("driver"), get("shader"));
         }
+        let executables = table("nvk executables");
+        for i in 0..executables.len() {
+            let get = |name: &str| recording.column("nvk executables", &executables, name)[i];
+            let driver = get("driver");
+            card.executables.insert(driver, facts::Executable {
+                driver, instructions: get("instructions"), static_cycles: get("static_cycles"), max_warps_per_sm: get("max_warps_per_sm"),
+                memory_spills: get("memory_spills"), memory_fills: get("memory_fills"), register_spills: get("register_spills"),
+                register_fills: get("register_fills"), code_bytes: get("code_bytes"), gprs: get("gprs"),
+                scratch_bytes: get("scratch_bytes"), shared_bytes: get("shared_bytes"),
+            });
+        }
         let pipelines = table("pipelines");
         for i in 0..pipelines.len() {
             let get = |name: &str| recording.column("pipelines", &pipelines, name)[i];
@@ -310,8 +322,29 @@ impl Card {
         }
     }
 
-    pub fn commands_of(&self, recording: &Recording, first: u64, last: u64, mut each: impl FnMut(&Command)) -> Result<(), String> {
-        let (from, to) = recording.span(first, last)?;
+    pub fn report_commands(
+        &self,
+        recording: &Recording,
+        frames: Option<(u64, u64)>,
+        from: u64,
+        to: u64,
+        each: impl FnMut(&Command),
+    ) -> Result<(), String> {
+        if recording.sampled_stamps() {
+            self.commands_of(recording, frames, each)
+        } else {
+            self.commands(recording, from, to, each);
+            Ok(())
+        }
+    }
+
+    pub fn commands_of(&self, recording: &Recording, frames: Option<(u64, u64)>, mut each: impl FnMut(&Command)) -> Result<(), String> {
+        let sampled = recording.sampled_stamps();
+        let (first, last) = frames.unwrap_or((0, u64::MAX));
+        let (from, to) = match frames {
+            Some(_) => recording.span(first, last)?,
+            None => (0, recording.ended),
+        };
         let (Some(commands), Some(stamps)) = (recording.facts.get("commands"), recording.facts.get("stamps")) else {
             return Ok(());
         };
@@ -320,11 +353,17 @@ impl Card {
         let end = sent.map(|(_, at)| at).max().unwrap_or(to).max(to).saturating_add(SLICE / 2);
         let slices: Vec<u64> = (from.saturating_sub(LAG)..end).step_by(SLICE as usize).collect();
         for together in slices.chunks(AT_ONCE) {
-            let batches = super::parallel(together, |slices| {
+            let mut batches = super::parallel(together, |slices| {
                 slices.iter().map(|&slice| self.slice(recording, (commands, stamps), (slice, slice.saturating_add(SLICE).min(end)), (0, u64::MAX), true)).collect::<Vec<_>>()
             });
-            for command in batches.iter().flatten().flatten().filter(|command| within(command.frame)) {
-                each(command);
+            for command in batches.iter_mut().flatten().flatten() {
+                // In sampled mode one recording frame can span several submissions (#392).
+                if sampled && let Some(list) = self.lists.get(&command.list) {
+                    command.frame = list.frame;
+                }
+                if within(command.frame) {
+                    each(command);
+                }
             }
         }
         Ok(())

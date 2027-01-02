@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_spirv_intrinsics : require
+
+// CS_Disocclusion (623c2506): how much of a pixel was seen in the last frame. The nearest of 3 x 3 pixels gives the
+// motion; of the four pixels it came from count those whose kind of surface is not near or whose depth fits. Depth and
+// kind of the group and its border are read once, into one table.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float v, float low, float high);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+const uint PASS = 5u;
+
+// The translator's set 0 (pengvin-shader's indexed_abi). Slot 0 reads 0 and is never written.
+layout(set = 0, binding = 3) uniform texture2D planesF[];
+layout(set = 0, binding = 12) uniform utexture2D planesU[];
+layout(set = 0, binding = 30) uniform writeonly image2D storedF[];
+layout(set = 0, binding = 37) uniform writeonly uimage2D storedU[];
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Descriptor { uvec4 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Word { uint v; };
+
+uvec4 descriptor(uint at) { return Descriptor(uint64_t(root.word[PASS] & ~15u) + at).v; }
+
+float number(uvec4 d, uint offset) {
+    uint size = d.z * max(bitfieldExtract(d.y, 16, 14), 1u);
+    return size >= 4u && offset <= size - 4u
+        ? uintBitsToFloat(Word(packUint2x32(uvec2(d.x & ~3u, d.y & 0xffffu)) + uint64_t(offset)).v) : 0.0;
+}
+
+bool whole(uvec4 h) { return (h.x & 0x30u) != 0u; }
+
+uint sampledAt(uint at, bool words) {
+    uvec4 h = descriptor(at);
+    return h.x >> 16 == 0x4e56u && whole(h) == words ? min(h.y & 0x3fffffffu, words ? 32767u : 262143u) : 0u;
+}
+
+uint storedAt(uint at, bool words) {
+    uvec4 h = descriptor(at);
+    return (h.x & 0xffff0040u) == 0x4e560040u && whole(h) == words ? h.y & 0x3fffu : 0u;
+}
+
+const int SIDE = 10;
+const float FARTHEST = uintBitsToFloat(0xff7fffffu), STILL = uintBitsToFloat(0x3c23d70au);
+struct Near { float depth; uint kind; };
+shared Near nears[SIDE * SIDE];
+
+uint kindOf(uint stencil) {
+    uint kind = ((stencil & 3u) == 1u ? 1u : 0u) | ((stencil & 7u) == 2u ? 4u : 0u);
+    return kind == 0u ? 8u : kind;
+}
+
+int cell(float v) { return isnan(v) ? 0 : int(clamp(v, -2147483648.0, 2147483520.0)); }
+
+void main() {
+    ivec2 corner = ivec2(gl_WorkGroupID.xy * 8u) - 1, local = ivec2(gl_LocalInvocationID.xy);
+    uint depths = sampledAt(0x20u, false), stencils = sampledAt(0x40u, true);
+    for (int i = int(gl_LocalInvocationIndex); i < SIDE * SIDE; i += 64) {
+        ivec2 at = corner + ivec2(i % SIDE, i / SIDE);
+        nears[i] = Near(texelFetch(planesF[depths], at, 0).x, kindOf(texelFetch(planesU[stencils], at, 0).y));
+    }
+    barrier();
+
+    uvec4 screen = descriptor(0x100u);
+    vec2 size = vec2(number(screen, 0u), number(screen, 4u)), texel = vec2(number(screen, 8u), number(screen, 12u));
+    ivec2 pixel = corner + 1 + local, nearest = ivec2(0);
+    float best = FARTHEST;
+    uint kinds = 0u;
+    for (int x = 0; x < 3; x++) {
+        for (int y = 0; y < 3; y++) {
+            Near n = nears[(local.y + y) * SIDE + local.x + x];
+            ivec2 at = pixel + ivec2(x, y) - 1;
+            kinds |= n.kind;
+            bool inside = !any(lessThanEqual(size, vec2(at))) && (at.x | at.y) >= 0;
+            if (inside && best < n.depth) {
+                best = n.depth;
+                nearest = at;
+            }
+        }
+    }
+
+    vec2 motion = texelFetch(planesF[sampledAt(0x80u, false)], nearest, 0).xy;
+    precise vec2 moved = motion * (STILL < nmax(abs(motion.x), abs(motion.y)) ? 1.0 : 0.0);
+    precise vec2 uv = (vec2(pixel) + 0.5) * texel + texel * moved;
+    precise vec2 place = size * uv - 0.5;
+    precise vec2 share = min(fract(place), uintBitsToFloat(0x3f7fffffu)), rest = 1.0 - share;
+    ivec2 from = ivec2(cell(floor(place.x)), cell(floor(place.y)));
+    precise vec4 shares = vec4(rest.y * rest.x, rest.y * share.x, rest.x * share.y, share.y * share.x);
+
+    uvec4 lens = descriptor(0x0u);
+    float scale = number(lens, 8u), least = number(screen, 20u);
+    precise float end = number(lens, 12u) + 1.0, away = scale * (1.0 / (end - best));
+    uint oldKinds = sampledAt(0x60u, true), oldDepths = sampledAt(0xa0u, false);
+    precise float seen = 0.0;
+    for (int i = 0; i < 4; i++) {
+        ivec2 at = from + ivec2(i & 1, i >> 1);
+        bool counts = true;
+        if ((texelFetch(planesU[oldKinds], at, 0).x & kinds) != 0u) {
+            precise float inverse = 1.0 / (end - texelFetch(planesF[oldDepths], at, 0).x);
+            counts = least < nclamp(fma(-scale, inverse, away), 0.0, 1.0);
+        }
+        seen = fma(counts ? 1.0 : 0.0, shares[i], seen);
+    }
+    precise float sum = shares.w + (shares.z + rest.y), result = seen * (1.0 / sum);
+
+    uint outKinds = storedAt(0xc0u, true), outSeen = storedAt(0xe0u, false);
+    if (outKinds != 0u) imageStore(storedU[outKinds], pixel, uvec4(kinds));
+    if (outSeen != 0u) imageStore(storedF[outSeen], pixel, vec4(result));
+}

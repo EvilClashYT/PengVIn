@@ -1,4 +1,4 @@
-//! Directional depth attachments live as long as the one title device.
+//! Directional depth attachments live as long as the title draws into the atlas they belong to.
 //! The launch preset is immutable once published.
 use super::{
     backend::{self, NativeImageHandle, VkComponentMapping, VkImageSubresourceRange},
@@ -15,6 +15,7 @@ use std::sync::{
     Arc, Mutex, Once,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 // A private tile can outlive the recording that allocated it. Only a full, unconditional
 // clear makes it safe to sample, locally first and on other lists once submitted.
@@ -37,10 +38,26 @@ struct Map {
     view: u64,
     words: [u32; 8],
     initialized: Initialization,
+    /// The list clock when it was made: no list older than that names it.
+    born: u64,
+    used: Instant,
     _keep: Arc<NativeImage>,
 }
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        if let Some(vk) = backend::get() {
+            vk.destroy_image_view(self.view);
+        }
+    }
+}
+
+/// How long a map is kept once the title draws the sun's shadows into another atlas.
+const KEPT: Duration = Duration::from_secs(5);
+/// Atlases with maps at a time. More only come up when the title replaces its atlas again within [`KEPT`].
+const ATLASES: usize = 4;
 static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
-static FAILED: AtomicBool = AtomicBool::new(false);
+static ATLAS_ONLY: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SunMaps {
     #[default]
@@ -134,16 +151,7 @@ pub(super) fn classify(code: &mut [u8]) {
     tracing::info!("shadow classifier {id:08x} -> {expected:08x}");
 }
 
-fn allocate(parent: u64, side: u32) -> Option<Map> {
-    let vk = backend::get()?;
-    use pengvin_shader::HostGfx;
-    let read = match &vk.descriptors {
-        DescriptorBackend::Native(_) => matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12),
-        DescriptorBackend::Indexed(_) => variant() == SunMaps::Ultra && backend::shader_target().lane_ir,
-    };
-    if !read {
-        return None;
-    }
+fn allocate(vk: &backend::VkBackend, parent: u64, side: u32) -> Option<Map> {
     let mut props = ffi::VkFormatProperties::default();
     // SAFETY: query a physical device owned by the active context.
     unsafe {
@@ -231,6 +239,8 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         view,
         words,
         initialized: Initialization::default(),
+        born: sync::now(),
+        used: Instant::now(),
         _keep: keep,
     })
 }
@@ -240,27 +250,49 @@ pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64, 
         return None;
     }
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    // Also for an atlas without a map yet, or the old ones could keep it from ever getting one.
+    for old in maps.extract_if(.., |m| m.parent != parent && now.duration_since(m.used) >= KEPT) {
+        tracing::info!(parent = old.parent, side = old.image.width, "shadow private map let go, its atlas is unused");
+        let born = old.born;
+        sync::retire_since(old, born);
+    }
     if let Some(m) = maps
-        .iter()
+        .iter_mut()
         .find(|m| m.parent == parent && m.image.width == side)
     {
+        m.used = now;
         return Some((m.image, m.view, m.initialized.clone()));
     }
-    if FAILED.load(Ordering::Relaxed) {
+    if ATLAS_ONLY.load(Ordering::Relaxed) {
         return None;
     }
-    if maps.len() < 2 * sides().len()
-        && let Some(m) = allocate(parent, side)
-    {
-        let v = (m.image, m.view, m.initialized.clone());
-        maps.push(m);
-        return Some(v);
+    if let Some(vk) = backend::get() {
+        use pengvin_shader::HostGfx;
+        let can_sample = match &vk.descriptors {
+            DescriptorBackend::Native(_) => matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12),
+            DescriptorBackend::Indexed(_) => {
+                variant() == SunMaps::Ultra && backend::shader_target().lane_ir
+            }
+        };
+        if !can_sample {
+            ATLAS_ONLY.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if maps.len() >= ATLASES * sides().len() {
+            return None;
+        }
+        if let Some(m) = allocate(vk, parent, side) {
+            let v = (m.image, m.view, m.initialized.clone());
+            maps.push(m);
+            return Some(v);
+        }
     }
     tracing::error!(
         parent,
         "private sun depth target unavailable, using the atlas"
     );
-    FAILED.store(true, Ordering::Relaxed);
+    ATLAS_ONLY.store(true, Ordering::Relaxed);
     None
 }
 

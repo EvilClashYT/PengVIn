@@ -525,6 +525,7 @@ pub struct Capture<'a> {
     s: &'a Settings,
     pub data: Trace,
     pub frames_seen: u64,
+    pub closed_after_route: bool,
     pub intervals: Vec<u64>,
     output: Option<[u32; 2]>,
     budget: usize,
@@ -541,6 +542,7 @@ impl<'a> Capture<'a> {
                 ..Default::default()
             },
             frames_seen: 0,
+            closed_after_route: false,
             intervals: vec![],
             output: None,
             budget,
@@ -762,6 +764,10 @@ impl<'a> Capture<'a> {
                 outcome,
                 cause,
             } => {
+                self.closed_after_route = self.data.route_completed
+                    && self.data.end == End::Unknown
+                    && cause.is_none()
+                    && matches!((outcome.as_str(), code), ("failed", Some(1)) | ("killed", Some(137)));
                 if code.is_some() {
                     self.data.exit_code = code;
                 }

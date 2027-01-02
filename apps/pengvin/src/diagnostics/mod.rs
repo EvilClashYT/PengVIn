@@ -34,6 +34,8 @@ pub use session::{Handoff, Recorder};
 pub use transport::{Delivery, deliver_after_exit};
 #[cfg(feature = "launcher")]
 pub use transport::retry_in;
+#[cfg(feature = "launcher")]
+pub use storage::sharing;
 
 pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "pvlight", "pvprof", "json", "dmp", "log", "txt",
@@ -448,5 +450,5 @@ pub fn follow_up(id: &str, text: &str) -> Result<(), String> {
 }
 
 pub fn refresh(delivery: Delivery) -> Result<(), String> {
-    transport::drain(delivery).map_err(|error| error.to_string())
+    transport::drain(delivery, false).map_err(|error| error.to_string())
 }

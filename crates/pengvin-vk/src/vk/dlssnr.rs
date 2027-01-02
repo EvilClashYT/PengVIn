@@ -18,7 +18,9 @@ use super::ffi::*;
 
 mod hdr;
 
-pub const LIBRARY: &str = "libpengvin-dlssnr.so";
+const LIBRARY: &str = "libpengvin-dlssnr.so";
+/// RDNA 3 has its own shaders and weight layout. Older builds of PengVIn do not load this name.
+const LIBRARY_RDNA3: &str = "libpengvin-dlssnr-rdna3.so";
 pub const RELEASE: &str = "0.1.1-alpha-hotfix";
 pub const MODEL_SMALL: &str = "CC_SMALL_FP8.bin";
 pub const MODEL_SMALL_OPTIMIZED: &str = "CC_SMALL_FP8_OPTIMIZED.bin";
@@ -81,6 +83,10 @@ pub fn controls() -> Controls {
 
 pub fn edit_controls(edit: impl FnOnce(&mut Controls)) {
     edit(&mut CONTROLS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+pub fn library(rdna3: bool) -> &'static str {
+    if rdna3 { LIBRARY_RDNA3 } else { LIBRARY }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,12 +211,12 @@ impl Models {
             .unwrap_or(0)
     }
 
-    /// Every full model has its optimized version, with the weights of its int4 layers.
-    fn complete(self) -> bool {
+    /// Every full model has its optimized version, with the weights of its int4 layers. Those layers
+    /// have no RDNA 3 version.
+    fn complete(self, rdna3: bool) -> bool {
         self.small == self.small_optimized
-            && self.small == self.small_int4
             && self.silver == self.silver_optimized
-            && self.silver == self.silver_int4
+            && (rdna3 || self.small == self.small_int4 && self.silver == self.silver_int4)
     }
 }
 
@@ -219,6 +225,7 @@ pub struct Installation {
     model: Model,
     layers: i32,
     pub models: Models,
+    pub rdna3: bool,
     pub adjustable: bool,
     pub complete: bool,
 }
@@ -229,7 +236,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static TAKES_MOTION: AtomicBool = AtomicBool::new(false);
 
 fn installation(root: &Path, wanted: Model, layers: i32) -> Option<Installation> {
-    if !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir() {
+    let rdna3 = root.join(LIBRARY_RDNA3).is_file();
+    if !rdna3 && !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir()
+    {
         return None;
     }
     let models = Models::installed(root);
@@ -239,8 +248,9 @@ fn installation(root: &Path, wanted: Model, layers: i32) -> Option<Installation>
         model,
         layers: models.closest_level(model, layers),
         models,
+        rdna3,
         adjustable: root.join(BUILD_STAMP).is_file(),
-        complete: models.complete(),
+        complete: models.complete(rdna3),
     })
 }
 
@@ -248,8 +258,9 @@ pub fn inspect(root: &Path) -> Option<Installation> {
     installation(root, Model::Small, 0)
 }
 
-pub fn installed(root: &Path) -> bool {
-    inspect(root).is_some()
+/// Whether it is installed for this generation of cards.
+pub fn installed(root: &Path, rdna3: bool) -> bool {
+    inspect(root).is_some_and(|install| install.rdna3 == rdna3)
 }
 
 pub fn configure(root: PathBuf, enabled: bool, model: Model, layers: i32, controls: Controls) {
@@ -273,8 +284,10 @@ pub fn configure(root: PathBuf, enabled: bool, model: Model, layers: i32, contro
     set_enabled(enabled);
 }
 
-pub fn configured() -> bool {
-    INSTALLATION.get().is_some()
+pub fn configured_for(rdna3: bool) -> bool {
+    INSTALLATION
+        .get()
+        .is_some_and(|install| install.rdna3 == rdna3)
 }
 
 pub fn adjustable() -> bool {
@@ -306,7 +319,7 @@ pub fn requested() -> bool {
 }
 
 pub(super) fn enabled() -> bool {
-    configured() && requested()
+    INSTALLATION.get().is_some() && requested()
 }
 
 pub(super) fn takes_motion() -> bool {
@@ -422,8 +435,8 @@ type Destroy = unsafe extern "C" fn(*mut c_void);
 struct Library(NonNull<c_void>);
 
 impl Library {
-    fn open(root: &Path) -> Result<Self, String> {
-        let path = CString::new(root.join(LIBRARY).as_os_str().as_bytes())
+    fn open(root: &Path, rdna3: bool) -> Result<Self, String> {
+        let path = CString::new(root.join(library(rdna3)).as_os_str().as_bytes())
             .map_err(|why| why.to_string())?;
         // SAFETY: the absolute path names the optional adapter built by setup.
         NonNull::new(unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) })
@@ -639,7 +652,7 @@ impl Runtime {
     fn new(ctx: &'static VkContext, extent: VkExtent2D, format: VkFormat) -> Result<Self, String> {
         let install = INSTALLATION.get().ok_or("DLSSNR-AMD is not installed")?;
         let root = &install.root;
-        let library = Library::open(root)?;
+        let library = Library::open(root, install.rdna3)?;
         // SAFETY: the versioned exports use the signatures in bridge.cpp.
         let layered = unsafe {
             library

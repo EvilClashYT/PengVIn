@@ -243,6 +243,8 @@ enum HostState {
         pointer: Pointer,
         wheel: i32,
     },
+    /// The benchmark's results page is open: the mouse is for its choices, not for the title.
+    Results(Pointer),
     Active {
         pointer: Pointer,
         wheel: i32,
@@ -287,6 +289,9 @@ fn gather_state(
     let Some(pointer) = window::pointer().filter(|p| p.width >= 64 && p.height >= 64) else {
         return (seq, HostState::Unfocused);
     };
+    if pengvin_runtime::hud::benchmark_results_visible() {
+        return (seq, HostState::Results(pointer));
+    }
     if mod_cursor {
         return (seq, HostState::ModCursor { pointer, wheel });
     }
@@ -402,6 +407,23 @@ fn apply_look(
             state.held = held;
             state.active = true;
             return (Some(held), None);
+        }
+        HostState::Results(pointer) => {
+            if stale_snap {
+                return (None, None);
+            }
+            hide_for(HIDE_FOR_PAD, false);
+            if state.captured {
+                release(state, "benchmark results open");
+            }
+            publish_buttons(state, 0);
+            let held = buttons(&pointer);
+            let click = held & !std::mem::replace(&mut state.held, held) & 1 != 0;
+            if pointer.same_screen {
+                let at = [pointer.x as f32 / pointer.width as f32, pointer.y as f32 / pointer.height as f32];
+                pengvin_runtime::hud::point_at_benchmark_results(at, click);
+            }
+            return (None, None);
         }
         HostState::Active {
             pointer,

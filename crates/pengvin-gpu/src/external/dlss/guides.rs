@@ -13,7 +13,7 @@ use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
 use crate::vk::{NativeImage, VkContext, dlssg};
 use pengvin_probe::MutexGuard;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pengvin_core::switch!(
     ONE_GUIDE_PASS = "dev.gpu.rr_one_guide_pass", NvidiaAndNvk, Live,
@@ -21,6 +21,10 @@ pengvin_core::switch!(
 );
 
 static USERS: AtomicUsize = AtomicUsize::new(0);
+static APEX_RR: AtomicUsize = AtomicUsize::new(0);
+/// The frame from which on nobody has asked for the materials.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+const ASKED_FRAMES: u64 = 30;
 static MATERIALS: Mutex<VecDeque<Material>> = Mutex::new(VecDeque::new());
 const VIEWS: usize = 4;
 
@@ -56,6 +60,15 @@ pub(crate) fn enabled() -> bool {
     USERS.load(Ordering::Relaxed) != 0
 }
 
+/// Tracks the materials of the next frames, for one that asks again in every frame it needs them.
+pub(crate) fn ask() {
+    ASKED.store(crate::frame::current() + ASKED_FRAMES, Ordering::Relaxed);
+}
+
+pub(crate) fn tracks() -> bool {
+    enabled() || crate::frame::current() < ASKED.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy)]
 struct Material {
     frame: u64,
@@ -63,13 +76,19 @@ struct Material {
     depth: [u64; 2],
     motion: (u64, u64),
     targets: [(u64, NativeImageHandle); 3],
+    strands: Option<(u64, NativeImageHandle)>,
 }
 
 fn materials() -> MutexGuard<'static, VecDeque<Material>> {
     MATERIALS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, NativeImageHandle); 3]) {
+pub(crate) fn observe(
+    depth: [u64; 2],
+    motion: (u64, u64),
+    targets: [(u64, NativeImageHandle); 3],
+    strands: Option<(u64, NativeImageHandle)>,
+) {
     let frame = crate::frame::current();
     let sequence = crate::external::upscaler_dispatches();
     let mut materials = materials();
@@ -83,6 +102,7 @@ pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, Nativ
         depth,
         motion,
         targets,
+        strands,
     });
 }
 
@@ -102,15 +122,20 @@ pub(super) struct Resources {
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
+pub(in crate::external) fn sampled_2d(native: &NativeImage) -> bool {
+    let desc = &native.desc;
+    desc.image_type == VK_IMAGE_TYPE_2D
+        && desc.array_layers == 1
+        && desc.samples == 1
+        && native.default_view != 0
+        && native.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT != 0
+}
+
 pub(in crate::external) fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
     let desc = &native.desc;
     if [desc.width, desc.height] != size
-        || desc.image_type != VK_IMAGE_TYPE_2D
-        || desc.array_layers != 1
-        || desc.samples != 1
-        || native.default_view == 0
+        || !sampled_2d(&native)
         || native.format_info.vk_format as i32 != format
-        || native.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0
     {
         return None;
     }
@@ -165,10 +190,11 @@ impl Borrowed {
 
 pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs> {
     let dispatch = crate::external::upscaler_dispatches();
+    let motion_image = u.inputs.as_ref().map_or(u.motion.image, |[_, m, _]| m.image);
     let material = *materials().iter().rev().find(|m| {
         dispatch.wrapping_sub(m.sequence) <= 1
             && m.depth.contains(&u.depth.image)
-            && m.motion.1 == u.motion.image
+            && m.motion.1 == motion_image
     })?;
     if u.depth.image == 0
         || u.motion.image == 0
@@ -276,29 +302,47 @@ impl Inputs {
     }
 }
 
+// Copy one matching record before resolving the backing images. The strand data and
+// normal must come from the same draw as the material ID and motion vectors.
+fn material(frame: u64, depth: Option<u64>, motion: Option<u64>) -> Option<Material> {
+    let dispatch = crate::external::upscaler_dispatches();
+    materials().iter().rev().find(|m| {
+        frame.wrapping_sub(m.frame) <= 1
+            && dispatch.wrapping_sub(m.sequence) <= 1
+            && depth.is_none_or(|d| m.depth.contains(&d))
+            && motion.is_none_or(|v| v == m.motion.1)
+    }).copied()
+}
+
+impl Material {
+    /// Surface, normal, the requested third target and motion from the same draw.
+    fn views(self, third: (u64, NativeImageHandle), size: [u32; 2]) -> Option<[Arc<NativeImage>; 4]> {
+        let target = |(address, image): (u64, NativeImageHandle)| {
+            sampled(textures::native_at(address, image.image)?.0, image.format as i32, size)
+        };
+        let (address, motion) = self.motion;
+        Some([
+            target(self.targets[0])?,
+            target(self.targets[1])?,
+            target(third)?,
+            sampled(textures::native_at(address, motion)?.0, crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT as i32, size)?,
+        ])
+    }
+}
+
+pub(crate) fn hair_materials(depth: u64, motion: u64, size: [u32; 2]) -> Option<[Arc<NativeImage>; 4]> {
+    let m = material(crate::frame::current(), Some(depth), Some(motion))?;
+    m.views(m.strands?, size)
+}
+
 pub(crate) fn lighting_materials(
     frame: u64,
     depth: Option<u64>,
     motion: Option<u64>,
     size: [u32; 2],
 ) -> Option<[Arc<NativeImage>; 4]> {
-    let ([(ba, b), (na, n), (sa, s)], (ma, motion)) = {
-        let dispatch = crate::external::upscaler_dispatches();
-        let materials = materials();
-        let m = materials.iter().rev().find(|m| {
-            frame.wrapping_sub(m.frame) <= 1
-                && dispatch.wrapping_sub(m.sequence) <= 1
-                && depth.is_none_or(|d| m.depth.contains(&d))
-                && motion.is_none_or(|v| v == m.motion.1)
-        })?;
-        (m.targets, m.motion)
-    };
-    Some([
-        sampled(textures::native_at(ba, b.image)?.0, b.format as i32, size)?,
-        sampled(textures::native_at(na, n.image)?.0, n.format as i32, size)?,
-        sampled(textures::native_at(sa, s.image)?.0, s.format as i32, size)?,
-        sampled(textures::native_at(ma, motion)?.0, crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT as i32, size)?,
-    ])
+    let m = material(frame, depth, motion)?;
+    m.views(m.targets[2], size)
 }
 
 struct Hit<T> {
@@ -332,11 +376,27 @@ fn take_with_hit<T, M>(
     Some((inputs, hit.image.clone()))
 }
 
+pub(in crate::external) struct ApexRrGuard;
+
+impl ApexRrGuard {
+    pub(in crate::external) fn new() -> Self {
+        APEX_RR.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ApexRrGuard {
+    fn drop(&mut self) {
+        APEX_RR.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn native_enabled() -> bool {
     enabled()
-        && backend::get()
-            .and_then(|vk| vk.ctx.ngx.as_ref())
-            .is_some_and(|d| d.reconstruction)
+        && (APEX_RR.load(Ordering::Relaxed) != 0
+            || backend::get()
+                .and_then(|vk| vk.ctx.ngx.as_ref())
+                .is_some_and(|d| d.reconstruction))
 }
 
 fn guide(ctx: &'static VkContext, size: [u32; 2], format: VkFormat) -> Result<Arc<OwnImage>, String> {
@@ -400,14 +460,14 @@ pub(crate) fn capture_hit(
     Some(())
 }
 
-pub(super) struct Native {
+pub(in crate::external) struct Native {
     _tracking: Tracking,
     materials: Option<([u32; 2], [Arc<OwnImage>; 3])>,
     distance: Option<([u32; 2], Arc<OwnImage>)>,
 }
 
 impl Native {
-    pub(super) fn new() -> Self {
+    pub(in crate::external) fn new() -> Self {
         Self {
             _tracking: track(),
             materials: None,
@@ -454,10 +514,20 @@ impl Native {
         Ok(Some(Reconstruction {
             materials: outputs.each_ref().map(|image| NgxImageViewInfoVk::from(image.as_ref())),
             hit_distance: Some(NgxImageViewInfoVk::from(distance.as_ref())),
+            depth: None,
             guide_bytes: into.iter().map(|image| image.allocation_bytes).sum(),
             view: inputs.view,
             projection: inputs.projection,
         }))
+    }
+
+    pub(in crate::external) fn prepare_apex(
+        &mut self,
+        u: &Upscale,
+        frame: &Frame,
+    ) -> Result<Option<Reconstruction>, String> {
+        let raw = super::raw_frame(u, frame, [0.0; 2])?;
+        self.prepare_inner(u, frame, &raw, false)
     }
 
     pub(super) fn prepare(
@@ -466,13 +536,25 @@ impl Native {
         frame: &Frame,
         raw: &RawFrame,
     ) -> Result<Option<Reconstruction>, String> {
+        self.prepare_inner(u, frame, raw, true)
+    }
+
+    fn prepare_inner(
+        &mut self,
+        u: &Upscale,
+        frame: &Frame,
+        raw: &RawFrame,
+        allow_one_pass: bool,
+    ) -> Result<Option<Reconstruction>, String> {
         let size = frame.render;
         let materials = || take(u, frame, raw);
         let (inputs, hit) = if reflections::reconstructs() {
             let Some(mut inputs) = materials() else {
                 return Ok(None);
             };
-            if let Some(data) = self.in_one_pass(u, frame, &inputs)? {
+            if allow_one_pass
+                && let Some(data) = self.in_one_pass(u, frame, &inputs)?
+            {
                 sync::hold(u.cmd, inputs);
                 return Ok(Some(data));
             }
@@ -480,7 +562,8 @@ impl Native {
             (inputs, hit)
         } else if rr::active(Part::Reflections) && !reflections::full() {
             let dispatch = crate::external::upscaler_dispatches();
-            let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, u.motion.image, size, materials)
+            let motion_image = u.inputs.as_ref().map_or(u.motion.image, |[_, m, _]| m.image);
+            let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, motion_image, size, materials)
             else {
                 return Ok(None);
             };
@@ -519,9 +602,15 @@ impl Native {
                 [size[0].div_ceil(8), size[1].div_ceil(8), 1],
             )
         };
+        let merged_depth = inputs
+            .resources
+            ._merged
+            .as_ref()
+            .map(|merged| NgxImageViewInfoVk::from(merged.depth.as_ref()));
         let data = Reconstruction {
             materials: outputs.each_ref().map(|i| NgxImageViewInfoVk::from(i.as_ref())),
             hit_distance: hit.as_deref().map(NgxImageViewInfoVk::from),
+            depth: merged_depth,
             guide_bytes: outputs.iter().chain(&hit).map(|i| i.allocation_bytes).sum(),
             view: inputs.view,
             projection: inputs.projection,

@@ -111,6 +111,13 @@ fn compose_and_copy(
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
         false,
     )?;
+    let (hand, taken) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+    pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin capture", 0, move || {
+        if let Ok(finish) = taken.recv() {
+            finish();
+        }
+    })
+    .map_err(|e| VkError::Unsupported(format!("no thread to finish the capture: {e}")))?;
     let job = ctx.send_once(ctx.graphics_queue(), waits, &[], |cmd| {
         let layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         let (image, view) = canvas.target();
@@ -125,7 +132,7 @@ fn compose_and_copy(
         }
         Ok((canvas, buffer))
     })?;
-    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin capture", 0, move || {
+    let _ = hand.send(Box::new(move || {
         let start = Instant::now();
         let mut late = false;
         let waited = job.wait_for(100_000_000, || {
@@ -140,9 +147,6 @@ fn compose_and_copy(
             Ok(_) => {}
             Err(why) => tracing::warn!(%why, "capture: fence wait failed"),
         }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(%e, "capture: no thread to finish it");
-    }
+    }));
     Ok(())
 }

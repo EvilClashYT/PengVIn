@@ -91,6 +91,7 @@ fn shader_inputs(root: &Path, digests: &mut digests::Digests) -> blake3::Hash {
         "first-uses",
         "crates/pengvin-formats/src",
         "crates/pengvin-gpu/src/d3d12x",
+        "crates/pengvin-shader-abi/src",
         "crates/pengvin-vk/src/d3d12x",
         "crates/pengvin-vk/src/vk",
         "crates/pengvin-vk/src/settings.rs",
@@ -115,7 +116,7 @@ fn shader_inputs(root: &Path, digests: &mut digests::Digests) -> blake3::Hash {
             }
         }
     }
-    for path in ["crates/pengvin-formats", "crates/pengvin-gpu", "crates/pengvin-vk"] {
+    for path in ["crates/pengvin-formats", "crates/pengvin-gpu", "crates/pengvin-shader-abi", "crates/pengvin-vk"] {
         let manifest = std::fs::read_to_string(root.join(path).join("Cargo.toml")).unwrap();
         hash.update(path.as_bytes());
         hash.update(blake3::hash(source::manifest(&manifest).as_bytes()).as_bytes());
@@ -168,14 +169,18 @@ fn main() {
     let mut digests = digests::Digests::open(out.join("digests"));
     let inputs = shader_inputs(&root, &mut digests);
     digests.save();
-    std::fs::write(out.join("shader_inputs"), inputs.to_hex().as_str()).unwrap();
-    std::fs::write(
+    let write_if_changed = |path: std::path::PathBuf, content: &str| {
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(path, content).unwrap();
+        }
+    };
+    write_if_changed(out.join("shader_inputs"), inputs.to_hex().as_str());
+    write_if_changed(
         out.join("git.rs"),
-        format!(
+        &format!(
             "const GIT_HASH: &str = {hash:?};\nconst GIT_COMMIT: &str = {commit:?};\nconst GIT_BRANCH: &str = {branch:?};\nconst GIT_COUNT: &str = {count:?};\nconst COMMIT_DATE: &str = {commit_date:?};\nconst GIT_DIRTY: Option<bool> = {dirty};\n"
         ),
-    )
-    .unwrap();
+    );
     if branch == "snapshot" && !root.join(".git").exists() {
         for relative in ["apps", "crates", "mods", "Cargo.toml", "Cargo.lock", "first-uses"] {
             println!("cargo:rerun-if-changed={}", root.join(relative).display());

@@ -73,6 +73,8 @@ struct CachedImage {
 /// A streaming canvas and the regions its last changes covered.
 struct CanvasEntry {
     texture: Arc<Texture>,
+    /// The one before, for the next whole picture while a list still holds `texture`.
+    spare: Option<Arc<Texture>>,
     /// `(version after the change, [x, y, width, height])`, oldest first.
     changes: Vec<(u64, [u32; 4])>,
     /// Changes up to this version are no longer listed.
@@ -289,11 +291,13 @@ impl ModCanvas {
         else {
             return 0;
         };
-        if self
-            .canvas_bytes
-            .checked_add(bytes)
-            .is_none_or(|total| total > MAX_CANVAS_BYTES)
-        {
+        if self.canvas_bytes + bytes > MAX_CANVAS_BYTES {
+            // Spares give way to canvases.
+            for canvas in self.canvases.values_mut() {
+                self.canvas_bytes -= canvas.spare.take().map_or(0, |spare| spare.len());
+            }
+        }
+        if self.canvas_bytes + bytes > MAX_CANVAS_BYTES {
             return 0;
         }
         let mut id = self.next_canvas.wrapping_add(1);
@@ -317,6 +321,7 @@ impl ModCanvas {
                     version,
                     canvas: Some(id),
                 }),
+                spare: None,
                 changes: Vec::new(),
                 forgotten: version,
             },
@@ -362,6 +367,20 @@ impl ModCanvas {
         }
         // SAFETY: the caller lends at least `byte_len >= needed` readable bytes for this call.
         let src = unsafe { std::slice::from_raw_parts(rgba, needed) };
+        if Arc::strong_count(&entry.texture) > 1 {
+            // A list still draws it, and all of it is about to change: nothing is copied to be lost.
+            let had = entry.spare.take();
+            let bytes = if had.is_some() { 0 } else { entry.texture.len() };
+            let next = had.filter(|spare| Arc::strong_count(spare) == 1).unwrap_or_else(|| {
+                Arc::new(Texture { image: RgbaImage::new(w as u32, h as u32), version: 0, canvas: Some(id) })
+            });
+            let before = std::mem::replace(&mut entry.texture, next);
+            // Kept only within what canvases may use.
+            if self.canvas_bytes + bytes <= MAX_CANVAS_BYTES {
+                self.canvas_bytes += bytes;
+                entry.spare = Some(before);
+            }
+        }
         let dst: &mut [u8] = Arc::make_mut(&mut entry.texture).image.as_mut();
         if stride == row_bytes {
             dst.copy_from_slice(&src[..row_bytes * h]);
@@ -435,7 +454,8 @@ impl ModCanvas {
 
     fn destroy_canvas(&mut self, id: u32) {
         if let Some(removed) = self.canvases.remove(&id) {
-            self.canvas_bytes = self.canvas_bytes.saturating_sub(removed.texture.len());
+            let spare = removed.spare.map_or(0, |spare| spare.len());
+            self.canvas_bytes = self.canvas_bytes.saturating_sub(removed.texture.len() + spare);
         }
     }
 }

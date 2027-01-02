@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
+use smallvec::{SmallVec, smallvec};
+
 use super::live::{Free, Set};
 use super::scalars::{AND, BFE, LSHR, is_move, is_select, lane_masks};
 use super::*;
@@ -14,7 +16,7 @@ type Word = (usize, u8);
 
 #[derive(Clone, PartialEq)]
 struct Origin {
-    loads: Vec<usize>,
+    loads: SmallVec<[usize; 2]>,
     word: u8,
     always: bool,
 }
@@ -63,7 +65,7 @@ fn step(held: &mut Held, x: &Inst) {
     for d in &x.defs {
         for (q, r) in d.sgprs().enumerate() {
             let origin = if x.format == Format::Smem {
-                Some(Origin { loads: vec![x.at], word: q as u8, always: true })
+                Some(Origin { loads: smallvec![x.at], word: q as u8, always: true })
             } else if is_move(x) {
                 from(&x.args[0], q)
             } else if is_select(x) {
@@ -123,16 +125,20 @@ fn unaffected(x: &Inst) -> bool {
 }
 
 pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
-    if program.card != Card::Rdna4 {
+    let reads = |x: &Inst| x.format == Format::Mimg || level_field(x).is_some();
+    if program.card != Card::Rdna4 || !program.blocks.iter().flat_map(|b| &b.insts).any(reads) {
         return Ok(());
     }
     let count = program.blocks.len();
     let mut entry: Vec<Option<Held>> = vec![None; count];
     entry[0] = Some(Held::default());
-    let mut again = true;
-    while again {
-        again = false;
+    let mut changed = vec![false; count];
+    changed[0] = true;
+    while changed.contains(&true) {
         for b in 0..count {
+            if !std::mem::take(&mut changed[b]) {
+                continue;
+            }
             let Some(mut held) = entry[b].clone() else { continue };
             for x in &program.blocks[b].insts {
                 step(&mut held, x);
@@ -140,12 +146,12 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
             for next in program.blocks[b].next.clone() {
                 match &mut entry[next] {
                     Some(had) => {
-                        again |= merge(&mut had.scalars, &held.scalars);
-                        again |= merge(&mut had.lanes, &held.lanes);
+                        changed[next] |= merge(&mut had.scalars, &held.scalars);
+                        changed[next] |= merge(&mut had.lanes, &held.lanes);
                     }
                     slot => {
                         *slot = Some(held.clone());
-                        again = true;
+                        changed[next] = true;
                     }
                 }
             }
@@ -189,7 +195,7 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
     let lives = live::entries(&program.blocks, live::back);
     let mut converted = 0;
     for b in 0..count {
-        let Some(mut held) = entry[b].clone() else { continue };
+        let Some(mut held) = entry[b].take() else { continue };
         let end = live::exits(&program.blocks, &lives, b);
         let insts = std::mem::take(&mut program.blocks[b].insts);
         let after = live::after(&insts, end, live::back);

@@ -95,6 +95,7 @@ fn a_pass_takes_the_pending_clears_of_its_own_targets_and_leaves_the_rest_in_ord
     let mut pending =
         vec![colour(rtv0, RED), colour(other_size, GREEN), colour(rtv1, GREEN), colour(unbound, RED), depth(dsv, 0.0, 7)];
 
+    let storage = pending.as_ptr();
     let (colours, depth_clear) = absorb_pending_clears(&mut pending, &[Some(rtv0), Some(rtv1)], Some(dsv));
 
     let taken = colours.map(|value| value.map(|value| unsafe { value.color.float32 }));
@@ -103,6 +104,7 @@ fn a_pass_takes_the_pending_clears_of_its_own_targets_and_leaves_the_rest_in_ord
     assert_eq!(aspect, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     assert_eq!(unsafe { value.depthStencil.stencil }, 7);
     assert_eq!(pending.iter().map(|pc| pc.att.view).collect::<Vec<_>>(), [300, 400]);
+    assert_eq!(pending.as_ptr(), storage, "reuse the command list's pending clear storage");
 
     let mut twice = vec![colour(rtv0, RED)];
     let (colours, _) = absorb_pending_clears(&mut twice, &[Some(rtv0), Some(rtv0)], None);

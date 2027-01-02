@@ -6,13 +6,14 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::apps::{self, Face, Shown};
 use super::lock;
 use super::title::{CLASS_TYPE, Code, Fault, OLD, SCRIPT_CALL, Title, YOUNG, read, write};
+use crate::mods::start::Start;
 
 /// The most calls at once: one on the phone and the others waiting.
 const MOST: usize = 8;
@@ -23,28 +24,10 @@ const PHONE_CODE: u32 = 0x2E_DE2D;
 const RING: u32 = 0x1E_F2FE;
 const DIAL: u32 = 0x1E_F333;
 const TAKE_BACK: u32 = 0x2B_29EB;
-const PLACES: [(u32, [u8; 16]); 3] = [
-    (
-        RING,
-        [
-            0x37, 0xAB, 0x1F, 0x3E, 0x5D, 0x85, 0xDD, 0x0B, 0xDD, 0x0B, 0xE8, 0x21, 0xE0, 0xBB,
-            0xE8, 0x21,
-        ],
-    ),
-    (
-        DIAL,
-        [
-            0x37, 0xAB, 0x6F, 0x3E, 0x5D, 0x85, 0x1A, 0x90, 0xE8, 0x21, 0xE0, 0x00, 0xE8, 0x21,
-            0x11, 0x5E,
-        ],
-    ),
-    (
-        TAKE_BACK,
-        [
-            0x37, 0xAB, 0x25, 0x03, 0x8B, 0x85, 0xC6, 0x06, 0xD5, 0x5D, 0x2A, 0x24, 0x94, 0xA7,
-            0xB6, 0x03,
-        ],
-    ),
+const PLACES: [(u32, Start); 3] = [
+    (RING, Start::new(16, 0xDA7D_9B29_EDBA_635E)),
+    (DIAL, Start::new(16, 0xF061_7518_E4E7_DBF5)),
+    (TAKE_BACK, Start::new(16, 0x2A95_A232_1242_10BA)),
 ];
 /// The manager's own functions, which change its calls: it is left alone while one of them runs.
 const BUSY: [Range<u32>; 4] = [
@@ -140,6 +123,8 @@ enum Says {
 const EVERY: u64 = 30;
 const SEARCH_EVERY: u64 = 1000;
 const SEARCHES: u32 = 5;
+/// How often it is searched after that, when only a mod asks whether the player is on a call.
+const SEARCH_LATER: u64 = 30_000;
 /// How long the title lets the phone ring, in milliseconds: about 17 seconds. When it ends that, it
 /// marks the call as it does when the player declines it.
 const RINGS: u64 = 16_000;
@@ -163,10 +148,7 @@ struct Function {
 const FUNCTIONS: [Code; 1] = [(
     "script call",
     SCRIPT_CALL,
-    &[
-        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
-        0x8B, 0x41, 0x08, 0x48, 0x89,
-    ],
+    Start::new(20, 0x11EB_12A9_0515_1A67),
 )];
 
 /// What became of a call. All but the first two are its end.
@@ -186,6 +168,19 @@ pub enum News {
     Over,
     /// The title takes no calls from mods.
     Refused,
+}
+
+/// Whether the player is on a call, whoever made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Busy {
+    /// Not looked at yet, or the title's phone is not as known.
+    Unknown,
+    No,
+    /// The phone rings, or dials.
+    Rings,
+    /// The call was answered.
+    Talks,
 }
 
 /// Who hears of a call. On the title's script thread, and must return at once.
@@ -257,18 +252,54 @@ static ON: AtomicBool = AtomicBool::new(false);
 static NAMES: AtomicBool = AtomicBool::new(false);
 /// Whether the line of the call on the phone is open.
 static TALKING: AtomicBool = AtomicBool::new(false);
+/// Whether a mod asked if the player is on a call: from then on that is looked after.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// The [`Busy`] of the last look.
+static BUSY_NOW: AtomicU32 = AtomicU32::new(Busy::Unknown as u32);
 /// When the calls were last looked at, in milliseconds since [`super::STARTED`].
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 /// The phone's program that was found to be as known, and its call manager.
 static PROGRAM: AtomicU64 = AtomicU64::new(0);
 static KEEPER: AtomicU64 = AtomicU64::new(0);
+/// The phone's program that was found not to be.
+static STRANGE: AtomicU64 = AtomicU64::new(0);
 static READY: OnceLock<bool> = OnceLock::new();
+static LOOKING: OnceLock<bool> = OnceLock::new();
 
 fn calls() -> MutexGuard<'static, Calls> {
     lock(&CALLS)
 }
 
-/// Watches the natives calls need, once. Only the few players whose mods call pay for that.
+/// Watches the natives that bring a look at the calls, once. Only the few players whose mods call or
+/// ask pay for that.
+fn looking() -> bool {
+    use crate::mods::native_watch::watch_builtin as w;
+    *LOOKING.get_or_init(|| {
+        let mut often = OFTEN.iter().map(|&native| w(native, Some(often), None));
+        let watched = often.all(|watch| watch != 0);
+        if !watched {
+            tracing::warn!("phone: the title's calls cannot be watched");
+        }
+        watched
+    })
+}
+
+/// Whether the player is on a call: the title's, or any mod's. Any thread.
+pub fn busy() -> Busy {
+    let watching = super::WATCHING.load(Ordering::Acquire) && super::title().is_some();
+    if !watching || !looking() {
+        return Busy::Unknown;
+    }
+    ASKED.store(true, Ordering::Release);
+    let known = [Busy::No, Busy::Rings, Busy::Talks];
+    let now = BUSY_NOW.load(Ordering::Acquire);
+    known
+        .into_iter()
+        .find(|&busy| busy as u32 == now)
+        .unwrap_or(Busy::Unknown)
+}
+
+/// Watches the natives calls need, once.
 fn ready(t: Title) -> bool {
     use crate::mods::native_watch::watch_builtin as w;
     *READY.get_or_init(|| {
@@ -276,11 +307,10 @@ fn ready(t: Title) -> bool {
             tracing::warn!(why, "phone: no calls from mods");
             return false;
         }
-        let talks = TALKS
+        let mut talks = TALKS
             .iter()
             .map(|&(native, _)| w(native, Some(asked), None));
-        let often = OFTEN.iter().map(|&native| w(native, Some(often), None));
-        let watched = talks.chain(often).all(|watch| watch != 0);
+        let watched = talks.all(|watch| watch != 0) && looking();
         if !watched {
             tracing::warn!("phone: no calls from mods: the title's natives cannot be watched");
         }
@@ -389,7 +419,7 @@ impl Drop for Look {
 
 /// A native the phone's script calls all the time is about to run.
 unsafe extern "C" fn often(_: usize, _: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
-    if !ANY.load(Ordering::Acquire) {
+    if !ANY.load(Ordering::Acquire) && !ASKED.load(Ordering::Acquire) {
         return false;
     }
     let now = super::STARTED.elapsed().as_millis() as u64;
@@ -473,7 +503,7 @@ fn is_known(program: u64) -> bool {
     read::<u32>(program + PROGRAM_CODE_SIZE) == Some(PHONE_CODE)
         && PLACES
             .iter()
-            .all(|&(place, start)| read::<[u8; 16]>(code + u64::from(place)) == Some(start))
+            .all(|&(place, start)| start.mapped(code as usize + place as usize).is_some())
 }
 
 fn is_a(program: u64, kind: u64, object: u64) -> bool {
@@ -611,8 +641,10 @@ fn turn(t: Title, thread: u64, now: u64) -> Result<(), Fault> {
         return Ok(());
     }
     if PROGRAM.load(Ordering::Acquire) != program {
-        if !is_known(program) {
-            tracing::warn!("phone: no calls from mods: the title's phone is not as known");
+        if STRANGE.load(Ordering::Acquire) == program || !is_known(program) {
+            if STRANGE.swap(program, Ordering::AcqRel) != program {
+                tracing::warn!("phone: no calls from mods: the title's phone is not as known");
+            }
             drop(calls);
             refuse_all();
             return Ok(());
@@ -623,27 +655,39 @@ fn turn(t: Title, thread: u64, now: u64) -> Result<(), Fault> {
     let mut manager = KEEPER.load(Ordering::Acquire);
     // The collector moves what the scripts hold.
     if !is_manager(program, manager) {
-        if calls.searches > 0 && now < calls.searched + SEARCH_EVERY {
+        let later = calls.searches >= SEARCHES && calls.lines.is_empty();
+        let every = if later { SEARCH_LATER } else { SEARCH_EVERY };
+        if calls.searches > 0 && now < calls.searched + every {
             return Ok(());
         }
         manager = search(t, program).unwrap_or(0);
         KEEPER.store(manager, Ordering::Release);
         (calls.searches, calls.searched) = (calls.searches + 1, now);
         if manager == 0 {
-            let last = calls.searches >= SEARCHES;
+            BUSY_NOW.store(Busy::Unknown as u32, Ordering::Release);
+            let searches = calls.searches;
             drop(calls);
-            if last {
+            if searches == SEARCHES {
                 tracing::warn!("phone: the title's call manager was not found");
+            }
+            if searches >= SEARCHES {
                 refuse_all();
             }
             return Ok(());
         }
         calls.searches = 0;
     }
+    let on = current(program, manager);
+    let busy = match on.map_or(0, |(_, flags)| flags) {
+        flags if flags & ANSWERED != 0 => Busy::Talks,
+        flags if flags & STARTED != 0 => Busy::Rings,
+        _ => Busy::No,
+    };
+    BUSY_NOW.store(busy as u32, Ordering::Release);
     let Some(line) = calls.lines.front_mut() else {
         return Ok(());
     };
-    let on = current(program, manager).filter(|&(id, _)| id.is_some() && id == line.title);
+    let on = on.filter(|&(id, _)| id.is_some() && id == line.title);
     let mut new = 0;
     let step = match (line.title, on) {
         (None, _) => Some(Step::Make {
@@ -787,6 +831,7 @@ pub(super) fn refuse_all() {
     for on in [&ANY, &ON, &TALKING] {
         on.store(false, Ordering::Release);
     }
+    BUSY_NOW.store(Busy::Unknown as u32, Ordering::Release);
     for line in lines {
         tell(&*line.caller, line.id, News::Refused);
     }

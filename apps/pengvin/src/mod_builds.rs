@@ -53,8 +53,7 @@ pub struct Spec {
     /// Recognizes a package created before this mod used the shared ownership marker.
     /// Called only for an existing directory, with the package folder as its argument.
     legacy_package: Option<fn(&Path) -> bool>,
-    /// Switched on for everybody until they switch it off, as `enabled` in its `mod.toml` says too.
-    on: bool,
+    on_nightly: bool,
     pub form: Form,
 }
 
@@ -73,7 +72,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: false,
+        on_nightly: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -90,7 +89,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: false,
+        on_nightly: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg", "release-render.txt"] },
     },
     Spec {
@@ -107,7 +106,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: true,
         build_check: Some(spotify::build_problem),
         legacy_package: Some(spotify::legacy_package),
-        on: false,
+        on_nightly: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -124,7 +123,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: false,
+        on_nightly: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -141,7 +140,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: false,
+        on_nightly: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -158,7 +157,7 @@ pub static SPECS: [Spec; 6] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
-        on: false,
+        on_nightly: true,
         form: Form::Package { extras: &["mod.toml", "icon.png"] },
     },
 ];
@@ -186,8 +185,8 @@ impl Spec {
     }
 
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
-    pub fn switched_on(&self, mods: &Path) -> bool {
-        pengvin_runtime::mods::switch(mods, self.id).unwrap_or(self.on)
+    pub fn switched_on(&self, mods: &Path, nightly: bool) -> bool {
+        pengvin_runtime::mods::switch(mods, self.id).unwrap_or(nightly && self.on_nightly)
     }
 
     /// The file a mods folder lists for it once it is there, switched off: what the Mods page
@@ -214,6 +213,20 @@ impl Spec {
                 || self.legacy_package.is_some_and(|owns| owns(&folder))),
         }
     }
+}
+
+/// Whether `mods/<id>` is an existing package folder owned by one of PengVIn's current built-in
+/// mods (marked with `.pengvin-build`, or recognized as an older unmarked package of its own).
+pub fn owns_package(mods: &Path, id: &str) -> bool {
+    spec(id).is_some_and(|spec| {
+        let folder = mods.join(spec.id);
+        folder.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && (folder.join(MARK).is_file()
+                || spec.legacy_package.is_some_and(|owns| owns(&folder)))
+    })
+}
+
+impl Spec {
 
     /// Takes the files it put into `mods` out of it, and leaves its data and its switch.
     fn remove(&self, mods: &Path) -> Result<()> {
@@ -239,38 +252,41 @@ impl Spec {
         }
         Ok(())
     }
+
+    fn follow_channel(&self, mods: &Path, nightly: bool) -> Result<()> {
+        use pengvin_runtime::mods::{save_enabled_override, switch};
+
+        let folder = mods.join(self.id);
+        if !folder.join(MARK).is_file() || !self.ours(mods) {
+            return Ok(());
+        }
+        let path = folder.join("mod.toml");
+        if !path.symlink_metadata()?.is_file() {
+            return Ok(());
+        }
+        let mut manifest = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+        let on = manifest.get("enabled").and_then(toml_edit::Item::as_bool) == Some(true);
+        if on == nightly {
+            return Ok(());
+        }
+        let maybe_seeded = ["villain-wear", "cheat-menu"].iter().all(|id| switch(mods, id).is_some());
+        if on && maybe_seeded && switch(mods, self.id) == Some(true) {
+            save_enabled_override(mods, self.id, false)?;
+        }
+        manifest["enabled"] = toml_edit::value(nightly);
+        let file = tempfile::NamedTempFile::new_in(&folder)?;
+        fs::write(file.path(), manifest.to_string())?;
+        file.persist(path)?;
+        Ok(())
+    }
 }
 
-pub fn retire_christmas_default(mods: &Path) {
-    if let Err(why) = update_christmas_package(mods) {
-        tracing::warn!(root = %mods.display(), %why, "mods: failed to update the lobo claus default");
+pub fn follow_channel(mods: &Path, nightly: bool) {
+    for spec in SPECS.iter().filter(|spec| spec.on_nightly) {
+        if let Err(why) = spec.follow_channel(mods, nightly) {
+            tracing::warn!(root = %mods.display(), id = spec.id, %why, "mods: failed to follow the update channel");
+        }
     }
-}
-
-fn update_christmas_package(mods: &Path) -> Result<()> {
-    use pengvin_runtime::mods::{save_enabled_override, switch};
-
-    let Some(spec) = spec("lobo-claus") else { return Ok(()) };
-    let folder = mods.join(spec.id);
-    if !folder.join(MARK).is_file() || !spec.ours(mods) {
-        return Ok(());
-    }
-    let path = folder.join("mod.toml");
-    if !path.symlink_metadata()?.is_file() {
-        return Ok(());
-    }
-    let mut manifest = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
-    if manifest.get("enabled").and_then(toml_edit::Item::as_bool) != Some(true) {
-        return Ok(());
-    }
-    if switch(mods, spec.id) == Some(true) && ["villain-wear", "cheat-menu"].iter().all(|id| switch(mods, id).is_some()) {
-        save_enabled_override(mods, spec.id, false)?;
-    }
-    manifest["enabled"] = toml_edit::value(false);
-    let file = tempfile::NamedTempFile::new_in(&folder)?;
-    fs::write(file.path(), manifest.to_string())?;
-    file.persist(path)?;
-    Ok(())
 }
 
 /// A build: its library, and the folder that holds a package's extras.
@@ -296,6 +312,20 @@ pub struct Source {
     /// Where an installed PengVIn keeps its builds, one folder per mod. A development checkout
     /// keeps none: it leaves them in its own target folder, beside the `pengvin` it built.
     store: Option<PathBuf>,
+    nightly: bool,
+}
+
+fn from_nightly(root: &Path) -> bool {
+    let branches = || -> Result<String> {
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        let origin = git(root, &["remote", "get-url", "origin"])?;
+        let held = ["for-each-ref", "--contains", head.trim(), "--format=%(refname:lstrip=2)", "refs/pengvin", "refs/pengvin-host"];
+        git(Path::new(origin.trim()), &held)
+    };
+    branches().is_ok_and(|held| {
+        let on = |branch| held.lines().any(|name| name == branch);
+        on("unstable") && !on("main")
+    })
 }
 
 pub(crate) fn installed_root(dir: &Path) -> PathBuf {
@@ -306,6 +336,7 @@ pub(crate) fn installed_root(dir: &Path) -> PathBuf {
 impl Source {
     pub fn installer(root: PathBuf) -> Self {
         Self {
+            nightly: from_nightly(&root),
             root,
             target: paths::data_home().join("target"),
             profile: "release".to_owned(),
@@ -341,6 +372,7 @@ impl Source {
                 target: target.to_path_buf(),
                 profile: profile.to_owned(),
                 store: None,
+                nightly: false,
             });
         }
         bail!("This PengVIn has no source checkout to build mods from.")
@@ -416,6 +448,7 @@ impl Source {
             .arg("--target-dir")
             .arg(&self.target)
             .stdin(Stdio::null());
+        let _cleaned = log.map(crate::identity::Cleaned);
         if let Some(log) = log {
             let file = File::create(log).with_context(|| log.display().to_string())?;
             cargo.stdout(file.try_clone()?).stderr(file);
@@ -497,6 +530,9 @@ impl Source {
                 copy_over(&from, &dest.join(extra))?;
             }
         }
+        if spec.on_nightly {
+            spec.follow_channel(mods, self.nightly)?;
+        }
         Ok(())
     }
 }
@@ -554,6 +590,16 @@ fn prune(store: &Path, spec: &Spec, key: &str) {
     }
 }
 
+/// Removes the builds kept in `store` of mods that are no longer in [`SPECS`].
+fn prune_gone(store: &Path) {
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let kept = entry.file_name().to_str().is_some_and(|id| spec(id).is_some());
+        if !kept && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Replaces `to` with a copy of `from` by renaming a finished copy over it, so the loader never
 /// reads half a file.
 fn copy_over(from: &Path, to: &Path) -> Result<()> {
@@ -575,12 +621,14 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
 /// switched off and none is kept, its build from other source leaves the folder (its data and
 /// switch stay), and the Mods page offers it again. `adopt` is the folder where an installer from
 /// before on-demand builds left every mod built at this source: those are kept as they are instead
-/// of built again. A package folder PengVIn did not build is left alone. A mod that does not
+/// of built again. A package folder PengVIn did not build is left alone, and so is its build of a
+/// mod that is no longer in [`SPECS`], whose updates come from the mod catalog. A mod that does not
 /// build is reported and left out, and the install stands.
 pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
     let Some(store) = &source.store else { return };
+    prune_gone(store);
     for mods in folders {
-        retire_christmas_default(mods);
+        follow_channel(mods, source.nightly);
     }
     for spec in &SPECS {
         if !source.has(spec) {
@@ -588,7 +636,7 @@ pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
         }
         let wanted: Vec<(&Path, bool)> = folders
             .iter()
-            .map(|mods| (mods.as_path(), spec.switched_on(mods)))
+            .map(|mods| (mods.as_path(), spec.switched_on(mods, source.nightly)))
             .filter(|&(mods, on)| (on || spec.present(mods)) && spec.ours(mods))
             .collect();
         let built = (|| -> Result<Option<Built>> {
@@ -779,6 +827,7 @@ mod tests {
                     target: home.path().join("target"),
                     profile: "release".to_owned(),
                     store: Some(home.path().join("mod-builds")),
+                    nightly: false,
                 },
                 home,
             };

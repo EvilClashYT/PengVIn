@@ -612,7 +612,7 @@ pub(crate) struct Shown<'a> {
     pub controls: Option<PerfHud<'a>>,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
-    pub overlays: [Option<PerfHud<'a>>; 2],
+    pub overlays: [Option<PerfHud<'a>>; 3],
 }
 
 thread_local! {
@@ -707,7 +707,7 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 plane: hud.plane,
                 query: hud.query,
             });
-            let overlays = shown.map_or([None, None], |s| s.overlays);
+            let overlays = shown.map_or([None, None, None], |s| s.overlays);
             let mod_overlay = shown.and_then(|s| s.mod_overlay).map(|hud| PerfHud {
                 plane: hud.plane,
                 query: hud.query,

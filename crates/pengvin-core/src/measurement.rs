@@ -189,6 +189,8 @@ pub struct System {
     pub memory_stall_percent: Option<f64>,
     pub disk_read_bytes: Option<u64>,
     pub cpu_percent: Option<f32>,
+    /// Of the fastest core. Far below the CPU's lowest normal clock, the PC itself is holding it down.
+    pub cpu_mhz: Option<u64>,
     pub busiest_threads: Vec<(String, f32)>,
     pub stream_buffers_mib: Option<u64>,
     pub texture_used_mib: Option<u64>,
@@ -302,6 +304,10 @@ pub struct PresentTiming {
     pub hud_cpu_present_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_gpu_compose_ns: Option<u64>,
+    /// When the host's present call was entered, on the run's clock (as `at_ns`, which is when
+    /// it returned).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_present_call_ns: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,4 +336,7 @@ pub struct Progress {
     pub recovered: u64,
     #[serde(default)]
     pub skipped: u64,
+    /// Of `failed`, those no recorded play has used.
+    #[serde(default)]
+    pub unseen: u64,
 }

@@ -53,9 +53,10 @@ pub fn select(game: &Path, indices: &[u32]) -> Result<(), String> {
     for &index in indices {
         let e = db.compute(index as usize)?;
         let flags = roots.get(&e.source()).copied().flatten();
-        let code = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
-            .map_err(|why| why.to_string())?
-            .code;
+        let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)
+            .map_err(|why| why.to_string())?;
+        super::pipeline::rewrite_compute(&mut cs);
+        let code = cs.code;
         let items = programs
             .entry(pengvin_shader::spirv::program_id(&code))
             .or_default();

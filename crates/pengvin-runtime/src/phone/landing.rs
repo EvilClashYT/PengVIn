@@ -6,19 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::now_ms;
 use super::title::{Title, read, write};
+use crate::mods::start::Start;
 
 /// Picks the tile of a panel that takes the focus.
 pub(super) const PICK: usize = 0x232_F000;
-const PICK_BYTES: [u8; 15] = [
-    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x89, 0xCD, 0x4C, 0x89, 0xC1,
-];
+const PICK_START: Start = Start::new(15, 0x27E6_6960_56C4_39D7);
 /// Where a view built anew has a tile picked and gives it the focus, and what the pick returns to.
 const RESET: usize = 0x57C_EFA7;
-const RESET_BYTES: [u8; 49] = [
-    0x88, 0x5C, 0x24, 0x28, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0, 0x4D, 0x89, 0xE0, 0xE8, 0x45, 0,
-    0xB6, 0xFC, 0x41, 0x8B, 0x44, 0x24, 0x0C, 0x45, 0x8B, 0x4C, 0x24, 0x08, 0x4D, 0x8B, 0x04, 0x24,
-    0x4C, 0x89, 0xF9, 0x4C, 0x89, 0xF2, 0x89, 0x44, 0x24, 0x20, 0xE8, 0x08, 0xC7, 0xB3, 0xFC,
-];
+const RESET_START: Start = Start::new(49, 0x72D4_7859_7A1B_2862);
 pub(super) const RESET_PICKED: usize = 0x57C_EFBB;
 /// The class of the panel the phone's tiles are in.
 pub(super) const GRID_PANEL: usize = 0x631_B7F0;
@@ -55,10 +50,10 @@ pub(super) struct Pick {
 /// Hooks the title's pick; before the title starts, and after the mods have: a hook of theirs in front
 /// of this one would be who asks.
 pub(super) fn install(base: usize) -> Result<(), String> {
-    (Title { base }).known(&[("focus reset", RESET, &RESET_BYTES)])?;
+    (Title { base }).known(&[("focus reset", RESET, RESET_START)])?;
     BASE.store(base, Ordering::Release);
     let entry = entry as *const () as usize;
-    crate::mods::chain_builtin_detour(base + PICK, &PICK_BYTES, entry, &ORIGINAL)
+    crate::mods::start::chain_known_detour(base + PICK, PICK_START, entry, &ORIGINAL)
 }
 
 /// Has the hook go on to `original` in the title of a test's own at `base`.

@@ -29,21 +29,26 @@ struct Live {
     feature: Arc<Feature>,
 }
 
-pub(super) fn history(
+fn history(
     live: Option<(Create, [[u32; 2]; 2])>,
     next: Create,
     last_mode: Option<bool>,
     reset: bool,
-) -> (bool, bool) {
-    let recreate = live.is_none_or(|(old, [min, max])| {
-        old.output != next.output
-            || old.quality != next.quality
-            || old.hint != next.hint
-            || old.flags != next.flags
-            || (old.render != next.render
-                && (0..2).any(|i| !(min[i]..=max[i]).contains(&next.render[i])))
-    });
-    (recreate, recreate || reset || last_mode != Some(next.reconstruction))
+) -> (Option<&'static str>, bool) {
+    let reason = match live {
+        None => Some("no live feature"),
+        Some((old, _)) if old.output != next.output => Some("output size changed"),
+        Some((old, _)) if old.quality != next.quality => Some("quality changed"),
+        Some((old, _)) if old.hint != next.hint => Some("preset changed"),
+        Some((old, _)) if old.flags != next.flags => Some("flags changed"),
+        Some((old, [min, max])) if old.render != next.render
+            && (0..2).any(|i| !(min[i]..=max[i]).contains(&next.render[i])) =>
+        {
+            Some("render size outside limits")
+        }
+        _ => None,
+    };
+    (reason, reason.is_some() || reset || last_mode != Some(next.reconstruction))
 }
 
 pub(super) struct Slot {
@@ -185,15 +190,22 @@ impl Slot {
             flags: flags(frame.context_flags),
         };
         let live = &mut self.live[usize::from(desc.reconstruction)];
-        let (recreate, reset) = history(
+        let (reason, reset) = history(
             live.as_ref().map(|live| (live.desc, live.range)),
             desc,
             self.last_mode,
             frame.reset,
         );
         let feature = match live {
-            Some(current) if !recreate => &current.feature,
+            Some(current) if reason.is_none() => &current.feature,
             _ => {
+                tracing::info!(
+                    reason,
+                    previous = ?live.as_ref().map(|current| current.desc),
+                    limits = ?live.as_ref().map(|current| current.range),
+                    ?desc,
+                    "NGX: querying DLSS render limits"
+                );
                 let range = self.device.render_range(desc).unwrap_or([desc.render; 2]);
                 // SAFETY: the title's open command buffer on this device. Every recording retains its feature.
                 let feature = Arc::new(unsafe { self.device.create(cmd, desc)? });

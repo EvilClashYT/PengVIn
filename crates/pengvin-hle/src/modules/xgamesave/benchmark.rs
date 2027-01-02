@@ -73,6 +73,83 @@ pub(super) fn profile_root(game: &Path, saves: &Path) -> std::path::PathBuf {
         .join("00000000-0000-0000-0000-00007952987a")
 }
 
+/// Copies what a VIrage run takes from a title data folder (`<data>/<title id>`) into the run's
+/// temporary data folder `saves`: `storage/settings` and the profile settings, never a save.
+/// Returns each source name, relative to `source`, and its copy.
+pub fn copy_title_settings(game: &Path, saves: &Path, source: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
+    if source.join("settings.ini").exists() {
+        return Err(io::Error::other(
+            "settings.ini is another port's settings file, which PengVIn cannot apply; use a folder without it",
+        ));
+    }
+    let title = crate::runtime::Title::from_dir(game).id;
+    let mut copied = Vec::new();
+    if source.join("storage/settings").exists() {
+        let to = saves.join(format!("{title:08X}/storage/settings"));
+        copy_tree(&source.join("storage/settings"), &to)?;
+        copied.push(("storage/settings".to_owned(), to));
+    }
+    let root = profile_root(game, saves);
+    let folders = |dir: &Path| -> io::Result<Vec<std::path::PathBuf>> {
+        let mut found = match fs::read_dir(dir) {
+            Ok(entries) => entries.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        found.sort_unstable();
+        Ok(found)
+    };
+    let mut profiles = 0;
+    for user in folders(&source.join("saves"))? {
+        for scid in folders(&user).unwrap_or_default() {
+            for container in folders(&scid).unwrap_or_default() {
+                let name = container.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if !name.starts_with("SettingsProfileSettings~") {
+                    continue;
+                }
+                profiles += 1;
+                if profiles > 1 {
+                    return Err(io::Error::other("profile settings of more than one user; keep one"));
+                }
+                let to = container_dir(&root, "SettingsProfileSettings");
+                if to.exists() {
+                    fs::remove_dir_all(&to)?;
+                }
+                copy_tree(&container, &to)?;
+                let readable = folders(&to)?
+                    .iter()
+                    .filter(|dir| dir.is_dir())
+                    .any(|dir| matches!(super::load(dir), Ok(Some(_))));
+                if !readable {
+                    return Err(io::Error::other(format!("{name} is not a save container PengVIn reads")));
+                }
+                let relative = container.strip_prefix(source).map_err(io::Error::other)?;
+                copied.push((relative.to_string_lossy().into_owned(), to));
+            }
+        }
+    }
+    if copied.is_empty() {
+        return Err(io::Error::other("no storage/settings or profile settings there"));
+    }
+    Ok(copied)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 pub fn benchmark_autosave(game: &Path, saves: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let dir = container_dir(&profile_root(game, saves), "SARC0000");
     let mut versions = Vec::new();

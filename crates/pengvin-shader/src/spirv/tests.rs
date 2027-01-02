@@ -402,6 +402,7 @@ impl crate::gfx10::exec::Host for Bytes<'_> {
 }
 
 mod denormals;
+mod lane_masks;
 mod memory_forms;
 mod merged_seeded;
 mod ray_nodes;

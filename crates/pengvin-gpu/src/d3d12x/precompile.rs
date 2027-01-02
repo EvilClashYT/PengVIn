@@ -27,6 +27,9 @@ pengvin_core::switch!(pub ONE_CACHE = "dev.gpu.one_shader_cache", Nvidia, Launch
 const STATE: &str = "precompile.state";
 const BESIDE_STATE: &str = "precompile-beside.state";
 const POISONED: &str = "precompile-poisoned.txt";
+/// The stamp of the last pass that died joining the ray hits: no pass with that stamp joins them again.
+const UNJOINED: &str = "precompile-unjoined.txt";
+const PREPARED_FOR: &str = "prepared-for.txt";
 pub(super) const COMPLETE: &str = "all";
 
 pub struct Left {
@@ -46,10 +49,10 @@ pub struct Inputs {
 
 /// The file jobs ([`file_jobs`]) and the pass jobs ([`pair_jobs`]) a full pass plans, as its
 /// stamp names them. A change to what either plans changes its name here.
-const JOB_KINDS: &[u8] = b"\0jobs: files v2, drawn masked and dual-source\0jobs: effect passes v1";
+const JOB_KINDS: &[u8] = b"\0jobs: files v3, drawn masked and dual-source\0jobs: effect passes v1\0jobs: mip biases v1";
 
-pub fn native_shader_hash(automatic: bool) -> Option<blake3::Hash> {
-    super::native::hash(automatic)
+pub fn native_shader_hash(automatic: bool, arc: bool) -> Option<blake3::Hash> {
+    super::native::hash(automatic, arc)
 }
 
 impl Inputs {
@@ -139,6 +142,9 @@ const PLANNING: u8 = 13;
 const PLANNED: u8 = 14;
 /// Carried to the step's later launches after such a death: they leave those jobs out.
 const UNPLANNED: u8 = 15;
+/// Around [`join_hits`]: a launch that dies between them died joining the ray hits.
+const JOINING: u8 = 16;
+const JOINED: u8 = 17;
 const DEATHS_WITH_NOTHING_BETWEEN: usize = 3;
 const JOB_RECORD: usize = 1 + 32 + 1 + 4;
 
@@ -290,6 +296,8 @@ pub struct Progress {
     pub cached: usize,
     pub compiled: usize,
     pub failed: usize,
+    /// Of `failed`, those no recorded play has used ([`Builds::unseen`]).
+    pub unseen: usize,
     pub elapsed: Duration,
     /// The [`job_work`] of the jobs done and of all of them: the heavy jobs run first, so the time
     /// left follows these, not the counts. Both 0 where no job has an estimate.
@@ -314,6 +322,7 @@ pub struct Report {
     pub failed: usize,
     pub failed_translation: usize,
     pub failed_driver: usize,
+    pub failed_unseen: usize,
     pub carried: usize,
     pub carried_cached: usize,
     pub carried_rebuilt: usize,
@@ -421,6 +430,16 @@ impl Ready {
             Ready::Variant(pso, targets) => pso.variant_key(targets),
             Ready::Compute(cs, counted) => Some(pipeline::compute_key(cs, *counted)),
             Ready::Merged(_, counted) => Some(pipeline::merged_compute_key(&self.members(), *counted)),
+        }
+    }
+
+    /// Its record names what one upscaler quality draws with, and playing writes that record too:
+    /// it says nothing about the other qualities.
+    fn has_mip_biases(&self) -> bool {
+        match self {
+            Ready::Shipped(s) => s.has_mip_biases(),
+            Ready::Variant(pso, _) => pso.has_mip_biases(),
+            Ready::Compute(..) | Ready::Merged(..) => false,
         }
     }
 
@@ -639,6 +658,8 @@ struct Past {
     planning: bool,
     /// A launch of this step died planning them ([`UNPLANNED`]).
     unplanned: bool,
+    /// The launch was joining the ray hits ([`JOINING`] with no [`JOINED`] after it).
+    joining: bool,
 }
 
 impl Past {
@@ -692,6 +713,8 @@ impl Past {
             PLANNING => self.planning = true,
             PLANNED => self.planning = false,
             UNPLANNED => self.unplanned = true,
+            JOINING => self.joining = true,
+            JOINED => self.joining = false,
             _ => return None,
         }
         Some(())
@@ -740,6 +763,8 @@ struct Guard {
     words: Sizes,
     /// A launch of this step died planning the shader file jobs: this one leaves them out.
     unplanned: bool,
+    /// The launch before this one died joining the ray hits.
+    unjoined: bool,
 }
 
 enum Opened {
@@ -811,7 +836,7 @@ fn end_record_op(warmed: bool, keep_completed: bool) -> u8 {
 /// What the launch that `died` leaves the next one to skip, from what it was doing: the one
 /// pipeline it compiled is poisoned, several compile one at a time, and the jobs that build from
 /// the title's shader files are left out of this step where it died planning them (no pipeline is
-/// to blame then, and the rest still build).
+/// to blame then, and the rest still build). Ray hits it died joining are left for the title to join.
 fn after_death(p: &mut Past, died: &Died, describe: &dyn Fn(Job) -> String, notes: &mut Vec<String>) -> Result<(), String> {
     let finished = finished(p);
     p.deaths.push((died.code, finished));
@@ -827,6 +852,11 @@ fn after_death(p: &mut Past, died: &Died, describe: &dyn Fn(Job) -> String, note
             p.unplanned = true;
             notes.push(format!(
                 "the step died ({how}) while it planned the jobs that build from the title's shader files: this run leaves them out"
+            ));
+        }
+        [] if p.joining => {
+            notes.push(format!(
+                "the step died ({how}) while it joined the ray hits: from now on they are joined while you play"
             ));
         }
         [] => {
@@ -901,9 +931,43 @@ fn open_guard(
             queued: p.queued.into_keys().collect(),
             words: p.words,
             unplanned: p.unplanned,
+            unjoined: p.joining && died.is_some(),
         }),
         p.poisoned,
     ))
+}
+
+/// What the title's shaders are translated for here.
+fn target_text() -> String {
+    format!("{} {:?}", pengvin_shader::SOURCE_HASH, super::backend::shader_target())
+}
+
+/// The targets this translator has prepared for, the latest last. Going back to earlier settings prepares nothing anew,
+/// so those before it stay.
+fn prepared_targets() -> Vec<String> {
+    let kept = std::fs::read_to_string(super::object_store::shaders_dir().join(PREPARED_FOR)).unwrap_or_default();
+    kept.lines().filter(|line| line.starts_with(pengvin_shader::SOURCE_HASH)).map(str::to_owned).collect()
+}
+
+fn keep_target() {
+    let own = target_text();
+    let mut targets = prepared_targets();
+    targets.retain(|target| *target != own);
+    targets.push(own);
+    if let Err(why) = first_use::replace(&super::object_store::shaders_dir(), PREPARED_FOR, targets.join("\n").as_bytes()) {
+        tracing::warn!(%why, "what the shaders are prepared for was not kept");
+    }
+}
+
+/// Says once what differs when nothing was prepared for the title's own target: it finds none of the prepared shaders then.
+pub(crate) fn tell_other_target() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        let (prepared, title) = (prepared_targets(), target_text());
+        let Some(latest) = prepared.last().filter(|_| !prepared.contains(&title)) else { return };
+        let differs: Vec<_> = latest.split(", ").zip(title.split(", ")).filter(|(a, b)| a != b).collect();
+        tracing::warn!(prepared_and_title = ?differs, "the shaders were prepared for another target than the title's: they are built again as it asks for them");
+    });
 }
 
 fn keep_text(name: &str, text: String) {
@@ -932,9 +996,10 @@ fn failed_line(what: &str, key: &[u8; 32], refusal: Option<&pipeline::Refusal>) 
 pub fn failed_count(r: &Report) -> String {
     let killed = r.poisoned.len();
     format!(
-        "shaders: failed {}: translation {}, driver {}, unbuilt {}, killed {killed}",
+        "shaders: failed {}: translation {} ({} never seen in play), driver {}, unbuilt {}, killed {killed}",
         r.failed + killed,
         r.failed_translation,
+        r.failed_unseen,
         r.failed_driver,
         r.failed.saturating_sub(r.failed_translation + r.failed_driver)
     )
@@ -1952,19 +2017,20 @@ impl Programs {
         }
     }
 
-    fn open(db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
+    fn open(game: &Path, db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
         let ids = sources(&db)?;
-        Ok(Self::identified(db, uses, ids))
+        Ok(Self::identified(game, db, uses, ids))
     }
 
-    fn identified(db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
+    fn identified(game: &Path, db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
         let roots = first_use::roots();
         let (by_source, unrooted) = jobs_by_source(graphics, compute, &roots, None);
-        (Self::new(db, roots, by_source, uses, first_use::origins()), unrooted)
+        let origins = first_use::origins(game, &uses);
+        (Self::new(db, roots, by_source, uses, origins), unrooted)
     }
 
     fn prediction(game: &Path, uses: Vec<Use>, only_requested: bool) -> Result<Self, String> {
-        let origins = first_use::origins();
+        let origins = first_use::origins(game, &uses);
         let wanted = only_requested.then(|| {
             let mut native = HashSet::new();
             for id in uses.iter().filter_map(|u| u.origin) {
@@ -2027,6 +2093,10 @@ struct Builds {
     refused: Vec<Refused>,
     apart: HashSet<Job>,
     late: Vec<Job>,
+    /// The keys the jobs of recorded uses made ([`Shared::played`]).
+    played: HashSet<[u8; 32]>,
+    /// How many jobs the translator refused, by their key.
+    untranslated: HashMap<[u8; 32], usize>,
 }
 
 enum Admission {
@@ -2052,6 +2122,8 @@ struct Shared {
     /// The sizing pass's, read-only once workers start; empty where it did not run.
     sizes: Sizes,
     queue: WorkQueue,
+    /// The jobs of the uses recorded in play, on this computer or before the release.
+    played: HashSet<Job>,
     started: Instant,
     workers: usize,
     width: Mutex<usize>,
@@ -2098,12 +2170,22 @@ fn watch(
 
 const JOINED_WORK: u64 = 60_000;
 
-fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
+fn join_hits(shared: &Arc<Shared>, stamp: &str, updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
     let wanted = pipeline::hits::planned();
     if wanted.is_empty() {
         return;
     }
+    if std::fs::read_to_string(super::object_store::shaders_dir().join(UNJOINED)).is_ok_and(|kept| kept == stamp) {
+        return note("ray hits are joined while you play: an earlier run died joining them");
+    }
+    shared.guard.state.record([JOINING]);
+    join_wanted(shared, &wanted, updates, note, progress);
+    shared.guard.state.record([JOINED]);
+}
+
+fn join_wanted(shared: &Arc<Shared>, wanted: &[Vec<u32>], updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
     let started = Instant::now();
+    resident_since_last();
     let programs = &shared.programs;
     let ids: HashSet<u32> = wanted.iter().flatten().copied().collect();
     let entries: Vec<usize> = (0..programs.db.compute_count()).collect();
@@ -2126,9 +2208,9 @@ fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl
     }
     shared.total.fetch_add(count, Ordering::Relaxed);
     shared.counts.work_total.fetch_add(count as u64 * JOINED_WORK, Ordering::Relaxed);
-    families.iter().flat_map(|family| family.parts()).for_each(compiler::submit);
     let joined = Arc::new(AtomicUsize::new(0));
     for family in families {
+        family.parts().for_each(compiler::submit);
         let (one, joined) = (Arc::clone(shared), Arc::clone(&joined));
         compiler::submit(move || {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| family.make())) {
@@ -2145,13 +2227,15 @@ fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl
     let end = shared.counts.done.load(Ordering::Relaxed) + count;
     watch(shared, updates, note, progress, |p, _| p.done >= end.min(p.total));
     note(&format!(
-        "{} ray hit programs joined into {count} shaders in {:.0}s",
+        "{} ray hit programs joined into {count} shaders in {:.0}s, with at most {} MiB of RAM in use",
         joined.load(Ordering::Relaxed),
-        started.elapsed().as_secs_f64()
+        started.elapsed().as_secs_f64(),
+        resident_since_last().map_or(0, |r| r.peak >> 20)
     ));
 }
 
-fn conclude(report: &mut Report, vk: &super::backend::VkBackend, c: &Counts, note: &mut impl FnMut(&str)) {
+fn conclude(report: &mut Report, vk: &super::backend::VkBackend, shared: &Shared, note: &mut impl FnMut(&str)) {
+    let c = &shared.counts;
     report.object_store = super::backend::object_store_stats();
     if let Some(catalog) = &vk.object_store.catalog {
         note(&catalog.report());
@@ -2161,6 +2245,7 @@ fn conclude(report: &mut Report, vk: &super::backend::VkBackend, c: &Counts, not
     report.failed = c.failed.load(Ordering::Relaxed);
     report.failed_translation = c.failed_translation.load(Ordering::Relaxed);
     report.failed_driver = c.failed_driver.load(Ordering::Relaxed);
+    report.failed_unseen = shared.builds().unseen();
     report.carried = c.carried.load(Ordering::Relaxed);
     report.carried_cached = c.carried_cached.load(Ordering::Relaxed);
     report.carried_rebuilt = c.carried_rebuilt.load(Ordering::Relaxed);
@@ -2758,11 +2843,30 @@ pub fn outside_programs(game: &Path, journal: &Path) -> Result<OutsidePrograms, 
     Ok(out)
 }
 
-pub use super::first_use::MergeCount;
+pub use super::first_use::{MergeCount, Unshipped};
 
 pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<MergeCount>, String> {
-    let [graphics, compute] = source_sets(&Shipped::open(game)?)?;
-    first_use::merge_journals(inputs, &graphics, &compute, out)
+    let (graphics, compute) = archive_pipelines(game)?;
+    first_use::merge_journals(game, inputs, &graphics, &compute, out)
+}
+
+/// Uses from the experiment and prior play missing from the shipped lists, for [`first_use_merge`].
+pub fn first_use_unshipped(game: &Path, runs: &[&Path]) -> Result<Option<Unshipped>, String> {
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    let (graphics, compute) = archive_pipelines(game)?;
+    let lists = first_use::unshipped(game, runs, &graphics, &compute)?;
+    Ok((lists.found != 0 || lists.left_out != 0).then_some(lists))
+}
+
+/// The depth format each of the archive's graphics pipelines declares, and its compute pipelines.
+#[allow(clippy::type_complexity)]
+fn archive_pipelines(game: &Path) -> Result<(HashMap<[u8; 32], Option<u32>>, HashSet<[u8; 32]>), String> {
+    let db = Shipped::open(game)?;
+    let [_, compute] = source_sets(&db)?;
+    let graphics = (0..db.graphics_count()).filter_map(|k| db.graphics(k).ok());
+    Ok((graphics.map(|g| (g.source(), pipeline::declared_depth(g.targets))).collect(), compute))
 }
 
 fn prediction_sources(db: &Shipped) -> Result<(Sources, Sources, Vec<ShaderSize>), String> {
@@ -2841,11 +2945,13 @@ fn from_files(programs: &Programs, k: usize, drawn: u8) -> Result<(PipelineState
     let containers = super::shipped::entry_containers(&g, &programs.files).ok_or(Skip::Refused)?;
     applies(containers[1], drawn)?;
     let entry = pipeline::native_graphics_state(&g).ok_or(Skip::Refused)?;
+    // Before the pixel file's code is made: the blend decides the format its second output is exported in.
+    let entry = if drawn & DrawnAs::DUAL_SOURCE != 0 { pipeline::dual_sourced(&entry).ok_or(Skip::Refused)? } else { entry };
     let vertex = if g.primitive.is_some() { None } else { g.vertex };
     let layout = vertex.and_then(|(_, meta)| super::shipped::source_hash(meta)).and_then(|h| programs.layouts.get(&h));
     let pso = pipeline::from_containers(&entry, containers, layout.map_or(&[], Vec::as_slice))
         .ok().ok_or(Skip::Refused)?;
-    drawn_as(pso, drawn)
+    drawn_as(pso, drawn & !DrawnAs::DUAL_SOURCE)
 }
 
 /// Whether drawing a pipeline with `pixel` as `drawn` ([`DrawnAs`]) can make a pixel stage object
@@ -2979,6 +3085,7 @@ fn prepare_compute(e: &super::shipped::Compute<'_>, flags: Option<u32>) -> Resul
     let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
     super::pro_shadows::apply(&mut cs);
     super::sun_rays::apply(&mut cs);
+    super::sun_levels::apply(&mut cs);
     Ok(cs)
 }
 
@@ -3214,6 +3321,19 @@ fn merged_members(merged: &HashMap<(usize, bool), Vec<usize>>) -> HashMap<Job, J
 }
 
 impl Builds {
+    fn count_refusal(&mut self, key: [u8; 32], whose: u8) {
+        if whose == REFUSED_BY_TRANSLATION {
+            *self.untranslated.entry(key).or_default() += 1;
+        }
+    }
+
+    /// Jobs the translator refused whose pipeline no recorded use has. Asked by key, since a use's
+    /// job and an archive entry's can make the same pipeline, in either order. A merged group is
+    /// always one: its programs are then built apart, and each counts for itself.
+    fn unseen(&self) -> usize {
+        self.untranslated.iter().filter(|(key, _)| !self.played.contains(*key)).map(|(_, jobs)| jobs).sum()
+    }
+
     fn covered_build(&self, job: Job) -> Option<[u8; 32]> {
         self.made.get(&job.encode()).copied().filter(|key| self.built.get(key) == Some(&true))
     }
@@ -3265,7 +3385,13 @@ impl Shared {
         let blocked = self.guard.blocked(&key);
         let mut builds = self.builds();
         builds.made.insert(job.encode(), key);
+        if self.played.contains(&job) {
+            builds.played.insert(key);
+        }
         if let Some(reason) = blocked {
+            if let Admission::Refused(whose) = reason {
+                builds.count_refusal(key, whose);
+            }
             return reason;
         }
         if builds.deferred.is_some() && builds.built.contains_key(&key) {
@@ -3359,6 +3485,7 @@ impl Shared {
             cached: c.cached.load(Ordering::Relaxed),
             compiled: c.compiled.load(Ordering::Relaxed),
             failed: c.failed.load(Ordering::Relaxed) + c.poisoned.load(Ordering::Relaxed),
+            unseen: self.builds().unseen(),
             elapsed: self.started.elapsed(),
             work_done: c.work_done.load(Ordering::Relaxed),
             work_total: c.work_total.load(Ordering::Relaxed),
@@ -3617,9 +3744,8 @@ fn build_prepared(
                 let started = Instant::now();
                 let vk = super::backend::initialized().unwrap();
                 let catalog = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects());
-                let skip =
-                    !matches!(ready, Ready::Merged(..)) && catalog.is_some_and(|c| c.covered(&key))
-                        || ready.covered_by_group(vk);
+                let recorded = !matches!(ready, Ready::Merged(..)) && !ready.has_mip_biases();
+                let skip = recorded && catalog.is_some_and(|c| c.covered(&key)) || ready.covered_by_group(vk);
                 let (((built, refusal), objects, recovered), inside) = super::backend::time_job(|| {
                     super::object_store::catalog::recording(|| {
                         if skip {
@@ -3655,7 +3781,9 @@ fn build_prepared(
                     if let Some(whose) = whose {
                         let refused = Refused { key, whose, line: line.clone() };
                         shared.guard.state.record(refused_record(&refused));
-                        shared.builds().refused.push(refused);
+                        let mut builds = shared.builds();
+                        builds.count_refusal(key, whose);
+                        builds.refused.push(refused);
                     }
                     shared.failures.lock().unwrap_or_else(|e| e.into_inner()).push(line);
                 }
@@ -3847,27 +3975,47 @@ fn adding<I, K: Copy + Eq + std::hash::Hash>(made: &mut HashSet<K>, candidates: 
 /// The title resolves an ordinary shadow draw before it can batch it. The journal only
 /// holds that ordinary use. Plan one more job per distinct batched mesh stage, without
 /// replacing the journal entry or making its key depend on this host's batching support.
-fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Vec<Job> {
+fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Result<Vec<Job>, String> {
     if !super::SHADOW_BATCH.load(Ordering::Relaxed) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let gfx = super::backend::shader_target().gfx;
-    let candidates = programs.uses.iter().enumerate().flat_map(|(i, u)| {
-        let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
-        if u.kind != first_use::GRAPHICS || !(colors || u.targets.mesh_pass(gfx)) || u.targets.mesh_statistics
-            || u.targets.masked && u.targets.count == 0
-        {
-            return [None, None];
-        }
-        let Some(pso) = u.origin.and_then(|id| replay(programs, id).ok()) else { return [None, None] };
+    let wanted = |u: &Use| {
+        let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
+        (colors || u.targets.mesh_pass(gfx)) && !u.targets.mesh_statistics && !(u.targets.masked && u.targets.count == 0)
+    };
+    let candidates = replayed(programs, wanted, |i, u, pso| {
         let rows = Targets { mesh_rows: true, ..u.targets };
         let table = Targets { mesh_table: true, ..u.targets };
         [
-            (u.targets.mesh_pass(gfx) && pso.batches_mesh(&u.targets)).then(|| (Job::Shadow(i), pipeline::stage_keys(&pso, &rows))),
-            pipeline::rows::may_take_rows(&pso, &u.targets).then(|| (Job::Table(i), pipeline::stage_keys(&pso, &table))),
+            (u.targets.mesh_pass(gfx) && pso.batches_mesh(&u.targets)).then(|| (Job::Shadow(i), pipeline::stage_keys(pso, &rows))),
+            pipeline::rows::may_take_rows(pso, &u.targets).then(|| (Job::Table(i), pipeline::stage_keys(pso, &table))),
         ]
-    });
-    adding(made, candidates.flatten())
+    })?;
+    Ok(adding(made, candidates.into_iter().flatten().flatten()))
+}
+
+/// What `each` makes of the graphics first uses `wanted`, in their order, given each one's index and
+/// pipeline. Uses share pipelines: every pipeline is replayed once.
+fn replayed<R: Send>(
+    programs: &Programs,
+    wanted: impl Fn(&Use) -> bool,
+    each: impl Fn(usize, &Use, &PipelineState) -> R + Sync,
+) -> Result<Vec<R>, String> {
+    let mut by_origin: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (i, u) in programs.uses.iter().enumerate().filter(|(_, u)| u.kind == first_use::GRAPHICS && wanted(u)) {
+        if let Some(origin) = u.origin {
+            by_origin.entry(origin).or_default().push(i);
+        }
+    }
+    let by_origin: Vec<_> = by_origin.into_iter().collect();
+    let made = chunked(&by_origin, |(origin, uses)| {
+        let Ok(pso) = replay(programs, *origin) else { return Vec::new() };
+        uses.iter().map(|&i| (i, each(i, &programs.uses[i], &pso))).collect()
+    })?;
+    let mut made: Vec<_> = made.into_iter().flatten().collect();
+    made.sort_unstable_by_key(|(i, _)| *i);
+    Ok(made.into_iter().map(|(_, made)| made).collect())
 }
 
 /// A stage object as [`pipeline::stage_keys`] names it.
@@ -3885,11 +4033,21 @@ fn drawn_keys(programs: &Programs, source: Material, drawn: u8, materials: &mut 
 }
 
 fn chunked<T: Sync, R: Send>(items: &[T], each: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, String> {
-    let (per, each) = (items.len().div_ceil(compiler::pass_threads()).max(1), &each);
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = items.chunks(per).map(|chunk| scope.spawn(move || chunk.iter().map(each).collect::<Vec<R>>())).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(at) else { return done };
+            done.push((at, each(item)));
+        }
+    };
+    let mut rows = std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..compiler::pass_threads().min(items.len())).map(|_| scope.spawn(work)).collect();
         super::shipped::collect_chunks(parts)
-    })
+    })?;
+    rows.sort_unstable_by_key(|(at, _)| *at);
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
 type FileJobs = (Vec<Job>, usize, HashSet<ObjectKey>, BuiltPasses);
@@ -3920,11 +4078,7 @@ fn file_jobs(programs: &Programs, mut made: HashSet<ObjectKey>) -> Result<FileJo
         (k, native, drawings, materials)
     })?;
     made.extend(looked.iter().flat_map(|(_, own, _, _)| own.iter().copied()));
-    for u in programs.uses.iter().filter(|u| u.kind == first_use::GRAPHICS) {
-        if let Some(pso) = u.origin.and_then(|o| replay(programs, o).ok()) {
-            made.extend(pipeline::stage_keys(&pso, &u.targets));
-        }
-    }
+    made.extend(replayed(programs, |_| true, |_, u, pso| pipeline::stage_keys(pso, &u.targets))?.into_iter().flatten());
     let materials = adding(&mut made, looked.iter_mut().flat_map(|(_, _, _, jobs)| jobs.drain(..)));
     let with_files = looked.iter().filter(|(_, _, f, _)| f[0].is_some()).count();
     let built = looked
@@ -4014,7 +4168,8 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     programs.laid.clear();
     let files_read = started.elapsed();
     let started = Instant::now();
-    programs.layouts = pipeline::file_layouts(&programs.db, &programs.files, threads)?;
+    let fetched = pipeline::out_of_line(&programs.files, threads)?;
+    programs.layouts = pipeline::file_layouts(&programs.db, &programs.files, &fetched, threads)?;
     let recovered = programs.layouts.len();
     let declared = super::ui_layouts::read(game, &EMBEDDED, &read.techniques)?;
     if declared.is_empty() && !read.techniques.is_empty() {
@@ -4029,12 +4184,12 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     // technique of the table names, those `by_file` gives no one layout among them.
     let ui = super::ui_layouts::files_named(&declared, &read.techniques);
     let shared = super::ui_layouts::shared(&declared);
-    let mut again = super::code_layouts::passes(&shared, &programs.pairs, &programs.files, |file, bytes| ui.contains(file) && pipeline::fetches_out_of_line(bytes));
+    let mut again = super::code_layouts::passes(&shared, &programs.pairs, &programs.files, |file| ui.contains(file) && fetched.contains_key(file));
     note(&format!("the title's UI table has {} different input layouts: {} passes to try with them", shared.len(), again.len()));
     let reading = Instant::now();
     match super::code_layouts::read(game, &EMBEDDED, threads)? {
         Some(found) => {
-            let wants = |file: &[u8; 16], bytes: &[u8]| !ui.contains(file) && pipeline::fetches_out_of_line(bytes);
+            let wants = |file: &[u8; 16]| !ui.contains(file) && fetched.contains_key(file);
             let more = super::code_layouts::passes(&found.layouts, &programs.pairs, &programs.files, wants);
             note(&format!(
                 "the title's code makes {} input layouts from constants, at all but {} of {} places: {} passes to try with them ({:.1} s)",
@@ -4054,20 +4209,23 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     }
     let files = &programs.files;
     use pengvin_shader::linkage::InputElement;
-    let fits = |file: &[u8; 16], r: &[InputElement], t: &[InputElement]| files.get(file).is_some_and(|f| pipeline::declares_what_is_read(f, r, t));
+    let fits = |file: &[u8; 16], r: &[InputElement], t: &[InputElement]| files.get(file).zip(fetched.get(file)).is_some_and(|(f, vs)| pipeline::declares_what_is_read(f, vs, r, t));
     let (from_table, left) = super::ui_layouts::put_over(&mut programs.layouts, table, fits);
     if left != 0 {
         note(&format!(
             "{left} vertex files keep the input layout of the archive's pipelines: the title's UI table reads an input of theirs from another place"
         ));
     }
+    let layouts_made = started.elapsed();
+    let started = Instant::now();
     let (mut jobs, with_files, mut made, built) = file_jobs(programs, batched)?;
     note(&format!(
-        "shader files: {} read, {} of them an entry's or a pass's ({:.1} s), {recovered} vertex files with an input layout from the archive's pipelines, {from_table} with the one the title's UI table gives, {} in all; {} graphics entries also built with their stages from them, of {with_files} with a file for every stage ({:.1} s)",
+        "shader files: {} read, {} of them an entry's or a pass's ({:.1} s), {recovered} vertex files with an input layout from the archive's pipelines, {from_table} with the one the title's UI table gives, {} in all ({:.1} s); {} graphics entries also built with their stages from them, of {with_files} with a file for every stage ({:.1} s)",
         read.read,
         programs.files.len(),
         files_read.as_secs_f64(),
         programs.layouts.len(),
+        layouts_made.as_secs_f64(),
         jobs.iter().filter(|job| matches!(job, Job::Files(..))).count(),
         started.elapsed().as_secs_f64()
     ));
@@ -4469,8 +4627,45 @@ fn process_rss_bytes() -> Option<u64> {
     super::accounts::process_rss().total
 }
 
-fn workers(memory: Option<u64>) -> usize {
-    let threads = super::compiler::host_threads();
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuLimit {
+    /// Uses every CPU thread (within the RAM budget) at normal priority. Default.
+    #[default]
+    Full,
+    /// Uses all available threads (within the RAM budget) at idle CPU and I/O priority.
+    Background,
+    /// Caps precompile threads to half of host threads (min 1) at idle priority.
+    Half,
+    /// Caps precompile threads to a quarter of host threads (min 1) at idle priority.
+    Quarter,
+}
+
+impl CpuLimit {
+    pub const fn yields(self) -> bool {
+        !matches!(self, Self::Full)
+    }
+
+    pub fn max_threads(self, host_threads: usize) -> usize {
+        let host = host_threads.max(1);
+        match self {
+            Self::Full | Self::Background => host,
+            Self::Half => (host / 2).max(1),
+            Self::Quarter => (host / 4).max(1),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Background => "background",
+            Self::Half => "half",
+            Self::Quarter => "quarter",
+        }
+    }
+}
+
+fn workers(memory: Option<u64>, cpu: CpuLimit) -> usize {
+    let threads = cpu.max_threads(super::compiler::host_threads());
     memory.map_or(threads, |bytes| threads.min((bytes / WORKER_BYTES) as usize).max(1))
 }
 
@@ -4479,6 +4674,7 @@ pub struct Pass {
     pub first_uses: bool,
     pub smart: bool,
     pub beside: bool,
+    pub cpu: CpuLimit,
 }
 
 pub fn run(
@@ -4486,16 +4682,23 @@ pub fn run(
     inputs: Inputs,
     died: Option<&Died>,
     memory: Option<u64>,
-    Pass { first_uses: first_uses_only, smart, beside }: Pass,
+    Pass { first_uses: first_uses_only, smart, beside, cpu }: Pass,
     mut note: impl FnMut(&str),
     mut progress: impl FnMut(&Progress),
 ) -> Result<Report, String> {
     let t0 = Instant::now();
-    let initial_workers = workers(memory);
+    let effective_cpu = if beside { CpuLimit::Full } else { cpu };
+    let initial_workers = workers(memory, effective_cpu);
     if beside {
         super::compiler::beside();
     } else {
         super::compiler::full_width();
+        if effective_cpu.yields() {
+            super::compiler::yield_cpu();
+        }
+        if matches!(effective_cpu, CpuLimit::Half | CpuLimit::Quarter) {
+            super::compiler::set_pass_threads(effective_cpu.max_threads(super::compiler::host_threads()));
+        }
     }
     super::compiler::set_pool_workers(initial_workers);
     let vk = super::backend::get().ok_or("no Vulkan device")?;
@@ -4559,8 +4762,16 @@ pub fn run(
             catalog.history()
         })
         .unwrap_or_default();
+    let mut interrupted = Vec::new();
     if smart {
         smart::essentials(&mut uses, &history);
+        if let Some(catalog) = vk.object_store.catalog.as_ref() {
+            interrupted = catalog.interrupted_compute();
+            if !interrupted.is_empty() {
+                let mut seen: HashSet<_> = uses.iter().filter_map(Use::request).collect();
+                uses.extend(interrupted.iter().copied().filter(|id| seen.insert(*id)).filter_map(Use::from_request));
+            }
+        }
         note(&format!(
             "{} essential variants before launch; the rest can run while idle",
             uses.len()
@@ -4568,8 +4779,8 @@ pub fn run(
     }
     let retargeted = first_use::to_host(&mut uses);
     let (mut programs, unrooted) = match known {
-        Some(ids) => Programs::identified(db, uses, ids),
-        None => Programs::open(db, uses)?,
+        Some(ids) => Programs::identified(game, db, uses, ids),
+        None => Programs::open(game, db, uses)?,
     };
 
     let mut report = Report {
@@ -4606,6 +4817,9 @@ pub fn run(
         }
     };
 
+    if guard.unjoined {
+        keep_text(UNJOINED, hex(&stamp));
+    }
     if let Some(catalog) = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects()) {
         for key in &guard.poisoned {
             catalog.job(key, &[], 0, Outcome::Quarantined);
@@ -4641,11 +4855,18 @@ pub fn run(
     }
     let include_suffix = first_uses_only && nvidia && !host.lane_ir;
     let (mut jobs, use_jobs, ordered_by_first_use) = plan_jobs(&programs, first_uses_only && !include_suffix);
+    let mut played: HashSet<Job> = jobs[..ordered_by_first_use].iter().copied().collect();
     if !first_uses_only {
         jobs.extend(guesses);
     }
 
     let pool_workers = super::compiler::workers().max(1);
+    if effective_cpu.yields() {
+        note(&format!(
+            "precompile CPU usage: {} ({pool_workers} workers, low priority)",
+            effective_cpu.label()
+        ));
+    }
     let heavy_permits = super::compiler::precompile_heavy_permits(memory, policy, pool_workers);
     super::compiler::set_heavy_permits(heavy_permits, process_rss_bytes);
     note(&format!("heavy compiles: {heavy_permits}"));
@@ -4669,9 +4890,11 @@ pub fn run(
         ));
     }
     let mut batched = HashSet::new();
-    let shadows = shadow_jobs(&programs, &mut batched);
+    let opened = t0.elapsed();
+    let shadows = shadow_jobs(&programs, &mut batched)?;
     if !shadows.is_empty() {
-        note(&format!("{} distinct batched draws from the first uses", shadows.len()));
+        note(&format!("{} distinct batched draws from the first uses ({:.1} s)", shadows.len(), (t0.elapsed() - opened).as_secs_f64()));
+        played.extend(&shadows);
         jobs.extend(shadows);
     }
     // The jobs before these are main's and build whatever becomes of these: a failure to plan them
@@ -4688,7 +4911,8 @@ pub fn run(
     let sized_first = sizes_up_front(heavy_permits, policy.precompile_buckets);
     let total = jobs.len();
     let costs = vk.object_store.catalog.as_ref().map(|c| c.costs()).unwrap_or_default();
-    let classified: Vec<(u8, Job, JobComplexity)> = smart::ordered(jobs, priority, &programs.uses, &use_jobs, &history, &costs)
+    let scheduled = use_jobs.iter().map(|job| job.map(|j| in_group.get(&j).copied().unwrap_or(j)));
+    let classified: Vec<(u8, Job, JobComplexity)> = smart::ordered(jobs, priority, &programs.uses, scheduled, &history, &costs)
         .into_iter()
         .map(|(tier, job)| (tier, job, classify_job(&programs, job)))
         .collect();
@@ -4739,6 +4963,7 @@ pub fn run(
         WorkQueue::Standard(Box::new(PrecompileQueue::new(items, |&(job, words)| job_work(&programs.uses, job, words))))
     };
     drop(sizing);
+    note(&format!("{total} jobs planned {:.1} s after the start, {:.1} s of it before the first uses' batched draws", t0.elapsed().as_secs_f64(), opened.as_secs_f64()));
     let building = span_us("prep.build_us");
     let (tick, updates) = mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
@@ -4746,6 +4971,7 @@ pub fn run(
         total: AtomicUsize::new(total),
         sizes,
         queue,
+        played,
         started: t0,
         workers: pool_workers,
         width: Mutex::new(pool_workers),
@@ -4811,7 +5037,7 @@ pub fn run(
         if let Some(state) = &shared.guard.state.0 {
             let _ = state.lock().unwrap_or_else(|e| e.into_inner()).flush();
         }
-        conclude(&mut report, vk, &shared.counts, &mut note);
+        conclude(&mut report, vk, &shared, &mut note);
         let p = shared.progress();
         progress(&p);
         report.checkpoint = true;
@@ -4844,7 +5070,7 @@ pub fn run(
     for job in fallback {
         run_serial(job);
     }
-    join_hits(&shared, &updates, &mut note, &mut progress);
+    join_hits(&shared, &hex(&stamp), &updates, &mut note, &mut progress);
     progress(&shared.progress());
     drop(building);
     let _finalize = span_us("prep.finalize_us");
@@ -4854,7 +5080,7 @@ pub fn run(
     if complete && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
         note(&format!("{COMPLETE}: {why}; the next run rechecks the catalog"));
     }
-    conclude(&mut report, vk, &shared.counts, &mut note);
+    conclude(&mut report, vk, &shared, &mut note);
     let builds = std::mem::take(&mut *shared.builds());
     let mut listed = HashSet::new();
     let mut kept = Vec::new();
@@ -4890,10 +5116,16 @@ pub fn run(
     if !shared.programs.db.intact(game) {
         return Err("shader archive could not be read consistently; keeping the previous journal".into());
     }
+    // Before the pass counts as finished: one that dies in between is not gone through again.
+    keep_target();
     shared.guard.state.record([FINISHED]);
     if smart {
         if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {
             note(&format!("essential coverage not saved: {why}"));
+        } else if descriptors.is_some() && let Some(catalog) = vk.object_store.catalog.as_ref() {
+            for request in interrupted {
+                catalog.smart_compute(request, false);
+            }
         }
     } else if !beside {
         match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
@@ -5079,7 +5311,7 @@ fn resident_line(point: &str, r: Option<Resident>) -> String {
 
 pub fn probe(game: &Path, compute: Option<u32>) -> Result<(Option<String>, u64, u64, bool), String> {
     let start = Instant::now();
-    super::backend::get().ok_or("no Vulkan device")?;
+    super::backend::ready()?;
     let Some(index) = compute else {
         return Ok((None, start.elapsed().as_micros() as u64, resident_since_last().map_or(0, |r| r.peak), false));
     };
@@ -5268,7 +5500,7 @@ pub fn translation_requests_named(
 ) -> Result<usize, String> {
     let db = Shipped::open(game)?;
     let (uses, _, _) = first_use::uses();
-    let (mut programs, _) = Programs::open(db, uses)?;
+    let (mut programs, _) = Programs::open(game, db, uses)?;
     if translation_target().nvidia_shapes {
         programs.bvh = bvh_programs(&read_bvh(game));
     }

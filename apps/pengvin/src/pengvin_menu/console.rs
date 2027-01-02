@@ -36,7 +36,6 @@ fn next_launch_only(key: &str) -> bool {
         || key == shared::RAY_REGENERATION && !pengvin_gpu::external::rr::attached()
         || key == shared::DEPTH_OF_FIELD
         || key == shared::RAY_TRACED[2] && config::shadows_at_launch().is_some()
-        || key == shared::HUD_SCALE && super::boot_state().is_some_and(|st| st.use_vi_ultrawide)
 }
 
 fn needs_menu(key: &str) -> bool {
@@ -356,10 +355,18 @@ fn set(args: &[String]) -> Result<Action, Error> {
         for set in batch.setters {
             set();
         }
-        for (key, value) in batch.writes {
-            // As the menu's row does: live where the setting is, and saved.
+        // Apply the new call routes before the same command unmutes the speaker.
+        let mut unmute = None;
+        let apply = |(key, value)| {
             super::graphics::apply_live(key, Some(&value));
             config::queue(key, Some(value));
+        };
+        for (key, value) in batch.writes {
+            if key == "audio.mute" && value.as_bool() == Some(false) {
+                unmute = Some((key, value));
+            } else {
+                apply((key, value));
+            }
         }
         if rate && shared::rate_waits_for_restart(draft::frame_rate_interval(), boot_rate) {
             next_launch.insert(shared::FRAME_INTERVAL);
@@ -370,6 +377,9 @@ fn set(args: &[String]) -> Result<Action, Error> {
             next_launch.extend(upscaling);
         }
         draft::finish();
+        if let Some(write) = unmute {
+            apply(write);
+        }
         if !config::try_save() {
             return Err(Error::new(
                 "save_failed",

@@ -8,6 +8,7 @@ mod registry;
 pub mod runtime;
 pub mod settings;
 pub mod slot2;
+pub mod start_heaps;
 mod title_thread;
 
 pub use host::HostPolicy;
@@ -15,7 +16,9 @@ pub use modules::dstorage::destinations::register_pager_allocations;
 pub use modules::dstorage::pager_allocations::{
     PagerAllocation, PagerAllocationHold, PagerAllocations,
 };
-pub use modules::gameinput::{dismiss_benchmark_pause, landing_attached, landing_detached};
+pub use modules::gameinput::{
+    boot_screen_passed, dismiss_benchmark_pause, input_held, landing_attached, landing_detached,
+};
 pub use modules::gameinput::{
     SettingsAcceptInput, SettingsAcceptPress, SettingsAcceptTarget,
     capture_settings_accept, capture_settings_back, capture_settings_delete, capture_settings_rename, pop_settings_accept_press, pop_settings_delete_press, pop_settings_rename_press, press_landing_accept, release_settings_back,

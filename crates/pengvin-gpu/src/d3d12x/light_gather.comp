@@ -81,8 +81,11 @@ uint probesSize, lightsSize;
 #define PLANE 707.10678
 #define SPREAD 1.6986436
 
-Probe weigh(Pixel p, uint id, bool inside) {
-    uvec3 record = moduleLoad3(probesAt, id * 12u, inside, 0u, 4u, 0u);
+uvec3 probeRecord(uint id, bool inside) {
+    return moduleLoad3(probesAt, id * 12u, inside, 0u, 4u, 0u);
+}
+
+Probe weigh(Pixel p, uvec3 record) {
     float depth = uintBitsToFloat(record.y);
     vec2 at = vec2(record.x & 0x1fffu, record.x & 0x3ffe000u);
     vec3 n = vec3(uintBitsToFloat(uvec2(record.z & 0xffu | 0x4b000000u, record.z & 0xff00u | 0x47000000u)) - vec2(8388736.0, 32895.5),
@@ -98,8 +101,8 @@ Probe weigh(Pixel p, uint id, bool inside) {
 }
 
 bool within(uint id) { return id * 12u < max(probesSize, 11u) - 11u; }
-bool liveOf(Probe p) { return p.depth >= 0.0; }
-float scoreOf(Probe p) { return pick(liveOf(p), max(p.alignment, 0.5) * recip(1.0 + abs(p.apart)), 0.0); }
+bool liveDepth(float depth) { return depth >= 0.0; }
+float scoreOf(Probe p) { return pick(liveDepth(p.depth), max(p.alignment, 0.5) * recip(1.0 + abs(p.apart)), 0.0); }
 
 struct Choice {
     uvec4 ids;
@@ -122,8 +125,9 @@ void walk(Pixel p, ivec2 base, vec2 center, ivec2 grid, uint layer, int layers, 
         cell = clamp(cell, ivec2(0), grid - 1);
         uint id = uint(cell.y * grid.x + cell.x);
         [[dont_unroll]] for (int k = 0; k < layers; ++k) {
-            Probe probe = weigh(p, id, within(id));
-            if (!liveOf(probe)) break;
+            uvec3 record = probeRecord(id, within(id));
+            if (!liveDepth(uintBitsToFloat(record.y))) break;
+            Probe probe = weigh(p, record);
             float score = scoreOf(probe);
             if (c.best < score) {
                 c.best = score;
@@ -387,11 +391,14 @@ void main() {
         ivec2 rows = ivec2(low.y, high.y) * size.x;
         c.ids = uvec4(ivec4(low.xx, high.xx) + rows.xyxy);
         bool inside = within(c.ids.w);
-        Probe q0 = weigh(p, c.ids.x, inside), q1 = weigh(p, c.ids.y, inside), q2 = weigh(p, c.ids.z, inside), q3 = weigh(p, c.ids.w, inside);
-        if (both(int(q0.word | q1.word | q2.word | q3.word) < 0, layers > 1)) {
+        uvec3 r0 = probeRecord(c.ids.x, inside), r1 = probeRecord(c.ids.y, inside);
+        uvec3 r2 = probeRecord(c.ids.z, inside), r3 = probeRecord(c.ids.w, inside);
+        // The layered walk weighs its own records in traversal order.
+        if (both(int(r0.x | r1.x | r2.x | r3.x) < 0, layers > 1)) {
             c.ids = uvec4(~0u);
             walk(p, base, center, size, uint(size.x * size.y), layers, c);
         } else {
+            Probe q0 = weigh(p, r0), q1 = weigh(p, r1), q2 = weigh(p, r2), q3 = weigh(p, r3);
             c.weights = vec4(q0.weight, q1.weight, q2.weight, q3.weight);
             float upTo = q0.weight + q1.weight, past = upTo + q2.weight;
             c.total = past + q3.weight;
@@ -411,8 +418,9 @@ void main() {
                     ivec2 cell = clamp(ivec2(center) + ivec2(k == 0 ? toward.x : 0, k == 0 ? 0 : toward.y), ivec2(0), last);
                     uint id = uint(cell.y * size.x + cell.x);
                     [[dont_unroll]] for (int layer = 0; layer < layers; ++layer) {
-                        Probe probe = weigh(p, id, within(id));
-                        if (!liveOf(probe)) break;
+                        uvec3 record = probeRecord(id, within(id));
+                        if (!liveDepth(uintBitsToFloat(record.y))) break;
+                        Probe probe = weigh(p, record);
                         float score = scoreOf(probe);
                         c.nearest = pick(c.best < score, id, c.nearest);
                         c.best = max(c.best, score);

@@ -2,6 +2,102 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef PENGVIN_NVK
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#include "nvk.glsl"
+
+// CS_GenerateRayBinOffsets (dfd3007e) covers 64 tiles in two NVK subgroups.
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint data[];
+};
+
+shared uint binRays[8][64];
+shared uint binOffsets[8][64];
+shared uint binPrefixes[8][64];
+shared uint warpTotals[2][8];
+shared uint jobBase;
+
+uint jobsFor(uint rays) {
+    return (rays + 31u) >> 5u;
+}
+
+void main() {
+    uint table = root.word[5];
+    Constants grid = constantsOf(tableRow(table, 128u));
+    uint tiles = constant1(grid, 0x90u) * constant1(grid, 0x94u);
+    uint firstTile = gl_WorkGroupID.x * 64u;
+    if (firstTile >= tiles) return;
+    uint live = min(tiles - firstTile, 64u);
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tid = warp * 32u + lane;
+    uint firstBin = (firstTile + tid) * 8u;
+
+    uvec3 counts = tableTexels(table, 0u);
+    uint rays[8];
+    [[unroll]] for (uint bin = 0u; bin < 8u; ++bin)
+        rays[bin] = tid < live ? texelU(counts, firstBin + bin).x : 0u;
+
+    uvec3 offsets = tableTexels(table, 96u);
+    uint offset = 0u;
+    [[unroll]] for (uint bin = 0u; bin < 8u; ++bin) {
+        uint count = rays[bin];
+        binRays[bin][tid] = count;
+        binOffsets[bin][tid] = offset;
+        if (tid < live) writeTexel(offsets, firstBin + bin, uvec4(offset));
+        offset += count;
+
+        uint jobs = jobsFor(count);
+        uint prefix = subgroupExclusiveAdd(jobs);
+        binPrefixes[bin][tid] = prefix;
+        if (lane == 31u) warpTotals[warp][bin] = prefix + jobs;
+    }
+    barrier();
+
+    Bytes counter = bytesOf(tableRow(table, 64u), 4u);
+    bool hasCounter = counter.size >= 4u;
+    if (tid == 0u) {
+        uint total = 0u;
+        for (uint bin = 0u; bin < 8u; ++bin)
+            total += warpTotals[0][bin] + warpTotals[1][bin];
+        jobBase = hasCounter && total != 0u ? atomicAdd(Words(counter.base).data[0], total) : 0u;
+    }
+    barrier();
+
+    uvec3 jobs = tableTexels(table, 32u);
+    uint pages = constant1(grid, 0x1f4u);
+    bool spread = live <= 16u;
+    uint first = spread ? 0u : tid;
+    uint end = spread ? live : min(tid + 1u, live);
+    uint step = spread ? 64u : 1u;
+    uint binBase = jobBase;
+    for (uint bin = 0u; bin < 8u; ++bin) {
+        for (uint t = first; t < end; ++t) {
+            uint count = binRays[bin][t];
+            uint jobCount = jobsFor(count);
+            uint start = binBase + binPrefixes[bin][t] + (t >= 32u ? warpTotals[0][bin] : 0u);
+            uint firstRay = ((firstTile + t) * pages << 15u) + binOffsets[bin][t];
+            for (uint j = spread ? tid : 0u; j < jobCount; j += step) {
+                uint ray = (firstRay + j * 32u) & 0x07ffffffu;
+                uint tail = j + 1u == jobCount ? count << 27u : 0u;
+                writeTexel(jobs, start + j, uvec4(ray | tail));
+            }
+        }
+        if (hasCounter) {
+            binBase += warpTotals[0][bin] + warpTotals[1][bin];
+        } else {
+            // A short counter starts every bin at zero. Order the overlapping job writes.
+            groupMemoryBarrier();
+            barrier();
+        }
+    }
+}
+#else
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
@@ -59,7 +155,26 @@ Words record(uvec4 d, uint i) {
     return address(base(d) + uint64_t(i) * stride(d), 4);
 }
 
+#ifdef PENGVIN_ARC
+bool inRange(uvec4 d, uint i) {
+    // Indexed accesses have byte offset zero. OOB_SELECT 2 and 3 ignore the index.
+    uint mode = bitfieldExtract(d.w, 28, 2);
+    if (mode == 3) return d.z >= 4;
+    if (mode == 2) return d.z != 0;
+    if (mode == 0 && stride(d) < 4) return false;
+    return i < d.z;
+}
+
+uint loadCount(uvec4 d, uint i) {
+    uint sel = d.w & 7u;
+    // Explicit one survives an out-of-bounds load, the implicit W does not.
+    if (sel == 1) return 1;
+    if (!inRange(d, i)) return 0;
+    return sel == 4 ? record(d, i).data[0] : uint(sel == 7);
+}
+#else
 #define inRange(d, i) ((i) < (d).z)
+#endif
 
 uint bytes(uvec4 d) {
     return d.z * max(1u, stride(d));
@@ -75,16 +190,44 @@ uint reserve(uvec4 counter, uint jobs) {
     return atomicAdd(address(base(counter), 4).data[0], jobs);
 }
 
+#ifdef PENGVIN_ARC
+// The 64 tiles run as two subgroups. Separate slots keep a fast one from overwriting
+// the previous bin's reservation while the other is still consuming it.
+struct Half {
+    uint total;
+    uint mask;
+};
+shared Half halves[8][2];
+shared uint first[8];
+#endif
 
 uint jobIndex(uvec4 counter, uint bin, uint count, out uvec4 pending) {
     pending = subgroupBallot(count > 0);
     uint end = subgroupInclusiveAdd(count);
     uint prefix = end - count;
+#ifdef PENGVIN_ARC
+    if (gl_SubgroupInvocationID == 31)
+        halves[bin][gl_SubgroupID] = Half(end, pending.x);
+    // A short counter restarts every bin at job zero. Order the previous
+    // bin's buffer stores before either half reuses those slots.
+    if (bytes(counter) < 4u)
+        groupMemoryBarrier();
+    barrier();
+    if (gl_SubgroupID == 0 && gl_SubgroupInvocationID == 0)
+        first[bin] = reserve(counter, halves[bin][0].total + halves[bin][1].total);
+    barrier();
+    // Use the same shuffle loop in both subgroups. A lane present in
+    // only one half contributes zero stores in the other half. This
+    // keeps the loop workgroup-uniform across divergent store counts.
+    pending.x = halves[bin][0].mask | halves[bin][1].mask;
+    return first[bin] + (gl_SubgroupID == 0 ? 0 : halves[bin][0].total) + prefix;
+#else
     uint total = subgroupBroadcast(end, 63);
     uint start = 0;
     if (gl_SubgroupInvocationID == 0)
         start = reserve(counter, total);
     return subgroupBroadcastFirst(start) + prefix;
+#endif
 }
 
 // Only six tiles in the 1280x720 capture. Give each tile its original
@@ -213,4 +356,5 @@ void main() {
         emitJobs(jobs, starts[b] + prefix[b][t], jobsInBin, page + local, n, subgroupBallot(jobsInBin > 0u));
     }
 }
+#endif
 #endif

@@ -178,7 +178,7 @@ pub(crate) fn shareable(settings: &BTreeMap<String, String>) -> BTreeMap<String,
 }
 
 pub(crate) fn clean(text: &str) -> String {
-    let secrets = crate::benchmark::provenance::identity_secrets();
+    let secrets = crate::identity::identity_secrets();
     let text = HIDDEN.get().into_iter().flatten().fold(text.to_owned(), |text, folder| text.replace(folder.as_str(), "/"));
     let mut out = String::new();
     for word in text.split_whitespace() {
@@ -238,6 +238,9 @@ fn trail(launch: &Launch) -> Option<&str> {
 const PACES: [&str; 3] = ["lane", "wave", "group"];
 
 fn runaway(ended: &Runaway) -> String {
+    if ended.pace == pengvin_shader::spirv::LOOP_CAP_BLOCK {
+        return format!("{:08x} loop of block {} (per lane, seen {}x)", ended.program, ended.at, ended.times);
+    }
     let place = if ended.at == u32::MAX { "ray query".to_owned() } else { format!("loop at {:#x}", ended.at) };
     let pace = PACES.get(ended.pace as usize).copied().unwrap_or("?");
     let [left, right] = ended.compared;
@@ -269,8 +272,13 @@ fn fps(cell: &Cell) -> String {
     if cell.frames == 0 { "-".to_owned() } else { format!("{:.1}", (10_000.0 / cell.frame_ms.max(0.001)).floor() / 10.0) }
 }
 
+fn open_joins(cell: &Cell) -> Option<String> {
+    (cell.joins > 0).then(|| format!("ray hit jobs open: {}", cell.joins))
+}
+
 fn rates(cell: &Cell) -> String {
-    let query = format!("{} fps with frame timestamps", fps(cell));
+    let joins = open_joins(cell).map_or_else(String::new, |joins| format!(" ({joins})"));
+    let query = format!("{} fps with frame timestamps{joins}", fps(cell));
     let Some(free) = cell.free.as_ref() else { return query };
     if !free.clean() {
         return format!("{query}; no clean unclocked sample");
@@ -817,6 +825,7 @@ fn table(out: &mut String, round: &Round, cells: &[(&Cell, Judged)], raw: bool) 
             checks.push("the camera moved".to_owned());
         }
         checks.extend(scratch(cell.scratch));
+        checks.extend(open_joins(cell));
         let memory = cell.memory.unwrap_or_default();
         let _ = writeln!(
             out,
@@ -1023,9 +1032,15 @@ pub(crate) fn summary(round: &Round) -> String {
         }
     }
     for launch in [Some(toured), target, quick].into_iter().flatten() {
-        for passes in launch.passes.iter().filter(|passes| !passes.rows.is_empty()) {
+        for passes in &launch.passes {
             let what = if passes.programs { "shader" } else { "pass" };
             let name = round.stops.get(usize::from(passes.stop)).map_or("?", |stop| stop.name.as_str());
+            if let Some(why) = valid::away(passes.away_m) {
+                let _ = writeln!(out, "\nCard time by {what}, {name}, {} doesn't count: {why}", labelled(round, launch));
+            }
+            if passes.rows.is_empty() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "\n<details><summary>Card time by {what}, {name}, {} ({})</summary>\n\n| {what} | ms | with other work beside |{}",
@@ -1416,6 +1431,7 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
             ("round.draws", cell.draws),
             ("round.builds", (cell.builds + cell.urgent) as f64),
             ("round.dropped", cell.dropped as f64),
+            ("round.joins", f64::from(cell.joins)),
             ("round.moved", f64::from(cell.moved_m)),
             ("round.turned", f64::from(cell.turned)),
         ] {
@@ -1490,6 +1506,9 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
 }
 
 fn by_pass(out: &mut Rows<'_>, passes: &Passes) {
+    if valid::away(passes.away_m).is_some() {
+        return;
+    }
     let stop = u32::from(passes.stop) << 24;
     if let Some(evidence) = &passes.evidence {
         evidence.rows(passes, |name, subject, value| out.add(name, subject, value));
@@ -1535,6 +1554,7 @@ pub(crate) fn words(round: &Round) -> Vec<(String, String)> {
     };
     let mut words = vec![("round.verdict".to_owned(), short(verdict)), ("round.performance".to_owned(), performance)];
     words.extend(round.stops.iter().enumerate().map(|(at, stop)| (format!("round.stop.{at}"), short(stop.name.clone()))));
+    words.extend(round.launches.iter().enumerate().map(|(at, launch)| (format!("round.launch.{}", at + 1), short(ended(launch)))));
     words.extend(round.arms.iter().enumerate().map(|(at, arm)| {
         let state = format!("{} {} {}", arm.key, if arm.on { "on" } else { "off" }, if arm.live { "live" } else { "launch" });
         (format!("round.arm.{at}"), short(state + match (arm.marked, arm.fix) {
@@ -1544,6 +1564,5 @@ pub(crate) fn words(round: &Round) -> Vec<(String, String)> {
             (false, false) => "",
         }))
     }));
-    words.extend(round.launches.iter().enumerate().map(|(at, launch)| (format!("round.launch.{}", at + 1), short(ended(launch)))));
     words
 }

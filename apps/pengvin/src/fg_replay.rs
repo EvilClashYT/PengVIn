@@ -289,15 +289,15 @@ pub fn run(args: Args) -> Result<()> {
     }
     crate::logging::start_writer();
     if need_xefg && xefg_dir.is_dir() {
-        gpu.xefg = Some(dlssg::xefg::Asked { folder: xefg_dir.clone(), enabled: false, shown: Shown::new(6).unwrap() });
+        gpu.xefg = Some(dlssg::xefg::Asked { folder: xefg_dir.clone(), enabled: false, shown: Shown::new(6).unwrap(), translator: None });
     }
     if need_apex && apex_dir.is_dir() {
         gpu.apex_nr = Some(dlssg::Asked { use_nvxrt: false, mode: Mode::Apex, shown: Shown::new(6).unwrap(), folder: apex_dir.clone() });
     }
     pengvin_gpu::settings::install(gpu);
 
-    // Initialize minimal Windows TEB/PEB when loading Windows PE FG DLLs (XeFG / Apex NR).
-    let _teb = if need_xefg || need_apex {
+    // Initialize minimal Windows TEB/PEB when loading Windows PE FG DLLs (XeFG).
+    let _teb = if need_xefg {
         // SAFETY: no PE images loaded yet; initializes process PEB and main thread TEB.
         unsafe { pengvin_loader::teb_peb::set_up_standalone()? };
         let marker = 0usize;
@@ -307,7 +307,7 @@ pub fn run(args: Args) -> Result<()> {
         None
     };
 
-    if need_xefg || need_apex {
+    if need_xefg {
         // Windows FG DLLs dynamically import MSVC runtime DLLs; preload them from the title folder if available.
         if let Some(game_dir) = &settings.game {
             let resolver = pengvin_hle::HleResolver::new(pengvin_hle::HostPolicy::none());

@@ -161,10 +161,12 @@ fn http_get_openxbl(url: &str, api_key: &str) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Failed to run curl: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(config.as_bytes())
-            .map_err(|e| format!("Failed to pass request config to curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(config.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Failed to pass request config to curl: {e}"));
     }
     let out = child
         .wait_with_output()

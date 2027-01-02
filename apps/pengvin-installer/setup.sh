@@ -37,9 +37,9 @@ machine() {
   done
   printf '::pengvin::machine %s\t%s\n' "${NAME:-Linux}" "$gpu"
   case $gpu in
-    AMD) ;;
-    NVIDIA) report warning 'NVIDIA cards only run on Nightly, as a preview that is not ready to play.' ;;
-    *) report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.' ;;
+    AMD | NVIDIA) ;;
+    Intel) report warning 'Intel Arc support is experimental.' ;;
+    *) report warning 'No AMD, NVIDIA or Intel graphics card detected.' ;;
   esac
   while [[ ! -d $path && $path != / ]]; do path=$(dirname "$path"); done
   [[ -w $path ]] || fail 'Your applications folder is not writable.'
@@ -53,7 +53,7 @@ machine() {
 
 packages() {
   local family tool package installed
-  local -a common=(git curl openssl tar make gcc python3 cmake ninja-build unzip) required=() missing=() command=()
+  local -a common=(git curl tar make gcc python3 cmake unzip) required=() missing=() command=()
   if [[ -e /run/ostree-booted || ${ID:-} == steamos ]] && [[ ! -e /run/.containerenv && ! -e /.dockerenv ]]; then
     command -v distrobox >/dev/null || fail 'Install Distrobox to build PengVIn on this system.'
     box=true
@@ -63,18 +63,18 @@ packages() {
   for family in ${ID:-} ${ID_LIKE:-}; do
     case $family in
       arch|cachyos|manjaro|endeavouros)
-        required=(git curl openssl tar xz gcc make binutils pkgconf python glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
-          libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig alsa-lib libpulse)
+        required=(git curl tar xz gcc make binutils pkgconf python glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
+          libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxkbcommon-x11 fontconfig alsa-lib libpulse)
         command=(/usr/bin/pacman -S --needed --noconfirm)
         break ;;
       fedora|nobara|rhel|centos)
-        required=("${common[@]}" xz gcc-c++ pkgconf-pkg-config glslang vulkan-headers vulkan-loader-devel alsa-lib-devel libxkbcommon-x11
-          libX11 libXcursor libXi libXrandr libXScrnSaver libxshmfence libxcb libwayland-client fontconfig pulseaudio-libs pipewire-libs)
+        required=("${common[@]}" xz gcc-c++ pkgconf-pkg-config glslang vulkan-headers vulkan-loader-devel alsa-lib libxkbcommon-x11
+          libX11 libXcursor libXi libxshmfence libxcb libwayland-client fontconfig pulseaudio-libs pipewire-libs)
         command=(/usr/bin/dnf install -y)
         break ;;
       debian|ubuntu|linuxmint|pop)
         required=("${common[@]}" xz-utils build-essential pkg-config glslang-tools libvulkan-dev libasound2-dev libxkbcommon-x11-0
-          libx11-6 libxcursor1 libxi6 libxrandr2 libxss1 libxshmfence1 libxcb1 libwayland-client0 libfontconfig1 libpulse0 libpipewire-0.3-0)
+          libx11-6 libxcursor1 libxi6 libxshmfence1 libxcb1 libxcb-xinput0 libwayland-client0 libfontconfig1 libpulse0 libpipewire-0.3-0)
         command=(/usr/bin/apt-get install -y --no-remove)
         break ;;
     esac

@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#include "photometry.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint linearClamp = 0u;
+#ifdef LENS
+const bool OPTICAL = true;
+#else
+const bool OPTICAL = false;
+#endif
+
+shared vec4 corner[256];
+shared vec4 center[256];
+
+vec4 weighted(vec3 c, vec3 luma, float gain) {
+    real scale = 1.0 / fma(gain, luminance(c, luma), 1.0);
+    return vec4(c * scale, scale);
+}
+
+vec3 downsample(uint i, vec4 a, vec4 b, vec3 original) {
+    real4 inner = ((corner[i + 16] + a) + corner[i + 1]) + corner[i + 17];
+    vec4 nw = center[i - 17];
+    vec4 n = center[i - 16];
+    vec4 ne = center[i - 15];
+    vec4 w = center[i - 1];
+    vec4 e = center[i + 1];
+    vec4 sw = center[i + 15];
+    vec4 s = center[i + 16];
+    vec4 se = center[i + 17];
+    real4 tl = ((nw + b) + n) + w;
+    real4 tr = ((n + b) + ne) + e;
+    real4 bl = ((w + b) + sw) + s;
+    real4 br = ((e + b) + s) + se;
+    real3 outer = tl.xyz * (1.0 / tl.w);
+    outer = fma(tr.xyz, vec3(1.0 / tr.w), outer);
+    outer = fma(bl.xyz, vec3(1.0 / bl.w), outer);
+    outer = fma(br.xyz, vec3(1.0 / br.w), outer);
+    real3 inside = (inner.xyz * 0.5) * (1.0 / inner.w);
+    return fma(outer, vec3(0.125), inside);
+}
+
+void main() {
+    uint64_t pass = constants(5u, 0x80u, OPTICAL ? 180u : 32u);
+    vec4 colour = rowAt(pass, 0u);
+    vec2 stepSize = vec2(scalarAt(pass, 16u), scalarAt(pass, 20u));
+    float gain = scalarAt(pass, 28u);
+    vec3 luma = lumaWeights();
+    ivec2 xy = ivec2(gl_LocalInvocationID.xy);
+    ivec2 at = ivec2(gl_WorkGroupID.xy) * 14 + xy - 1;
+    real2 uv = (vec2(at) + 0.5) * stepSize;
+    vec3 first = textureLod(sampler2D(plane(5u, 0x20u), samplers[linearClamp]), vec2(at) * stepSize, 0.0).rgb;
+    vec3 second = textureLod(sampler2D(plane(5u, 0x20u), samplers[linearClamp]), uv, 0.0).rgb;
+    uint i = gl_LocalInvocationIndex;
+    vec4 a = weighted(first, luma, gain);
+    vec4 b = weighted(second, luma, gain);
+    corner[i] = a;
+    center[i] = b;
+    barrier();
+    if (min(xy.x, xy.y) == 0 || max(xy.x, xy.y) == 15) return;
+    real3 c = downsample(i, a, b, second);
+    c = any(isnan(c)) || any(isinf(c)) ? vec3(0.0) : nclamp(c, vec3(0.0), vec3(bits(0x477fff00u)));
+    c *= colour.rgb;
+    if (OPTICAL) {
+        c *= shadeAt(lens(pass + 32ul, false), uv.y);
+        c *= shadeAt(lens(pass + 32ul, true), uv.x);
+    }
+    storePlane(5u, 0x40u, at, vec4(c, colour.a));
+}

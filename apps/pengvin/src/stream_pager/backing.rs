@@ -23,7 +23,7 @@
 //! the blocks no extent uses, those idle longest first (hidden at both windows, pool freed), and
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
-use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use super::{BTreeMap, Host, PAGE, StreamPagerOwner, pieces};
 use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
@@ -64,7 +64,8 @@ pub(crate) trait Views {
     fn free_ram(&mut self, _at: usize, _len: usize) -> bool {
         false
     }
-    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool) {}
+    /// Marks the card's view `[at, at + len)` of a chunk in RAM at `cpu` as one the card does not read.
+    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool, _cpu: usize) {}
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
@@ -107,6 +108,10 @@ pub(super) fn stray_limit() -> usize {
 
 fn make_card_block() -> Option<u32> {
     um::pool(GRAIN as u64, true, true, um::Origin::TitlePages).map(|(id, _)| id)
+}
+
+fn make_pool(len: usize) -> Option<u32> {
+    pieces::take(len).or_else(|| um::pool(len as u64, false, true, um::Origin::TitlePages).map(|(id, _)| id))
 }
 
 /// Pools taken from the stock, and made on the spot because it was empty.
@@ -180,7 +185,7 @@ impl StockPlan {
                 [trim(0, page_limit), trim(1, block_limit)]
             };
             for id in unused.into_iter().flatten() {
-                um::pool_gone(id);
+                pieces::unused(id);
             }
         }
         let mut made = false;
@@ -194,7 +199,8 @@ impl StockPlan {
         }
         for (slot, len) in [(0, PAGE), (1, GRAIN)] {
             for _ in have[slot]..target[slot] {
-                let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+                pieces::prepare(len);
+                let Some(id) = make_pool(len) else {
                     break;
                 };
                 STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
@@ -287,7 +293,7 @@ impl Views for UnifiedMemory {
             return Some(id);
         }
         STOCK_TAKEN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        um::pool(len as u64, false, true, um::Origin::TitlePages).map(|(id, _)| id)
+        make_pool(len)
     }
 
     fn card_block(&mut self) -> Option<u32> {
@@ -296,13 +302,14 @@ impl Views for UnifiedMemory {
     }
 
     fn lives_on_card(&self, pool: u32) -> bool {
-        um::lives_on_card(pool)
+        um::lives_on_card(pieces::place(pool, 0).0)
     }
 
     /// The CPU's view is mapped at once; the card's is staged for the next queue point (the
     /// title's next submission binds it before its work runs), as the stock pager's page-mapping
     /// copies were applied by our queue and not on the title's thread under its pager lock.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        let (pool, offset) = pieces::place(pool, offset);
         um::defer_in_order(|| um::show_pages(pool, offset as u64, len, at))
     }
 
@@ -310,6 +317,7 @@ impl Views for UnifiedMemory {
         if um::joins_binds() {
             return self.show(pool, offset, at, len);
         }
+        let (pool, offset) = pieces::place(pool, offset);
         um::show_pages_later(pool, offset as u64, len, at)
     }
 
@@ -325,7 +333,7 @@ impl Views for UnifiedMemory {
     }
 
     fn discard(&mut self, pool: u32) {
-        um::pool_gone(pool);
+        pieces::gone(pool);
     }
 
     fn let_go(&mut self, at: usize, len: usize, images: bool) {
@@ -353,8 +361,8 @@ impl Views for UnifiedMemory {
         mem::decommit(at, len).is_ok()
     }
 
-    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool) {
-        um::keep_from_card(at, len, kept);
+    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool, cpu: usize) {
+        um::keep_from_card(at, len, kept, cpu);
     }
 
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind {
@@ -1059,7 +1067,7 @@ impl<V: Views> ProviderBacking<V> {
                     self.counts.calls += 1;
                     let committed = self.views.commit_ram(at, len);
                     if committed {
-                        self.views.keep_from_card(twin, len, true);
+                        self.views.keep_from_card(twin, len, true, at);
                         self.views.handed_again(at, len);
                     }
                     committed
@@ -1659,7 +1667,7 @@ pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), 
     if let Some(pool) = detached.pool {
         views.discard(pool);
     } else {
-        views.keep_from_card(detached.twin, detached.range.len(), false);
+        views.keep_from_card(detached.twin, detached.range.len(), false, detached.range.start);
     }
     detached.retiring.remove(&detached.range);
     Ok(())
@@ -1954,6 +1962,9 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        if cpu != card {
+            gpu_only::set_cpu_view(card, cpu.start);
+        }
         assets::open(cpu);
         Ok(owner)
     }
@@ -2034,6 +2045,8 @@ impl<V: Views> Host for ProviderBacking<V> {
 
     fn released(&mut self, at: usize, len: usize) {
         assets::released(at, len);
+        // Slots of a small page that stays in use are never decommitted: only this ends the structures in them.
+        self.views.let_go(self.twin(at), len, false);
     }
 
     fn unmapped(&mut self, _: usize, _: usize) {}

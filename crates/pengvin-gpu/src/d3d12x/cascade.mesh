@@ -264,9 +264,14 @@ vec4 vertex(uint model, uint header, uint index) {
 void main() {
     uint lane = gl_LocalInvocationIndex;
     uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
+#ifdef PENGVIN_ARC
+    // One draw, with its root words where the title puts them.
+    const uint model = firstModel;
+#else
     uint local;
     uint model = meshRow(group, local);
     group = local;
+#endif
     group &= 0x1ffffffu;
     uvec4 mesh = uvec4(0);
     uvec2 header = uvec2(0), item = uvec2(0);

@@ -11,6 +11,7 @@ use pengvin_shader::native::HwStage;
 use super::{BoundAttachment, CommandList, D3d12BarrierGroup, D3d12ResourceBarrier, This, crumbs, index_bytes, indirect, pipeline, resource, textures};
 use crate::d3d12x::barriers::{BUFFER_BARRIER_BYTES, GLOBAL_BARRIER_BYTES, MOST_READ, TEXTURE_BARRIER_BYTES};
 
+pub(crate) mod buffers;
 mod walk;
 pub(super) use walk::Usage;
 use walk::{Seen, USAGES, Walk};
@@ -55,6 +56,7 @@ enum Event {
 struct Frame {
     number: u64,
     events: Vec<Event>,
+    buffers: Option<buffers::Taken>,
 }
 
 struct Call {
@@ -65,6 +67,7 @@ struct Call {
     details: (u32, u32),
     spans: u32,
     roots: u32,
+    buffers: u64,
 }
 
 struct Span {
@@ -79,6 +82,7 @@ struct Span {
 
 #[derive(Default)]
 pub(super) struct Log {
+    window: u64,
     calls: Vec<Call>,
     details: Vec<u64>,
     spans: Vec<Span>,
@@ -119,7 +123,7 @@ fn peek(at: u64, out: &mut [u32]) -> bool {
 
 impl Log {
     pub(super) fn begin() -> Option<Arc<Self>> {
-        armed().then(Arc::default)
+        armed().then(|| Arc::new(Self { window: buffers::window(), ..Self::default() }))
     }
 
     fn call(&mut self, call: u32, what: &'static str, detail: &[u64], pipeline: usize, programs: [u32; 4]) {
@@ -133,6 +137,7 @@ impl Log {
             details: (first, detail.len() as u32),
             spans: self.spans.len() as u32,
             roots: self.roots.len() as u32,
+            buffers: buffers::count(),
         });
     }
 
@@ -513,6 +518,7 @@ pub fn open(dir: &Path) -> Result<(), String> {
             }
         })
         .map_err(|why| format!("frame witness: {why}"))?;
+    buffers::keep();
     SHELF.lock().unwrap_or_else(|e| e.into_inner()).writer = Some(send);
     Ok(())
 }
@@ -543,9 +549,11 @@ pub(in crate::d3d12x) fn executed(queue: This, lane: usize, lists: &[This]) {
         return;
     }
     let mut shelf = SHELF.lock().unwrap_or_else(|e| e.into_inner());
+    let window = buffers::window();
     for &list in lists {
         let Some(list) = (unsafe { list.cast::<CommandList>().as_ref() }) else { continue };
-        shelf.events.push(Event::Execute { lane, queue: queue as usize, owner: list.recording, log: list.witness.clone() });
+        let log = list.witness.clone().filter(|log| log.window == window);
+        shelf.events.push(Event::Execute { lane, queue: queue as usize, owner: list.recording, log });
     }
 }
 
@@ -569,6 +577,7 @@ pub(in crate::d3d12x) fn present() {
         let turned = std::mem::replace(&mut shelf.bare, bare) && !bare;
         shelf.waited += 1;
         if turned || shelf.waited >= PATIENCE {
+            buffers::begins();
             STATE.store(ARMED, Relaxed);
         }
         return;
@@ -585,7 +594,10 @@ pub(in crate::d3d12x) fn present() {
     if shelf.left == 0 {
         STATE.store(IDLE, Relaxed);
     }
-    let frame = Frame { number: crate::frame::current(), events };
+    let frame = Frame { number: crate::frame::current(), events, buffers: buffers::taken() };
+    if shelf.left == 0 {
+        buffers::ends();
+    }
     if shelf.writer.as_ref().is_none_or(|writer| writer.send(frame).is_err()) {
         UNWRITTEN.fetch_sub(1, Relaxed);
     }
@@ -625,6 +637,7 @@ fn write(dir: &Path, frame: &Frame) -> std::io::Result<usize> {
     accesses.row(format_args!("seq\tstage\tusage\tknown\tat\tbytes\tfrom\theld"))?;
     let mut based: HashMap<*const Log, u32> = HashMap::new();
     let (mut seq, mut base) = (0usize, 0u32);
+    let mut changes = Vec::new();
     let mut ranges = Vec::new();
     for (execute, event) in frame.events.iter().enumerate() {
         let (lane, owner, log) = match event {
@@ -658,6 +671,9 @@ fn write(dir: &Path, frame: &Frame) -> std::io::Result<usize> {
             }
         };
         for (k, call) in log.calls.iter().enumerate() {
+            if changes.last().is_none_or(|&(_, last)| last != call.buffers) {
+                changes.push((seq, call.buffers));
+            }
             let next = log.calls.get(k + 1);
             let details = &log.details[call.details.0 as usize..][..call.details.1 as usize];
             let roots = &log.roots[call.roots as usize..next.map_or(log.roots.len(), |next| next.roots as usize)];
@@ -693,6 +709,17 @@ fn write(dir: &Path, frame: &Frame) -> std::io::Result<usize> {
     }
     images.end()?;
     places(Sheet::new(name("places.tsv"))?, ranges)?;
+    if let Some(taken) = &frame.buffers {
+        let mut buffers = Sheet::new(name("buffers.tsv"))?;
+        buffers.row(format_args!("{}", buffers::ROWS))?;
+        for row in taken.rows() {
+            buffers.row(format_args!("{row}"))?;
+        }
+        for (seq, change) in changes {
+            buffers.row(format_args!("{change}\tcalls\t0\t{seq}\t0\t0\t0\t\t0\t0"))?;
+        }
+        buffers.end()?;
+    }
     let found = std::mem::replace(&mut *FOUND.lock().unwrap_or_else(|e| e.into_inner()), Found { rows: String::new(), codes: Vec::new() });
     let mut pipelines = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("pipelines.tsv"))?;
     pipelines.write_all(found.rows.as_bytes())?;

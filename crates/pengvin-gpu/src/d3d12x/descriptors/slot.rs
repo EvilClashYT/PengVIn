@@ -19,6 +19,9 @@ pub(crate) fn increment(kind: u32) -> Option<u32> {
 
 pub(crate) fn heap_created(desc: [u32; 4], start: u64, size: u64, placed: bool) {
     crate::d3d12x::slot_map::heap_made(desc, start, size, placed);
+    if desc[0] == 1 {
+        super::world_samplers::forget(start, size);
+    }
     if desc[2] & 1 != 0 {
         mirror::heap_made(desc[0], start, size);
     }
@@ -28,10 +31,20 @@ pub(crate) fn heap_created(desc: [u32; 4], start: u64, size: u64, placed: bool) 
 }
 
 pub(crate) fn heap_destroyed(desc: [u32; 4], start: u64) {
+    #[cfg(feature = "frame-work")]
+    if desc[0] == 0 {
+        crate::d3d12x::list::witness::buffers::dropped(start, u64::from(CBV_SRV_UAV_INCREMENT) * u64::from(desc[1].max(1)));
+    }
     if desc[0] == 0 && desc[2] & 1 != 0 {
         crate::d3d12x::bindless_split::heap_gone(start);
     }
+    if desc[2] & 1 != 0 {
+        mirror::heap_gone(desc[0], start);
+    }
     crate::d3d12x::slot_map::heap_gone(desc[0], start);
+    if desc[0] == 1 {
+        super::world_samplers::forget(start, u64::from(desc[1].max(1)) * u64::from(SAMPLER_INCREMENT));
+    }
 }
 
 pub(crate) fn write_slot32(handle: u64, slot: &[u32; 8]) -> bool {
@@ -142,14 +155,17 @@ pub(crate) fn copy_slots_simple(count: u32, dst: u64, src: u64, kind: u32) {
         return;
     }
     let bytes = count as usize * step as usize;
+    if kind == 1 {
+        super::world_samplers::copy(dst, src, bytes as u64);
+        return;
+    }
     if kind != 0 {
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes) };
-        if kind == 1 {
-            mirror::samplers_written(dst, bytes as u64);
-        }
         return;
     }
     crate::d3d12x::slot_map::copy(dst, src, bytes);
+    #[cfg(feature = "frame-work")]
+    crate::d3d12x::list::witness::buffers::copied(dst, src, bytes as u64);
     if count == 1 {
         crate::d3d12x::bindless_split::mark_dirty_slot(dst);
     } else {

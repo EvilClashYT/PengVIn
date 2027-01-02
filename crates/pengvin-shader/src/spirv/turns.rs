@@ -210,6 +210,156 @@ impl Emit<'_> {
         let nan = self.b.const_f32(f32::NAN);
         self.b.select(f32_ty, inf, nan, v)
     }
+
+    /// `(sine, cosine)` of one 32-bit angle, each with the value `body` gives it. Both series are needed anyway: one is the
+    /// sine and the other the cosine, by the octant. So each has its own constants and the steps before it are shared.
+    fn pair(&mut self, angle: u32) -> [u32; 2] {
+        let (u32_ty, bool_ty, f32_ty) = (self.u32_ty, self.bool_ty, self.f32_ty);
+        let whole = self.b.glsl(f32_ty, GLSL_ROUND_EVEN, &[angle]);
+        let turn = self.fop(OP_F_SUB, angle, whole);
+        let size = self.b.glsl(f32_ty, GLSL_F_ABS, &[turn]);
+        let [eighth, quarter, three_eighths, half_turn, fzero] =
+            [0.125, 0.25, 0.375, 0.5, 0.0].map(|v| self.b.const_f32(v));
+        let near = self.b.emit_res(OP_F_ORD_LESS_THAN_EQUAL, bool_ty, &[size, eighth]);
+        let below = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[size, three_eighths]);
+        let not_near = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[near]);
+        let middle = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[not_near, below]);
+        let left = self.fop(OP_F_SUB, quarter, size);
+        let left_size = self.b.glsl(f32_ty, GLSL_F_ABS, &[left]);
+        let rest = self.fop(OP_F_SUB, half_turn, size);
+        let n = self.b.select(f32_ty, middle, left_size, rest);
+        let n = self.b.select(f32_ty, near, size, n);
+
+        let tiny_cut = self.b.const_f32_bits(0x3200_0000); // 2^-27
+        let scale_up = self.b.const_f32_bits(0x5b80_0000); // 2^56
+        let scale_dn = self.b.const_f32_bits(0x2380_0000); // 2^-56
+        let small = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[n, tiny_cut]);
+        let n_up = self.fop(OP_F_MUL, n, scale_up);
+        let s_scaled = self.b.select(f32_ty, small, n_up, n);
+        let u_arg = self.b.select(f32_ty, small, fzero, n);
+        let u = self.two_prod(u_arg, u_arg);
+
+        let (cos_c, sin_c) = turns_ds_coeffs();
+        let (cos_val, _) = self.series(&cos_c, u, None);
+        let (_, sin_raw) = self.series(&sin_c, u, Some(s_scaled));
+        let sin_dn = self.fop(OP_F_MUL, sin_raw, scale_dn);
+        let sin_val = self.b.select(f32_ty, small, sin_dn, sin_raw);
+
+        // Both are positive or zero. Only the one made from the sine's series can be a subnormal number.
+        let bits = self.b.bitcast(u32_ty, sin_val);
+        let mag_mask = self.c(0x7fff_ffff);
+        let flt_min = self.c(0x0080_0000);
+        let mag = self.op(OP_BITWISE_AND, bits, mag_mask);
+        let subnormal = self.test(OP_U_LESS_THAN, mag, flt_min);
+        let sin_val = self.b.select(f32_ty, subnormal, fzero, sin_val);
+
+        let turn_neg = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[turn, fzero]);
+        let left_neg = self.b.emit_res(OP_F_ORD_LESS_THAN, bool_ty, &[left, fzero]);
+        let not_below = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[below]);
+        let far = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[not_near, not_below]);
+        let cos_neg = self.b.select(bool_ty, middle, left_neg, far);
+        let inf = self.b.emit_res(OP_IS_INF, bool_ty, &[angle]);
+        let nan = self.b.const_f32(f32::NAN);
+        [(cos_val, sin_val, turn_neg), (sin_val, cos_val, cos_neg)].map(|(in_middle, outside, neg)| {
+            let v = self.b.select(f32_ty, middle, in_middle, outside);
+            let v_set = self.b.emit_res(OP_F_ORD_NOT_EQUAL, bool_ty, &[v, fzero]);
+            let neg = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[neg, v_set]);
+            let negated = self.b.emit_res(OP_F_NEGATE, f32_ty, &[v]);
+            (self.b.select(f32_ty, neg, negated, v), in_middle == cos_val)
+        }).map(|(v, sine)| {
+            // The sine of a zero keeps the sign of the zero.
+            let v = if sine {
+                let angle_zero = self.b.emit_res(OP_F_ORD_EQUAL, bool_ty, &[angle, fzero]);
+                self.b.select(f32_ty, angle_zero, angle, v)
+            } else {
+                v
+            };
+            self.b.select(f32_ty, inf, nan, v)
+        })
+    }
+
+    /// The steps of `body` for one series: the sum, and with `scaled` the product of it and the argument.
+    fn series(&mut self, c: &[(f32, f32); 7], u: (u32, u32), scaled: Option<u32>) -> (u32, u32) {
+        let mut q = self.b.const_f32(c[6].0);
+        for k in (3..=5).rev() {
+            let ck = self.b.const_f32(c[k].0);
+            q = self.fma(q, u.0, ck);
+        }
+        let mut error: Option<u32> = None;
+        for k in (0..=2).rev() {
+            let hi = self.b.const_f32(c[k].0);
+            let lo = self.b.const_f32(c[k].1);
+            let sum = self.fma(q, u.0, hi);
+            let diff = self.fop(OP_F_SUB, hi, sum);
+            let residual = self.fma(q, u.0, diff);
+            let residual = self.fma(q, u.1, residual);
+            let local = self.fop(OP_F_ADD, residual, lo);
+            error = Some(error.map_or(local, |prev| self.fma(prev, u.0, local)));
+            q = sum;
+        }
+        let error = error.expect("three compensated Horner steps");
+        match scaled {
+            None => (self.fop(OP_F_ADD, q, error), 0),
+            Some(s) => {
+                let (sp, sep) = self.two_prod(s, q);
+                let slo = self.fma(s, error, sep);
+                (0, self.fop(OP_F_ADD, sp, slo))
+            }
+        }
+    }
+}
+
+/// `sin(2*pi*t) / t` and `cos(2*pi*t)` in powers of `t * t` for `|t| <= 1/8`, least squares, the highest power first.
+const SINE: [f32; 4] = [-75.393_33, 81.592_35, -41.341_66, std::f32::consts::TAU];
+const COSINE: [f32; 5] = [59.242_91, -85.443_64, 64.939_32, -19.739_208, 1.0];
+
+impl Emit<'_> {
+    fn powers(&mut self, coefficients: &[f32], u: u32) -> u32 {
+        let mut p = self.b.const_f32(coefficients[0]);
+        for &c in &coefficients[1..] {
+            let c = self.b.const_f32(c);
+            p = self.fma(p, u, c);
+        }
+        p
+    }
+
+    /// `Target::short_turns`: `angle` is no denormal and `flags` has no `TURNS_HALF`.
+    fn short(&mut self, angle: u32, flags: u32) -> u32 {
+        let (u32_ty, bool_ty, f32_ty) = (self.u32_ty, self.bool_ty, self.f32_ty);
+        let (zero, one, two) = (self.c(0), self.c(1), self.c(2));
+        let (fzero, four, quarter, plus, minus) =
+            (self.b.const_f32(0.0), self.b.const_f32(4.0), self.b.const_f32(-0.25), self.b.const_f32(1.0), self.b.const_f32(-1.0));
+        // Whole turns first: four times a large angle could overflow. Every step up to `t` is exact.
+        let whole = self.b.glsl(f32_ty, GLSL_ROUND_EVEN, &[angle]);
+        let turn = self.fop(OP_F_SUB, angle, whole);
+        let quarters = self.fop(OP_F_MUL, turn, four);
+        let quarters = self.b.glsl(f32_ty, GLSL_ROUND_EVEN, &[quarters]);
+        let t = self.fma(quarters, quarter, turn);
+        let u = self.fop(OP_F_MUL, t, t);
+        let sine = self.powers(&SINE, u);
+        let sine = self.fop(OP_F_MUL, sine, t);
+        let cosine = self.powers(&COSINE, u);
+
+        // The sum holds the quarters in its lowest bits, for an endless angle too. A cosine is the sine a quarter turn on.
+        let units = self.b.const_f32(12_582_912.0);
+        let n = self.fop(OP_F_ADD, quarters, units);
+        let n = self.b.bitcast(u32_ty, n);
+        let asked = self.c(TURNS_COSINE);
+        let asked = self.op(OP_BITWISE_AND, flags, asked);
+        let n = self.op(OP_I_ADD, n, asked);
+        let odd = self.op(OP_BITWISE_AND, n, one);
+        let odd = self.test(OP_I_NOT_EQUAL, odd, zero);
+        let v = self.b.select(f32_ty, odd, cosine, sine);
+        let back = self.op(OP_BITWISE_AND, n, two);
+        let back = self.test(OP_I_NOT_EQUAL, back, zero);
+        let sign = self.b.select(f32_ty, back, minus, plus);
+        // The zeros at quarter turns are positive, but the sine of a zero is that zero.
+        let v = self.fma(v, sign, fzero);
+        let at_zero = self.b.emit_res(OP_F_ORD_EQUAL, bool_ty, &[angle, fzero]);
+        let sine_asked = self.test(OP_I_EQUAL, asked, zero);
+        let keeps = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[sine_asked, at_zero]);
+        self.b.select(f32_ty, keeps, angle, v)
+    }
 }
 
 fn emit(b: &mut Builder) -> Emit<'_> {
@@ -231,7 +381,84 @@ pub(crate) fn write_turns_function(b: &mut Builder) -> u32 {
     function
 }
 
+/// `turns_pair(angle)` gives the vector (sine, cosine).
+pub(crate) fn write_turns_pair_function(b: &mut Builder) -> u32 {
+    let (vec2_ty, f32_ty) = (b.ty_vec2_f32(), b.ty_f32());
+    let (interrupted, params) = b.begin_helper_function("turns_pair", vec2_ty, &[f32_ty], FUNC_CONTROL_NONE);
+    let both = emit(b).pair(params[0]);
+    let r = b.composite_construct(vec2_ty, &both);
+    b.ret_val(r);
+    let function = b.end_helper_function(interrupted);
+    b.name(function, "turns_pair");
+    function
+}
+
 impl LoweringCtx<'_> {
+    pub(crate) fn short_turns_function(&mut self) -> u32 {
+        if let Some(function) = self.short_turns_fn {
+            return function;
+        }
+        let b = &mut self.b;
+        let (u32_ty, f32_ty) = (b.ty_u32(), b.ty_f32());
+        let (interrupted, params) = b.begin_helper_function("turns", f32_ty, &[f32_ty, u32_ty], FUNC_CONTROL_NONE);
+        let r = emit(b).short(params[0], params[1]);
+        b.ret_val(r);
+        let function = b.end_helper_function(interrupted);
+        b.name(function, "short_turns");
+        self.short_turns_fn = Some(function);
+        function
+    }
+
+    /// Another sine or cosine of the register this instruction reads follows in its block before the register changes, or
+    /// one was just worked out.
+    fn angle_is_shared(&self) -> bool {
+        let (Some(block), Some(at)) = (self.last_block, self.cursor) else { return false };
+        let insts = &self.cfg.blocks[block].insts;
+        let Some(here) = insts.iter().position(|i| i.offset == at) else { return false };
+        let angle = |inst: &crate::gfx10::Instruction| match (inst.name(), inst.fields(self.wave64)) {
+            (Some(name @ ("v_sin_f32" | "v_cos_f32")), crate::gfx10::Fields::Valu(v)) => Some((name, v)),
+            _ => None,
+        };
+        let Some((name, first)) = angle(&insts[here]) else { return false };
+        let Some(&crate::gfx10::Operand::Vector { reg, .. }) = first.src.first() else { return false };
+        for inst in &insts[here..] {
+            if let Some((other, v)) = angle(inst)
+                && other != name
+                && v.src == first.src && v.neg == first.neg && v.abs == first.abs
+            {
+                return true;
+            }
+            if crate::gfx10::effects::vgprs(&inst.fields(self.wave64), inst.name().unwrap_or("")).write.contains(reg) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Sine or cosine as one half of both, when the program asks for both.
+    pub(crate) fn turns_of_pair(&mut self, angle: u32, cosine: bool) -> Option<u32> {
+        let key = (self.b.current_label(), angle);
+        let pair = match self.turns_pairs.get(&key) {
+            Some(&pair) => pair,
+            None if self.angle_is_shared() => {
+                let function = match self.turns_pair_fn {
+                    Some(function) => function,
+                    None => {
+                        let function = write_turns_pair_function(&mut self.b);
+                        *self.turns_pair_fn.insert(function)
+                    }
+                };
+                let vec2_ty = self.b.ty_vec2_f32();
+                let pair = self.b.func_call(vec2_ty, function, &[angle]);
+                self.turns_pairs.insert(key, pair);
+                pair
+            }
+            None => return None,
+        };
+        let f32_ty = self.b.ty_f32();
+        Some(self.b.composite_extract(f32_ty, pair, u32::from(cosine)))
+    }
+
     pub(crate) fn turns_function(&mut self) -> u32 {
         if let Some(function) = self.turns_fn {
             return function;

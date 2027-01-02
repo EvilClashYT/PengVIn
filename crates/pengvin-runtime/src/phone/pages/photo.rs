@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use super::super::lock;
 use super::title::{self, Fault, Title};
 use crate::mods::natives;
+use crate::mods::start::Start;
 
 /// An image: the picture it shows, which is in a dictionary under a name.
 pub(super) const IMAGE: usize = 0x619_DBA0;
@@ -22,10 +23,7 @@ const COUNT: usize = 0x78C_DB80;
 const LIST: usize = 0x78C_CE70;
 /// Finds one in it.
 pub(super) const FIND: usize = 0x28B_E600;
-pub(super) const FIND_BYTES: [u8; 23] = [
-    0x8B, 0x05, 0x7A, 0xF5, 0x00, 0x05, 0x48, 0x85, 0xC0, 0x74, 0x3F, 0x45, 0x84, 0xC0, 0x74, 0x1E,
-    0x4C, 0x8D, 0x05, 0x59, 0xE8, 0x00, 0x05,
-];
+pub(super) const FIND_START: Start = Start::new(23, 0x725F_8F4D_B3BC_C9FA);
 const ROOM: u32 = 128;
 const IS_SQUARE: u32 = 0x800;
 

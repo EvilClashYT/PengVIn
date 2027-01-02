@@ -283,6 +283,29 @@ Gust blow(Group g, uint key, bool was) {
     mat3 basis = mat3(rows.x.xyz, rows.y.xyz, rows.z.xyz);
     vec3 long_ = vec3(size2(basis[0]), size2(basis[1]), size2(basis[2]));
     vec3 over = mix(vec3(0.0), inversesqrt(long_), greaterThan(long_, vec3(0.0)));
+    // Evaluate both fields before carrying the parent chain and branch axes.
+    vec3 wind = vec3(0.0);
+    vec2 lean = vec2(0.0);
+    if (near != 0.0) {
+        wind = fixedF1(windy, was ? 0x2a8u : 0u, 0x118u) * windAt(fma(vec3(0.8 * tall), up, origin) - view, share, was);
+    }
+    if (near < 1.0) {
+        vec3 wide = fixedF1(windy, 0u, 0x118u) * windAt(fma(vec3(tall), up, origin) - view, share, false);
+        vec3 bent = over * vec3(bend3(basis[0], wide), bend3(basis[1], wide), bend3(basis[2], wide));
+        float pace2 = size2(bent);
+        float pace = sqrt(pace2);
+        vec3 to = pace > FAINT ? bent * inversesqrt(pace2) : vec3(0.0);
+        uvec4 t0 = fixed4(trunk, last, 12u);
+        vec4 t1 = fixedF4(trunk, last, 28u);
+        vec3 t2 = fixedF3(trunk, last, 44u);
+        uint spare;
+        vec4 sway = branchNoise(floatBitsToUint(dice.z) + count - 1u, dice.xy, turnsAt(false), t0.z, spare);
+        vec2 s = unpackHalf2x16(t0.y);
+        float power = unpackHalf2x16(t0.x).y * sat((pace - s.x) * (1.0 / (s.y - s.x)));
+        mat3 stem = mat3(t1.yzw, t2, vec3(0.0));
+        lean = pushOn(stem, to, sway, power, t0.w, t1.x);
+    }
+
     uvec4 head = bytes4(list, branch * 0x50u, 0u, 16u);
     uint depth = head.x & 0xffu;
     uint next = floatBitsToUint(dice.z);
@@ -292,8 +315,6 @@ Gust blow(Group g, uint key, bool was) {
     vec2 force = vec2(0.0);
     float stir = 0.0;
     if (near != 0.0) {
-        vec3 wind = fixedF1(windy, was ? 0x2a8u : 0u, 0x118u) * windAt(fma(vec3(0.8 * tall), up, origin) - view, share, was);
-
         vec3 local = over * vec3(bend3(basis[0], wind), bend3(basis[1], wind), bend3(basis[2], wind));
         float speed2 = size2(local);
         float speed = sqrt(speed2);
@@ -348,24 +369,6 @@ Gust blow(Group g, uint key, bool was) {
         Block stuff = constantsAt(uniformTable, 0u);
         vec2 range = fixedF2(stuff, 0u, 0x50u);
         stir = sat(near * sampleBase1(imageAt(modelTable, M_CURVE), samplerAt(samplerHeap, 0x0410u), sat((sqrt(size2(wind)) - range.x) * (1.0 / (range.y - range.x)))).y);
-    }
-
-    vec2 lean = vec2(0.0);
-    if (near < 1.0) {
-        vec3 wide = fixedF1(windy, 0u, 0x118u) * windAt(fma(vec3(tall), up, origin) - view, share, false);
-        vec3 bent = over * vec3(bend3(basis[0], wide), bend3(basis[1], wide), bend3(basis[2], wide));
-        float pace2 = size2(bent);
-        float pace = sqrt(pace2);
-        vec3 to = pace > FAINT ? bent * inversesqrt(pace2) : vec3(0.0);
-        uvec4 t0 = fixed4(trunk, last, 12u);
-        vec4 t1 = fixedF4(trunk, last, 28u);
-        vec3 t2 = fixedF3(trunk, last, 44u);
-        uint spare;
-        vec4 sway = branchNoise(floatBitsToUint(dice.z) + count - 1u, dice.xy, turnsAt(false), t0.z, spare);
-        vec2 s = unpackHalf2x16(t0.y);
-        float power = unpackHalf2x16(t0.x).y * sat((pace - s.x) * (1.0 / (s.y - s.x)));
-        mat3 stem = mat3(t1.yzw, t2, vec3(0.0));
-        lean = pushOn(stem, to, sway, power, t0.w, t1.x);
     }
 
     return Gust(moved, near, own[0], force.x, own[1], force.y, stir, lean, depth == 0u ? still : 1.0);
@@ -564,7 +567,7 @@ Gust gustAt(Stream from, uint rank, bool tight, bool was) {
     return Gust(a.xyz, a.w, b.xyz, b.w, c.xyz, c.w, d.x, d.yz, d.w);
 }
 
-vec3 sway(Gust gust, Branch branch, vec3 at, Leaf leaf, Flutter flutter, bool was) {
+vec3 sway(Gust gust, Branch branch, vec3 at) {
     vec2 r;
     float s = sat(bend3(at - branch.from, branch.along));
     vec3 by = beam(branch.shape, branch.over, s, gust.pushA, gust.pushB, mat3(gust.a, gust.b, crossed(gust.a, gust.b)), r);
@@ -584,6 +587,10 @@ vec3 sway(Gust gust, Branch branch, vec3 at, Leaf leaf, Flutter flutter, bool wa
         moved = blend3(far, moved, near);
     }
 
+    return moved;
+}
+
+vec3 flutterDisplacement(vec3 moved, float stir, Leaf leaf, Flutter flutter, bool was) {
     Block stuff = constantsAt(uniformTable, 0u);
     vec2 paces = fixedF2(stuff, 0u, 0x58u);
     vec4 x = fixedF4(stuff, 0u, 0x60u);
@@ -594,10 +601,10 @@ vec3 sway(Gust gust, Branch branch, vec3 at, Leaf leaf, Flutter flutter, bool wa
     Sampler wrap = samplerAt(samplerHeap, 0x0430u);
     vec3 n0 = sampleBase2(noise, wrap, fma(flutter.way, vec2(pace.x), flutter.from)).xyz;
     vec3 n1 = sampleBase2(noise, wrap, fma(flutter.way, vec2(pace.y), flutter.from)).xyz;
-    vec3 n = fma(2.0 * (n1 - n0), vec3(gust.stir), fma(vec3(2.0), n0, vec3(-1.0)));
+    vec3 n = fma(2.0 * (n1 - n0), vec3(stir), fma(vec3(2.0), n0, vec3(-1.0)));
     vec3 low = vec3(x.x, x.z, z.x);
     vec3 high = vec3(x.y, x.w, z.y);
-    n *= HUNDREDTH * leaf.weight * fma(vec3(gust.stir), high - low, low);
+    n *= HUNDREDTH * leaf.weight * fma(vec3(stir), high - low, low);
     return fma(n.zzz, leaf.normal, fma(n.xxx, leaf.tangent, fma(n.yyy, leaf.side, moved)));
 }
 
@@ -639,6 +646,10 @@ void main() {
     Block streams = constantsAround(streamLow, streamHigh);
     Bytes data = bytesAround(streamLow, streamHigh);
     Bytes mesh = bytesAt(modelTable, M_MESH, 4u);
+    uint chief = chiefOf(lane, f.key);
+    uvec4 chiefs = fourMarks(0u);
+    Stream stream = streamOf(gl_WorkGroupID.x);
+    uint slot = (stream.firstVertex + lane) * VERTEX;
     vec3 at = vec3(0.0);
     uint frame = 0u;
     if (f.isVertex) {
@@ -649,13 +660,6 @@ void main() {
         frame = bytes1(data, streamAt(streams, 0x08u, f.vertex), 0u);
     }
     Leaf leaf = Leaf(f.leaf, f.weight, vec3(0.0), vec3(0.0), vec3(0.0));
-    uint chief = chiefOf(lane, f.key);
-    uvec4 chiefs = fourMarks(0u);
-    Stream stream = streamOf(gl_WorkGroupID.x);
-    uint slot = (stream.firstVertex + lane) * VERTEX;
-    Block view = constantsAt(modelTable, M_VIEW);
-    Bytes plants = bytesAt(modelTable, M_NOW, 16u);
-
     vec3 at_[2] = vec3[2](at, at);
 #ifdef SKINNED
     if (f.isVertex) {
@@ -685,19 +689,25 @@ void main() {
     float hand = (frame & 0x40000000u) != 0u ? -1.0 : 1.0;
     leaf.side = crossed(leaf.tangent, leaf.normal) * hand;
 
+    Bytes plants = bytesAt(modelTable, M_NOW, 16u);
     if (f.key != LONE) {
         uint rank = rank(chiefs, chief);
         bool tight = total(chiefs) > LANES / 2u;
         vec3 dice = seedOf(seedFor(recordsAt(modelTable, M_DRAW, 4u), plants, f.offset));
         Flutter flutter = flutterOf(dice.xy, leaf.seed);
         Branch branch = branchOf(f.key);
-        vec3 now = sway(gustAt(stream, rank, tight, false), branch, at_[0], leaf, flutter, false);
+        // Finish the branch bends before sampling the leaf noise.
+        Gust current = gustAt(stream, rank, tight, false);
+        vec3 now = sway(current, branch, at_[0]);
 #ifndef SHADOW
-        at_[1] += sway(gustAt(stream, rank, tight, true), branch, at_[1], leaf, flutter, true);
+        Gust previous = gustAt(stream, rank, tight, true);
+        vec3 old = sway(previous, branch, at_[1]);
+        at_[1] += flutterDisplacement(old, previous.stir, leaf, flutter, true);
 #endif
-        at_[0] += now;
+        at_[0] += flutterDisplacement(now, current.stir, leaf, flutter, false);
     }
 
+    Block view = constantsAt(modelTable, M_VIEW);
     vec3 world = vec3(0.0);
     vec4 clip = vec4(0.0, 0.0, 0.0, 1.0);
 #ifndef SHADOW

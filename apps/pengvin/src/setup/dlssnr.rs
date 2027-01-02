@@ -18,6 +18,15 @@ const COMMIT: &str = "94190508acf079c8aa330c7bd2d778fdc0ca24b9";
 const SOURCE_SHA: &str = "14af6ba92cb4ff3e87918278bbb9d72dfc14c7d286d1bc3fa20a36879781dec3";
 const RELEASE_SHA: &str = "d68af89d679b77299e7554256717c7a66b256a7e439983c9b2631f5022764b13";
 const BRIDGE: &str = include_str!("../../../../crates/pengvin-vk/src/vk/dlssnr/bridge.cpp");
+/// Upstream runs RDNA 3 on Windows only. This gives its Linux runtime the same support.
+const RDNA3_PATCH: &str = include_str!("dlssnr/rdna3.patch");
+/// glslang 14 refuses the cooperative matrices in the RDNA 3 shaders.
+const GLSLANG_OLDEST: u32 = 15;
+const RDNA3_LEVELS: [&str; 3] = [
+    "CC_SMALL_FP8_OPTIMIZED",
+    "CC_SMALL_FP8_OPTIMIZED-performance",
+    "CC_SILVER_AARDWOLD_OPTIMIZED",
+];
 const PROJECT: &str = "https://gitlab.com/api/v4/projects/88319462";
 const MODEL: &str = "https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16-nvidia/nvngx_dlssnr_310.9.16-nvidia.zip";
 const MODEL_SHA: &str = "5277355f0578d36f2a25413d8c7ff4c6f9966cea5bad714305f23b20173e09f6";
@@ -70,6 +79,11 @@ const NEEDS: &[tool::Need] = &[
     ),
 ];
 
+const RDNA3_NEEDS: &[tool::Need] = &[
+    tool::tool("patch", "patch", "patch", "patch"),
+    tool::tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
+];
+
 /// Weights that upstream's generator makes for the int4 layers of an optimized model.
 struct Int4 {
     model: &'static str,
@@ -92,7 +106,7 @@ fn matches(file: &Path, sums: &Path) -> Result<bool, Failure> {
 }
 
 /// Make the optimized models from the ones extracted from the DLL. 310.8.0 has only Silver Aardwold.
-fn optimize(work: &Path, package: &Path, data: &Path, reporter: &Reporter) -> Result<(), Failure> {
+fn optimize(work: &Path, package: &Path, data: &Path, rdna3: bool, reporter: &Reporter) -> Result<(), Failure> {
     let mut made = Vec::new();
     for (original, optimized) in [
         (dlssnr::MODEL_SMALL, dlssnr::MODEL_SMALL_OPTIMIZED),
@@ -122,6 +136,9 @@ fn optimize(work: &Path, package: &Path, data: &Path, reporter: &Reporter) -> Re
         made.push(name);
     }
 
+    if rdna3 {
+        return Ok(());
+    }
     let levels = package.join("int4/dlssnr-amd");
     for level in fs::read_dir(&levels).at(levels.display())? {
         let level = level.at(levels.display())?;
@@ -133,6 +150,7 @@ fn optimize(work: &Path, package: &Path, data: &Path, reporter: &Reporter) -> Re
     let generator = work.join("int4-weights");
     compile(
         work,
+        false,
         &["-DNR_INT4=1", "-Ilinux/src/core", "linux/src/tools/nr_int4_weights.cpp", "linux/src/core/nr_native_plan.cpp"],
         &generator,
         reporter,
@@ -157,6 +175,34 @@ fn optimize(work: &Path, package: &Path, data: &Path, reporter: &Reporter) -> Re
     prune(data)
 }
 
+/// Replace the release's RDNA 4 network with the one upstream runs on RDNA 3. The passes in
+/// `shaders/runtime` have nothing of either generation in them.
+fn rdna3_shaders(work: &Path, data: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    let release = work.join("rdna4-shaders");
+    fs::rename(data.join("shaders"), &release).at(release.display())?;
+    for entry in fs::read_dir(data).at(data.display())? {
+        let entry = entry.at(data.display())?;
+        if entry.file_type().at(data.display())?.is_dir() {
+            fs::remove_dir_all(entry.path()).at(data.display())?;
+        }
+    }
+    let build = |network: Option<&str>| {
+        let root = network.map_or_else(|| data.to_owned(), |name| data.join(name));
+        let mut make = Command::new("python3");
+        make.current_dir(work).args(["-I", "windows/build/build_aco_network.py", "rdna3"]);
+        if let Some(network) = network {
+            make.args(["--network", network]);
+        }
+        make.arg("--out").arg(root.join("shaders"));
+        tool::shows(&mut make, reporter).map_err(Failure::Build)
+    };
+    build(None)?;
+    for level in RDNA3_LEVELS {
+        build(Some(level))?;
+    }
+    fs::rename(release.join("runtime"), data.join("shaders/runtime")).at(data.display())
+}
+
 /// The runtime never reads the tables that only the generator needs.
 fn prune(dir: &Path) -> Result<(), Failure> {
     for entry in fs::read_dir(dir).at(dir.display())? {
@@ -171,7 +217,7 @@ fn prune(dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn compile(work: &Path, args: &[&str], output: &Path, reporter: &Reporter) -> Result<(), Failure> {
+fn compile(work: &Path, rdna3: bool, args: &[&str], output: &Path, reporter: &Reporter) -> Result<(), Failure> {
     tool::shows(
         Command::new("bash")
             .current_dir(work)
@@ -183,6 +229,7 @@ fn compile(work: &Path, args: &[&str], output: &Path, reporter: &Reporter) -> Re
                 "-O2",
                 "-DNDEBUG",
             ])
+            .args(rdna3.then_some("-DNR_ARCH_RDNA3=1"))
             .args(args)
             .arg("-o")
             .arg(output)
@@ -192,17 +239,35 @@ fn compile(work: &Path, args: &[&str], output: &Path, reporter: &Reporter) -> Re
     .map_err(Failure::Build)
 }
 
-fn build_stamp(model_hash: &str, bridge: &str) -> String {
-    tool::sha256(format!("{model_hash}\n{SOURCE_SHA}\n{RELEASE_SHA}\n{bridge}").as_bytes())
+fn glslang() -> Result<(), Failure> {
+    let mut command = Command::new("glslangValidator");
+    command.arg("--version");
+    let text = tool::output(command).map_err(Failure::Tool)?;
+    // `Glslang Version: 11:16.7.0`
+    let version = text.lines().next().and_then(|line| line.rsplit([':', ' ']).next()).unwrap_or_default();
+    match version.split('.').next().and_then(|major| major.parse::<u32>().ok()) {
+        Some(major) if major < GLSLANG_OLDEST => Err(Failure::Requirement(format!(
+            "DLSSNR-AMD on RDNA 3 needs glslang {GLSLANG_OLDEST} or newer, and this is {version}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
-fn current(dir: &Path, model_hash: Option<&str>) -> bool {
+fn build_stamp(model_hash: &str, bridge: &str, rdna3: bool) -> String {
+    let mut inputs = format!("{model_hash}\n{SOURCE_SHA}\n{RELEASE_SHA}\n{bridge}");
+    if rdna3 {
+        inputs += &format!("\n{RDNA3_PATCH}");
+    }
+    tool::sha256(inputs.as_bytes())
+}
+
+fn current(dir: &Path, rdna3: bool, model_hash: Option<&str>) -> bool {
     let Ok(stamp) = fs::read_to_string(dir.join(dlssnr::BUILD_STAMP)) else {
         return false;
     };
-    let built_from = |hash: &str| stamp == build_stamp(hash, BRIDGE);
+    let built_from = |hash: &str| stamp == build_stamp(hash, BRIDGE, rdna3);
     // An incomplete installation is made again by the next setup.
-    dlssnr::inspect(dir).is_some_and(|install| install.complete)
+    dlssnr::inspect(dir).is_some_and(|install| install.complete && install.rdna3 == rdna3)
         && match model_hash {
             Some(hash) => built_from(hash),
             None => ORIGINALS.iter().any(|(_, original)| built_from(original)),
@@ -311,19 +376,20 @@ fn check(model: &Path) -> Result<String, Failure> {
     Err(Failure::Refused(Box::new(refusal(&dll))))
 }
 
-pub fn plan(dir: &Path, model: Option<&Path>) -> Result<String, Failure> {
+pub fn plan(dir: &Path, rdna3: bool, model: Option<&Path>) -> Result<String, Failure> {
     let hash = model.map(check).transpose()?;
-    if current(dir, hash.as_deref()) {
+    if current(dir, rdna3, hash.as_deref()) {
         return Ok(format!("current in {}", dir.display()));
     }
     let source = model.map_or_else(|| MODEL.to_owned(), |file| file.display().to_string());
     Ok(format!(
-        "would build the Vulkan adapter in {} using {source}",
+        "would build the Vulkan adapter for {} in {} using {source}",
+        if rdna3 { "RDNA 3" } else { "RDNA 4" },
         dir.display()
     ))
 }
 
-pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<(), Failure> {
+pub fn install(dir: &Path, rdna3: bool, model: Option<&Path>, reporter: &Reporter) -> Result<(), Failure> {
     let chosen = match model {
         Some(file) => {
             let file = file.canonicalize().at(file.display())?;
@@ -333,11 +399,15 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
         }
         None => None,
     };
-    if current(dir, chosen.as_ref().map(|(_, hash)| hash.as_str())) {
+    if current(dir, rdna3, chosen.as_ref().map(|(_, hash)| hash.as_str())) {
         reporter.note(&format!("DLSSNR-AMD: current in {}", dir.display()));
         return Ok(());
     }
     tool::require("build DLSSNR-AMD", NEEDS)?;
+    if rdna3 {
+        tool::require("build DLSSNR-AMD", RDNA3_NEEDS)?;
+        glslang()?;
+    }
     let parent = dir.parent().expect("DLSSNR-AMD lives under deps");
     let work = tempfile::tempdir_in(parent).at(parent.display())?;
     let source = work.path().join("source.tar.gz");
@@ -363,16 +433,30 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     let license = format!("{root}/LICENSE");
     let tools = format!("{root}/linux/src/tools");
     let target = format!("{root}/linux/build/arch/rdna4.sh");
+    let shaders = ["windows/shaders/rdna3", "windows/shaders/passes", "windows/build/build_aco_network.py"]
+        .map(|path| format!("{root}/{path}"));
     tool::shows(
         Command::new("tar")
             .arg("-xf")
             .arg(source)
             .args(["--strip-components=1", "-C"])
             .arg(work.path())
-            .args([core, tools, license, target]),
+            .args([core, tools, license, target])
+            .args(rdna3.then_some(shaders).into_iter().flatten()),
         reporter,
     )
     .map_err(Failure::Build)?;
+    if rdna3 {
+        let patch = work.path().join("rdna3.patch");
+        fs::write(&patch, RDNA3_PATCH).at(patch.display())?;
+        tool::shows(
+            Command::new("patch")
+                .current_dir(work.path())
+                .args(["--batch", "--fuzz=0", "-s", "-p1", "-i", "rdna3.patch"]),
+            reporter,
+        )
+        .map_err(Failure::Build)?;
+    }
     let package = work.path().join("package");
     fs::create_dir(&package).at(package.display())?;
     tool::shows(
@@ -399,13 +483,17 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     )
     .map_err(Failure::Build)?;
     reporter.installing(en("Preparing the optimized DLSSNR-AMD models…"));
-    optimize(work.path(), &package, &data, reporter)?;
+    optimize(work.path(), &package, &data, rdna3, reporter)?;
+    if rdna3 {
+        rdna3_shaders(work.path(), &data, reporter)?;
+    }
     fs::rename(work.path().join("LICENSE"), ready.join("LICENSE")).at(ready.display())?;
     let bridge = work.path().join("bridge.cpp");
     fs::write(&bridge, BRIDGE).at(bridge.display())?;
     reporter.installing(en("Building the DLSSNR-AMD Vulkan adapter…"));
     compile(
         work.path(),
+        rdna3,
         &[
             "-DNR_NO_MAIN=1",
             "-DNR_INT4=1",
@@ -418,11 +506,11 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
             "linux/src/core/nr_runtime.cpp",
             "linux/src/core/nr_native_plan.cpp",
         ],
-        &ready.join(dlssnr::LIBRARY),
+        &ready.join(dlssnr::library(rdna3)),
         reporter,
     )?;
-    fs::write(ready.join(dlssnr::BUILD_STAMP), build_stamp(&hash, BRIDGE)).at(ready.display())?;
-    if !dlssnr::installed(&ready) || crate::run::child::stopped() {
+    fs::write(ready.join(dlssnr::BUILD_STAMP), build_stamp(&hash, BRIDGE, rdna3)).at(ready.display())?;
+    if !dlssnr::installed(&ready, rdna3) || crate::run::child::stopped() {
         return Err(Failure::Build(
             "DLSSNR-AMD installation did not complete".into(),
         ));

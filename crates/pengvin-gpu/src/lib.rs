@@ -43,6 +43,10 @@ fn compile_glsl(stage: &str, source: &str) -> Vec<u32> {
     crate::vk::shader_words(&std::fs::read(binary).unwrap())
 }
 
+pub(crate) mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/assets_table.rs"));
+}
+
 pub use pengvin_vk::console;
 pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;
@@ -76,10 +80,11 @@ pub use d3d12x::textures::{
 pub use um::rewritten_all_views;
 pub use d3d12x::streamed;
 pub(crate) mod query;
+pub mod planar_mirror;
 pub mod resource;
 pub mod rt_shadow_unpack;
 pub use pengvin_vk::settings;
-pub mod screens;
+pub use pengvin_vk::screens;
 mod shot;
 pub mod card_grab;
 pub mod splash;
@@ -87,6 +92,7 @@ pub(crate) mod splash_font;
 pub(crate) mod splash_layout;
 pub mod root;
 pub(crate) use pengvin_vk::root_signature;
+pub mod low_pool;
 pub mod mapping_record;
 pub(crate) mod signature;
 use pengvin_vk::cpu_only;
@@ -171,7 +177,7 @@ pub fn scan_table_writes_ahead() {
     d3d12x::bindless_split::scan_table_writes_ahead();
 }
 
-pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running, generated_frames};
+pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running, frame_generation_stands, generated_frames};
 
 pub fn lowest_descriptor_heap() -> usize {
     if d3d12x::descriptors::mirror::is_open() { pengvin_vk::vk::native_heap::LOWEST_HEAP } else { 0 }
@@ -189,7 +195,7 @@ pub fn start_marks() -> impl Drop {
     d3d12x::marks::start()
 }
 
-pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id, nvk_page_bytes, refresh_budget};
+pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id, nouveau_ram_limit, nvk_page_bytes, refresh_budget};
 
 pub fn start_slot_map() {
     d3d12x::list::boxes::register();
@@ -239,6 +245,10 @@ pub fn frames_begun() -> u64 {
 
 pub fn close_compile_window() {
     d3d12x::compiler::close_window();
+}
+
+pub fn finish_shader_cache() {
+    d3d12x::backend::finish_shader_cache();
 }
 
 pub fn presents() -> u64 {

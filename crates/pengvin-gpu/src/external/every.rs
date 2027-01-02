@@ -15,6 +15,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use pengvin_shader::indexed_abi::{CELL_LIMIT, CELL_READY, CELL_SLOT, CELL_STATE, IMG_FLAG_IS_UAV};
 use smallvec::SmallVec;
 
 use super::raw::image;
@@ -50,10 +51,12 @@ pub(crate) fn runs() -> bool {
     enabled() && takes_tables()
 }
 
-/// Whether the title's passes can be given tables of ours. Only where a shader reads a descriptor from the table itself:
-/// NVK takes the table's address for a number in the title's own heap, and NVIDIA's driver knows an image by a number alone.
+/// Whether the title's passes can be given tables of ours. Only where a shader finds an image by what the table itself says
+/// of it: on an RTX 50, NVK takes the table's address for a number in the title's own heap. NVIDIA's driver was not tried.
 pub(crate) fn takes_tables() -> bool {
-    backend::get().is_some_and(|vk| !vk.descriptors.indexed())
+    backend::get().is_some_and(|vk| {
+        !vk.descriptors.indexed() || vk.ctx.driver_id == VK_DRIVER_ID_MESA_NVK && !descriptors::mirror::is_open()
+    })
 }
 
 pub(crate) fn times() -> u32 {
@@ -184,12 +187,65 @@ fn written(tables: &Tables) -> [(u32, u64, u32); IMAGES] {
     ]
 }
 
-type Twin = (Arc<OwnImage>, [u32; 8]);
+/// An image of ours that tables of the title's name.
+pub(super) struct Named {
+    image: OwnImage,
+    /// Where images have numbers, the title's passes need a view of the format they take it for.
+    recast: Option<VkImageView>,
+    /// What a table says of it to a pass that reads it, and to one that writes it.
+    read: [u32; 8],
+    written: [u32; 8],
+}
+
+impl Named {
+    pub(super) fn new(size: [u32; 2], format: VkFormat, dxgi: u32) -> Result<Arc<Self>, String> {
+        let vk = backend::get().ok_or("no Vulkan device")?;
+        let taken = self::format(dxgi);
+        let recasts = format != taken && vk.descriptors.indexed();
+        let image = if recasts { OwnImage::recast(vk.ctx, size, format, USAGE, "fog rays")? } else { make(size, format)? };
+        let mut named = Self { image, recast: None, read: [0; 8], written: [0; 8] };
+        if recasts {
+            let view = vk.create_image_view(named.image.image, 1, taken, VkComponentMapping::default(), named.image.range(), USAGE, 0.0, false);
+            named.recast = Some(view.ok_or("no view of an image")?);
+        }
+        (named.read, named.written) = entries(named.recast.unwrap_or(named.image.view), size, dxgi)?;
+        Ok(Arc::new(named))
+    }
+
+    pub(super) fn read(&self) -> &[u32; 8] {
+        &self.read
+    }
+
+    /// The entry that stands for `own`, the title's.
+    fn like(&self, own: &[u32; 8]) -> &[u32; 8] {
+        let writes = backend::get().is_some_and(|vk| vk.descriptors.indexed()) && own[0] & IMG_FLAG_IS_UAV != 0;
+        if writes { &self.written } else { &self.read }
+    }
+}
+
+impl std::ops::Deref for Named {
+    type Target = OwnImage;
+
+    fn deref(&self) -> &OwnImage {
+        &self.image
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if let Some(vk) = backend::get() {
+            match self.recast {
+                Some(view) => vk.destroy_image_view(view),
+                None => vk.descriptors.unregister_image_view(self.image.view),
+            }
+        }
+    }
+}
 
 struct Pixels {
     size: [u32; 2],
     full: [u32; 2],
-    images: [Vec<Twin>; OTHERS],
+    images: [Vec<Arc<Named>>; OTHERS],
 }
 
 struct Before {
@@ -210,27 +266,36 @@ fn own() -> std::sync::MutexGuard<'static, Option<Own>> {
     OWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn make(size: [u32; 2], format: VkFormat) -> Result<Arc<OwnImage>, String> {
+const USAGE: VkFlags = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+fn make(size: [u32; 2], format: VkFormat) -> Result<OwnImage, String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
-    let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    OwnImage::new(ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "fog rays").map(Arc::new)
+    OwnImage::new(ctx, size, format, USAGE, VK_IMAGE_ASPECT_COLOR_BIT, "fog rays")
 }
 
-pub(super) fn descriptor(image: &OwnImage, dxgi: u32) -> Result<[u32; 8], String> {
-    let native = backend::get().and_then(|vk| vk.descriptors.native()).ok_or("this card does not take the title's descriptors")?;
-    let key = ImageViewKey {
+fn entries(view: VkImageView, [width, height]: [u32; 2], dxgi: u32) -> Result<([u32; 8], [u32; 8]), String> {
+    let vk = backend::get().ok_or("no Vulkan device")?;
+    let extent = [width, height, 1];
+    let key = |usage| ImageViewKey {
         dxgi_format: dxgi,
-        view_type: 4,
+        view_type: 1,
         base_mip: 0,
         mip_count: 1,
         base_layer: 0,
         layer_count: 1,
         swizzle_mapping: 0x1688,
-        usage: VK_IMAGE_USAGE_STORAGE_BIT,
+        usage,
         min_lod: 0,
         plane_slice: 0,
     };
-    native.storage_image_slot(image.view, None, key, format(dxgi), 1).map(|words| words.slot).ok_or_else(|| "no descriptor of an image".into())
+    let none = "no descriptor of an image";
+    let written = vk.descriptors.storage_image_slot(view, None, key(VK_IMAGE_USAGE_STORAGE_BIT), format(dxgi), 1, extent).ok_or(none)?.slot;
+    let read = if vk.descriptors.indexed() {
+        vk.descriptors.sampled_image_slot(view, key(VK_IMAGE_USAGE_SAMPLED_BIT), format(dxgi), 1, extent).ok_or(none)?.slot
+    } else {
+        written
+    };
+    Ok((read, written))
 }
 
 /// The title's light as its rays leave it, before it draws the far lamps.
@@ -242,7 +307,7 @@ pub(crate) fn keep(cmd: VkCommandBuffer, lamps: u32) -> Result<(), String> {
     let mut held = own();
     let held = held.get_or_insert_default();
     if held.before.as_ref().is_none_or(|before| before.size != size) {
-        let image = || make(size, VK_FORMAT_R16G16B16A16_SFLOAT);
+        let image = || make(size, VK_FORMAT_R16G16B16A16_SFLOAT).map(Arc::new);
         held.before = Some(Before { size, images: [image()?, image()?, image()?], lamps });
     }
     let before = held.before.as_mut().ok_or("no images")?;
@@ -297,9 +362,6 @@ const CLASSES: u32 = 32;
 const REBUILDS: u32 = 2;
 /// Bytes from the count of one class to that of the next.
 const COUNT: u64 = 32;
-/// Where the view has how many tiles of rays there are across and down, and how many of the picture.
-const RAY_TILES: u32 = 0x970 / 4;
-const PICTURE_TILES: u32 = 0xb90 / 4;
 /// How far a pixel may be off from those beside it, of 1 for white and as the eye sees it, before its tile is traced.
 const EVEN: f32 = 0.003;
 
@@ -310,7 +372,7 @@ pub(crate) struct Others {
     tables: Tables,
     title: Vec<Arc<NativeImage>>,
     ids: Vec<u64>,
-    twins: [Vec<Twin>; OTHERS],
+    twins: [Vec<Arc<Named>>; OTHERS],
     before: [Arc<OwnImage>; 3],
     lists: SmallVec<[List; 8]>,
     /// Which tiles are traced, and the counts of all lists of them.
@@ -341,9 +403,16 @@ pub(super) fn read(at: u64, words: &mut [u32]) -> bool {
     crate::d3d12x::crumbs::peek(at, bytes)
 }
 
-pub(super) fn moved(descriptor: &mut [u32], to: u64) {
+/// Has `descriptor` name the buffer at `to`. Where buffers of words have numbers, a shader finds it by that, not by the address.
+pub(super) fn moved(descriptor: &mut [u32], to: u64) -> Result<(), String> {
     descriptor[0] = to as u32;
     descriptor[1] = descriptor[1] & 0xffff_0000 | (to >> 32) as u32 & 0xffff;
+    let Some(cells) = backend::get().and_then(|vk| vk.descriptors.cells()) else { return Ok(()) };
+    if descriptor[CELL_STATE] == CELL_READY {
+        let place = if descriptor[1] >> 16 & 0x3fff == 4 { cells.words(PACKED, 4, 4, to, descriptor[CELL_LIMIT]) } else { None };
+        descriptor[CELL_SLOT..=CELL_STATE].copy_from_slice(&place.ok_or("no number for a list of its tiles")?);
+    }
+    Ok(())
 }
 
 /// The title's view of a frame, which the card itself fills in, `turns` frames on. With none, one in which the points of the
@@ -362,6 +431,10 @@ pub(super) fn turn(cmd: VkCommandBuffer, view: u64, bytes: u64, to: u64, turns: 
     Ok(())
 }
 
+fn picture_tiles([width, height]: [u32; 2]) -> u32 {
+    width.div_ceil(8) * height.div_ceil(8)
+}
+
 fn halves(at: u64) -> [u32; 2] {
     [at as u32, (at >> 32) as u32]
 }
@@ -370,6 +443,11 @@ fn halves(at: u64) -> [u32; 2] {
 fn words_of(table: u32, slot: u64) -> Option<(u64, u64)> {
     let descriptor: [u32; 4] = super::words(u64::from(table) + slot * 32)?;
     buffer(table, slot).filter(|_| descriptor[1] >> 16 & 0x3fff == 4)
+}
+
+fn holds(bytes: u64, needed: u32) -> Result<(), String> {
+    let has = bytes / 4;
+    if has < u64::from(needed) { Err(format!("holds {has} of the {needed} it needs")) } else { Ok(()) }
 }
 
 impl Others {
@@ -394,13 +472,15 @@ impl Others {
         }
         let mut some = |bytes: u64| Some(card(bytes as usize)).filter(|&at| at != 0).ok_or("no memory for its lists");
         let counted = u64::from(CLASSES) * COUNT;
-        let tiles = some(u64::from(size[0].div_ceil(8) * size[1].div_ceil(4)) * 4)?;
+        let rays = size[0].div_ceil(8) * size[1].div_ceil(4);
+        let tiles = some(u64::from(rays) * 4)?;
         let counts = some(counted * 2 * OTHERS as u64 + u64::from(REBUILDS) * COUNT)?;
         let mut lists = SmallVec::<[List; 8]>::new();
         let (mut made, mut kept) = ([[Tiles { counts: 0, list: 0 }; OTHERS]; 2], [[Tiles { counts: 0, list: 0 }; OTHERS]; 2]);
         for (kind, (count, list)) in [(9, 8), (6, 7)].into_iter().enumerate() {
             let (from, bytes) = buffer(tables.classify, count).filter(|&(_, bytes)| bytes >= counted).ok_or("the counts of its tiles are not bound")?;
             let (all, long) = words_of(tables.classify, list).ok_or("a list of its tiles is not bound")?;
+            holds(long, rays * CLASSES).map_err(|why| format!("a list of its tiles {why}"))?;
             for k in 0..OTHERS {
                 made[kind][k] = Tiles { counts: some(bytes)?, list: some(long)? };
                 kept[kind][k] = Tiles { counts: counts + counted * (kind * OTHERS + k) as u64, list: some(long)? };
@@ -416,6 +496,7 @@ impl Others {
         }
         let (from, bytes) = buffer(tables.reset, 1).ok_or("the counts of its picture are not bound")?;
         let (all, long) = words_of(tables.rebuild, 1).ok_or("the tiles of its picture are not bound")?;
+        holds(long, picture_tiles(full) * REBUILDS).map_err(|why| format!("the list of its picture's tiles {why}"))?;
         let left = Tiles { counts: counts + counted * 2 * OTHERS as u64, list: some(long)? };
         lists.push(List { from, bytes, to: [Some([some(bytes)?; OTHERS]), None, Some([left.counts; OTHERS])] });
         lists.push(List { from: all, bytes: long, to: [None, None, Some([left.list; OTHERS])] });
@@ -434,7 +515,7 @@ impl Others {
             if turned == 0 {
                 return Err("no memory for its view".into());
             }
-            moved(&mut global[VIEW as usize * 8..], turned);
+            moved(&mut global[VIEW as usize * 8..], turned)?;
             *to = put(room(global.len() * 4), &global)?;
         }
         let mut held = own();
@@ -442,25 +523,23 @@ impl Others {
         let before = held.before.as_ref().filter(|before| before.size == size && before.lamps == tables.lamps).ok_or("the light of its lamps was not kept")?;
         let before = before.images.clone();
         if held.pixels.as_ref().is_none_or(|pixels| (pixels.size, pixels.full) != (size, full)) {
-            let twins = || -> Result<Vec<Twin>, String> {
+            let twins = || -> Result<Vec<Arc<Named>>, String> {
                 written(&tables)
                     .iter()
                     .enumerate()
                     .map(|(at, &(_, _, dxgi))| {
                         let format = if at == CHOICE[0] { VK_FORMAT_R32_UINT } else { format(dxgi) };
-                        let image = make(if at < PICTURES[0] { size } else { full }, format)?;
-                        let words = descriptor(&image, dxgi)?;
-                        Ok((image, words))
+                        Named::new(if at < PICTURES[0] { size } else { full }, format, dxgi)
                     })
                     .collect()
             };
             held.pixels = Some(Pixels { size, full, images: [twins()?, twins()?, twins()?] });
         }
         let twins = held.pixels.as_ref().ok_or("no images")?.images.clone();
-        let fresh: Vec<_> = twins.iter().flatten().filter_map(|(image, _)| image.to_general()).collect();
+        let fresh: Vec<_> = twins.iter().flatten().filter_map(|image| image.to_general()).collect();
         barrier(ctx, cmd, &fresh);
         // Held from the first pass on: one that is refused later leaves those before it on the list.
-        let held: Vec<_> = twins.iter().flatten().map(|(image, _)| image.clone()).collect();
+        let held: Vec<_> = twins.iter().flatten().cloned().collect();
         sync::hold(cmd, (title.clone(), held, before.clone()));
         Ok(Self { size, full, tables, title, ids, twins, before, lists, tiles, counts, made, kept, rebuilds, globals, view: (view, bytes, turned), done: Vec::new() })
     }
@@ -484,12 +563,12 @@ impl Others {
                 made.iter_mut().for_each(|words| words[at.clone()].copy_from_slice(&descriptors::null_words()));
             } else if let Some((.., id)) = release_slots::view_of(&own) {
                 if let Some(image) = self.ids.iter().position(|&own| own == id) {
-                    made.iter_mut().zip(&self.twins).for_each(|(words, twins)| words[at.clone()].copy_from_slice(&twins[image].1));
+                    made.iter_mut().zip(&self.twins).for_each(|(words, twins)| words[at.clone()].copy_from_slice(twins[image].like(&own)));
                 }
             } else if own[3] >> 30 == 0 {
                 let from = u64::from(own[0]) | u64::from(own[1] & 0xffff) << 32;
                 if let Some(to) = self.lists.iter().find(|list| list.from == from).and_then(|list| list.to[by as usize]) {
-                    made.iter_mut().zip(to).for_each(|(words, to)| moved(&mut words[at.clone()], to));
+                    made.iter_mut().zip(to).try_for_each(|(words, to)| moved(&mut words[at.clone()], to))?;
                 }
             }
         }
@@ -532,25 +611,25 @@ impl Others {
 
     /// Leaves only those tiles in the lists.
     pub(crate) fn cull(&self, cmd: VkCommandBuffer) -> Result<(), String> {
-        static PASS: OnceLock<Result<Storage<0, 0, 15>, String>> = OnceLock::new();
+        static PASS: OnceLock<Result<Storage<0, 0, 14>, String>> = OnceLock::new();
         let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
         let pass = PASS
             .get_or_init(|| Storage::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/fog_cull.raw.spv")), "fog lists").map_err(|why| why.to_string()))
             .as_ref()
             .map_err(Clone::clone)?;
         let [across, down, _] = self.tiled();
-        let run = |from: Tiles, to: Tiles, room: u32, places: u32, classes: u32| {
-            let at = [self.view.0, self.tiles, from.counts, from.list, to.counts, to.list].map(halves);
-            let mut words = [0; 15];
-            words[..12].copy_from_slice(at.as_flattened());
-            words[12..].copy_from_slice(&[across, places, u32::from(places == PICTURE_TILES)]);
-            // SAFETY: a recording command buffer; the title's constants and lists, and as much room of the list's own.
+        let run = |from: Tiles, to: Tiles, room: u32, picture: bool, classes: u32| {
+            let at = [self.tiles, from.counts, from.list, to.counts, to.list].map(halves);
+            let mut words = [0; 14];
+            words[..10].copy_from_slice(at.as_flattened());
+            words[10..].copy_from_slice(&[across, down, room, u32::from(picture)]);
+            // SAFETY: a recording command buffer; the title's lists, and as much room of the list's own.
             unsafe { pass.dispatch(cmd, [], [], words, [room.div_ceil(64), classes, 1]) };
         };
         for (made, kept) in self.made.iter().flatten().zip(self.kept.iter().flatten()) {
-            run(*made, *kept, across * down, RAY_TILES, CLASSES);
+            run(*made, *kept, across * down, false, CLASSES);
         }
-        run(self.rebuilds[0], self.rebuilds[1], self.full[0].div_ceil(8) * self.full[1].div_ceil(8), PICTURE_TILES, REBUILDS);
+        run(self.rebuilds[0], self.rebuilds[1], picture_tiles(self.full), true, REBUILDS);
         Ok(())
     }
 
@@ -563,7 +642,7 @@ impl Others {
             .as_ref()
             .map_err(Clone::clone)?;
         for twins in &self.twins {
-            let views = std::array::from_fn(|at| if at < PICTURES[0] { self.title[at].default_view } else { twins[at - PICTURES[0]].0.view });
+            let views = std::array::from_fn(|at| if at < PICTURES[0] { self.title[at].default_view } else { twins[at - PICTURES[0]].view });
             // SAFETY: as in `choose`.
             unsafe { pass.dispatch(cmd, views, [], halves(self.tiles), self.tiled()) };
         }
@@ -585,7 +664,7 @@ impl Others {
             .map_err(Clone::clone)?;
         let from = [(0, DISTANCE), (1, HALF), (2, DISTANCE)].map(|(slot, format)| image(self.tables.choose, slot, &[format], Some(self.full)));
         let [Some(glass), Some(reach), Some(depths)] = from else { return Err("the depth for its rays is not bound".into()) };
-        let twin = |image: usize, k: usize| self.twins[k][CHOICE[image]].0.view;
+        let twin = |image: usize, k: usize| self.twins[k][CHOICE[image]].view;
         let views = std::array::from_fn(|at| match at {
             0 => glass.default_view,
             1 => reach.default_view,
@@ -616,8 +695,8 @@ impl Others {
                 0..=2 => self.before[at].view,
                 3..=5 => self.title[LIT[at - 3]].default_view,
                 6 => self.title[CHOICE[2]].default_view,
-                7 => twins[CHOICE[2]].0.view,
-                _ => twins[LIT[at - 8]].0.view,
+                7 => twins[CHOICE[2]].view,
+                _ => twins[LIT[at - 8]].view,
             });
             // SAFETY: as in `choose`.
             unsafe { pass.dispatch(cmd, views, [], [], self.over()) };
@@ -639,8 +718,8 @@ impl Others {
         }
         for twins in &self.twins {
             let views = std::array::from_fn(|at| match at {
-                0 => twins[CHOICE[2]].0.view,
-                1..=6 => twins[PICTURES[at - 1]].0.view,
+                0 => twins[CHOICE[2]].view,
+                1..=6 => twins[PICTURES[at - 1]].view,
                 _ => to[at - 7],
             });
             // SAFETY: as in `choose`. No two of the runs have a pixel in common.

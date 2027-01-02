@@ -5,6 +5,7 @@ mod external;
 mod held;
 pub(crate) mod ledger;
 mod lifetimes;
+mod pieces;
 pub(crate) mod startup;
 mod title_writes;
 pub(crate) mod vram;

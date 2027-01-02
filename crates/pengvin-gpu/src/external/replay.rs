@@ -256,8 +256,10 @@ pub fn run_backend(
                     transparency: None,
                     output: Image { image: output_img.image, description: make_desc(header.output_format, [ow, oh], FFX_USAGE_UAV) },
                     inputs: None,
+                    repaired: [None, None],
                     destination: None,
                     output_view: output_img.view,
+                    graphics: true,
                 };
                 let dlss_frame = dlss::Frame {
                     render: frame.meta.render_size,

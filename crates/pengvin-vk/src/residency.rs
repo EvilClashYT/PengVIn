@@ -138,6 +138,7 @@ pub struct HeapBudget {
     pub headroom: u64,
     pub reserve: u64,
     over: u64,
+    pending_streaming: u64,
     pub(crate) known: bool,
 }
 
@@ -150,6 +151,7 @@ impl HeapBudget {
             headroom,
             reserve: reserve(capacity).max(headroom),
             over: used.saturating_sub(target),
+            pending_streaming: 0,
         }
     }
 
@@ -161,11 +163,20 @@ impl HeapBudget {
         self.free.saturating_sub(self.headroom)
     }
 
+    pub(crate) fn for_streaming(mut self, pending: u64) -> Self {
+        self.pending_streaming = pending;
+        self
+    }
+
+    pub fn streaming_free(self, sample: BudgetSample) -> u64 {
+        sample.card_free(self.free).saturating_sub(self.pending_streaming)
+    }
+
     /// What may still be taken with `reserve` left free and the card's evicted bytes back on it.
     /// The kernel can leave a few evicted bytes in RAM for good, so they cost their own size and
     /// not all the room.
     pub fn beyond(self, sample: BudgetSample, reserve: u64) -> u64 {
-        sample.card_free(self.free).saturating_sub(reserve).saturating_sub(sample.evicted_vram)
+        self.streaming_free(sample).saturating_sub(reserve).saturating_sub(sample.evicted_vram)
     }
 
     pub fn optional(self, sample: BudgetSample) -> u64 {
@@ -266,25 +277,22 @@ pub(crate) struct Migration {
 
 #[derive(Default)]
 pub(crate) struct Load {
-    open: VecDeque<u64>,
+    open: VecDeque<(u64, u64)>,
     burst: u64,
 }
 
 impl Load {
-    pub(crate) fn migration(&mut self, free: u64, headroom: u64, ours: u64, tight: bool) -> Migration {
+    pub(crate) fn migration(&mut self, free: u64, headroom: u64, ours: u64, tight: bool, textures: u64, pending: u64) -> Migration {
         let open = free.saturating_add(ours);
-        self.note(open);
-        let reserve = headroom
-            .saturating_add(self.burst)
-            .clamp(2 * headroom, 4 * headroom)
-            .saturating_add(for_strays());
+        self.note(open, textures);
+        let reserve = self.dip_reserve(headroom).saturating_add(for_strays()).saturating_add(pending);
         let urgent = free < headroom / 2;
         let seen = if free < headroom {
             open
         } else {
             self.most(SETTLE_TICKS)
         };
-        let least = self.least();
+        let least = self.least(open, textures);
         let held = seen.saturating_sub(least);
         let settled = seen.saturating_sub(ours);
         let trim = if tight {
@@ -298,11 +306,15 @@ impl Load {
         }
     }
 
-    fn note(&mut self, open: u64) {
+    pub(crate) fn dip_reserve(&self, headroom: u64) -> u64 {
+        headroom.saturating_add(self.burst).clamp(2 * headroom, 4 * headroom)
+    }
+
+    fn note(&mut self, open: u64, textures: u64) {
         if self.open.len() == STABLE_TICKS {
             self.open.pop_front();
         }
-        self.open.push_back(open);
+        self.open.push_back((open, textures));
         self.burst = (self.burst - self.burst / BURST_FADE).max(self.deepest_dip());
     }
 
@@ -311,25 +323,27 @@ impl Load {
             .iter()
             .rev()
             .take(ticks)
-            .copied()
+            .map(|&(open, _)| open)
             .max()
             .unwrap_or(0)
     }
 
-    fn least(&self) -> u64 {
-        self.open.iter().copied().min().unwrap_or(0)
+    fn least(&self, open: u64, textures: u64) -> u64 {
+        self.open.iter()
+            .map(|&(room, then)| room.saturating_add(then.saturating_sub(textures)))
+            .min().unwrap_or(open)
     }
 
     fn deepest_dip(&self) -> u64 {
         let mut after = [0u64; STABLE_TICKS];
         let mut most = 0u64;
-        for (i, &open) in self.open.iter().enumerate().rev() {
+        for (i, &(open, _)) in self.open.iter().enumerate().rev() {
             most = most.max(open);
             after[i] = most;
         }
         let mut before = 0u64;
         let mut deepest = 0u64;
-        for (i, &open) in self.open.iter().enumerate() {
+        for (i, &(open, _)) in self.open.iter().enumerate() {
             before = before.max(open);
             deepest = deepest.max(before.min(after[i]) - open);
         }

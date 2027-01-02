@@ -38,13 +38,17 @@ layout(push_constant, std430) uniform Inputs {
 #define lane_u2 sbuf_u2
 #define lane_u4 sbuf_u4
 
+#ifndef PENGVIN_ARC
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
 spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
+#endif
 
 #ifdef PENGVIN_NVK
 #include "lighting_nvk.glsl"
+#elif defined(PENGVIN_ARC)
+#include "lighting_arc.glsl"
 #else
 // ---------------------------------------------------------------------------
 // RADV raw descriptor and ALU intrinsics
@@ -174,6 +178,7 @@ uvec4 sbuf_u4(uvec4 d, uint off) { return rawBufLoad4(F_BUF_SCALAR, d, 0u, off, 
 float sbuf_f1(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u1(d, off)); }
 vec2 sbuf_f2(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u2(d, off)); }
 vec4 sbuf_f4(uvec4 d, uint off) { return uintBitsToFloat(sbuf_u4(d, off)); }
+#define sbuf_last3 sbuf_f4
 
 uint buf_u1(uvec4 d, uint voff) { return rawBufLoad1(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
 uvec2 buf_u2(uvec4 d, uint voff) { return rawBufLoad2(F_BUF_RAW, d, voff, 0u, 0u, 0u); }
@@ -1035,17 +1040,11 @@ float eval_probe_vis(
     ));
     ivec3 c0 = pick_stochastic_corner(fract(gc), rnd, eval_n);
 
-    bool ok_v65 = false;
-    bool ok_w = false;
-    bool s62_final = false;
-    bool vcc_final = false;
-
     if (edge_max < 1.0) {
         ivec3 base_i = ivec3(int(gc.x), int(gc.y), int(gc.z));
         uint casc_stride = (gx * gx * gy) * c;
         int max_xy = int(gx - 1u);
         int max_z = int(gy - 1u);
-        Cell srv_420 = table_cell(4u, 0x0420u);
         TSharp tex_820 = table_tsharp(4u, 0x0820u);
         vec2 inv_atlas = sbuf_f2(buf_280, 0x06d4u);
         uint casc_off = c << 4;
@@ -1053,8 +1052,8 @@ float eval_probe_vis(
         float z_ext = uintBitsToFloat(buf_u1(raw_280, casc_off + 1520u));
         float max_d = (uintBitsToFloat(0x405db3d7u) * cbounds.w) * inv_gx;
 
-        float w_last = 0.0;
-        float v65_last = 0.0;
+        uint chosen_idx = 0u;
+        bool found = false;
         COMPACT for (uint step = 0u; step < 9u; step++) {
             ivec3 ofs;
             if (step == 0u) {
@@ -1067,15 +1066,9 @@ float eval_probe_vis(
             ivec3 ci = clamp(base_i + ofs, ivec3(0), ivec3(max_xy, max_xy, max_z));
             uint idx = casc_stride + (uint(ci.x) * gy * gx) + (uint(ci.y) * gy) + uint(ci.z);
             uint pid = fmt_u1(srv_040, idx);
-            float vis_raw = fmt_f1(srv_420, idx);
 
-            bool bit29 = (pid & 0x20000000u) != 0u;
-            float v65 = (!bit29 && vis_raw < 1.0) ? 1.0 : 0.0;
-            bool gt0 = vis_raw > 0.0;
             float w = 0.0;
-            bool s62_cur = false;
-
-            if (pid != 0xffffffffu && !bit29) {
+            if (pid != 0xffffffffu && (pid & 0x20000000u) == 0u) {
                 uint p_int = (int(pid) < 0) ? 0x1ffdu : bitfieldExtract(pid, 17, 12);
                 float px0 = float(((pid & 0x7fu) * 10u) | 1u);
                 float py0 = float((bitfieldExtract(pid, 7, 10) * 10u) | 1u);
@@ -1125,29 +1118,28 @@ float eval_probe_vis(
                 if (w < uintBitsToFloat(0x3e4ccccdu)) {
                     w = (uintBitsToFloat(0x41c7ffffu) * w) * w * w;
                 }
-                v65 = w * v65;
-                s62_cur = gt0;
             }
-
-            w_last = w;
-            v65_last = v65;
-            s62_final = s62_cur;
-            vcc_final = gt0;
-            if (!(w_last < uintBitsToFloat(0x3c23d70au))) {
+            // Equality and NaN stop the search without accepting a probe.
+            if (!(w < uintBitsToFloat(0x3c23d70au))) {
+                found = uintBitsToFloat(0x3c23d70au) < w;
+                chosen_idx = idx;
                 break;
             }
         }
-        ok_v65 = uintBitsToFloat(0x3c23d70au) < v65_last;
-        ok_w = uintBitsToFloat(0x3c23d70au) < w_last;
+        if (found) {
+            Cell srv_420 = table_cell(4u, 0x0420u);
+            float vis_raw = fmt_f1(srv_420, chosen_idx);
+            // The weight passed and the edge fallback is zero inside this cascade.
+            return (vis_raw < 1.0 && vis_raw > 0.0) ? 1.0 : 0.0;
+        }
     }
 
-    float r_inner = ok_w ? ((ok_v65 && s62_final) ? 1.0 : 0.0) : (vcc_final ? 1.0 : 0.0);
     float r_fb = 0.0;
     if (1.0 < edge_max) {
         r_fb = ((fallback_ok ? 1.0 : 0.0) * hit_vis_atten)
              * clamp(uintBitsToFloat(0x419ffffeu) * (edge_max + uintBitsToFloat(0xbf733333u)), 0.0, 1.0);
     }
-    return ok_v65 ? r_inner : r_fb;
+    return r_fb;
 }
 
 // Hardware-exact acos approximation (0x1402c..0x141d0): returns pi - acos(x) = acos(-x)
@@ -2251,7 +2243,7 @@ void eval_atmo_segment(
 
         vec2 sh_p = sbuf_f2(cb_bc0, 0x0444u);
         uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-        vec3 tint_148 = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+        vec3 tint_148 = sbuf_last3(buf_s5_020, 0x0148u).rgb;
         TSharp tex_a60 = table_tsharp(4u, 0x0a60u);
         float lut_u = exp2(0.25 * LOG2(uintBitsToFloat(0x3903126fu) * mid_pos.z));
         vec3 sun_t = sample1D_lz(tex_a60, S_CLAMP_LIN_14, lut_u).rgb;
@@ -2919,11 +2911,15 @@ uint groupAdd(uint value) {
     barrier();
     return halves[0] + halves[1];
 }
-#else
+#elif !defined(PENGVIN_ARC)
 #define groupAdd subgroupAdd
 #endif
 
+#ifdef PENGVIN_ARC
+void shade() {
+#else
 void main() {
+#endif
     Cell srv_s5_0 = table_cell(5u, 0x0000u);
     Cb cb_s5_200 = table_cb(5u, 0x0200u);
     Cell srv_s4_2c0 = table_cell(4u, 0x02c0u);
@@ -3321,13 +3317,13 @@ void main() {
         if (shading_kind == 1u) {
             if (s56_tint_flag) {
                 uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-                vec3 tint_v = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+                vec3 tint_v = sbuf_last3(buf_s5_020, 0x0148u).rgb;
                 float tf = is_interior ? 0.0 : 1.0;
                 out_rgb *= fma(tint_v, vec3(tf), vec3(1.0 - tf));
             }
         } else if (shading_kind == 2u) {
             uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-            vec4 tint_v = sbuf_f4(buf_s5_020, 0x0148u);
+            vec4 tint_v = sbuf_last3(buf_s5_020, 0x0148u);
             float tf = s56_tint_flag ? 1.0 : 0.0;
             float tf_inv = 1.0 - tf;
             vec3 tinted = vec3(
@@ -3403,7 +3399,11 @@ void main() {
     }
 }
 #else
+#ifdef PENGVIN_ARC
+void shade() {
+#else
 void main() {
+#endif
     uvec4 uav_1e0 = table_vsharp(5u, 0x01e0u);
     uint item_count = fmt_u1(uav_1e0, 19u);
     uint tid = (gl_WorkGroupID.x << 5) + gl_LocalInvocationID.x;
@@ -3459,11 +3459,10 @@ void main() {
         uint ray_idx = h3 & 63u;
 
         uint v19_probe = v4_raw & 0x0001ffffu;
-        uint ray_y = min(7u, f2uSat(uintBitsToFloat(0x31000000u) * float(bitfieldReverse(ray_idx))));
-        uint ray_x = min(7u, f2uSat(uintBitsToFloat(0x3e000000u) * (0.5 + float(ray_idx))));
+        // The high three bits select the column. Reverse the low three for the row.
+        uint ray_y = bitfieldReverse(ray_idx) >> 29;
+        uint ray_x = ray_idx >> 3;
         uint cell_idx = (ray_y << 3) + ray_x;
-        uint v17_cx = cell_idx & 7u;
-        uint v18_cy = cell_idx >> 3;
         uint v16_hash = (0x00c083c5u * cell_idx + 0x3c6ef35fu);
 
         uint vb_base = ((v19_probe << 6) + cell_idx) * 6u;
@@ -3518,8 +3517,8 @@ void main() {
 
         float jx = fma(uintBitsToFloat(0x33800000u), float(t59), -0.5);
         float jy = fma(uintBitsToFloat(0x33800000u), float(t57b), -0.5);
-        float ou = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jx, 0.5 + float(v17_cx)), -1.0);
-        float ov = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jy, 0.5 + float(v18_cy)), -1.0);
+        float ou = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jx, 0.5 + float(ray_x)), -1.0);
+        float ov = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jy, 0.5 + float(ray_y)), -1.0);
 
         // Equal-area octahedral decode -> ray direction (v66, v67, v62)
         float oz = (1.0 - abs(ou)) - abs(ov);
@@ -3816,14 +3815,14 @@ void main() {
             if (shading_kind == 1u) {
                 if (s56_tint_flag) {
                     uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-                    vec3 tint_v = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+                    vec3 tint_v = sbuf_last3(buf_s5_020, 0x0148u).rgb;
                     float tf = is_interior ? 0.0 : 1.0;
                     out_rgb *= fma(tint_v, vec3(tf), vec3(1.0 - tf));
                 }
             } else if (shading_kind == 2u) {
                 // Tint by s5+0x020[0x148] if s56_tint_flag (0x14584..0x145c8)
                 uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
-                vec4 tint_v = sbuf_f4(buf_s5_020, 0x0148u);
+                vec4 tint_v = sbuf_last3(buf_s5_020, 0x0148u);
                 float tf = s56_tint_flag ? 1.0 : 0.0;
                 float tf_inv = 1.0 - tf;
                 vec3 tinted = vec3(
@@ -3884,7 +3883,7 @@ void main() {
         uint count = subgroupBallotBitCount(ballot);
         uint base = 0u;
         if (subgroupElect()) {
-#ifdef PENGVIN_NVK
+#if defined(PENGVIN_NVK) || defined(PENGVIN_ARC)
             base = addRecord(uav_1e0, 18u, count);
 #elif defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
             uvec4 atomic_1e0 = uvec4(uav_1e0.x, uav_1e0.y & 0x3fffffffu, uav_1e0.z,
@@ -3901,7 +3900,7 @@ void main() {
         Cell uav_1c0 = table_cell(5u, 0x01c0u);
         Cell uav_1a0 = table_cell(5u, 0x01a0u);
         uint packed = (v6_q << 29) | (v2_rem & 0x0fffffffu);
-#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12) || defined(PENGVIN_NVK)
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12) || defined(PENGVIN_NVK) || defined(PENGVIN_ARC)
         fmt_store(uav_1c0, out_idx, uvec4(packed, v13_id, packed, packed));
         fmt_store(uav_1a0, tid, uvec4(0xffffffffu));
 #else
@@ -3915,6 +3914,19 @@ void main() {
                      uvec4(packed, v13_id, packed, two_ch_1c0 ? v13_id : packed));
         rawBufStore4(F_BUF_FMT, uav_1a0, 0u, 0u, tid, 0u, uvec4(0xffffffffu));
 #endif
+    }
+}
+#endif
+
+#ifdef PENGVIN_ARC
+void main() {
+    whole = settingsAreWhole();
+    if (whole) {
+        whole = true;
+        shade();
+    } else {
+        whole = false;
+        shade();
     }
 }
 #endif

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use super::{constants, rr, words};
+use super::{car_paint, constants, rr, window_glass, words};
 use crate::d3d12x::{backend, discard_zero, release_slots, sync, textures};
 use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
@@ -13,6 +13,7 @@ use crate::vk::{NativeImage, VkContext};
 pub(super) const DEPTH: &[u32] = &[20, 40, 41];
 const DISTANCE: &[u32] = &[34];
 const RAYS: &[u32] = &[42];
+pub(crate) const RAYS_FMTS: &[u32] = RAYS;
 const LAYER: &[u32] = &[17];
 const LIGHT: &[u32] = &[2, 10, 26];
 pub(super) const SURFACE: &[u32] = &[28, 87];
@@ -28,6 +29,11 @@ const WEIGHT: u64 = 0x90;
 pengvin_core::switch!(
     SPARSE_NEIGHBOURS = "dev.gpu.rr_sparse_neighbours", NvidiaAndNvk, Live,
     "Ray Reconstruction weighs a bright ray against 25 of its neighbours instead of 81, over the same distance."
+);
+
+pengvin_core::switch!(
+    CALM_BUMPS = "dev.gpu.rr_calm_bumps", Never, Live,
+    "Ray Reconstruction gets the bright rays of a bumpy or grainy surface held down to what is around them, so it does not glitter."
 );
 
 pengvin_core::switch!(
@@ -170,6 +176,8 @@ pub fn begin(full: bool) -> bool {
         tracing::info!(?cleaner, "raw reflections");
         *state() = State::default();
     }
+    window_glass::LOOK.expire();
+    car_paint::LOOK.expire();
     raw
 }
 
@@ -302,13 +310,16 @@ fn address(table: u32, slot: u64, at: u64) -> Option<[u32; 2]> {
 
 type Resolve = Storage<8, 0, 4, 6>;
 
-fn resolve(ctx: &'static VkContext, layer: Layer) -> Result<&'static Resolve, String> {
+fn resolve(ctx: &'static VkContext, layer: Layer, calm: bool) -> Result<&'static Resolve, String> {
     const SPARSE: usize = 3;
-    static PASSES: [OnceLock<Result<Resolve, String>>; 4] = [const { OnceLock::new() }; 4];
+    const CALM: usize = 4;
+    static PASSES: [OnceLock<Result<Resolve, String>>; 6] = [const { OnceLock::new() }; 6];
     let sparse = layer == Layer::Opaque && cleaned_by(Cleaner::Reconstruction) && SPARSE_NEIGHBOURS.on();
-    PASSES[if sparse { SPARSE } else { layer as usize }]
+    PASSES[if calm { CALM + usize::from(sparse) } else if sparse { SPARSE } else { layer as usize }]
         .get_or_init(|| {
             let code: &[u8] = match layer {
+                Layer::Opaque if calm && sparse => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque_sparse_calm.raw.spv")),
+                Layer::Opaque if calm => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque_calm.raw.spv")),
                 Layer::Opaque if sparse => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque_sparse.raw.spv")),
                 Layer::Opaque => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque.raw.spv")),
                 Layer::Water => include_bytes!(concat!(env!("OUT_DIR"), "/raw_water.raw.spv")),
@@ -330,6 +341,10 @@ pub(super) fn behind(global: u32, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2
     if let Some(bound) = scene(global, size) {
         state.scene = Some(bound);
     }
+    kept_scene(&state, size)
+}
+
+fn kept_scene(state: &State, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2]> {
     state.scene.clone().filter(|[depth, _]| [depth.desc.width, depth.desc.height] == size)
 }
 
@@ -343,6 +358,10 @@ fn whole([low, high]: [u32; 2]) -> u64 {
 
 fn scale(global: u32) -> Result<u64, &'static str> {
     address(global, SCALES, 0).map(whole).ok_or("no exposure scale")
+}
+
+pub(crate) fn scale_address(global: u32) -> Option<u64> {
+    scale(global).ok()
 }
 
 /// Where the title keeps the scale of its light, and by what it holds bright rays down.
@@ -382,7 +401,7 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
         surface,
         depth,
         scene: match layer {
-            Layer::Glass => scene(global, size).or_else(|| state.scene.clone()),
+            Layer::Glass => scene(global, size).or_else(|| kept_scene(state, size)),
             Layer::Opaque | Layer::Water => None,
         },
         exposure,
@@ -396,29 +415,38 @@ pub(super) fn waves(global: u32, pass: u32) -> Result<rr::Traced, String> {
     Ok(rr::Traced { glare: Some(exposure(global)?.1), ..traced })
 }
 
-fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
+/// Writes the light of a layer without the title's filter. Gives back what it read and its guide.
+fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(rr::Traced, Arc<OwnImage>), String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
     let mut state = state();
-    let rr::Traced { light, output, rays, distance, surface, depth, exposure: scale, .. } = found(&state, global, pass, layer)?;
-    let size = [rays.desc.width, rays.desc.height];
+    let traced = found(&state, global, pass, layer)?;
+    let rr::Traced { light, output, rays, distance, surface, depth, exposure: scale, .. } = &traced;
+    let (size, scale) = ([rays.desc.width, rays.desc.height], *scale);
+    if layer == Layer::Opaque {
+        // The resolve of glass does not always bind what is behind it.
+        state.scene = if window_glass::wanted() { scene(global, size) } else { None };
+    }
     let exposure = image(global, EXPOSURE, &[], None).ok_or("no exposure")?;
     let lit = output.typed_storage_view().map_err(|why| why.to_string())?;
     let [a, b] = [scale as u32, (scale >> 32) as u32];
     let [c, d] = address(global, FRAME, WEIGHT).ok_or("no frame constants")?;
-    let inputs = [light, rays, distance, exposure, surface, depth];
+    // The rays of the scene come without its depth, which tells the sky apart. Bumps are not calmed without it.
+    let behind = if layer == Layer::Opaque && CALM_BUMPS.on() { image(global, SCENE, DEPTH, Some(size)) } else { None };
+    let depth = behind.as_ref().unwrap_or(depth);
+    let inputs = [light, rays, distance, &exposure, surface, depth].map(Arc::clone);
     let guide = match &state.guides[layer as usize] {
         Some(guide) if guide.size == size => guide.image.clone(),
         _ => own(size, VK_FORMAT_R32G32B32A32_UINT, "raw reflection guide")?,
     };
-    let run = resolve(ctx, layer)?;
+    let run = resolve(ctx, layer, behind.is_some())?;
     barrier(ctx, cmd, guide.to_general().as_slice());
     let [light, rays, distance, exposure, surface, depth] = inputs.each_ref().map(|i| i.default_view);
     let views = [light, rays, distance, exposure, surface, depth, lit, guide.view];
     unsafe { run.dispatch(cmd, views, [], [a, b, c, d], [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
     barrier(ctx, cmd, &[]);
-    sync::hold(cmd, (inputs, output, guide.clone()));
-    state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide });
-    Ok(())
+    sync::hold(cmd, (inputs, output.clone(), guide.clone()));
+    state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide.clone() });
+    Ok((traced, guide))
 }
 
 pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -> bool {
@@ -456,12 +484,23 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
             done
         }
         Step::Resolve(layer) => {
-            let result = replace(cmd, global, pass, layer);
-            if let Err(why) = &result {
-                static REFUSED: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
-                REFUSED[layer as usize].call_once(|| tracing::warn!(?layer, %why, "ray reconstruction: the title's reflection filter stays"));
+            match replace(cmd, global, pass, layer) {
+                Ok((traced, guide)) => {
+                    match layer {
+                        Layer::Glass if window_glass::wanted() => window_glass::apply(cmd, global, pass, traced, &guide),
+                        Layer::Glass => window_glass::LOOK.release(),
+                        Layer::Opaque if car_paint::wanted() => car_paint::apply(cmd, global, pass, traced),
+                        Layer::Opaque => car_paint::LOOK.release(),
+                        Layer::Water => {}
+                    }
+                    true
+                }
+                Err(why) => {
+                    static REFUSED: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+                    REFUSED[layer as usize].call_once(|| tracing::warn!(?layer, %why, "ray reconstruction: the title's reflection filter stays"));
+                    false
+                }
             }
-            result.is_ok()
         }
     }
 }

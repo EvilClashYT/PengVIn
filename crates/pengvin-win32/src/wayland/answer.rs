@@ -3,19 +3,24 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_callback, wl_display};
+use wayland_client::protocol::{wl_callback, wl_display, wl_surface};
 
 use super::{Wayland, WlArgument, WlDisplay, WlEventQueue, WlMessage, WlProxy, interface, wayland};
 use crate::window::NativeWindow;
 
+/// A `wl_callback` waited for with a time limit.
 pub struct Question {
     wl: &'static Wayland,
     display: *mut WlDisplay,
     wrapper: *mut c_void,
+    request: u16,
     queue: *mut WlEventQueue,
     asked: *mut WlProxy,
     answered: Box<Cell<bool>>,
 }
+
+// SAFETY: libwayland takes its calls from any thread, and the queue and what is on it are used through `&mut self` alone.
+unsafe impl Send for Question {}
 
 unsafe extern "C" fn dispatch_answer(
     user_data: *const c_void,
@@ -29,43 +34,61 @@ unsafe extern "C" fn dispatch_answer(
 }
 
 impl Question {
-    pub fn of(window: NativeWindow) -> Option<Self> {
+    /// Answered once the compositor has read what it was sent.
+    pub fn alive(window: NativeWindow) -> Option<Self> {
         let NativeWindow::Wayland { display, .. } = window else { return None };
+        Self::on(display, display, wl_display::REQ_SYNC_OPCODE)
+    }
+
+    /// Asked before a frame is committed, answered once the compositor shows it. A hidden window gets no answer.
+    pub fn shown(window: NativeWindow) -> Option<Self> {
+        let NativeWindow::Wayland { display, surface } = window else { return None };
+        Self::on(display, surface, wl_surface::REQ_FRAME_OPCODE)
+    }
+
+    fn on(display: *mut WlDisplay, target: *mut c_void, request: u16) -> Option<Self> {
         let wl = wayland().ok()?;
         unsafe {
             let queue = (wl.display_create_queue)(display);
             if queue.is_null() {
                 return None;
             }
-            let wrapper = (wl.proxy_create_wrapper)(display);
+            let wrapper = (wl.proxy_create_wrapper)(target);
             if wrapper.is_null() {
                 (wl.event_queue_destroy)(queue);
                 return None;
             }
             (wl.proxy_set_queue)(wrapper, queue);
-            Some(Self { wl, display, wrapper, queue, asked: ptr::null_mut(), answered: Box::default() })
+            Some(Self { wl, display, wrapper, request, queue, asked: ptr::null_mut(), answered: Box::default() })
         }
     }
 
-    pub fn answered(&mut self, wait: Duration) -> bool {
+    /// Asks, unless an answer is still to come.
+    pub fn ask(&mut self) {
+        if !self.asked.is_null() {
+            return;
+        }
         let wl = self.wl;
-        let until = Instant::now() + wait;
         unsafe {
-            if self.asked.is_null() {
-                let mut args = [WlArgument { o: ptr::null() }];
-                self.asked = wl.send(
-                    self.wrapper,
-                    wl_display::REQ_SYNC_OPCODE,
-                    interface::<wl_callback::WlCallback>(),
-                    &mut args,
-                );
-                if self.asked.is_null() {
-                    return true;
-                }
+            let mut args = [WlArgument { o: ptr::null() }];
+            self.asked =
+                wl.send(self.wrapper, self.request, interface::<wl_callback::WlCallback>(), &mut args);
+            if !self.asked.is_null() {
                 self.answered.set(false);
                 let told = ptr::from_ref(&*self.answered).cast::<c_void>();
                 (wl.proxy_add_dispatcher)(self.asked, dispatch_answer, told, told.cast_mut());
             }
+        }
+    }
+
+    /// Whether no answer is to come any more, waiting up to `wait` for one.
+    pub fn answered(&mut self, wait: Duration) -> bool {
+        if self.asked.is_null() {
+            return true;
+        }
+        let wl = self.wl;
+        let until = Instant::now() + wait;
+        unsafe {
             loop {
                 if (wl.display_dispatch_queue_pending)(self.display, self.queue) < 0 {
                     return true;

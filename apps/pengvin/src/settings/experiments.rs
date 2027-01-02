@@ -12,7 +12,7 @@ pengvin_core::section! {
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
         #[title = "Async Compute"]
-        #[help = "Turn this off to run compute and graphics work in sequence."]
+        #[help = "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."]
         pub recording_async_compute: bool = true,
         #[help = "Starts lighting earlier with the retail build's five recording threads."]
         pub lighting_first: Switch = Switch::Off,
@@ -87,6 +87,8 @@ pub struct Decided {
     pub recording_stock_fallback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_wide: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queues_in_turns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_threads_cap: Option<u8>,
 }
@@ -102,6 +104,7 @@ pub struct Launch<'a> {
     pub recording_defaulted: bool,
     pub retail_build: bool,
     pub recording_cores: usize,
+    pub queues_in_turns: bool,
 }
 
 impl Decided {
@@ -138,6 +141,7 @@ impl Decided {
                     && asked.lighting_first != Switch::On
                     && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
+            queues_in_turns: launch.is_some_and(|launch| launch.queues_in_turns),
             recording_threads_cap: launch.and_then(|launch| {
                 if !launch.recording_defaulted || !launch.retail_build || asked.recording_threads.0 <= 5 {
                     return None;

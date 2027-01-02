@@ -15,6 +15,9 @@
 //! of every routine are checked against the loaded game_scarlett_master.exe (PE stamp 0x6AF783D4)
 //! before the first call; any mismatch turns the feature off for the session (logged). Unload: DllMain sets a flag
 //! only; the next script tick releases every held request.
+//!
+//! Protagonist Swap's "body: theirs" holds the model a lead is built from by the model route too (`hold_body`): asked
+//! for when a session starts, given back when a load begins, whatever `pack_hold` is set to.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -130,6 +133,9 @@ struct Ui {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static UI: OnceLock<Mutex<Ui>> = OnceLock::new();
 static OWNERS: OnceLock<Mutex<std::sync::Arc<Owners>>> = OnceLock::new();
+/// "Body: theirs" (`hold_body`): for each lead, the key of the model it is built from this session and the request
+/// that keeps that model loaded. Apart from the pack holds, so a pack that is let go leaves it alone.
+static BODIES: Mutex<[Option<(u64, ModelHold)>; 2]> = Mutex::new([None, None]);
 /// Owners learned in play (beside the DLL): a piece of a character's outfit that is not in the base wardrobe.
 const LEARNED_FILE: &str = "villain-wear-pack-owners-learned.tsv";
 
@@ -217,6 +223,15 @@ pub fn on_save_load(base: usize) {
         crate::log("pack_hold parlor: cs_mandy pack let go on save_load");
     }
     PARLOR_SEEN.store(0, Relaxed);
+    // The leads' body models go back with their session, also when the pack holds' lock is taken just now.
+    if let Ok(mut bodies) = BODIES.try_lock() {
+        for (owner, m) in bodies.iter_mut().filter_map(Option::take) {
+            release_model(base, m);
+            crate::log(&format!(
+                "pack_hold drop body owner={owner:016x} why=save_load"
+            ));
+        }
+    }
     let Ok(mut s) = state().try_lock() else { return };
     let s = &mut *s;
     let now = now_ms();
@@ -674,6 +689,54 @@ fn release_model(b: usize, mut m: ModelHold) {
     let p: *mut u16 = &mut m.word;
     // SAFETY: the release routine (bytes checked) on the word MODEL_REQUEST gave us (Modmee ol_word_drop); guarded.
     let _ = crate::guard::guarded(|| f(p));
+}
+
+/// Protagonist Swap's "body: theirs": asks for the model of `owner`, which lead `lead` is to be built from, and keeps
+/// the request, so that the title has the model loaded when it builds the ped. Called from the session hook only, on
+/// the title's thread: the ped is built about a second later, about when the script tick first runs, which would be
+/// too late to ask. One request a lead and session; `on_save_load` gives it back. Returns the request's word. Never
+/// waits for the lock.
+pub(crate) fn hold_body(lead: usize, owner: u64) -> Result<u16, String> {
+    let b = base();
+    let sites = [
+        &S_ARCHETYPE,
+        &S_OUTFIT_LIST,
+        &S_OUTFIT_ID,
+        &S_MODEL_REQUEST,
+        &S_MODEL_RELEASE,
+    ];
+    if b == 0 || !sites.iter().all(|site| site_ok(b, site)) {
+        return Err("the title's model routines are not as this build has them".into());
+    }
+    let Ok(mut bodies) = BODIES.try_lock() else {
+        return Err("the held models are in use just now".into());
+    };
+    let slot = bodies.get_mut(lead).ok_or("no such lead")?;
+    if let Some((held, m)) = slot {
+        if *held == owner {
+            return Ok(m.word);
+        }
+        return Err(format!(
+            "{held:016x} is held for this lead until the next load"
+        ));
+    }
+    let m = ask_model(b, owner)?;
+    let word = m.word;
+    *slot = Some((owner, m));
+    Ok(word)
+}
+
+/// A session starts: a body model still held is of a session whose end was not seen as a load. It is forgotten and
+/// not given back: the title has ended that session, and its request may no longer be the one this word names.
+pub(crate) fn forget_bodies() {
+    let Ok(mut bodies) = BODIES.try_lock() else {
+        return;
+    };
+    for (owner, _) in bodies.iter_mut().filter_map(Option::take) {
+        crate::log(&format!(
+            "pack_hold forgot body owner={owner:016x} why=session_start"
+        ));
+    }
 }
 
 fn direct_outfit_site_ok(b: usize) -> bool {

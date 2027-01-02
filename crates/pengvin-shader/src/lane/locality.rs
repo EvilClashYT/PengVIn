@@ -128,7 +128,7 @@ fn buffer_extent(f: &Func, opts: &ShaderOptions, step: V, count: V) -> Option<u3
 }
 
 pub(super) fn resources(f: &mut Func, opts: &ShaderOptions) -> bool {
-    if !opts.target.nvk_ir || !opts.target.tunes(18) || opts.table_views.is_empty() || opts.pixel_offsets.is_some() {
+    if !(opts.target.nvk_ir || opts.target.picks_lanes()) || !opts.target.tunes(18) || opts.table_views.is_empty() || opts.pixel_offsets.is_some() {
         return false;
     }
     let mut swaps = HashMap::default();

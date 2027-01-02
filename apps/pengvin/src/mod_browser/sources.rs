@@ -1,10 +1,11 @@
 //! Extra Mod Browser sources the user adds by link: another catalog (a repo with a `catalog.json`)
 //! or a single mod (a repo, or a folder in one, with a `mod.toml` and its Cargo source), hosted on
-//! GitHub, GTAHub or Radicle. Their mods are listed beside the built-in catalog's and installed the same way.
+//! GitHub, GTAHub or Radicle, or a catalog file on any other website. Their mods are listed beside the
+//! built-in catalog's and installed the same way.
 //!
-//! These repositories are not reviewed by PengVIn, so their checkouts are read defensively: git
+//! These sources are not reviewed by PengVIn, so their checkouts are read defensively: git
 //! writes symlinks as plain files, every path read is checked to stay inside the checkout, and
-//! manifests are read with a size cap.
+//! catalogs and manifests are read with a size cap.
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CATALOG_FILE, Cancelled, Catalog, CatalogMod, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind,
-    git_output, git_run, is_safe_relative, is_safe_segment,
+    curl_download, git_output, git_run, is_safe_relative, is_safe_segment,
 };
 
 pub const DEFAULT_RADICLE_SEED: &str = "seed.radicle.garden";
@@ -59,22 +60,24 @@ const GIT_GUARDS: [&str; 14] = [
 /// cleanly instead of leaving orphaned network helpers behind.
 static ACTIVE_PGIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// Where an added source's repository lives.
+/// Where an added source's repository, or its catalog file, lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Host {
     GitHub { owner: String, repo: String },
     GtaHub { owner: String, repo: String },
     Radicle { rid: String, seed: String },
+    /// A catalog file on a website, with no repository behind it: `site` (`host[:port]`) and `/`-separated `path`.
+    Web { site: String, path: String },
 }
 
 /// A parsed GitHub, GTAHub or Radicle link: the repository, an optional branch/tag/commit, and an optional
-/// folder inside it that holds the `catalog.json` or `mod.toml`.
+/// folder inside it that holds the `catalog.json` or `mod.toml`. Or a link to a catalog file on a website.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLink {
     pub host: Host,
-    /// Branch, tag or commit; empty means the repository's default branch.
+    /// Branch, tag or commit; empty means the repository's default branch. Always empty on a website.
     pub git_ref: String,
-    /// Folder inside the repository, `/`-separated; empty means its root.
+    /// Folder inside the repository, `/`-separated; empty means its root. Always empty on a website.
     pub subpath: String,
 }
 
@@ -162,6 +165,11 @@ fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || a >= 240) // reserved, broadcast included
 }
 
+/// The path of a file in a web address, `/`-separated, in the characters an address may hold as they are.
+fn is_web_path(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b))
+}
+
 /// Drops a trailing `catalog.json` or `mod.toml` from a pasted file link, keeping its folder.
 fn folder_of(rest: &[&str]) -> String {
     let mut parts = rest.to_vec();
@@ -181,13 +189,15 @@ impl SourceLink {
     /// optionally `/src/branch/<ref>/<folder>` or a `/raw/...` file link, `git@git.gtahub.st:…`)
     /// and Radicle links (`rad:z…`, `rad://z…`,
     /// `https://app.radicle.xyz/nodes/<seed>/rad:z…/tree/<ref>/<folder>`, `https://<seed>/z….git`).
+    /// On any other website it accepts a link to a `.json` file.
     pub fn parse(input: &str) -> Result<Self> {
         let raw = input.trim();
-        ensure!(!raw.is_empty(), "Paste a GitHub, GTAHub or Radicle link.");
+        ensure!(!raw.is_empty(), "Paste a GitHub, GTAHub or Radicle link, or a link to a catalog.json.");
         ensure!(
             !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
             "Links cannot contain spaces."
         );
+        let has_query = raw.contains('?');
         let raw = raw.split(['?', '#']).next().unwrap_or(raw).trim_end_matches('/');
 
         if let Some(rest) = raw.strip_prefix("rad:") {
@@ -222,7 +232,7 @@ impl SourceLink {
             .unwrap_or_else(|| without_scheme.to_owned());
         let segments: Vec<&str> = without_scheme.split('/').filter(|s| !s.is_empty()).collect();
         let Some((host, rest)) = segments.split_first() else {
-            bail!("Paste a GitHub, GTAHub or Radicle link.");
+            bail!("Paste a GitHub, GTAHub or Radicle link, or a link to a catalog.json.");
         };
         let host = host.to_ascii_lowercase();
 
@@ -290,7 +300,12 @@ impl SourceLink {
                     "",
                     "",
                 ),
-                _ => bail!("Only GitHub, GTAHub and Radicle links are supported."),
+                [.., file] if file.to_ascii_lowercase().ends_with(".json") => {
+                    // Without its query the address could name another file.
+                    ensure!(!has_query, "A link to a catalog.json cannot have a ? in it.");
+                    Self::build(Host::Web { site: host.clone(), path: rest.join("/") }, "", "")
+                }
+                _ => bail!("Link to a GitHub, GTAHub or Radicle repository, or to a catalog.json."),
             },
         }
     }
@@ -316,6 +331,11 @@ impl SourceLink {
                 let seed = seed.to_ascii_lowercase();
                 ensure!(is_valid_seed(&seed), "{seed:?} is not a valid Radicle seed.");
                 Host::Radicle { rid, seed }
+            }
+            Host::Web { site, path } => {
+                ensure!(is_valid_seed(&site), "{site:?} is not a website on the internet.");
+                ensure!(is_web_path(&path), "{path:?} is not a valid web address.");
+                Host::Web { site, path }
             }
         };
         ensure!(git_ref.is_empty() || is_safe_ref(git_ref), "{git_ref:?} is not a valid branch, tag or commit.");
@@ -345,6 +365,7 @@ impl SourceLink {
                 format!("rad:{rid}")
             }
             Host::Radicle { rid, seed } => tail(format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}"), "tree"),
+            Host::Web { site, path } => format!("https://{site}/{path}"),
         }
     }
 
@@ -365,6 +386,7 @@ impl SourceLink {
             Host::GitHub { owner, repo } => format!("github.com/{owner}/{repo}"),
             Host::GtaHub { owner, repo } => format!("{GTAHUB_HOST}/{owner}/{repo}"),
             Host::Radicle { rid, .. } => format!("rad:{}…{}", &rid[..6], &rid[rid.len() - 4..]),
+            Host::Web { site, path } => format!("{site}/{path}"),
         };
         let at = if self.git_ref.is_empty() { String::new() } else { format!("@{}", self.git_ref) };
         if self.subpath.is_empty() { format!("{base}{at}") } else { format!("{base}{at}/{}", self.subpath) }
@@ -373,7 +395,7 @@ impl SourceLink {
     /// Page to open for the source in a browser.
     pub fn web_url(&self) -> String {
         match &self.host {
-            Host::GitHub { .. } | Host::GtaHub { .. } => self.canonical(),
+            Host::GitHub { .. } | Host::GtaHub { .. } | Host::Web { .. } => self.canonical(),
             Host::Radicle { rid, seed } => {
                 let base = format!("https://app.radicle.xyz/nodes/{seed}/rad:{rid}");
                 if self.git_ref.is_empty() && self.subpath.is_empty() {
@@ -396,6 +418,7 @@ impl SourceLink {
             Host::GitHub { .. } => SourceKind::GitHub,
             Host::GtaHub { .. } => SourceKind::GtaHub,
             Host::Radicle { .. } => SourceKind::Radicle,
+            Host::Web { .. } => SourceKind::Web,
         }
     }
 
@@ -409,6 +432,7 @@ impl SourceLink {
             Host::GitHub { owner, repo } => format!("https://github.com/{owner}/{repo}.git"),
             Host::GtaHub { owner, repo } => format!("https://{GTAHUB_HOST}/{owner}/{repo}.git"),
             Host::Radicle { rid, seed } => format!("https://{seed}/{rid}.git"),
+            Host::Web { .. } => self.canonical(),
         }
     }
 
@@ -488,7 +512,7 @@ pub fn load_from(file: &Path) -> Result<Loaded> {
 
 fn save_to(file: &Path, sources: Vec<String>) -> Result<()> {
     let text = format!(
-        "# Mod Browser sources added in the launcher: GitHub, GTAHub or Radicle links to a catalog or a mod.\n{}",
+        "# Mod Browser sources added in the launcher: GitHub, GTAHub or Radicle links to a catalog or a mod, or web links to a catalog.json.\n{}",
         toml::to_string_pretty(&SourcesFile { sources }).context("serializing mod sources")?
     );
     let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -598,8 +622,8 @@ pub(super) fn has_stale_checkouts(cache: &Path, links: &[SourceLink]) -> bool {
     })
 }
 
-/// Shallow-fetches `link` into its checkout under `cache` and reads what it holds. Setting `cancel`
-/// stops the fetch.
+/// Shallow-fetches `link` into its checkout under `cache`, or downloads its catalog file there, and
+/// reads what it holds. Setting `cancel` stops the fetch.
 pub(super) fn fetch(
     cache: &Path,
     link: &SourceLink,
@@ -607,8 +631,59 @@ pub(super) fn fetch(
     cancel: &AtomicBool,
 ) -> Result<FetchedSource> {
     let checkout = checkout_dir(cache, link);
+    if matches!(link.host, Host::Web { .. }) {
+        return fetch_web(checkout, link, cancel);
+    }
     let commit = sync(&checkout, link, github_token, cancel)?;
     read_checkout(&checkout, link, commit)
+}
+
+/// Downloads the catalog file at `link` into the folder `root` and reads it. A redirect is refused,
+/// so the website cannot send the request to this computer or its network. The file's SHA-256 stands
+/// for the commit.
+fn fetch_web(root: PathBuf, link: &SourceLink, cancel: &AtomicBool) -> Result<FetchedSource> {
+    fs::create_dir_all(&root).with_context(|| root.display().to_string())?;
+    let file = root.join(CATALOG_FILE);
+    curl_download(
+        &link.canonical(),
+        &file,
+        MAX_CATALOG_BYTES,
+        0,
+        &["--max-redirs", "0", "--max-time", "60"],
+        cancel,
+        &mut |_, _| {},
+    )
+    .with_context(|| format!("could not fetch {}", link.label()))?;
+    let text = read_contained(&root, &file, MAX_CATALOG_BYTES)?;
+    let catalog = web_catalog(&text, link)?;
+    let commit = crate::setup::tool::sha256(text.as_bytes());
+    Ok(FetchedSource { commit, root, contents: Contents::Catalog, catalog })
+}
+
+/// Reads the catalog file `text` of a website. There is no repository behind it to build a `path`
+/// from: a mod with one installs from its prebuilt release, and is left out without one. `linked`
+/// mods build from their own repositories.
+fn web_catalog(text: &str, link: &SourceLink) -> Result<Catalog> {
+    let mut catalog = Catalog::parse(text).with_context(|| link.label())?;
+    let listed = catalog.mods.len();
+    catalog.mods.retain_mut(|item| {
+        if item.source_link.is_none() {
+            item.path.clear();
+            item.workspace = false;
+            item.source_tree.clear();
+        }
+        let usable = item.has_source() || item.prebuilt.is_some();
+        if !usable {
+            tracing::warn!(id = item.id, "catalog entry left out: a catalog on a website has no folder to build it from");
+        }
+        usable
+    });
+    ensure!(
+        listed == 0 || !catalog.mods.is_empty(),
+        "{} has no mod with a prebuilt release or a source link.",
+        link.label()
+    );
+    Ok(catalog)
 }
 
 /// Isolates a `git` subprocess from inherited repo environment variables and, when `ceiling` is
@@ -1391,7 +1466,7 @@ fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result
     let folder_name = link.subpath.rsplit('/').next().filter(|s| !s.is_empty());
     let repo_name = match &link.host {
         Host::GitHub { repo, .. } | Host::GtaHub { repo, .. } => Some(repo.as_str()),
-        Host::Radicle { .. } => None,
+        Host::Radicle { .. } | Host::Web { .. } => None,
     };
     let id = folder_name
         .or(repo_name)

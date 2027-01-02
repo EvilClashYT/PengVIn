@@ -98,10 +98,12 @@ pub fn probe() -> bool {
     STANDS_IN.settle(|| {
         VkContext::global().is_ok_and(|ctx| {
             let host = ctx.host();
-            if let Some(why) = host.host_rt_refusal() {
-                tracing::info!("host_rt: the console's BVH and its walks stay, the host's structures do not stand in: {why}");
+            let refusal = host.host_rt_refusal().or_else(|| (host.intel() && !switches::ARC_RAYS.on()).then_some("dev.gpu.arc_rays is off"));
+            match refusal {
+                Some(why) => tracing::info!("host_rt: the console's BVH and its walks stay, the host's structures do not stand in: {why}"),
+                None => tracing::info!("host_rt: the host's structures stand in, every walk is a ray query"),
             }
-            host.host_rt()
+            refusal.is_none()
         })
     })
 }
@@ -109,6 +111,10 @@ pub fn probe() -> bool {
 /// [`probe`]'s answer without asking the host (false until asked); never opens the device, so CPU-only tests stay without one.
 pub fn active() -> bool {
     STANDS_IN.get().unwrap_or(false)
+}
+
+pub(crate) fn settled() -> bool {
+    STANDS_IN.get().is_some()
 }
 
 /// Settles an unasked process on the console's builder: a later [`probe`] must not move the programs to the host's structures.
@@ -467,6 +473,14 @@ impl PrebuildBudgetTracker {
         self.within_buffer(kind, "scratch", scratch_va, needed_scratch)
     }
 
+    /// A copy of `bytes` at `dest_va`; `told` is the size the title was told for such a structure, 0 where it never asked.
+    fn check_copy(&self, told: u64, dest_va: u64, bytes: u64) -> Result<(), String> {
+        if told != 0 && bytes > told {
+            return Err(format!("BLAS copy at {dest_va:#x} needs {bytes}B > prebuild budget {told}B"));
+        }
+        self.within_buffer(level_name(false), "copy", dest_va, bytes)
+    }
+
     fn within_buffer(&self, kind: &str, what: &str, at: u64, bytes: u64) -> Result<(), String> {
         if at != 0
             && let Some((b_start, b_len)) = self.buffer_containing(at)
@@ -653,7 +667,8 @@ struct Pace {
 struct Measured {
     va: u64,
     structure: Weak<OwnedAs>,
-    asked: u64,
+    /// Gone once the card is done with the list that measures it, or the title dropped that list.
+    list: Weak<()>,
 }
 
 /// A structure copied into one of its compacted size, which takes its place once the card has run the copy.
@@ -663,7 +678,8 @@ struct Compacted {
     to: Arc<OwnedAs>,
     /// The list with the copy went to the card. One the title drops leaves `to` unwritten.
     sent: Arc<AtomicBool>,
-    list: Arc<()>,
+    /// Gone once the card is done with that list, or the title dropped it.
+    list: Weak<()>,
 }
 
 /// The top trees by title address. Those that live in the title's memory are also kept as `(address, bytes)` in the
@@ -718,8 +734,6 @@ const COMPACT_FLOOR: u64 = 4 << 10;
 const COMPACT_STEP: u64 = 8 << 20;
 const COMPACT_STEP_BEHIND: u64 = 24 << 20;
 const COMPACT_STEP_PRESSED: u64 = 128 << 20;
-/// Presents to wait after a build before its size is looked for: its list is behind by then.
-const COMPACT_AFTER: u64 = 3;
 const COMPACT_LOOKS: usize = 512;
 
 impl Pace {
@@ -761,7 +775,7 @@ pub struct HostRtEngine {
     outlived: Vec<(Arc<()>, Arc<OwnedAs>)>,
     /// While a build the title waits for is recorded: what it makes, not to be found before the card is done.
     unshown: Option<Vec<(u64, Arc<OwnedAs>)>>,
-    pipelines: HostRtPipelines,
+    pipelines: Arc<HostRtPipelines>,
     as_pool: AsSlabPool,
     /// Where pooled structures wait while ray tracing is off.
     as_pool_ram: AsSlabPool,
@@ -820,7 +834,11 @@ impl HostRtEngine {
         if !ctx.extensions.acceleration_structure {
             return Err("VK_KHR_acceleration_structure not enabled on VkContext".into());
         }
-        let pipelines = HostRtPipelines::new(ctx)?;
+        let pipelines = if title_memory {
+            Arc::clone(title_pipelines(ctx)?)
+        } else {
+            Arc::new(HostRtPipelines::new(ctx)?)
+        };
         let device = Arc::new(Device::new(ctx, Some(budgets)));
         let records = device.records;
         Ok(Self {
@@ -982,15 +1000,42 @@ impl HostRtEngine {
         }
     }
 
+    fn say_pool(&self) {
+        let (mut loaded, mut built) = ((0usize, 0u64), (0usize, 0u64));
+        for tree in self.blases.values() {
+            let sum = if tree.as_obj.in_ram().is_some() { &mut loaded } else { &mut built };
+            sum.0 += 1;
+            sum.1 += tree.as_obj.size;
+        }
+        let swapped = self.remap.lock().swapped().count();
+        tracing::info!(
+            pool_mib = self.as_pool.stats().1 >> 20,
+            pool_used_mib = self.as_pool.used_bytes() >> 20,
+            pool_spilled_mib = self.as_pool.spilled_bytes() >> 20,
+            to_compact_pool_mib = self.as_pool_young.stats().1 >> 20,
+            to_compact = self.measured.len() + self.compacted.len(),
+            swapped,
+            pool_in_ram_mib = self.as_pool_ram.stats().1 >> 20,
+            loaded_trees = loaded.0,
+            loaded_mib = loaded.1 >> 20,
+            built_trees = built.0,
+            built_mib = built.1 >> 20,
+            "host_rt: structures the title loads lie in a pool of ours, those it builds in its own memory"
+        );
+    }
+
     /// Called once a present.
     fn say_pace(&mut self) {
         self.tops_said.present();
         self.pace.frames += 1;
         let since = *self.pace.since.get_or_insert_with(Instant::now);
-        if !self.records || since.elapsed() < STATS_LOG_INTERVAL {
+        if since.elapsed() < STATS_LOG_INTERVAL {
             return;
         }
         let pace = std::mem::take(&mut self.pace);
+        if !self.records {
+            return self.say_pool();
+        }
         let a_frame = |n: u32| f64::from(n) / f64::from(pace.frames);
         let s = self.stats();
         tracing::info!(
@@ -1227,6 +1272,31 @@ impl HostRtEngine {
         }
     }
 
+    /// An Arc card, whose rays walk the structures in the title's memory.
+    fn arc(&self) -> bool {
+        self.in_place_mode && self.device.ctx.host().intel()
+    }
+
+    /// Rays go to the title's address whatever lies there, and what is no structure can stop an Arc card: a refused build
+    /// leaves one without instances.
+    fn empty_top(
+        &mut self,
+        cmd: VkCommandBuffer,
+        build: &OwnedBuild,
+        why: &str,
+        sub: u64,
+        pinned: &mut PinnedResources,
+        pending: &mut PendingTlases,
+    ) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        match self.record_tlas(cmd, &build.without_instances(), sub, pinned, pending) {
+            Ok(_) => SAID.call_once(|| {
+                tracing::warn!("host_rt: rays miss the scene at {:#x}, its structure was refused and an empty one built: {why}", build.dest_va);
+            }),
+            Err(also) => tracing::error!("host_rt: no structure at {:#x}: {why}; nor an empty one: {also}", build.dest_va),
+        }
+    }
+
     fn drop_unbuilt(&mut self, cmd: VkCommandBuffer, dest_va: u64) {
         let at = (cmd, sync::turn(cmd));
         let remap = Arc::clone(&self.remap);
@@ -1260,6 +1330,7 @@ impl HostRtEngine {
         history: BlasHistory,
         bounds: near::Bounds,
         pinned: &mut PinnedResources,
+        by: By,
     ) {
         if let near::Bounds::Known(b) = bounds {
             as_obj.reach.store(near::reach_code(b), Ordering::Relaxed);
@@ -1291,6 +1362,8 @@ impl HostRtEngine {
         let recorded = if let Some(unshown) = &mut self.unshown {
             unshown.push((console_va, Arc::clone(&as_obj)));
             ledger.tick()
+        } else if by == By::Us {
+            ledger.copied(cmd, turn, console_va, Arc::clone(&as_obj))
         } else {
             ledger.built(cmd, turn, console_va, Arc::clone(&as_obj))
         };
@@ -1802,6 +1875,9 @@ impl HostRtEngine {
                         }
                         self.stats.failures.fetch_add(1, Ordering::Relaxed);
                         self.end_top(build.dest_va, pinned);
+                        if self.arc() {
+                            self.empty_top(cmd, build, &why, sub, pinned, &mut pending);
+                        }
                     }
                 }
                 continue;
@@ -1838,7 +1914,8 @@ impl HostRtEngine {
                 }
                 match next {
                     Ok(Some(mut p)) => {
-                        if let Err(why) = self.lands_clear(&p) {
+                        // Joining a nonempty batch already checked this placement. Every flush empties it, even on failure.
+                        if prepared.is_empty() && let Err(why) = self.lands_clear(&p) {
                             tracing::error!("host_rt: BLAS update at {:#x} refused before submit: {why}", build.dest_va);
                             decode.truncate(mark);
                             self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -1909,6 +1986,54 @@ impl HostRtEngine {
         src_va: u64,
         mode: u32,
     ) -> Result<(Arc<OwnedAs>, PinnedResources), String> {
+        let copied = self.copy_structure(cmd, dest_va, src_va, mode);
+        if let Err(why) = &copied
+            && self.arc()
+        {
+            self.refuse_copy(cmd, dest_va, src_va, why);
+        }
+        copied
+    }
+
+    /// Nothing of a refused copy is recorded. Rays miss what it was to make: a top tree is built without instances, and
+    /// no top tree built from here on names a bottom one.
+    fn refuse_copy(&mut self, cmd: VkCommandBuffer, dest_va: u64, src_va: u64, why: &str) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("host_rt: copy of a structure {src_va:#x} -> {dest_va:#x} refused, rays miss it: {why}"));
+        let mut pinned = PinnedResources::default();
+        if self.tlases.contains_key(&src_va) || self.tlases.contains_key(&dest_va) {
+            self.end_top(dest_va, &mut pinned);
+            let sub = self.next_sub();
+            let mut pending = PendingTlases::default();
+            self.empty_top(cmd, &OwnedBuild::empty_top_at(dest_va), why, sub, &mut pinned, &mut pending);
+            self.flush_tlases(cmd, &mut pending);
+        } else {
+            self.drop_unbuilt(cmd, dest_va);
+        }
+        sync::hold(cmd, pinned);
+    }
+
+    /// Whether a copy goes into the title's memory. The title sized that from what it was told of a build, but a
+    /// rehydrated structure is in our pool and has the size this card's driver gives it.
+    fn copy_goes_in_place(&self, src: &OwnedAs, dest_va: u64, bytes: u64) -> Result<bool, String> {
+        if !self.arc() || src.is_in_place() {
+            return Ok(true);
+        }
+        if let Some(budgets) = &self.device.budgets {
+            let check = budgets.lock().unwrap_or_else(|e| e.into_inner()).check_copy(src.told_bytes, dest_va, bytes);
+            check.inspect_err(|_| self.stats.oversized_builds.add(1))?;
+        }
+        // Never told a size, the title cannot have left room for this driver's: the copy stays in the pool with its source.
+        Ok(src.told_bytes != 0)
+    }
+
+    fn copy_structure(
+        &mut self,
+        cmd: VkCommandBuffer,
+        dest_va: u64,
+        src_va: u64,
+        mode: u32,
+    ) -> Result<(Arc<OwnedAs>, PinnedResources), String> {
         let cmd_copy = self
             .device
             .ctx
@@ -1934,7 +2059,7 @@ impl HostRtEngine {
         };
         let is_tlas = matches!(copied, Copied::Tlas(_));
         let compact = vk_mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-        let compacted = self.records && matches!(copied, Copied::Blas(history, _) if history.compacted_since_build);
+        let compacted = matches!(copied, Copied::Blas(history, _) if history.compacted_since_build);
         let can_compact = compact && !compacted && (src_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR) != 0;
         let (dst_size, outcome) = match compacted_dest_size(
             can_compact,
@@ -1965,7 +2090,7 @@ impl HostRtEngine {
             let history = BlasHistory { title_bytes, ..*history };
             let mut pinned = PinnedResources::default();
             let to = (cmd, sync::turn(cmd));
-            self.insert_blas(to, dest_va, Arc::clone(&src_as), src_flags, src_compacted, history, bounds.clone(), &mut pinned);
+            self.insert_blas(to, dest_va, Arc::clone(&src_as), src_flags, src_compacted, history, bounds.clone(), &mut pinned, By::Title);
             self.stats.copies.add(1);
             self.pace.shared_copies += 1;
             pinned.push_as(Arc::clone(&src_as));
@@ -1976,7 +2101,9 @@ impl HostRtEngine {
         } else {
             VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
         };
-        let mut dst_as = self.create_as_for_va(dest_va, as_type, dst_size, false, false)?;
+        let in_place = self.copy_goes_in_place(&src_as, dest_va, dst_size)?;
+        let mut dst_as = self.create_as_for_va(dest_va, as_type, dst_size, !in_place, false)?;
+        dst_as.told_bytes = src_as.told_bytes;
         dst_as.named.clone_from(&src_as.named);
         let dst_as = dst_as.with_layout(src_as.layout.clone());
         let eff_mode = if can_compact {
@@ -2012,6 +2139,7 @@ impl HostRtEngine {
                     history,
                     bounds,
                     &mut pinned,
+                    By::Title,
                 );
             }
             Copied::Tlas(rays) => {
@@ -2032,6 +2160,9 @@ impl HostRtEngine {
                     self.write_records(cmd, record);
                 }
                 // Readers of the copied TLAS are ordered by the title's barriers.
+                if dst_as.named.is_none() {
+                    self.remap.lock().placed(cmd, sync::turn(cmd), dest_va, dst_as.size, Some(src_va));
+                }
                 let top = Tlas { as_obj: Arc::clone(&dst_as), vk_flags: src_flags, compacted_slot, rays };
                 self.insert_top((cmd, sync::turn(cmd)), dest_va, top, &mut pinned);
             }
@@ -2312,17 +2443,24 @@ impl HostRtEngine {
             }
             _ => needed_as,
         };
+        let mut told_bytes = 0;
         if !build.is_rehydrate {
             let key = PrebuildKey::blas(&vk_geoms, &prim_counts, vk_flags);
             self.within_budget(&key, can_update, build.dest_va, (needed_as, dst_needed), (scratch, scratch_size))?;
+        } else if self.arc() && let Some(budgets) = &self.device.budgets {
+            let key = PrebuildKey::blas(&vk_geoms, &prim_counts, vk_flags);
+            let told = budgets.lock().unwrap_or_else(|e| e.into_inner()).lookup_prebuild(&key);
+            told_bytes = told.map_or(0, |told| told.result_data_max_size);
         }
 
         let in_place = can_update
             && validate_update_placement(false, build.dest_va, src_key, src_size.unwrap(), dst_needed)?;
         // The console updates in place too, so the title keeps other queues from tracing the source meanwhile.
         let changes = |src: &OwnedAs| !self.records || switches::UPDATE_IN_PLACE.on() && !src.shared.load(Ordering::Relaxed);
-        let measure = self.records
+        // Without shared memory the title's own structures lie in its memory, and only the loaded ones in our pool.
+        let measure = (self.records || build.is_rehydrate)
             && switches::COMPACT.on()
+            && ray_tracing()
             && build.postbuild.is_empty()
             && vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR != 0
             && !updatable
@@ -2338,13 +2476,15 @@ impl HostRtEngine {
             } else {
                 UpdateLayout::Fixed
             };
-            self.create_as_for_va(
+            let mut made = self.create_as_for_va(
                 build.dest_va,
                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                 dst_needed,
                 build.is_rehydrate,
                 measure,
-            )?.with_layout(recorded)
+            )?;
+            made.told_bytes = told_bytes;
+            made.with_layout(recorded)
         };
         let keeps = self.place_indices(meshlets, src_as_opt.as_ref(), &mut vk_geoms, pinned, decode)?;
 
@@ -2439,19 +2579,19 @@ impl HostRtEngine {
 
     /// The card is done with these copies, so nothing recorded or sent from here on has to wait for them.
     fn take_compacted(&mut self, pinned: &mut PinnedResources) {
-        let done: Vec<_> = self.compacted.extract_if(.., |c| Arc::strong_count(&c.list) == 1).collect();
+        let done: Vec<_> = self.compacted.extract_if(.., |c| c.list.strong_count() == 0).collect();
         for Compacted { va, from, to, sent, .. } in done {
             let Some(from) = from.upgrade() else { continue };
             let Some(e) = self.blases.get(&va).filter(|e| !e.left && Arc::ptr_eq(&e.as_obj, &from)) else { continue };
             if !sent.load(Ordering::Relaxed) {
-                let asked = crate::d3d12x::backend::presents_completed();
-                self.measured.push_back(Measured { va, structure: Arc::downgrade(&from), asked });
+                self.measured.push_back(Measured { va, structure: Arc::downgrade(&from), list: Weak::new() });
                 continue;
             }
             let (flags, bounds) = (e.vk_flags, e.bounds.clone());
             let history = BlasHistory { compacted_since_build: true, ..e.history };
             self.pace.compacted(CompactOutcome::Shrunk, from.size, to.size);
-            self.insert_blas((0, 0), va, to, flags, None, history, bounds, pinned);
+            self.remap.lock().swap(va, &from);
+            self.insert_blas((0, 0), va, to, flags, None, history, bounds, pinned, By::Us);
         }
     }
 
@@ -2459,7 +2599,12 @@ impl HostRtEngine {
     fn compact_measured(&mut self, cmd: VkCommandBuffer, pinned: &mut PinnedResources) {
         self.take_compacted(pinned);
         let now = crate::d3d12x::backend::presents_completed();
-        if self.measured.is_empty() || self.compacted_at == now || !switches::COMPACT.on() || !ray_tracing() {
+        if !switches::COMPACT.on() || !ray_tracing() {
+            // Structures come and go meanwhile, and nobody would take them off the list.
+            self.measured = VecDeque::new();
+            return;
+        }
+        if self.measured.is_empty() || self.compacted_at == now {
             return;
         }
         let Some(cmd_copy) = self.device.ctx.dev.cmd_copy_acceleration_structure_khr else { return };
@@ -2478,13 +2623,13 @@ impl HostRtEngine {
             let Some(src) = next.structure.upgrade() else { continue };
             let Some(e) = self.blases.get(&next.va).filter(|e| !e.left && Arc::ptr_eq(&e.as_obj, &src)) else { continue };
             let Some(slot) = &e.compacted_slot else { continue };
-            if now.wrapping_sub(next.asked) < COMPACT_AFTER {
-                self.measured.push_front(next);
-                break;
+            if next.list.strong_count() != 0 {
+                self.measured.push_back(next);
+                continue;
             }
             let measured = slot.read_size();
             if measured == 0 {
-                self.measured.push_back(Measured { asked: now, ..next });
+                // The title dropped the list, and the build with it.
                 continue;
             }
             if moved != 0 && moved + src.size > step {
@@ -2513,7 +2658,7 @@ impl HostRtEngine {
             unsafe { cmd_copy(cmd, &copy_info(src.handle, dst.handle, VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) };
             pinned.push_as(src);
             pinned.push_as(Arc::clone(&dst));
-            let (sent, list) = (Arc::clone(&sent), Arc::clone(&list));
+            let (sent, list) = (Arc::clone(&sent), Arc::downgrade(&list));
             self.compacted.push(Compacted { va: next.va, from: next.structure, to: dst, sent, list });
         }
         if moved != 0 {
@@ -2526,7 +2671,7 @@ impl HostRtEngine {
     /// The card faults on an address past the title's memory, and would end the run.
     fn inputs_in_reach(&self, build: &OwnedBuild) -> Result<(), String> {
         let mut outside = None;
-        if self.records {
+        if self.records || self.arc() {
             steps::input_ranges(build, |what, at, bytes| {
                 if crate::um::title_buffer_at(at, bytes).is_none() {
                     outside = Some(format!("{what} at {at:#x} + {bytes:#x}B are outside the title's memory"));
@@ -2835,6 +2980,7 @@ impl HostRtEngine {
         }
 
         let turn = sync::turn(cmd);
+        let list = Arc::new(());
         for p in prepared.drain(..) {
             self.pace.bottom(p.can_update);
             if p.can_update {
@@ -2855,8 +3001,7 @@ impl HostRtEngine {
             }
             let compacted_slot = compacted_slots.next().flatten().or(p.src_compacted_slot);
             if p.measure && compacted_slot.is_some() {
-                let asked = crate::d3d12x::backend::presents_completed();
-                self.measured.push_back(Measured { va: p.build.dest_va, structure: Arc::downgrade(&p.dst_as), asked });
+                self.measured.push_back(Measured { va: p.build.dest_va, structure: Arc::downgrade(&p.dst_as), list: Arc::downgrade(&list) });
             }
             self.insert_blas(
                 (cmd, turn),
@@ -2867,8 +3012,10 @@ impl HostRtEngine {
                 history,
                 p.bounds,
                 pinned,
+                By::Title,
             );
         }
+        pinned.done.push(list);
         Ok(())
     }
 
@@ -2956,6 +3103,7 @@ impl HostRtEngine {
                 cmd_write,
                 VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
                 &handles,
+                chunk.iter().any(|r| !r.dest_buffers.is_empty()),
                 sub,
                 pinned,
             ) else {
@@ -2978,6 +3126,7 @@ impl HostRtEngine {
                 cmd_write,
                 VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR,
                 &handles,
+                true,
                 sub,
                 pinned,
             ) else {
@@ -2998,12 +3147,15 @@ impl HostRtEngine {
         compacted_slots
     }
 
+    /// `asked`: by the title. Without a size we only wanted ourselves, the structures stay as large as they were built.
+    #[allow(clippy::too_many_arguments)]
     fn query_round(
         &mut self,
         cmd: VkCommandBuffer,
         cmd_write: PFN_vkCmdWriteAccelerationStructuresPropertiesKHR,
         query_type: u32,
         handles: &[VkAccelerationStructureKHR],
+        asked: bool,
         sub: u64,
         pinned: &mut PinnedResources,
     ) -> Option<(Arc<crate::vk::VkBufferAlloc>, u64)> {
@@ -3015,6 +3167,10 @@ impl HostRtEngine {
         let (slab, first_q, (slot_buf, base_off, retired)) = match slots {
             Ok(got) => got,
             Err(why) => {
+                if !asked {
+                    tracing::debug!(%why, queries = n, "host_rt: no query or result slot to measure structures for compaction");
+                    return None;
+                }
                 self.stats.failures.fetch_add(1, Ordering::Relaxed);
                 if !self.postbuild_failure_said {
                     self.postbuild_failure_said = true;
@@ -3118,7 +3274,7 @@ impl HostRtEngine {
             if !card && let Some(ram) = e.ram_copy.clone() {
                 count += 1;
                 pinned.push_as(src);
-                self.insert_blas((cmd, sync::turn(cmd)), va, ram, flags, slot, history, bounds, pinned);
+                self.insert_blas((cmd, sync::turn(cmd)), va, ram, flags, slot, history, bounds, pinned, By::Us);
                 continue;
             }
             let dst = match create_as_in_pool(self.device.ctx, self.pool(card), VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, src.size) {
@@ -3136,7 +3292,7 @@ impl HostRtEngine {
             (count, bytes, to_card) = (count + 1, bytes + src.size, to_card + usize::from(card));
             pinned.push_as(Arc::clone(&src));
             pinned.push_as(Arc::clone(&dst));
-            self.insert_blas((cmd, sync::turn(cmd)), va, dst, flags, slot, history, bounds, pinned);
+            self.insert_blas((cmd, sync::turn(cmd)), va, dst, flags, slot, history, bounds, pinned, By::Us);
             if card && !rays && let Some(e) = self.blases.get_mut(&va) {
                 e.ram_copy = Some(src);
             }
@@ -3340,7 +3496,7 @@ impl HostRtEngine {
         self.pace.top(scratch.is_none());
         pinned.push_as(frame);
         pinned.push_as(Arc::clone(&tlas));
-        self.remap.lock().tlas(cmd, turn, build.dest_va, table, tlas.named.as_ref());
+        self.remap.lock().tlas(cmd, turn, (build.dest_va, tlas.size), table, tlas.named.as_ref());
         Ok(tlas)
     }
 
@@ -3556,7 +3712,9 @@ impl HostRtEngine {
         pinned.push_as(Arc::clone(&tlas));
         // The table holds the structures it resolves until the pass ran, so a freed slab is not reused under it.
         if let Some((_, _, table, turn)) = instance_pass {
-            self.remap.lock().tlas(cmd, turn, build.dest_va, table, tlas.named.as_ref());
+            self.remap.lock().tlas(cmd, turn, (build.dest_va, tlas.size), table, tlas.named.as_ref());
+        } else if tlas.named.is_none() {
+            self.remap.lock().placed(cmd, sync::turn(cmd), build.dest_va, tlas.size, None);
         }
         Ok(tlas)
     }
@@ -3960,6 +4118,13 @@ decode_batch! {
     marks: CopyDwordsArgs,
 }
 
+/// Who puts a structure at an address. What the title builds there ends the top trees on that memory, our copy of what stands there doesn't.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Title,
+    Us,
+}
+
 enum Copied {
     Blas(BlasHistory, near::Bounds),
     Tlas(bool),
@@ -4278,8 +4443,10 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
     live_tlases: &[(u64, u64)],
     batch_in_place: &[(usize, u64, u64, bool)],
 ) -> Result<(), String> {
-    let mut sorted: Vec<(usize, u64, u64, bool)> = batch_in_place.to_vec();
-    sorted.sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    let mut sorted = std::borrow::Cow::Borrowed(batch_in_place);
+    if sorted.len() > 1 {
+        sorted.to_mut().sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    }
     for w in sorted.windows(2) {
         let (i0, s0, l0, _) = w[0];
         let (i1, s1, l1, _) = w[1];
@@ -4291,7 +4458,7 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
             ));
         }
     }
-    for &(idx, start, len, is_update) in &sorted {
+    for &(idx, start, len, is_update) in sorted.iter() {
         if !is_update {
             continue;
         }
@@ -4344,12 +4511,14 @@ type Ledger = remap::Ledger<Arc<OwnedAs>, RemapTableBuf>;
 static SUBMITS: OnceLock<Arc<Remap>> = OnceLock::new();
 
 /// Called with the lane's clock held, before they are sent; returns at once, without a lock, when no recording waits.
-pub(crate) fn submitting(lane: usize, cmds: &[VkCommandBuffer], point: u64) {
-    let Some(remap) = SUBMITS.get() else { return };
+/// The caller sets what it gets back once they are sent.
+#[must_use = "set once the lists are sent"]
+pub(crate) fn submitting(lane: usize, cmds: &[VkCommandBuffer], point: u64) -> Vec<Arc<AtomicBool>> {
+    let Some(remap) = SUBMITS.get() else { return Vec::new() };
     if cmds.is_empty() || !remap.waiting() {
-        return;
+        return Vec::new();
     }
-    remap.lock().submitting(lane, cmds, point, &RunCard);
+    remap.lock().submitting(lane, cmds, point, &RunCard)
 }
 
 /// Returns at once, without a lock, when no recording with host structure work waits.
@@ -4525,6 +4694,19 @@ fn release_budgets(start: u64, len: u64) {
     if let Some(m) = BUDGETS.get() {
         m.lock().unwrap_or_else(|e| e.into_inner()).release_range(start, len);
     }
+}
+
+fn title_pipelines(ctx: &'static VkContext) -> Result<&'static Arc<HostRtPipelines>, String> {
+    static PIPELINES: once_cell::sync::OnceCell<Arc<HostRtPipelines>> = once_cell::sync::OnceCell::new();
+    PIPELINES.get_or_try_init(|| HostRtPipelines::new(ctx).map(Arc::new))
+}
+
+pub(crate) fn warm_pipelines(ctx: &'static VkContext) {
+    if !active() || !ray_tracing_loaded() {
+        return;
+    }
+    let Ok(pipelines) = title_pipelines(ctx) else { return };
+    pipelines.warm();
 }
 
 fn runtime() -> Option<&'static Runtime> {

@@ -108,7 +108,7 @@ impl Plan {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        used_in_title(&stages, &name(), kind, || self.key);
+        used_in_title(&stages, true, &name(), kind, || self.key);
         let mut objects: Vec<_> = stages.into_iter().map(|stage| stage.object).collect();
         let bound = match self.shape {
             Shape::Graphics { timed_pixel } => {

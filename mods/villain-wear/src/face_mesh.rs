@@ -251,6 +251,9 @@ fn apply_to_ped(st: &mut State, ped: usize, vals: &fp::Values) {
         let pos: Vec<[f64; 3]> = orig.iter().map(|&q| fm::decode_pos(&hdr, q)).collect();
         let Some(lm) = fm::detect_landmarks(&pos) else { return };
         crate::log(&format!("face_mesh: bound LOD0 head at {blob_at:#x} ({} verts)", hdr.count));
+        // Of the other heads only those `unload` would give back are kept: one the title let go of or
+        // reused can't be, and one without the sculpt needs nothing.
+        st.heads.retain(|_, h| h.mine && is_l0_head_blob(h.at) == Some(h.hdr) && blob_is_cached(h));
         st.heads.insert(
             blob_at,
             CachedHead { at: blob_at, hdr, orig_hash: words_hash(&orig), written: 0, orig, pos, lm, applied_sig: Vec::new(), mine: false, probe: Vec::new() },
@@ -265,8 +268,11 @@ fn apply_to_ped(st: &mut State, ped: usize, vals: &fp::Values) {
         return;
     }
     if !active {
-        if h.mine {
-            let _ = write_words(h.at, &h.orig);
+        // The copy is only needed while the head has the sculpt: once it has the stock words again, it
+        // goes, and the next slider moved takes a new one.
+        if !h.mine || write_words(h.at, &h.orig) {
+            st.heads.remove(&blob_at);
+        } else {
             h.mine = false;
             h.applied_sig.clear();
         }

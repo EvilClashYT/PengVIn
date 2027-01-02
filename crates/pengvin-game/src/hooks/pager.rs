@@ -175,6 +175,9 @@ pub struct StreamPager {
     pub nothing_to_drop: CallSite,
     pub nothing_to_drop_check: (usize, &'static [u8]),
     pub loading_pass: usize,
+    /// The three buffers a save asks the streaming for, one after the other: the frame its request
+    /// gives up at (a `u32`, 0 without a request) and the buffer (null until it has come).
+    pub save_buffers: [(usize, usize); 3],
     /// The windows' bases and size.
     pub window_a: usize,
     pub window_size: usize,
@@ -213,7 +216,7 @@ checks! { StreamPager {
 } ignoring {
     pool_handle, readback_calls, block_totals, lock, lock_fn, unlock_fn, used, budget, starved,
     peak, categories, prereserved, prereserved_b, prereserved_size, window_a, window_size, window_b,
-    loading_pass,
+    loading_pass, save_buffers,
 } }
 
 #[cfg(test)]

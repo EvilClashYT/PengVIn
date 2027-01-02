@@ -110,6 +110,7 @@ pub(super) fn status(status: &str) -> (&str, Tone) {
         "local" => (en("On this PC"), Tone::Quiet),
         "unconfirmed" => (en("Delivery unconfirmed"), Tone::Warn),
         "queued" => (en("Waiting to send"), Tone::Quiet),
+        "shared" => (en("Shared"), Tone::Ok),
         "sent" => (en("Sent"), Tone::Ok),
         "deleting" => (en("Deleting"), Tone::Quiet),
         "failed" => (en("Couldn’t send"), Tone::Warn),
@@ -184,6 +185,7 @@ pub(super) fn failure(entry: &Entry) -> &'static str {
         "file_refused" => en("The server rejected an attachment."),
         "file_changed" => en("A saved attachment is missing or damaged."),
         "busy" => en("The server is busy. PengVIn will try again."),
+        "waiting_for_peer" => en("Waiting for another PC to save an encrypted copy."),
         "unreachable" => en("Couldn’t reach the server. PengVIn will try again."),
         "interrupted" => en("The transfer stopped. PengVIn will try again."),
         "note" => en("The server hasn’t accepted your follow-up yet."),
@@ -418,7 +420,7 @@ impl App {
             let mut desk = self.desk.borrow_mut();
             desk.retry.stop();
             desk.resync.clear();
-            self.studio_data.replace(Default::default());
+            self.clear_studio();
         }
         access
     }
@@ -758,6 +760,7 @@ impl App {
             } else {
                 Access::Ask
             });
+            me.connect_research();
             me.read_diagnostics(!blocked);
         });
         let me = self.clone();

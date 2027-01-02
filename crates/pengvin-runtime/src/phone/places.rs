@@ -195,6 +195,12 @@ impl Places {
         true
     }
 
+    /// The app of `key` is gone for this run. Its place waits for it, and can go once there are too
+    /// many, as the place of one whose mod is off can.
+    pub(super) fn leave(&mut self, key: &str) {
+        self.here.retain(|k| k != key);
+    }
+
     /// Where `key` comes among the apps.
     pub(super) fn rank(&self, key: &str) -> usize {
         let at = self.keys.iter().position(|k| k == key);
