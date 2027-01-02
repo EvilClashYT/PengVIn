@@ -19,7 +19,8 @@ Windows is not and will not be supported.
 
 - Linux with an AVX2-capable CPU.
 - AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
-- NVIDIA, GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50. Only on Nightly for now.
+- NVIDIA, GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50.
+- Intel Arc, experimental. Only tested on an Arc B570 so far.
 
 ## Install
 
