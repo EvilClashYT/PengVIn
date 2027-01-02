@@ -187,6 +187,7 @@
         env.RUSTFLAGS = "-C target-cpu=x86-64-v3";
 
         buildInputs = with pkgs; [
+          aws-lc
           sqlite
           zstd
         ];
@@ -235,6 +236,18 @@
           '';
     in
     {
+      apps.${system}.default = {
+        type = "app";
+        program = toString (
+          pkgs.writeShellScript "pengvin" ''
+            if [ "$#" -eq 0 ]; then
+              set -- gui
+            fi
+            exec ${lib.getExe pengvin} "$@"
+          ''
+        );
+      };
+
       packages.${system} = {
         default = pengvin;
         inherit pengvin nvk;
